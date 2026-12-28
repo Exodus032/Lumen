@@ -75,7 +75,7 @@ I.createDoctype = (doc, name, publicId, systemId) => {
 I.createXmlDocument = (ns, qname, doctype) => {
   ns = ns == null ? '' : String(ns);
   qname = qname === null ? '' : String(qname);
-  if (doctype != null && !(doctype instanceof G.DocumentType)) throw new TypeError(fail('DOMImplementation', 'createDocument', "parameter 3 is not of type 'DocumentType'."));
+  if (doctype != null && !(doctype instanceof I.ours.DocumentType)) throw new TypeError(fail('DOMImplementation', 'createDocument', "parameter 3 is not of type 'DocumentType'."));
   if (qname !== '') {
     checkName(qname, 'createDocument');
     if (badNamespace(ns, qname)) throw domErr('NamespaceError', fail('DOMImplementation', 'createDocument', `The namespace URI provided ('${ns}') is not valid for the qualified name provided ('${qname}').`));
@@ -154,7 +154,7 @@ function compile(source, resolver, on, member, position) {
   return { run: parsed[1], uris };
 }
 function evaluate(expression, node, type, on, position) {
-  const attr = node instanceof G.Attr ? node : null;
+  const attr = node instanceof I.ours.Attr ? node : null;
   if (!attr && (node === null || typeof node !== 'object' || !(ID in node))) throw new TypeError(fail(on, 'evaluate', `parameter ${position} is not of type 'Node'.`));
   if (!attr && [2, 10, 11].includes(node.nodeType)) throw domErr('NotSupportedError', fail(on, 'evaluate', `The node provided is '${node.nodeName}', which is not a valid context node type.`));
   type = type & 0xffff;
@@ -179,7 +179,7 @@ I.xpathCompile = (on, args) => {
 I.xpathEvaluate = (self, on, args) => {
   need(args, 2, on, 'evaluate');
   const [source, node, resolver, type = 0] = args;
-  if (node === null || typeof node !== 'object' || !(ID in node || node instanceof G.Attr)) throw new TypeError(fail(on, 'evaluate', "parameter 2 is not of type 'Node'."));
+  if (node === null || typeof node !== 'object' || !(ID in node || node instanceof I.ours.Attr)) throw new TypeError(fail(on, 'evaluate', "parameter 2 is not of type 'Node'."));
   return evaluate(compile(source, resolver, on, 'evaluate', 3), node, type, on, 2);
 };
 class XPathEvaluator {
@@ -416,7 +416,7 @@ function enforce() {
   const P = I.Element.prototype;
   const { setAttribute, setAttributeNS, setAttributeNode, toggleAttribute, insertAdjacentHTML } = P;
   const attributeNode = member => ({ [member](attr) {
-    if (attr instanceof G.Attr && !attr.ownerElement) {
+    if (attr instanceof I.ours.Attr && !attr.ownerElement) {
       const v = attribute(this, attr.namespaceURI || '', attr.name, attr.value, member);
       if (v !== attr.value) attr.value = v;
     }
@@ -1070,7 +1070,7 @@ class DataTransferItemList {
     const on = "Failed to execute 'add' on 'DataTransferItemList': ";
     const dt = this[KEY], k = dt[KEY];
     if (arguments.length < 2) {
-      if (!G.File || !(data instanceof G.File)) throw new TypeError(`${on}parameter 1 is not of type 'File'.`);
+      if (!I.ours.File || !(data instanceof I.ours.File)) throw new TypeError(`${on}parameter 1 is not of type 'File'.`);
       if (!writable(k)) return null;
       (k.files || (k.files = [])).push(data);
     } else {
@@ -1256,7 +1256,7 @@ I.closeTopWatcher = e => {
 };
 
 // --- errors and events ------------------------------------------------------
-class QuotaExceededError extends G.DOMException {
+class QuotaExceededError extends I.ours.DOMException {
   constructor(message = '', options = undefined) {
     super(message, 'QuotaExceededError');
     const number = k => (options && options[k] !== undefined ? Number(options[k]) : null);

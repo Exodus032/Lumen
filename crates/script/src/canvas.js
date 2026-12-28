@@ -824,7 +824,7 @@ const MATRIX = [['a', 'm11', 1], ['b', 'm12', 0], ['c', 'm21', 0], ['d', 'm22', 
 function matrixFrom(m, what) {
   if (m === null || m === undefined) return DEFAULTS.m;
   if (!isObject(m)) throw new TypeError(`${what}The provided value is not of type 'DOMMatrixInit'.`);
-  if (G.DOMMatrixReadOnly && m instanceof G.DOMMatrixReadOnly) {
+  if (I.ours.DOMMatrixReadOnly && m instanceof I.ours.DOMMatrixReadOnly) {
     const v = m[KEY];
     return [v[0], v[1], v[4], v[5], v[12], v[13]];
   }
@@ -1114,7 +1114,7 @@ function makeImageBitmapFrom(source, crop, options) {
   });
 }
 // (`Blob` only when script can have one.)
-const isSource = v => isObject(v) && (v instanceof ImageBitmap || isFrame(v) || v instanceof ImageData || v instanceof OffscreenCanvas || v instanceof G.Blob
+const isSource = v => isObject(v) && (v instanceof ImageBitmap || isFrame(v) || v instanceof ImageData || v instanceof OffscreenCanvas || v instanceof I.ours.Blob
   || v[ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName));
 const BITMAP = execute('createImageBitmap', DOCUMENT ? 'Window' : 'WorkerGlobalScope');
 function whenLoaded(img) {
@@ -1205,7 +1205,7 @@ const METHODS = {
     if (finite(...m)) s.m = m;
   },
   resetTransform() { own(this).s.m = DEFAULTS.m; },
-  getTransform() { return new G.DOMMatrix(own(this).s.m); },
+  getTransform() { return new I.ours.DOMMatrix(own(this).s.m); },
   createLinearGradient(x0, y0, x1, y1) { return makeGradient('linear', coordinates(own(this), 'createLinearGradient', arguments, 4)); },
   createRadialGradient(x0, y0, r0, x1, y1, r1) {
     const v = coordinates(own(this), 'createRadialGradient', arguments, 6);

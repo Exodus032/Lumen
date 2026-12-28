@@ -246,7 +246,7 @@ const ask = start => new Promise((resolve, reject) => {
 let interaction = 0;
 const mayInteract = () => { const ok = Date.now() < interaction; interaction = 0; return ok; };
 // `null`: no address.
-const windowUrl = u => { try { u = new G.URL(String(u), G.location.href); return u.protocol === 'about:' ? null : u; } catch (_) { return null; } };
+const windowUrl = u => { try { u = new I.ours.URL(String(u), G.location.href); return u.protocol === 'about:' ? null : u; } catch (_) { return null; } };
 const noUrl = u => new TypeError(`'${u}' is not a valid URL.`);
 
 class Client {
@@ -424,7 +424,7 @@ function fetchEvent(id, desc) {
   const k = ev[K];
   if (!k.responded) { N.fetchReply(id, -1, [], null); return; }
   k.response.then(res => {
-    if (!(res instanceof G.Response)) {
+    if (!(res instanceof I.ours.Response)) {
       N.fetchReply(id, -2, [], null);
       I.report(new TypeError("Failed to execute 'respondWith' on 'FetchEvent': The parameter is not a Response."));
       return undefined;
@@ -512,7 +512,7 @@ I.preloadOf = reg => {
 
 // --- notifications -----------------------------------------------------------
 const SHOW = "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': ";
-const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new G.URL(String(u), G.document ? G.document.baseURI : G.location.href).href; } catch (_) { return ''; } };
+const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new I.ours.URL(String(u), G.document ? G.document.baseURI : G.location.href).href; } catch (_) { return ''; } };
 const enumOf = (o, k, values, dict, type, what) => {
   const v = o[k] === undefined ? values[0] : String(o[k]);
   if (!values.includes(v)) throw new TypeError(`${what}Failed to read the '${k}' property from '${dict}': The provided value '${v}' is not a valid enum value of type ${type}.`);

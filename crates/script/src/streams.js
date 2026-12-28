@@ -600,7 +600,7 @@ const pipeOptions = (o, what) => {
   if (o === undefined || o === null) return {};
   if (!isObject(o)) throw typeErr(`${what}: The provided value is not of type 'StreamPipeOptions'.`);
   const preventAbort = !!o.preventAbort, preventCancel = !!o.preventCancel, preventClose = !!o.preventClose, { signal } = o;
-  if (signal !== undefined && !(signal instanceof G.AbortSignal && signal[KEY])) throw typeErr(`${what}: Failed to read the 'signal' property from 'StreamPipeOptions': Failed to convert value to 'AbortSignal'.`);
+  if (signal !== undefined && !(signal instanceof I.ours.AbortSignal && signal[KEY])) throw typeErr(`${what}: Failed to read the 'signal' property from 'StreamPipeOptions': Failed to convert value to 'AbortSignal'.`);
   return { preventAbort, preventCancel, preventClose, signal };
 };
 class ReadableStream {
@@ -979,7 +979,7 @@ class CountQueuingStrategy {
 // --- encoders / decoders as streams -------------------------------------------------
 class TextEncoderStream {
   constructor() {
-    if (typeof G.TextEncoder === 'undefined') I.loadChunk('url');
+    if (typeof I.ours.TextEncoder === 'undefined') I.loadChunk('url');
     const enc = new TextEncoder();
     const pending = { high: '' };
     const ts = new TransformStream({
@@ -1000,7 +1000,7 @@ class TextEncoderStream {
 }
 class TextDecoderStream {
   constructor(label = 'utf-8', options = {}) {
-    if (typeof G.TextDecoder === 'undefined') I.loadChunk('url');
+    if (typeof I.ours.TextDecoder === 'undefined') I.loadChunk('url');
     const dec = new TextDecoder(label, options);
     const ts = new TransformStream({
       transform(chunk, c) {

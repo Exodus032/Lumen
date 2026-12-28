@@ -1852,6 +1852,17 @@ function loadChunk(name) {
     fresh = INTERFACES.slice();
   }
 }
+// The engine's own classes by name, whatever the page has put in their place
+// or removed (Shopify's workers have no `URL`): what loads on first use comes
+// through the proxy.
+const ours = I.ours = Object.create(new Proxy({ __proto__: null }, {
+  get(t, k) {
+    const chunk = typeof k === 'string' && N.lazyOf(k);
+    if (chunk) loadChunk(chunk);
+    return hasOwn(ours, k) ? ours[k] : undefined;
+  },
+}));
+const isClass = (k, v) => typeof v === 'function' && /^[A-Z]/.test(k);
 function defineChunk(name) {
   const exports = N.chunk(name, I, N);
   // Chunks must never replace a global that already exists: the page may
@@ -1859,7 +1870,8 @@ function defineChunk(name) {
   // chunk may have defined the same name. Platform code keeps its own
   // references, and the lazy getters return whatever the page holds.
   for (const k of Object.keys(exports)) {
-    const v = exports[k], proto = typeof v === 'function' && /^[A-Z]/.test(k) ? v.prototype : null;
+    const v = exports[k], proto = isClass(k, v) ? v.prototype : null;
+    if (proto) ours[k] = v;
     // An interface's instances are `[object Name]`.
     if (proto) touched(v);
     else if (name !== 'util' && typeof v === 'function') { loadChunk('util'); I.fixShape(k, v); }
@@ -1984,7 +1996,8 @@ lateOwn(SVGElement.prototype, 'svg');
 N.markLateOwn(G, true);
 const INTERFACES = [Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent, EventTarget, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement, Document, HTMLDocument, NodeList, HTMLCollection, Window];
 fresh = INTERFACES.slice();
-for (const C of INTERFACES) fixInterface(C, true);
+ours.DOMException = DOMException;
+for (const C of INTERFACES) { fixInterface(C, true); ours[C.name] = C; }
 Object.assign(I, {
   fixInterface, touched, arrayMethods,
   assign: Object.assign, addTimer, clearTimer, evaluate,

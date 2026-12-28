@@ -767,8 +767,8 @@ const associated = (internals, member, set) => {
 };
 const value = (v, where) => {
   if (v === null || v === undefined) return [];
-  if (v instanceof G.FormData) return I.formEntries(v);
-  if (v instanceof G.File) return [null, I.formValue(v)];
+  if (v instanceof I.ours.FormData) return I.formEntries(v);
+  if (v instanceof I.ours.File) return [null, I.formValue(v)];
   return [null, String(v)];
 };
 const fire = (el, type) => {

@@ -272,3 +272,22 @@ fn focus_goes_into_frames_and_out_again() {
     assert_eq!(got, "f,,true f,j,true i,,false");
     page.close();
 }
+
+/// Where the focus goes when a dialog opens: its first element that takes
+/// focus from a click, else itself, shown as a popover as well.
+#[test]
+fn dialogs_focus_what_a_click_could() {
+    let page = Page::open(
+        "<!doctype html><style>.s{overflow:auto;height:30px}.s p{height:200px}</style><button id=o>o</button>
+         <dialog id=a><p id=x tabindex=-1>t</p><button>b</button></dialog>
+         <dialog id=b><div id=y class=s><p>t</p></div><button>b</button></dialog>
+         <dialog id=c><p>t</p></dialog><dialog id=d popover><p>t</p></dialog><dialog id=e style='display:block'>t</dialog>",
+    );
+    let got = page.run(
+        "const out = [], now = () => out.push(document.activeElement.id);
+         for (const d of [a, b, c]) { o.focus(); d.showModal(); now(); d.close(); now(); }
+         d.showPopover(); now(); d.hidePopover(); e.focus(); now(); return out.join();",
+    );
+    assert_eq!(got, "x,o,y,o,c,o,d,e");
+    page.close();
+}
