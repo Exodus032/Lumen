@@ -729,6 +729,8 @@ pub struct Document {
     size_sources: HashMap<NodeId, NodeId>,
     /// See [`Self::image_failed`].
     failed_images: std::collections::HashSet<NodeId>,
+    /// See [`Self::script_in_order`].
+    ordered_scripts: std::collections::HashSet<NodeId>,
     /// See [`Self::set_writing`].
     writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
@@ -818,6 +820,7 @@ impl Document {
             image_densities: HashMap::new(),
             size_sources: HashMap::new(),
             failed_images: Default::default(),
+            ordered_scripts: Default::default(),
             writing: false,
             xml: None,
             // Distinct ranges, so a version never matches another document's.
@@ -1129,6 +1132,17 @@ impl Document {
         } else {
             self.failed_images.remove(&id)
         }
+    }
+
+    /// Whether script has set the `async` property of the `<script>`: without
+    /// the attribute it then runs behind the others of that kind inserted
+    /// before it, not as soon as it is there (HTML's "force async").
+    pub fn script_in_order(&self, id: NodeId) -> bool {
+        self.ordered_scripts.contains(&id)
+    }
+
+    pub fn put_script_in_order(&mut self, id: NodeId) {
+        self.ordered_scripts.insert(id);
     }
 
     /// `element.nonce = nonce`: the attribute does not follow.
@@ -1887,6 +1901,7 @@ impl Document {
             self.image_densities.remove(&n);
             self.size_sources.remove(&n);
             self.failed_images.remove(&n);
+            self.ordered_scripts.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
                 x.forget(n);

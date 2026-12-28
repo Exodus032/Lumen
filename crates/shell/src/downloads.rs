@@ -925,7 +925,7 @@ fn request(url: &Url, client: Option<&Client>) -> Request {
             request
         }
     };
-    request.to_file = true;
+    request.unbounded = true;
     request
 }
 
