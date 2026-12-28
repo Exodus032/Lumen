@@ -156,12 +156,14 @@ pub(crate) fn private_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Object::new_proto(ctx.clone(), None)
 }
 
+pub(crate) const PRIMORDIALS: &str = include_str!("primordials.js");
+
 /// The builtins `messaging.js` uses, as they are before page script runs.
 pub(crate) fn primordials<'js>(
     ctx: &Ctx<'js>,
     cache: Option<(&crate::code::CodeCache, u32)>,
 ) -> Result<Object<'js>> {
-    let source = include_str!("primordials.js");
+    let source = PRIMORDIALS;
     let file = OwnFile {
         name: "primordials",
         id: crate::code::id_of(source),
@@ -216,6 +218,28 @@ pub(crate) fn run_private<'js>(
     this.set("I", internals)?;
     this.set("N", natives)?;
     Object::from_value(file.run(ctx, cache, Some(this.as_value()))?)
+}
+
+/// The names of all page chunks.
+#[cfg(debug_assertions)]
+pub(crate) fn chunk_names() -> Vec<&'static str> {
+    let files = [
+        LAZY, STREAMS, CANVAS, WASM, MSTREAM, CODECS, WS, RTC, WEBGL, SW, MESSAGING, INTERFACES,
+        WEBAPIS, MOTION, EME, ELEMENTS,
+    ];
+    let lines = files.into_iter().flat_map(str::lines);
+    lines
+        .filter_map(|l| l.strip_prefix("//# chunk "))
+        .map(|rest| rest.split_whitespace().next().unwrap_or(rest))
+        .collect()
+}
+
+/// Part `name` with the code around it (`worker.js`), as a worker runs it.
+pub(crate) fn part_text(name: &str, before: &str, after: &str) -> Option<String> {
+    let part = minify(part_source(name)?);
+    Some(format!(
+        "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{part}\n{after}\n}}"
+    ))
 }
 
 /// The source of a part of a page chunk that worker realms evaluate on its

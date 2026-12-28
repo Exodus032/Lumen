@@ -59,6 +59,11 @@ static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| {
     minify(own("worker.js", include_str!("worker.js")))
 });
 
+#[cfg(debug_assertions)]
+pub(crate) fn prelude_text() -> &'static str {
+    &WORKER_PRELUDE_MIN
+}
+
 /// A worker runs its own QuickJS context; like tab threads (`TAB_STACK_SIZE`),
 /// reserve enough native stack for [`ScriptLimits::max_stack`] plus Rust
 /// frames (Windows reserves, it does not commit).
@@ -643,8 +648,7 @@ pub(crate) fn is_secure(url: &Url) -> bool {
         _ => None,
     };
     let url = inner.as_ref().unwrap_or(url);
-    matches!(url.scheme(), "https" | "file")
-        || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    matches!(url.scheme(), "https" | "file") || lumen_common::net::on_this_computer(url)
 }
 
 /// The origin of a worker running `url` for a client of origin `client`: a
@@ -2428,12 +2432,8 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
              internals: Object<'js>,
              natives: Object<'js>|
              -> Result<Object<'js>> {
-                let part = natives::part_source(&name)
+                let source = natives::part_text(&name, &before, &after)
                     .ok_or_else(|| Exception::throw_type(&ctx, &format!("unknown part {name}")))?;
-                let source = format!(
-                    "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{}\n{after}\n}}",
-                    minify(part)
-                );
                 let part = crate::code::OwnFile {
                     name: &name,
                     id: crate::code::id_of(&source),

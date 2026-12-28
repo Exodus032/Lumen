@@ -251,7 +251,7 @@ pub fn next_id() -> u64 {
 }
 
 /// The store key of a document URL: its tuple origin, when the document is
-/// a secure context (`https:`, `localhost`, `127.0.0.1`, `[::1]`); `None`
+/// a secure context (`https:`, or on this computer); `None`
 /// for opaque origins and insecure documents, which Chrome never prompts
 /// for (powerful features are denied there).
 pub fn origin_key(url: &Url) -> Option<String> {
@@ -261,7 +261,7 @@ pub fn origin_key(url: &Url) -> Option<String> {
     }
     let secure = match url.scheme() {
         "https" => true,
-        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        "http" => crate::net::on_this_computer(url),
         _ => false,
     };
     secure.then(|| origin.ascii_serialization())
