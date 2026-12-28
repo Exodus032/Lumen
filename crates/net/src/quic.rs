@@ -4,7 +4,7 @@
 //! packet/header keys (the ring provider does the AEAD and header protection),
 //! and our own packet spaces, ACK ranges, loss detection/PTO, NewReno
 //! congestion control, flow control and stream reassembly. No migration, no
-//! key update (a server that wants one gets a new connection), no 0-RTT.
+//! 0-RTT; key updates only when the server starts one.
 //!
 //! The requests to one server share a connection ([`Pool`]): each is a stream
 //! of it, sent by the thread that makes the request, which then waits. The
@@ -24,7 +24,7 @@ use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rustls::Side;
 use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use rustls::pki_types::ServerName;
-use rustls::quic::{self, KeyChange, Keys};
+use rustls::quic::{self, KeyChange, Keys, PacketKey, PacketKeySet, Secrets};
 
 use lumen_common::{Error, Result};
 
@@ -56,17 +56,17 @@ const MAX_PIECES: usize = 16 * 1024;
 const MAX_ACK_RANGES: usize = 64;
 /// AEAD tag length for all TLS 1.3 suites.
 const TAG_LEN: usize = 16;
+/// The bit of a short header that says which keys the packet has.
+const KEY_PHASE: u8 = 0x04;
 /// Header-protection sample length (AES-128/ChaCha20 QUIC).
 const SAMPLE_LEN: usize = 16;
 /// Give up after this many PTOs without progress.
-const MAX_PTO_COUNT: u32 = 7;
+const MAX_PTO_COUNT: u32 = 6;
 /// How long one `recv` waits before timers are checked and what was received
 /// is acknowledged (less than the 25 ms we may take).
 const POLL: Duration = Duration::from_millis(20);
-/// The same while nothing is under way.
-const IDLE_POLL: Duration = Duration::from_millis(250);
 /// A connection without requests ends after this long (servers forget it
-/// after 30 seconds, as our parameters say).
+/// after 30 seconds, as our parameters say, or earlier, as theirs do).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Payload of the packets that carry several frames.
 const PAYLOAD: usize = MAX_DATAGRAM - 100;
@@ -176,6 +176,12 @@ impl AckRanges {
 
     /// Record `pn`, merging it into a neighbour when adjacent/overlapping.
     pub fn insert(&mut self, pn: u64) {
+        if let Some((_, last)) = self.ranges.first_mut()
+            && pn == *last + 1
+        {
+            *last = pn;
+            return;
+        }
         if self.contains(pn) {
             return;
         }
@@ -199,10 +205,6 @@ impl AckRanges {
             self.floor = merged[MAX_ACK_RANGES - 1].0;
         }
         self.ranges = merged;
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
     }
 
     /// Descending `(smallest, largest)` ranges.
@@ -274,21 +276,17 @@ impl SendFlow {
         SendFlow { limit, sent: 0 }
     }
 
-    pub fn can_send(&self, len: u64) -> bool {
-        self.sent.saturating_add(len) <= self.limit
-    }
-
-    /// Record `len` bytes as sent; false when that exceeds the window.
-    pub fn record(&mut self, len: u64) -> bool {
-        if !self.can_send(len) {
-            return false;
-        }
-        self.sent += len;
-        true
+    /// How many bytes may be sent now.
+    pub fn room(&self) -> u64 {
+        self.limit.saturating_sub(self.sent)
     }
 }
 
 // ------------------------------------------------------------------ frames
+
+/// What ends a packet by which a server says that it does not know the
+/// connection any more (RFC 9000 §10.3).
+type ResetToken = [u8; 16];
 
 /// An ACK frame's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +335,7 @@ pub(crate) enum Frame {
         seq: u64,
         retire: u64,
         cid: Vec<u8>,
+        reset: ResetToken,
     },
     RetireConnectionId(u64),
     PathChallenge([u8; 8]),
@@ -450,13 +449,18 @@ impl Frame {
                 out.push(if *bidi { 0x16 } else { 0x17 });
                 write_varint(*max, out);
             }
-            Frame::NewConnectionId { seq, retire, cid } => {
+            Frame::NewConnectionId {
+                seq,
+                retire,
+                cid,
+                reset,
+            } => {
                 out.push(0x18);
                 write_varint(*seq, out);
                 write_varint(*retire, out);
                 out.push(cid.len() as u8);
                 out.extend_from_slice(cid);
-                out.extend_from_slice(&[0; 16]);
+                out.extend_from_slice(reset);
             }
             Frame::RetireConnectionId(seq) => {
                 out.push(0x19);
@@ -610,8 +614,13 @@ impl Frame {
                 let seq = read_varint(buf, pos)?;
                 let retire = read_varint(buf, pos)?;
                 let cid = read_cid(buf, pos)?.to_vec();
-                read_bytes(buf, pos, 16)?;
-                Frame::NewConnectionId { seq, retire, cid }
+                let reset = read_bytes(buf, pos, 16)?.try_into().ok()?;
+                Frame::NewConnectionId {
+                    seq,
+                    retire,
+                    cid,
+                    reset,
+                }
             }
             0x19 => Frame::RetireConnectionId(read_varint(buf, pos)?),
             0x1a => {
@@ -665,11 +674,12 @@ struct Rtt {
 
 impl Default for Rtt {
     fn default() -> Self {
-        // RFC 9002 §6.2.2 initial values.
+        // Chromium's guess (RFC 9002 §6.2.2 would wait a second for a lost
+        // ClientHello).
         Rtt {
-            latest: Duration::from_millis(333),
-            smoothed: Duration::from_millis(333),
-            variance: Duration::from_millis(166),
+            latest: Duration::from_millis(100),
+            smoothed: Duration::from_millis(100),
+            variance: Duration::from_millis(50),
             initialised: false,
         }
     }
@@ -735,9 +745,10 @@ impl Congestion {
         self.bytes_in_flight += size;
     }
 
-    fn on_ack(&mut self, acked: u64, now: Instant, rtt: Duration) {
+    /// `acked` bytes sent at `sent` arrived.
+    fn on_ack(&mut self, acked: u64, sent: Instant) {
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(acked);
-        if self.recovery_start.is_some_and(|start| now <= start) {
+        if self.recovery_start.is_some_and(|start| sent <= start) {
             return;
         }
         if self.cwnd < self.ssthresh {
@@ -745,15 +756,17 @@ impl Congestion {
         } else {
             self.cwnd += self.max_datagram * acked / self.cwnd.max(1);
         }
-        if rtt > Duration::ZERO {
-            self.cwnd = self.cwnd.max(2 * self.max_datagram);
-        }
     }
 
-    fn on_loss(&mut self, now: Instant) {
+    /// Something sent at `sent` was lost: once per round trip the window is
+    /// halved.
+    fn on_loss(&mut self, sent: Instant, now: Instant) {
+        if self.recovery_start.is_some_and(|start| sent <= start) {
+            return;
+        }
         self.cwnd = (self.cwnd / 2).max(2 * self.max_datagram);
         self.ssthresh = self.cwnd;
-        self.recovery_start = Some(now + Duration::from_millis(1));
+        self.recovery_start = Some(now);
     }
 }
 
@@ -869,6 +882,9 @@ struct PeerParams {
     max_streams_bidi: u64,
     max_streams_uni: u64,
     max_ack_delay: Duration,
+    /// It forgets a quiet connection after this long.
+    idle: Option<Duration>,
+    reset: Option<ResetToken>,
 }
 
 impl PeerParams {
@@ -883,6 +899,8 @@ impl PeerParams {
             max_streams_bidi: 0,
             max_streams_uni: 0,
             max_ack_delay: Duration::from_millis(25),
+            idle: None,
+            reset: None,
         };
         let mut pos = 0;
         while pos < bytes.len() {
@@ -899,6 +917,11 @@ impl PeerParams {
             };
             match id {
                 0x00 => params.original_dcid = Some(value.to_vec()),
+                0x01 => {
+                    let idle = number().filter(|ms| *ms > 0);
+                    params.idle = idle.map(Duration::from_millis);
+                }
+                0x02 => params.reset = value.try_into().ok(),
                 0x0f => params.initial_scid = Some(value.to_vec()),
                 0x10 => params.retry_scid = Some(value.to_vec()),
                 0x04 => params.max_data = number().unwrap_or(0),
@@ -1108,6 +1131,87 @@ impl SendStream {
     }
 }
 
+/// The keys of the 1-RTT packets before and after those in use
+/// (RFC 9001 §6).
+struct KeyUpdates {
+    /// The bit packets under the keys in use carry.
+    phase: bool,
+    /// The lowest packet number received under them.
+    first: u64,
+    /// For what arrives late.
+    old: Option<Box<dyn PacketKey>>,
+    next: PacketKeySet,
+    secrets: Secrets,
+}
+
+impl KeyUpdates {
+    fn new(mut secrets: Secrets) -> KeyUpdates {
+        KeyUpdates {
+            phase: false,
+            first: 0,
+            old: None,
+            next: secrets.next_packet_keys(),
+            secrets,
+        }
+    }
+
+    /// Decrypt a packet without header protection; the first one under the
+    /// next keys makes them the ones in `keys`.
+    fn open(
+        &mut self,
+        keys: &mut Keys,
+        packet: &mut [u8],
+        pn: u64,
+        at: usize,
+    ) -> Option<Vec<u8>> {
+        let phase = packet[0] & KEY_PHASE != 0;
+        if phase == self.phase {
+            self.first = self.first.min(pn);
+            return decrypt(&*keys.remote.packet, packet, pn, at);
+        }
+        if pn < self.first {
+            return decrypt(self.old.as_deref()?, packet, pn, at);
+        }
+        let plain = decrypt(&*self.next.remote, packet, pn, at)?;
+        let next = std::mem::replace(&mut self.next, self.secrets.next_packet_keys());
+        self.old = Some(std::mem::replace(&mut keys.remote.packet, next.remote));
+        keys.local.packet = next.local;
+        (self.phase, self.first) = (phase, pn);
+        Some(plain)
+    }
+}
+
+/// Remove `packet`'s header protection: its number and where its payload
+/// starts.
+fn unprotect(
+    key: &dyn quic::HeaderProtectionKey,
+    packet: &mut [u8],
+    pn_offset: usize,
+    largest: Option<u64>,
+) -> Option<(u64, usize)> {
+    let sample_start = pn_offset + 4;
+    let sample: [u8; SAMPLE_LEN] = packet
+        .get(sample_start..sample_start + SAMPLE_LEN)?
+        .try_into()
+        .ok()?;
+    let (before, rest) = packet.split_at_mut(pn_offset);
+    let (pn_area, _) = rest.split_at_mut(4);
+    key.decrypt_in_place(&sample, &mut before[0], pn_area).ok()?;
+    let pn_len = (packet[0] & 0x03) as usize + 1;
+    let mut truncated = 0u64;
+    for byte in &packet[pn_offset..pn_offset + pn_len] {
+        truncated = (truncated << 8) | *byte as u64;
+    }
+    Some((decode_pn(largest, truncated, pn_len), pn_offset + pn_len))
+}
+
+/// The payload of `packet`, number `pn`, which starts at `at`.
+fn decrypt(key: &dyn PacketKey, packet: &mut [u8], pn: u64, at: usize) -> Option<Vec<u8>> {
+    let (header, payload) = packet.split_at_mut(at);
+    let plain = key.decrypt_in_place(pn, header, payload).ok()?;
+    Some(plain.to_vec())
+}
+
 /// A request under way.
 struct Exchange {
     headers: Option<(u16, Vec<(String, String)>)>,
@@ -1115,6 +1219,18 @@ struct Exchange {
     /// When something of the response arrived last.
     progress: Instant,
     result: Option<Result<H3Response>>,
+    /// There is a result.
+    done: Arc<Condvar>,
+}
+
+impl Exchange {
+    /// The first result counts.
+    fn finish(&mut self, result: Result<H3Response>) {
+        if self.result.is_none() {
+            self.result = Some(result);
+            self.done.notify_one();
+        }
+    }
 }
 
 /// A completed HTTP/3 response.
@@ -1142,7 +1258,9 @@ pub(crate) struct H3Request {
     pub headers: Vec<(String, String)>,
     /// Without credentials: on connections of its own.
     pub anonymous: bool,
-    /// The connection has to be there by then.
+    /// The server has to have answered by then,
+    pub answer_by: Instant,
+    /// and the connection has to be there.
     pub deadline: Instant,
     pub tls: Arc<rustls::ClientConfig>,
 }
@@ -1162,11 +1280,15 @@ pub(crate) struct Connection {
     token: Vec<u8>,
     /// A packet of the server was decrypted.
     heard: bool,
-    /// The number of the server's connection ID in use, and those it gave us
-    /// for later.
+    /// When the last packet came, or we asked for one.
+    heard_at: Instant,
+    /// The number of the server's connection ID in use and its token, and
+    /// those it gave us for later.
     peer_cid_seq: u64,
-    spare_cids: BTreeMap<u64, Vec<u8>>,
+    reset: Option<ResetToken>,
+    spare_cids: BTreeMap<u64, (Vec<u8>, ResetToken)>,
     spaces: [Space; 3],
+    updates: Option<KeyUpdates>,
     output_space: usize,
     params: Option<PeerParams>,
     exchanges: BTreeMap<u64, Exchange>,
@@ -1187,6 +1309,9 @@ pub(crate) struct Connection {
     failed: Option<Error>,
     /// The last request ended.
     used: Instant,
+    /// The reader waits for longer than timers can: whoever sends sees to
+    /// them until something arrives.
+    asleep: bool,
 }
 
 impl Connection {
@@ -1219,13 +1344,16 @@ impl Connection {
             retry_scid: None,
             token: Vec::new(),
             heard: false,
+            heard_at: Instant::now(),
             peer_cid_seq: 0,
+            reset: None,
             spare_cids: BTreeMap::new(),
             conn_recv: RecvFlow::new(CONN_WINDOW, 1 << 61),
             conn_send: SendFlow::new(0),
             cc: Congestion::new(),
             rtt: Rtt::default(),
             spaces,
+            updates: None,
             output_space: 0,
             params: None,
             exchanges: BTreeMap::new(),
@@ -1237,6 +1365,7 @@ impl Connection {
             draining: false,
             failed: None,
             used: Instant::now(),
+            asleep: false,
         };
         conn.pump(true)?;
         Ok(conn)
@@ -1245,7 +1374,22 @@ impl Connection {
     /// Whether it takes another request.
     fn has_room(&self) -> bool {
         let streams = self.params.as_ref().map_or(100, |p| p.max_streams_bidi);
-        self.failed.is_none() && !self.draining && self.next_stream >> 2 < streams
+        self.failed.is_none()
+            && !self.draining
+            && self.next_stream >> 2 < streams
+            && !self.is_forgotten()
+    }
+
+    /// Whether nothing happened for so long that the server may not know
+    /// this connection any more.
+    fn is_forgotten(&self) -> bool {
+        self.exchanges.is_empty() && self.used.elapsed() >= self.idle()
+    }
+
+    /// How long it may be without requests.
+    fn idle(&self) -> Duration {
+        let theirs = self.params.as_ref().and_then(|p| p.idle);
+        theirs.map_or(IDLE_TIMEOUT, |idle| (idle / 4 * 3).min(IDLE_TIMEOUT))
     }
 
     /// Send `request` as soon as the server is verified; its stream.
@@ -1278,6 +1422,7 @@ impl Connection {
                 body: Vec::new(),
                 progress: Instant::now(),
                 result: None,
+                done: Arc::default(),
             },
         );
         id
@@ -1287,19 +1432,38 @@ impl Connection {
     fn take(&mut self, id: u64) -> Option<Result<H3Response>> {
         let result = self.exchanges.get_mut(&id)?.result.take()?;
         self.exchanges.remove(&id);
-        self.used = Instant::now();
+        self.rest();
         Some(result)
+    }
+
+    /// A request ended.
+    fn rest(&mut self) {
+        self.used = Instant::now();
+        if self.draining {
+            self.drain();
+        }
+    }
+
+    /// Take no more requests, and end after those under way.
+    fn drain(&mut self) {
+        self.draining = true;
+        if self.exchanges.is_empty() && self.failed.is_none() {
+            self.close();
+        }
     }
 
     /// Nobody waits for stream `id` any more.
     fn cancel(&mut self, id: u64) {
         const REQUEST_CANCELLED: u64 = 0x10c;
         self.exchanges.remove(&id);
-        self.used = Instant::now();
         self.ignore(id, REQUEST_CANCELLED);
+        let _ = self.flush();
+        self.rest();
     }
 
+    /// Take nothing more from stream `id`, and send nothing more.
     fn ignore(&mut self, id: u64, code: u64) {
+        self.drop_section(id);
         let unsent = self.outgoing.remove(&id);
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.kind = Some(StreamKind::Ignored);
@@ -1315,10 +1479,19 @@ impl Connection {
         }
     }
 
+    /// The headers on stream `id` are not decoded any more; the server's
+    /// table has to keep nothing for them (RFC 9204 §4.4.2).
+    fn drop_section(&mut self, id: u64) {
+        if self.qpack.is_used() {
+            let decoder = decoder_stream(&mut self.outgoing, self.params.as_ref());
+            h3::write_prefixed_int(0x40, 6, id, &mut decoder.data);
+        }
+    }
+
     /// The end, for everybody who waits.
     fn fail(&mut self, error: Error) {
         for exchange in self.exchanges.values_mut() {
-            exchange.result.get_or_insert_with(|| Err(error.clone()));
+            exchange.finish(Err(error.clone()));
         }
         self.failed.get_or_insert(error);
     }
@@ -1372,6 +1545,7 @@ impl Connection {
                     "QUIC connection IDs do not match the handshake".into(),
                 ));
             }
+            self.reset = params.reset;
             self.conn_send = SendFlow::new(params.max_data);
             for (id, stream) in &mut self.outgoing {
                 stream.flow.limit = match id & 2 {
@@ -1406,7 +1580,8 @@ impl Connection {
                     self.spaces[1].keys = Some(keys);
                     self.output_space = 1;
                 }
-                Some(KeyChange::OneRtt { keys, .. }) => {
+                Some(KeyChange::OneRtt { keys, next }) => {
+                    self.updates = Some(KeyUpdates::new(next));
                     self.spaces[2].keys = Some(keys);
                     self.output_space = 2;
                 }
@@ -1461,13 +1636,15 @@ impl Connection {
                 return true;
             }
             while stream.sent < stream.data.len() {
-                let end = (stream.sent + PAYLOAD - 50).min(stream.data.len());
-                let len = (end - stream.sent) as u64;
-                if !stream.flow.can_send(len) || !self.conn_send.can_send(len) {
+                let len = ((stream.data.len() - stream.sent).min(PAYLOAD - 50) as u64)
+                    .min(stream.flow.room())
+                    .min(self.conn_send.room());
+                if len == 0 {
                     return true;
                 }
-                stream.flow.record(len);
-                self.conn_send.record(len);
+                let end = stream.sent + len as usize;
+                stream.flow.sent += len;
+                self.conn_send.sent += len;
                 self.waiting.push_back(Frame::Stream {
                     id,
                     offset: stream.offset,
@@ -1527,22 +1704,20 @@ impl Connection {
                 delay: 0,
                 ranges,
             };
-            self.send_frames(kind, vec![Frame::Ack(ack)], false)?;
+            // (Any datagram with an Initial packet is a large one.)
+            self.send_frames(kind, vec![Frame::Ack(ack)], kind == 0)?;
         }
         Ok(())
-    }
-
-    fn keys_for_send(&self, kind: usize) -> Option<&Keys> {
-        self.spaces[kind].keys.as_ref()
     }
 
     /// Encrypt and send one packet carrying `frames`; `false` without keys.
     fn send_frames(&mut self, kind: usize, frames: Vec<Frame>, pad: bool) -> Result<bool> {
         let ack_eliciting = frames.iter().any(Frame::is_ack_eliciting);
         let pn = self.spaces[kind].next_pn;
-        let Some(keys) = self.keys_for_send(kind) else {
+        let Some(keys) = &self.spaces[kind].keys else {
             return Ok(false);
         };
+        let phase = kind == 2 && self.updates.as_ref().is_some_and(|u| u.phase);
         let packet = Self::build_packet(
             keys,
             kind,
@@ -1553,6 +1728,7 @@ impl Connection {
             self.spaces[kind].largest_acked,
             &frames,
             pad,
+            phase,
         )?;
         let size = packet.len() as u64;
         self.socket
@@ -1602,6 +1778,7 @@ impl Connection {
         largest_acked: Option<u64>,
         frames: &[Frame],
         pad: bool,
+        phase: bool,
     ) -> Result<Vec<u8>> {
         let mut plaintext = Vec::new();
         for frame in frames {
@@ -1625,7 +1802,8 @@ impl Connection {
                 token_prefix.extend_from_slice(token);
             }
         } else {
-            header.push(0x40 | (pn_len as u8 - 1));
+            let phase = if phase { KEY_PHASE } else { 0 };
+            header.push(0x40 | phase | (pn_len as u8 - 1));
             header.extend_from_slice(peer_cid);
         }
         // Header protection needs `pn_offset + 4 + SAMPLE_LEN` bytes in the
@@ -1693,42 +1871,22 @@ impl Connection {
         pn_offset: usize,
         largest: Option<u64>,
     ) -> Option<(u64, Vec<u8>)> {
-        let sample_start = pn_offset + 4;
-        if sample_start + SAMPLE_LEN > packet.len() || pn_offset >= packet.len() {
-            return None;
-        }
-        let sample: [u8; SAMPLE_LEN] = packet[sample_start..sample_start + SAMPLE_LEN]
-            .try_into()
-            .ok()?;
-        {
-            let (before, rest) = packet.split_at_mut(pn_offset);
-            let (first, _) = before.split_at_mut(1);
-            let (pn_area, _) = rest.split_at_mut(4);
-            keys.remote
-                .header
-                .decrypt_in_place(&sample, &mut first[0], pn_area)
-                .ok()?;
-        }
-        let pn_len = (packet[0] & 0x03) as usize + 1;
-        if pn_offset + pn_len > packet.len() {
-            return None;
-        }
-        let mut truncated = 0u64;
-        for byte in &packet[pn_offset..pn_offset + pn_len] {
-            truncated = (truncated << 8) | *byte as u64;
-        }
-        let pn = decode_pn(largest, truncated, pn_len);
-        let header_end = pn_offset + pn_len;
-        let (header, payload) = packet.split_at_mut(header_end);
-        let plain = keys
-            .remote
-            .packet
-            .decrypt_in_place(pn, header, payload)
-            .ok()?;
-        Some((pn, plain.to_vec()))
+        let (pn, at) = unprotect(&*keys.remote.header, packet, pn_offset, largest)?;
+        let plain = decrypt(&*keys.remote.packet, packet, pn, at)?;
+        Some((pn, plain))
+    }
+
+    /// The same for one with a short header.
+    fn open_short(&mut self, packet: &mut [u8]) -> Option<(u64, Vec<u8>)> {
+        let (space, updates) = (&mut self.spaces[2], self.updates.as_mut()?);
+        let keys = space.keys.as_mut()?;
+        let pn_offset = 1 + self.local_cid.len();
+        let (pn, at) = unprotect(&*keys.remote.header, packet, pn_offset, space.largest_recv)?;
+        Some((pn, updates.open(keys, packet, pn, at)?))
     }
 
     fn handle_datagram(&mut self, data: &[u8], now: Instant) -> Result<()> {
+        self.heard_at = now;
         let mut pos = 0;
         while pos < data.len() {
             let first = data[pos];
@@ -1816,19 +1974,18 @@ impl Connection {
                 }
                 pos = packet_end;
             } else {
-                let pn_offset = 1 + self.local_cid.len();
-                if data[pos + 1..].get(..self.local_cid.len()) != Some(&*self.local_cid) {
-                    break;
-                }
-                let mut packet = data[pos..].to_vec();
-                let opened = {
-                    let space = &self.spaces[2];
-                    space.keys.as_ref().and_then(|keys| {
-                        Self::open_packet(keys, &mut packet, pn_offset, space.largest_recv)
-                    })
-                };
-                if let Some((pn, plain)) = opened {
-                    self.on_packet(2, pn, &plain, now)?;
+                let packet = &data[pos..];
+                let ours = packet[1..].starts_with(&self.local_cid);
+                match ours.then(|| self.open_short(&mut packet.to_vec())).flatten() {
+                    Some((pn, plain)) => self.on_packet(2, pn, &plain, now)?,
+                    None if packet.len() > 20
+                        && self.reset.is_some_and(|token| packet.ends_with(&token)) =>
+                    {
+                        return Err(Error::Network(
+                            "the server does not know the QUIC connection".into(),
+                        ));
+                    }
+                    None => {}
                 }
                 break;
             }
@@ -1942,6 +2099,7 @@ impl Connection {
                         .extend(self.conn_recv.grant().map(Frame::MaxData));
                 }
                 self.outgoing.remove(&id);
+                self.drop_section(id);
                 self.refuse(
                     id,
                     Error::Network(format!("response stream reset by peer (code {code})")),
@@ -1950,18 +2108,24 @@ impl Connection {
             // (A request is sent whole; the server says so when it has
             // answered without needing all of it.)
             Frame::StopSending { .. } => {}
-            Frame::NewConnectionId { seq, retire, cid } => {
+            Frame::NewConnectionId {
+                seq,
+                retire,
+                cid,
+                reset,
+            } => {
                 if seq > self.peer_cid_seq && self.spare_cids.len() < MAX_SPARE_CIDS {
-                    self.spare_cids.insert(seq, cid);
+                    self.spare_cids.insert(seq, (cid, reset));
                 }
                 if retire > self.peer_cid_seq {
                     let later = self.spare_cids.split_off(&retire);
                     let gone = std::mem::replace(&mut self.spare_cids, later);
-                    let Some((seq, cid)) = self.spare_cids.pop_first() else {
+                    let Some((seq, (cid, reset))) = self.spare_cids.pop_first() else {
                         return Err(Error::Network("peer left no connection ID".into()));
                     };
                     let old = std::mem::replace(&mut self.peer_cid_seq, seq);
                     self.peer_cid = cid;
+                    self.reset = Some(reset);
                     self.waiting.push_back(Frame::RetireConnectionId(old));
                     self.waiting
                         .extend(gone.into_keys().map(Frame::RetireConnectionId));
@@ -2018,7 +2182,9 @@ impl Connection {
         }
         let mut rtt_sample = None;
         let mut acked_bytes = 0u64;
+        let mut acked_sent = None;
         let mut lost_bytes = 0u64;
+        let mut lost_sent = None;
         let mut lost_frames = Vec::new();
         {
             let space = &mut self.spaces[kind];
@@ -2037,6 +2203,7 @@ impl Connection {
             for pn in acked_pns {
                 if let Some(sent) = space.sent.remove(&pn) {
                     acked_bytes += sent.size;
+                    acked_sent = Some(sent.time);
                 }
             }
             let loss_delay = self.rtt.latest.max(Duration::from_millis(1)) * 9 / 8;
@@ -2051,6 +2218,7 @@ impl Connection {
             for pn in &lost {
                 if let Some(sent) = space.sent.remove(pn) {
                     lost_bytes += sent.size;
+                    lost_sent = Some(sent.time);
                     lost_frames.extend(sent.frames);
                 }
             }
@@ -2065,10 +2233,12 @@ impl Connection {
         if let Some(sample) = rtt_sample {
             self.rtt.sample(sample);
         }
-        self.cc.on_ack(acked_bytes, now, self.rtt.latest);
-        if lost_bytes > 0 {
+        if let Some(sent) = acked_sent {
+            self.cc.on_ack(acked_bytes, sent);
+        }
+        if let Some(sent) = lost_sent {
             self.cc.bytes_in_flight = self.cc.bytes_in_flight.saturating_sub(lost_bytes);
-            self.cc.on_loss(now);
+            self.cc.on_loss(sent, now);
             // (In front of what was not sent yet.)
             for frame in lost_frames.into_iter().rev() {
                 self.retransmit(kind, frame)?;
@@ -2253,7 +2423,7 @@ impl Connection {
     /// The request on stream `id` fails, the others go on.
     fn refuse(&mut self, id: u64, error: Error) {
         if let Some(exchange) = self.exchanges.get_mut(&id) {
-            exchange.result.get_or_insert(Err(error));
+            exchange.finish(Err(error));
         }
     }
 
@@ -2262,6 +2432,7 @@ impl Connection {
         match self.read_response(stream, id) {
             Err(Broken::Request(error)) => {
                 self.refuse(id, error);
+                self.drop_section(id);
                 stream.kind = Some(StreamKind::Ignored);
                 stream.buffer = Vec::new();
                 self.waiting.push_back(Frame::StopSending {
@@ -2316,11 +2487,7 @@ impl Connection {
             };
             if section.referenced {
                 // (Until it knows, the server's table cannot drop the entries.)
-                let decoder = self.outgoing.entry(DECODER_STREAM).or_insert_with(|| {
-                    let mut stream = SendStream::new(vec![0x03], false);
-                    stream.flow.limit = self.params.as_ref().map_or(0, |p| p.max_stream_uni);
-                    stream
-                });
+                let decoder = decoder_stream(&mut self.outgoing, self.params.as_ref());
                 h3::write_prefixed_int(0x80, 7, id, &mut decoder.data);
             }
             stream.blocked = false;
@@ -2345,10 +2512,11 @@ impl Connection {
             let Some((status, headers)) = exchange.headers.take() else {
                 return Err(refused("response stream ended without headers"));
             };
-            exchange.result = Some(Ok(H3Response {
+            let body = std::mem::take(&mut exchange.body);
+            exchange.finish(Ok(H3Response {
                 status,
                 headers,
-                body: std::mem::take(&mut exchange.body),
+                body,
             }));
         }
         Ok(())
@@ -2379,6 +2547,16 @@ impl Connection {
 
     /// Send again what was not acknowledged in time.
     fn check_timers(&mut self, now: Instant) -> Result<()> {
+        // The server may have to hear from us before it can send again what
+        // was lost of its handshake (RFC 9002 §6.2.2.1).
+        let handshake = usize::from(self.spaces[1].keys.is_some());
+        if self.params.is_none()
+            && self.spaces.iter().all(|space| space.sent.is_empty())
+            && now.saturating_duration_since(self.heard_at) >= self.pto(handshake)
+        {
+            self.heard_at = now;
+            self.send_frames(handshake, vec![Frame::Ping], handshake == 0)?;
+        }
         for kind in 0..3 {
             let space = &mut self.spaces[kind];
             if space.sent.is_empty() || space.pto_deadline.is_none_or(|due| now < due) {
@@ -2403,12 +2581,16 @@ impl Connection {
         Ok(())
     }
 
-    /// Until when to wait for the next packet.
+    /// How long to wait for the next packet.
     fn poll(&self) -> Duration {
         let quiet = self.exchanges.is_empty()
             && self.spaces[2].unacked == 0
             && self.spaces.iter().all(|space| space.sent.is_empty());
-        if quiet { IDLE_POLL } else { POLL }
+        if quiet {
+            (self.idle().saturating_sub(self.used.elapsed())).max(POLL)
+        } else {
+            POLL
+        }
     }
 
     /// [`Error::Timeout`] when the server never answered: UDP may not get
@@ -2443,6 +2625,18 @@ impl SendFlow {
     fn update(&mut self, limit: u64) {
         self.limit = self.limit.max(limit);
     }
+}
+
+/// Our stream for what the QPACK decoder has to say.
+fn decoder_stream<'a>(
+    outgoing: &'a mut BTreeMap<u64, SendStream>,
+    params: Option<&PeerParams>,
+) -> &'a mut SendStream {
+    outgoing.entry(DECODER_STREAM).or_insert_with(|| {
+        let mut stream = SendStream::new(vec![0x03], false);
+        stream.flow.limit = params.map_or(0, |p| p.max_stream_uni);
+        stream
+    })
 }
 
 /// A connection ID behind its length, at most 20 bytes (RFC 9000 §17.2).
@@ -2480,8 +2674,6 @@ struct Key {
 /// A connection between its reader and those who wait for a response.
 struct Shared {
     conn: Mutex<Connection>,
-    /// Something arrived.
-    news: Condvar,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2511,7 +2703,7 @@ impl Pool {
             Err(Failure::Used(error) | Failure::New(error)) => return Err(error),
             Ok(response) => return Ok(response),
         }
-        lock(&shared.conn).draining = true;
+        lock(&shared.conn).drain();
         let (shared, _) = self.connection(request)?;
         shared
             .exchange(request)
@@ -2543,7 +2735,6 @@ impl Pool {
             .map_err(|e| Error::Network(format!("QUIC socket: {e}")))?;
         let shared = Arc::new(Shared {
             conn: Mutex::new(Connection::new(socket, &request.sni, request.tls.clone())?),
-            news: Condvar::new(),
         });
         let own = shared.clone();
         std::thread::Builder::new()
@@ -2568,7 +2759,7 @@ impl Pool {
         for slot in slots {
             // (A slot in use is connecting, for requests already under way.)
             if let Some(shared) = slot.try_lock().ok().and_then(|mut slot| slot.take()) {
-                lock(&shared.conn).draining = true;
+                lock(&shared.conn).drain();
             }
         }
     }
@@ -2585,6 +2776,7 @@ impl Shared {
     fn exchange(&self, request: &H3Request) -> Result<H3Response, Failure> {
         let mut conn = lock(&self.conn);
         let id = conn.start(request);
+        let done = conn.exchanges[&id].done.clone();
         let failed = conn.failed.clone();
         if let Some(error) = failed.or_else(|| conn.pump(false).err()) {
             conn.fail(error);
@@ -2598,34 +2790,44 @@ impl Shared {
             }
             let now = Instant::now();
             let connected = conn.params.is_some();
+            let progress = conn.exchanges.get(&id).map_or(now, |e| e.progress);
             let until = match connected {
-                true => {
-                    conn.exchanges.get(&id).map_or(now, |exchange| exchange.progress)
-                        + crate::TIMEOUT
-                }
-                false => request.deadline,
+                true => progress + crate::TIMEOUT,
+                false if conn.heard => request.deadline,
+                false => request.answer_by,
             };
             if now >= until {
                 let error = conn.timed_out();
                 if connected {
                     conn.cancel(id);
-                    let _ = conn.flush();
                     return Err(Failure::New(error));
                 }
                 conn.fail(error);
                 continue;
             }
-            let waited = self.news.wait_timeout(conn, until - now);
+            let wait = if conn.asleep { POLL } else { until - now };
+            let waited = done.wait_timeout(conn, wait.min(until - now));
             conn = waited.unwrap_or_else(PoisonError::into_inner).0;
+            if conn.asleep
+                && let Err(error) = conn.check_timers(Instant::now())
+            {
+                conn.fail(error);
+            }
         }
     }
 
     /// The connection's thread.
     fn read(&self, socket: &UdpSocket) {
+        use std::io::ErrorKind as K;
         let mut buf = [0u8; 2048];
         let mut poll = Duration::ZERO;
         loop {
-            let wanted = lock(&self.conn).poll();
+            let wanted = {
+                let mut conn = lock(&self.conn);
+                let wanted = conn.poll();
+                conn.asleep = wanted > POLL;
+                wanted
+            };
             if poll != wanted {
                 poll = wanted;
                 socket.set_read_timeout(Some(poll)).ok();
@@ -2633,18 +2835,17 @@ impl Shared {
             let received = socket.recv(&mut buf);
             let now = Instant::now();
             let mut conn = lock(&self.conn);
+            conn.asleep = false;
             let result = match received {
                 Ok(n) => conn
                     .handle_datagram(&buf[..n], now)
                     .and_then(|()| conn.pump(false)),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::ConnectionReset
-                    ) =>
-                {
+                // (Nobody listens there. Later on this could be anyone's
+                // word.)
+                Err(e) if e.kind() == K::ConnectionReset && !conn.heard => {
+                    Err(Error::Network("QUIC port unreachable".into()))
+                }
+                Err(e) if matches!(e.kind(), K::WouldBlock | K::TimedOut | K::ConnectionReset) => {
                     conn.pump(true)
                 }
                 Err(e) => Err(Error::Network(format!("QUIC recv failed: {e}"))),
@@ -2652,15 +2853,10 @@ impl Shared {
             if let Err(error) = result.and_then(|()| conn.check_timers(now)) {
                 conn.fail(error);
             }
-            let idle = conn.exchanges.is_empty()
-                && (conn.draining || conn.used.elapsed() >= IDLE_TIMEOUT);
-            if conn.failed.is_none() && idle {
+            if conn.failed.is_none() && conn.is_forgotten() {
                 conn.close();
             }
-            let over = conn.failed.is_some();
-            drop(conn);
-            self.news.notify_all();
-            if over {
+            if conn.failed.is_some() {
                 return;
             }
         }
@@ -2788,6 +2984,7 @@ mod tests {
                 seq: 2,
                 retire: 1,
                 cid: vec![5; 8],
+                reset: [6; 16],
             },
             Frame::MaxStreams {
                 bidi: true,
@@ -2842,6 +3039,7 @@ mod tests {
             path: "/".into(),
             headers: Vec::new(),
             anonymous: false,
+            answer_by: Instant::now() + Duration::from_secs(60),
             deadline: Instant::now() + Duration::from_secs(60),
             tls: crate::tcp::Tcp::new().quic_config(false),
         };
@@ -2854,7 +3052,8 @@ mod tests {
     fn initial(conn: &Connection, scid: &[u8], pn: u64, frame: Frame) -> Vec<u8> {
         let keys = quic_suite().keys(&conn.original_dcid, Side::Server, quic::Version::V1);
         let to = &conn.local_cid;
-        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true).unwrap()
+        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true, false)
+            .unwrap()
     }
 
     #[test]
@@ -3008,6 +3207,7 @@ mod tests {
             path: format!("/{}", "x".repeat(2000)),
             headers: Vec::new(),
             anonymous: false,
+            answer_by: Instant::now(),
             deadline: Instant::now(),
             tls: crate::tcp::Tcp::new().quic_config(false),
         };
@@ -3049,12 +3249,14 @@ mod tests {
             seq,
             retire,
             cid: vec![seq as u8; 8],
+            reset: [seq as u8; 16],
         };
         let now = Instant::now();
         conn.on_frame(2, new(1, 0), now).unwrap();
         assert_eq!(conn.peer_cid_seq, 0);
         conn.on_frame(2, new(2, 2), now).unwrap();
         assert_eq!((conn.peer_cid_seq, &conn.peer_cid), (2, &vec![2; 8]));
+        assert_eq!(conn.reset, Some([2; 16]));
         assert_eq!(
             conn.waiting,
             [Frame::RetireConnectionId(0), Frame::RetireConnectionId(1)]
@@ -3152,6 +3354,7 @@ mod tests {
                     fin: true,
                 }],
                 true,
+                false,
             )
             .unwrap();
             let result = conn.handle_datagram(&packet, Instant::now());
@@ -3178,17 +3381,50 @@ mod tests {
         assert_eq!(flow.grant(), Some(220), "never more than `most`");
     }
 
+    /// A request larger than the server's windows goes out as far as they
+    /// allow, to the last byte: the server may wait for just that.
     #[test]
-    fn send_flow_control() {
-        let mut flow = SendFlow::new(10);
-        assert!(flow.can_send(10));
-        assert!(flow.record(7));
-        assert!(!flow.can_send(4));
-        assert!(!flow.record(4));
-        assert_eq!(flow.sent, 7);
-        flow.update(20);
-        assert!(flow.record(4));
-        assert_eq!(flow.sent, 11);
+    fn requests_fill_the_servers_windows() {
+        let (mut conn, _peer) = connection();
+        conn.params = Some(PeerParams {
+            max_streams_bidi: 1,
+            ..PeerParams::parse(&[]).unwrap()
+        });
+        conn.outgoing.remove(&CONTROL_STREAM);
+        let whole = conn.outgoing[&0].data.clone();
+        let limits = |conn: &mut Connection, stream: u64, all: u64| {
+            let now = Instant::now();
+            conn.on_frame(2, Frame::MaxStreamData { id: 0, max: stream }, now)
+                .unwrap();
+            conn.on_frame(2, Frame::MaxData(all), now).unwrap();
+            conn.queue_streams();
+            let sent = conn.waiting.iter().map(|frame| match frame {
+                Frame::Stream { data, fin, .. } => (data.len(), *fin),
+                other => panic!("{other:?}"),
+            });
+            sent.collect::<Vec<_>>()
+        };
+        assert_eq!(limits(&mut conn, 0, 9), []);
+        assert_eq!(limits(&mut conn, 5, 9), [(5, false)]);
+        assert_eq!(limits(&mut conn, 100, 9), [(5, false), (4, false)]);
+        // (An older, smaller limit takes nothing back.)
+        assert_eq!(limits(&mut conn, 7, 3).len(), 2);
+        let rest = whole.len() - 9;
+        assert_eq!(limits(&mut conn, 1000, 1000)[2..], [(rest, true)]);
+        assert!(conn.outgoing.is_empty());
+    }
+
+    /// Losses within one round trip halve the window once.
+    #[test]
+    fn one_loss_event_halves_the_window_once() {
+        let mut cc = Congestion::new();
+        let (sent, now) = (Instant::now(), Instant::now() + Duration::from_millis(50));
+        let before = cc.cwnd;
+        cc.on_loss(sent, now);
+        cc.on_loss(sent + Duration::from_millis(1), now);
+        assert_eq!(cc.cwnd, before / 2);
+        cc.on_loss(now + Duration::from_millis(1), now + Duration::from_millis(60));
+        assert_eq!(cc.cwnd, before / 4);
     }
 
     #[test]
@@ -3224,11 +3460,11 @@ mod tests {
         let initial = cc.cwnd;
         cc.on_sent(1200);
         assert_eq!(cc.bytes_in_flight, 1200);
-        cc.on_ack(1200, Instant::now(), Duration::from_millis(50));
+        cc.on_ack(1200, Instant::now());
         assert_eq!(cc.bytes_in_flight, 0);
         assert!(cc.cwnd > initial);
         let grown = cc.cwnd;
-        cc.on_loss(Instant::now());
+        cc.on_loss(Instant::now(), Instant::now());
         assert_eq!(cc.cwnd, grown / 2);
         assert_eq!(cc.ssthresh, cc.cwnd);
     }

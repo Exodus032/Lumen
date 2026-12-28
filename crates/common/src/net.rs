@@ -299,6 +299,8 @@ pub enum CacheMode {
     Default,
     /// Use the cached response however old it is (going back in history).
     Stored,
+    /// The same, and fail without one.
+    OnlyStored,
     /// Ask the server whether the cached response changed (a reload).
     Validate,
     /// Bypass the cache for the lookup but store the fresh response.

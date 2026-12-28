@@ -1702,3 +1702,114 @@ fn stale_responses_are_validated() {
     own.headers.push(("If-None-Match".into(), "\"1\"".into()));
     assert_eq!(fetcher.fetch(&own).unwrap().status, 304);
 }
+
+/// A profile's cache outlives the process, belongs to the site at the top,
+/// and holds nothing of a private window or of who had to log in.
+#[test]
+fn the_disk_cache_keeps_to_its_owner() {
+    let server = Server::start(|req| {
+        let headers = [("Cache-Control", "max-age=600"), ("Content-Type", "a/b")];
+        match req.path.as_str() {
+            "/cookie" => {
+                let headers = [&headers[..], &[("Set-Cookie", "id=secret; Path=/")]].concat();
+                reply(200, &headers, b"cookie")
+            }
+            _ => reply(200, &headers, b"body"),
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("lumen-cache-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let profile = || NetFetcher::new().with_cache_dir(dir.clone());
+    let files = || {
+        let folders = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        let files = folders.flat_map(|folder| std::fs::read_dir(folder.path()).unwrap());
+        let paths = files.flatten().map(|file| file.path());
+        let done = paths.filter(|path| path.extension().is_none());
+        done.map(|path| std::fs::read(path).unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    let wait_for = |n: usize| {
+        for _ in 0..2000 {
+            if files().len() == n {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{} files instead of {n}", files().len());
+    };
+    let under = |top: &str| Request {
+        top_level: Some(Url::parse(top).unwrap()),
+        ..Request::from_browser(server.url("/a"), Destination::Image)
+    };
+    // (No folder: a private window.)
+    NetFetcher::new().fetch(&under("https://one.test/")).unwrap();
+    let mut secret = under("https://one.test/");
+    secret.headers.push(("Authorization".into(), "Basic eDp5".into()));
+    let first = profile();
+    first.fetch(&secret).unwrap();
+    assert_eq!(server.hits("/a"), 2);
+    assert!(!dir.exists());
+
+    first.fetch(&under("https://one.test/")).unwrap();
+    wait_for(1);
+    assert_eq!(server.hits("/a"), 3);
+    let later = profile();
+    later.fetch(&under("https://one.test/page")).unwrap();
+    assert_eq!(server.hits("/a"), 3);
+    later.fetch(&under("https://two.test/")).unwrap();
+    assert_eq!(server.hits("/a"), 4);
+    wait_for(2);
+    // Who logs in is not given what others got.
+    later.fetch(&secret).unwrap();
+    assert_eq!(server.hits("/a"), 5);
+
+    later.fetch(&get(server.url("/cookie"))).unwrap();
+    wait_for(3);
+    assert!(!files().iter().any(|f| f.windows(6).any(|w| w == b"secret")));
+    later.clear_cache();
+    assert_eq!(files().len(), 0);
+    profile().fetch(&under("https://one.test/")).unwrap();
+    assert_eq!(server.hits("/a"), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Cache-Control` of a request, `only-if-cached`, and a stream script reads.
+#[test]
+fn requests_say_how_they_use_the_cache() {
+    let server = Server::start(|_| {
+        let headers = [
+            ("Cache-Control", "max-age=600"),
+            ("ETag", "\"1\""),
+            ("Content-Type", "a/b"),
+        ];
+        reply(200, &headers, b"body")
+    });
+    let fetcher = NetFetcher::new();
+    let ask = |mode: CacheMode, control: &str| {
+        let mut request = Request {
+            cache: mode,
+            ..get(server.url("/a"))
+        };
+        if !control.is_empty() {
+            request
+                .headers
+                .push(("Cache-Control".into(), control.into()));
+        }
+        let ok = fetcher.fetch(&request).is_ok();
+        (ok, server.hits("/a"))
+    };
+    use CacheMode::{Default, NoStore, OnlyStored, Reload, Stored, Validate};
+    assert_eq!(ask(OnlyStored, ""), (false, 0));
+    assert_eq!(ask(Default, "no-store"), (true, 1));
+    assert_eq!(ask(OnlyStored, ""), (false, 1));
+    assert_eq!(ask(Default, ""), (true, 2));
+    assert_eq!(ask(OnlyStored, ""), (true, 2));
+    assert_eq!(ask(Stored, ""), (true, 2));
+    assert_eq!(ask(Default, "max-age=9"), (true, 2));
+    assert_eq!(ask(Default, "max-age=0"), (true, 3));
+    assert_eq!(ask(Default, "No-Cache"), (true, 4));
+    assert_eq!(ask(Validate, ""), (true, 5));
+    assert_eq!(ask(Reload, ""), (true, 6));
+    assert_eq!(ask(NoStore, ""), (true, 7));
+    assert_eq!(ask(Default, ""), (true, 7));
+}

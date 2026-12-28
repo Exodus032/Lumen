@@ -224,6 +224,11 @@ impl QpackDecoder {
         }
     }
 
+    /// Whether the server ever put something into the table.
+    pub(crate) fn is_used(&self) -> bool {
+        self.inserts > 0
+    }
+
     fn max_entries(&self) -> u64 {
         (self.max_capacity / 32) as u64
     }

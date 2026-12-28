@@ -450,7 +450,7 @@ impl Engine {
         // `cache` is for the subresources.
         let (document_cache, cache) = match kind {
             LoadKind::Normal => (CacheMode::Default, CacheMode::Default),
-            LoadKind::Traverse => (CacheMode::Stored, CacheMode::Default),
+            LoadKind::Traverse => (CacheMode::Stored, CacheMode::Stored),
             LoadKind::Reload | LoadKind::ScriptReload => (CacheMode::Validate, CacheMode::Default),
             LoadKind::HardReload => (CacheMode::Reload, CacheMode::Reload),
         };

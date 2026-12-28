@@ -1374,7 +1374,8 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             Some("no-store") => CacheMode::NoStore,
             Some("reload") => CacheMode::Reload,
             Some("no-cache") => CacheMode::Validate,
-            Some("force-cache" | "only-if-cached") => CacheMode::Stored,
+            Some("force-cache") => CacheMode::Stored,
+            Some("only-if-cached") => CacheMode::OnlyStored,
             _ => CacheMode::Default,
         },
         redirect: match redirect.as_deref() {

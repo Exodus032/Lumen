@@ -17,6 +17,7 @@
 //! key, the latest variant. `Set-Cookie` is never stored, of the headers
 //! `Vary` names only a digest.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -68,13 +69,14 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// `None`: `response` must not be stored, or is of no use later.
-    fn of(response: &Response, sent: &Headers, now: SystemTime) -> Option<Entry> {
+    /// `None`: `response` must not be stored, or is of no use later. `asked`:
+    /// when the request was sent (it ages from then on, RFC 9111 §4.2.3).
+    fn of(response: Cow<'_, Response>, sent: &Headers, asked: SystemTime) -> Option<Entry> {
         if response.status != 200 {
             return None;
         }
-        let lifetime = lifetime(response, now)?;
-        if lifetime.is_zero() && conditions(response).is_empty() {
+        let lifetime = lifetime(&response, asked)?;
+        if lifetime.is_zero() && conditions(&response).is_empty() {
             return None;
         }
         let vary = (response.headers.iter())
@@ -87,12 +89,12 @@ impl Entry {
                 (name, value)
             })
             .collect();
-        let mut response = response.clone();
+        let mut response = response.into_owned();
         (response.headers).retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
         Some(Entry {
             response,
             vary,
-            fresh_until: millis(now) + lifetime.as_millis() as u64,
+            fresh_until: millis(asked) + lifetime.as_millis() as u64,
         })
     }
 
@@ -175,11 +177,17 @@ impl HttpCache {
         })
     }
 
-    /// Store `response` to a request with the headers `sent` if it is
-    /// cacheable; otherwise make sure no older copy for the same URL
+    /// Store `response` to a request with the headers `sent` at `asked` if it
+    /// is cacheable; otherwise make sure no older copy for the same URL
     /// survives.
-    pub(crate) fn store(&self, key: &str, response: &Response, sent: &Headers, now: SystemTime) {
-        match Entry::of(response, sent, now) {
+    pub(crate) fn store(
+        &self,
+        key: &str,
+        response: Cow<'_, Response>,
+        sent: &Headers,
+        asked: SystemTime,
+    ) {
+        match Entry::of(response, sent, asked) {
             Some(entry) => {
                 let entry = Arc::new(entry);
                 self.memory().insert(key, entry.clone());
@@ -187,20 +195,28 @@ impl HttpCache {
                     disk.write(key, entry);
                 }
             }
-            None => {
-                self.memory().remove(key);
-                if let Some(disk) = &self.disk {
-                    disk.remove(key);
-                }
-            }
+            None => self.remove(key),
+        }
+    }
+
+    fn remove(&self, key: &str) {
+        self.memory().remove(key);
+        if let Some(disk) = &self.disk {
+            disk.remove(key);
         }
     }
 
     /// The server said the stored response is still the one; `response` has
     /// the headers it is to have now. (On disk only the lifetime changes.)
-    pub(crate) fn renew(&self, key: &str, response: &Response, sent: &Headers, now: SystemTime) {
-        let Some(entry) = Entry::of(response, sent, now) else {
-            return self.store(key, response, sent, now);
+    pub(crate) fn renew(
+        &self,
+        key: &str,
+        response: Cow<'_, Response>,
+        sent: &Headers,
+        asked: SystemTime,
+    ) {
+        let Some(entry) = Entry::of(response, sent, asked) else {
+            return self.remove(key);
         };
         let fresh_until = entry.fresh_until;
         self.memory().insert(key, Arc::new(entry));
@@ -335,7 +351,7 @@ pub(crate) fn url_of(key: &str) -> &str {
     key.rsplit(' ').next().unwrap_or(key)
 }
 
-/// How long `response` (just received at `now`) stays fresh, or `None` if it
+/// How long `response` to a request sent at `now` stays fresh, or `None` if it
 /// must not be stored.
 fn lifetime(response: &Response, now: SystemTime) -> Option<Duration> {
     let mut max_age = None;
@@ -487,7 +503,7 @@ mod tests {
 
     /// Store `response` under its URL.
     fn store(cache: &HttpCache, response: &Response, now: SystemTime) {
-        cache.store(response.url.as_str(), response, &[], now);
+        cache.store(response.url.as_str(), Cow::Borrowed(response), &[], now);
     }
 
     fn get(cache: &HttpCache, key: &str, now: SystemTime) -> Option<Found> {
@@ -538,7 +554,7 @@ mod tests {
                 ("accept".to_owned(), accept.to_owned()),
             ]
         };
-        cache.store("k", &r, &sent("a/b"), now);
+        cache.store("k", Cow::Borrowed(&r), &sent("a/b"), now);
         assert!(cache.get("k", &|| sent("a/b"), now).is_some());
         assert!(cache.get("k", &|| sent("c/d"), now).is_none());
         let mut more = sent("a/b");
@@ -584,7 +600,7 @@ mod tests {
         let later = |s| now + Duration::from_secs(s);
         assert_eq!(get(&cache, "http://a/x", later(4)), Some(Found::Fresh(r.clone())));
         assert_eq!(get(&cache, "http://a/x", later(5)), Some(Found::Stale(r.clone())));
-        cache.renew("http://a/x", &r, &[], later(5));
+        cache.renew("http://a/x", Cow::Borrowed(&r), &[], later(5));
         assert_eq!(get(&cache, "http://a/x", later(9)), Some(Found::Fresh(r)));
         // Without anything to ask by it is of no use.
         store(&cache, &resp("http://a/x", &[("Cache-Control", "max-age=0")], 10), now);
@@ -634,7 +650,7 @@ mod tests {
         (with_cookie.headers).push(("Set-Cookie".into(), "id=secret".into()));
         let sent = || vec![("cookie".to_owned(), "id=secret".to_owned())];
         let cache = HttpCache::on_disk(dir.clone());
-        cache.store("l site http://a/x", &with_cookie, &sent(), now);
+        cache.store("l site http://a/x", Cow::Borrowed(&with_cookie), &sent(), now);
         // (Also while it is still being written.)
         let found = |c: &HttpCache, at| c.get("l site http://a/x", &sent, at);
         assert_eq!(found(&cache, now), Some(Found::Fresh(r.clone())));
@@ -644,7 +660,7 @@ mod tests {
         assert_eq!(again.get("l other http://a/x", &sent, now), None);
         let later = now + Duration::from_secs(61);
         assert_eq!(found(&again, later), Some(Found::Stale(r.clone())));
-        again.renew("l site http://a/x", &r, &sent(), later);
+        again.renew("l site http://a/x", Cow::Borrowed(&r), &sent(), later);
         assert_eq!(found(&cache, later), Some(Found::Fresh(r)));
         let mut files = Vec::new();
         for folder in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -654,7 +670,7 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert!(!data.windows(6).any(|w| w == b"secret"));
         // Damaged files are none.
-        for at in [30, data.len() - 1] {
+        for at in [3, 8, 20, 30, 40, 60, data.len() - 1] {
             let mut bad = data.clone();
             bad[at] ^= 1;
             std::fs::write(files[0].path(), bad).unwrap();

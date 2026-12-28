@@ -75,6 +75,7 @@ mod sniff;
 mod socket;
 mod tcp;
 
+use std::borrow::Cow;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
@@ -474,39 +475,61 @@ impl NetFetcher {
 
     /// The cached response this request may see: to be used ([`Found::Fresh`]),
     /// or to ask the server about.
-    fn cached(&self, request: &Request, walk: &mut Walk<'_>, key: &str) -> Option<Found> {
-        if !cacheable(request) || request.cache == CacheMode::Reload {
-            return None;
-        }
-        let sent = || self.hop_headers(self.prefs.get(), request, walk).0;
-        let (mut hit, fresh) = match self.cache.get(key, &sent, SystemTime::now())? {
-            Found::Fresh(hit) => (hit, request.cache != CacheMode::Validate),
-            Found::Stale(hit) => (hit, request.cache == CacheMode::Stored),
+    fn cached(
+        &self,
+        request: &Request,
+        walk: &mut Walk<'_>,
+        key: &str,
+    ) -> Result<Option<Found>> {
+        let mode = cache_mode(request);
+        let found = match mode {
+            CacheMode::NoStore | CacheMode::Reload => None,
+            _ => {
+                let sent = || self.hop_headers(self.prefs.get(), request, walk).0;
+                self.cache.get(key, &sent, SystemTime::now())
+            }
         };
-        // Cached for a request without CORS: ask the server again.
-        walk.check_response(&hit.headers).ok()?;
-        if !fresh {
-            return Some(Found::Stale(hit));
-        }
-        hit.url.set_fragment(request.url.fragment());
-        hit.tainting = walk.tainting;
-        Some(Found::Fresh(hit))
+        // (What was cached for a request without CORS may not be for this
+        // one: the server is asked again.)
+        let found = found.filter(|(Found::Fresh(hit) | Found::Stale(hit))| {
+            walk.check_response(&hit.headers).is_ok()
+        });
+        let any_age = matches!(mode, CacheMode::Stored | CacheMode::OnlyStored);
+        Ok(match found {
+            Some(Found::Fresh(hit)) if mode == CacheMode::Validate => Some(Found::Stale(hit)),
+            Some(Found::Stale(hit)) if !any_age => Some(Found::Stale(hit)),
+            Some(Found::Fresh(mut hit) | Found::Stale(mut hit)) => {
+                hit.url.set_fragment(request.url.fragment());
+                hit.tainting = walk.tainting;
+                Some(Found::Fresh(hit))
+            }
+            None if mode == CacheMode::OnlyStored => {
+                return Err(Error::Network("not in the cache".into()));
+            }
+            None => None,
+        })
     }
 
-    /// Keep the final response of a request. `renewed`: the server said that
-    /// the stored one is still right.
-    fn remember(&self, key: &str, response: &Response, sent: &Headers, renewed: bool) {
-        let now = SystemTime::now();
+    /// Keep the final response of a request that was `sent` with these
+    /// headers at that time. `renewed`: the server said that the stored one
+    /// is still right.
+    fn remember(
+        &self,
+        key: &str,
+        response: Cow<'_, Response>,
+        (sent, asked): (&Headers, SystemTime),
+        renewed: bool,
+    ) {
         if renewed {
-            self.cache.renew(key, response, sent, now);
+            self.cache.renew(key, response, sent, asked);
         } else {
-            self.cache.store(key, response, sent, now);
+            self.cache.store(key, response, sent, asked);
         }
     }
 
     fn fetch_http(&self, request: &Request, mut walk: Walk<'_>) -> Result<Response> {
         let key = Self::cache_key(request, &walk);
-        let stored = match self.cached(request, &mut walk, &key) {
+        let stored = match self.cached(request, &mut walk, &key)? {
             Some(Found::Fresh(hit)) => return Ok(hit),
             Some(Found::Stale(hit)) => Some(hit),
             None => None,
@@ -515,7 +538,7 @@ impl NetFetcher {
         if unsafe_method {
             self.invalidate(&walk);
         }
-        let (walk, hop, sent) = self.follow(request, walk, true, stored)?;
+        let (walk, hop, sent, asked) = self.follow(request, walk, true, stored)?;
         if let Some(divert) = &request.divert
             && hop.status != 204
         {
@@ -537,7 +560,7 @@ impl NetFetcher {
         let renewed = matches!(hop.body, HopBody::Stored(..));
         let response = read_response(request, walk, hop)?;
         if cacheable(request) && response.tainting != Tainting::OpaqueRedirect {
-            self.remember(&key, &response, &sent, renewed);
+            self.remember(&key, Cow::Borrowed(&response), (&sent, asked), renewed);
         }
         Ok(response)
     }
@@ -568,7 +591,7 @@ impl NetFetcher {
 
     /// Send `request` and follow its redirects to the final response: the
     /// one redirect loop of all protocols. Also returns the headers of the
-    /// last hop's request. `buffered`: the caller waits for the whole body
+    /// last hop's request and when it was sent. `buffered`: the caller waits for the whole body
     /// anyway, so HTTP/3 (which delivers it at once) may answer. `stored`: the
     /// cached response for the first hop, used if the server says it is still
     /// right ([`HopBody::Stored`]).
@@ -578,7 +601,7 @@ impl NetFetcher {
         mut walk: Walk<'a>,
         buffered: bool,
         mut stored: Option<Response>,
-    ) -> Result<(Walk<'a>, Hop, Headers)> {
+    ) -> Result<(Walk<'a>, Hop, Headers, SystemTime)> {
         let prefs = self.prefs.get();
         let mut redirects = Some(0);
         loop {
@@ -620,7 +643,7 @@ impl NetFetcher {
                 anonymous: !with_cookies,
                 partition: &partition,
             };
-            let started = Instant::now();
+            let (started, asked) = (Instant::now(), SystemTime::now());
             let mut hop = self.send(&exchange, buffered)?;
             let sent = exchange.headers;
             if with_cookies {
@@ -661,7 +684,7 @@ impl NetFetcher {
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {
                 self.remember_timing(request, &walk, &hop, started, redirects.unwrap_or(0));
-                return Ok((walk, hop, sent));
+                return Ok((walk, hop, sent, asked));
             }
             // (A document is told only about a chain within its origin.)
             let told = request.mode != Mode::Navigate || walk.url.origin() == request.url.origin();
@@ -765,9 +788,9 @@ impl NetFetcher {
         // (A proxy takes no UDP.)
         if buffered
             && by.is_none()
-            && let Some(hop) = self.try_h3(x)
+            && let Some(result) = self.try_h3(x)
         {
-            return Ok(hop);
+            return result;
         }
         let key = match (x.url.host_str(), x.url.port_or_known_default()) {
             (Some(host), Some(port))
@@ -1012,9 +1035,10 @@ fn partition(request: &Request, walk: &Walk<'_>) -> String {
     }
 }
 
-/// Whether the cache has to do with `request`: script that asks for a part,
-/// or whether something changed, gets the server's own answer.
-fn cacheable(request: &Request) -> bool {
+/// How `request` uses the cache, by its mode and by the headers script gave
+/// it: who asks for a part, or whether something changed, gets the server's
+/// own answer, and so does who has a secret in `Authorization`.
+fn cache_mode(request: &Request) -> CacheMode {
     const OWN: [&str; 6] = [
         "if-modified-since",
         "if-none-match",
@@ -1023,12 +1047,39 @@ fn cacheable(request: &Request) -> bool {
         "if-range",
         "range",
     ];
-    request.method == Method::Get
-        && request.cache != CacheMode::NoStore
-        && !request.to_file
-        && !has_authorization(&request.headers)
-        && !(request.headers.iter())
-            .any(|(name, _)| OWN.iter().any(|own| name.eq_ignore_ascii_case(own)))
+    let header = |wanted: &str| {
+        let mut all = request.headers.iter();
+        all.any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    if request.method != Method::Get
+        || request.to_file
+        || has_authorization(&request.headers)
+        || OWN.into_iter().any(header)
+    {
+        return CacheMode::NoStore;
+    }
+    let mut mode = request.cache;
+    for (name, value) in &request.headers {
+        let control = name.eq_ignore_ascii_case("cache-control");
+        if !control && !name.eq_ignore_ascii_case("pragma") {
+            continue;
+        }
+        for directive in value.split(',').map(|d| d.trim().to_ascii_lowercase()) {
+            match &*directive {
+                "no-store" if control => return CacheMode::NoStore,
+                "no-cache" if mode != CacheMode::NoStore => mode = CacheMode::Reload,
+                "max-age=0" if control && mode == CacheMode::Default => {
+                    mode = CacheMode::Validate;
+                }
+                _ => {}
+            }
+        }
+    }
+    mode
+}
+
+fn cacheable(request: &Request) -> bool {
+    cache_mode(request) != CacheMode::NoStore
 }
 
 /// Such a response is for whoever knows the secret: not for the cache.
@@ -1388,7 +1439,7 @@ impl NetFetcher {
         out: &mut dyn FetchStream,
     ) -> Result<()> {
         let key = Self::cache_key(request, &walk);
-        let stored = match self.cached(request, &mut walk, &key) {
+        let stored = match self.cached(request, &mut walk, &key)? {
             Some(Found::Fresh(hit)) => return stream_buffered(hit, out),
             Some(Found::Stale(hit)) => Some(hit),
             None => None,
@@ -1397,7 +1448,7 @@ impl NetFetcher {
         if unsafe_method {
             self.invalidate(&walk);
         }
-        let (walk, mut res, sent) = self.follow(request, walk, false, stored)?;
+        let (walk, mut res, sent, asked) = self.follow(request, walk, false, stored)?;
         if unsafe_method {
             self.invalidate(&walk);
         }
@@ -1463,7 +1514,7 @@ impl NetFetcher {
             }
         }
         if let Some(kept) = keep {
-            self.remember(&key, &kept, &sent, renewed);
+            self.remember(&key, Cow::Owned(kept), (&sent, asked), renewed);
         }
         Ok(())
     }
@@ -1980,28 +2031,34 @@ impl NetFetcher {
 
     /// One exchange over HTTP/3 when the origin advertised an `h3`
     /// alternative service. `None` when it is not eligible or the QUIC
-    /// attempt failed (the caller then uses TCP); a failure also clears the
-    /// alternative service so the next request does not pay the timeout
-    /// again.
-    fn try_h3(&self, x: &Exchange<'_>) -> Option<Hop> {
+    /// attempt failed (the caller then uses TCP, which is safe: only GET and
+    /// HEAD come here); a failure also clears the alternative service so the
+    /// next request does not pay the timeout again.
+    fn try_h3(&self, x: &Exchange<'_>) -> Option<Result<Hop>> {
         if !matches!(x.method, Method::Get | Method::Head) || x.url.scheme() != "https" {
             return None;
         }
         let alt = self.alt_svc().get(x.partition, x.url, Instant::now())?;
         let started = Instant::now();
         let tls = self.tcp.quic_config(x.anonymous);
-        match h3_exchange(x, &alt, &self.tcp.quic, tls, started + self.h3_timeout) {
+        // (A server that says nothing at all gets half the time.)
+        let deadlines = [
+            started + self.h3_timeout / 2,
+            started + self.h3_timeout,
+        ];
+        match h3_exchange(x, &alt, &self.tcp.quic, tls, deadlines) {
             Ok(hop) => {
                 self.alt_svc().worked(Instant::now());
                 log_http3(x.url, "h3", started.elapsed());
-                Some(hop)
+                Some(Ok(hop))
             }
+            Err(Error::TooLarge) => Some(Err(Error::TooLarge)),
             Err(error) => {
                 let now = Instant::now();
                 if matches!(error, Error::Timeout) {
                     // No packet came back at all: the UDP path is probably
                     // blocked, so stop paying the timeout for every origin.
-                    self.alt_svc().fail_all(now, now + Duration::from_secs(60));
+                    self.alt_svc().fail_all(now, now + Duration::from_secs(300));
                 }
                 self.alt_svc().fail(x.url, now + Duration::from_secs(300));
                 if let Some(path) = &self.alt_svc_file {
@@ -2024,7 +2081,7 @@ fn h3_exchange(
     alt: &alt_svc::AltSvc,
     pool: &quic::Pool,
     tls: Arc<rustls::ClientConfig>,
-    deadline: Instant,
+    [answer_by, deadline]: [Instant; 2],
 ) -> Result<Hop> {
     let url = x.url;
     let origin_host = url
@@ -2058,6 +2115,7 @@ fn h3_exchange(
         path,
         headers,
         anonymous: x.anonymous,
+        answer_by,
         deadline,
         tls,
     })?;

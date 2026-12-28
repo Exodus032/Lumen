@@ -2,9 +2,9 @@
 //! digests, so that finding one needs no index and dropping a URL one small
 //! folder. A thread of its own writes them, and ends when nothing is left.
 //!
-//! A file is [`MAGIC`], the end of its lifetime (changed in place), a
-//! checksum of everything after it, the length of what describes the
-//! response, that, and the body. A damaged file is a miss.
+//! A file is [`MAGIC`], the end of its lifetime and a checksum of that
+//! (changed in place), a checksum of everything after it, the length of what
+//! describes the response, that, and the body. A damaged file is a miss.
 
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
@@ -25,14 +25,15 @@ const MAX_TOTAL: u64 = 512 << 20;
 /// Largest response kept.
 const MAX_FILE: usize = 32 << 20;
 /// Bytes waiting to be written; more is not kept.
-const MAX_WAITING: usize = 64 << 20;
+const MAX_WAITING: usize = MAX_FILE;
 /// A file's time says when it was used last, this exactly.
 const USED: Duration = Duration::from_secs(60 * 60);
 /// Most bytes describing a response.
 const MAX_META: usize = 1 << 20;
 
 const MAGIC: &[u8; 8] = b"LUMENHC1";
-const HEADER: usize = 8 + 8 + 8 + 4;
+const HEADER: usize = 8 + LIFETIME + 8 + 4;
+const LIFETIME: usize = 8 + 8;
 
 #[derive(Debug)]
 pub(crate) struct Disk {
@@ -43,8 +44,10 @@ pub(crate) struct Disk {
 struct Shared {
     dir: PathBuf,
     waiting: Mutex<Waiting>,
-    /// Held while files change.
-    files: Mutex<Files>,
+    /// Held while files get or lose their names. (Locked before `waiting`.)
+    files: Mutex<()>,
+    /// Bytes of all files, once they were counted.
+    total: Mutex<Option<u64>>,
 }
 
 #[derive(Debug, Default)]
@@ -52,12 +55,6 @@ struct Waiting {
     /// The one being written stays in front.
     entries: VecDeque<(String, Arc<Entry>)>,
     writing: bool,
-}
-
-#[derive(Debug, Default)]
-struct Files {
-    /// Bytes of all files, once they were counted.
-    total: Option<u64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -75,6 +72,7 @@ impl Disk {
                 dir,
                 waiting: Mutex::default(),
                 files: Mutex::default(),
+                total: Mutex::default(),
             }),
         }
     }
@@ -88,8 +86,9 @@ impl Disk {
         }
         let path = self.shared.path(key);
         let mut file = File::open(&path).ok()?;
-        let entry = read(&mut file, key)?;
-        let used = file.metadata().and_then(|m| m.modified());
+        let meta = file.metadata().ok()?;
+        let entry = read(&mut file, meta.len(), key)?;
+        let used = meta.modified();
         if used.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > USED)) {
             drop(file);
             if let Ok(file) = File::options().write(true).open(&path) {
@@ -137,34 +136,34 @@ impl Disk {
         if let Ok(mut file) = File::options().write(true).open(self.shared.path(key)) {
             let _ = file
                 .seek(SeekFrom::Start(MAGIC.len() as u64))
-                .and_then(|_| file.write_all(&fresh_until.to_le_bytes()));
+                .and_then(|_| file.write_all(&lifetime(fresh_until)));
         }
     }
 
     pub(crate) fn remove(&self, key: &str) {
-        let mut files = lock(&self.shared.files);
+        let _files = lock(&self.shared.files);
         lock(&self.shared.waiting).entries.retain(|(k, _)| k != key);
-        files.remove(&self.shared.path(key));
+        self.shared.remove(&self.shared.path(key));
     }
 
     pub(crate) fn remove_url(&self, url: &str) {
-        let mut files = lock(&self.shared.files);
+        let _files = lock(&self.shared.files);
         lock(&self.shared.waiting)
             .entries
             .retain(|(k, _)| url_of(k) != url);
         let (folder, name) = self.shared.place(url);
         for file in fs::read_dir(folder).into_iter().flatten().flatten() {
             if file.file_name().to_string_lossy().starts_with(&name) {
-                files.remove(&file.path());
+                self.shared.remove(&file.path());
             }
         }
     }
 
     pub(crate) fn clear(&self) {
-        let mut files = lock(&self.shared.files);
+        let _files = lock(&self.shared.files);
         lock(&self.shared.waiting).entries.clear();
         let _ = fs::remove_dir_all(&self.shared.dir);
-        files.total = None;
+        *lock(&self.shared.total) = None;
     }
 
     /// Until everything is written.
@@ -176,25 +175,30 @@ impl Disk {
     }
 }
 
-impl Files {
-    fn remove(&mut self, path: &Path) {
+impl Shared {
+    fn remove(&self, path: &Path) {
         let len = fs::metadata(path).map(|m| m.len());
         if let (Ok(len), Ok(())) = (len, fs::remove_file(path))
-            && let Some(total) = &mut self.total
+            && let Some(total) = &mut *lock(&self.total)
         {
             *total = total.saturating_sub(len);
         }
     }
 
-    /// Count a file of `len` bytes, and drop the oldest if they are too many.
-    fn add(&mut self, dir: &Path, len: u64) {
-        let total = self.total.map(|total| total + len);
-        if total.is_some_and(|total| total <= MAX_TOTAL) {
-            self.total = total;
-            return;
+    /// Count a file of `len` bytes, and drop the oldest if they are more
+    /// than `most` together.
+    fn add(&self, len: u64, most: u64) {
+        {
+            let mut total = lock(&self.total);
+            if let Some(total) = &mut *total {
+                *total += len;
+                if *total <= most {
+                    return;
+                }
+            }
         }
         let mut found = Vec::new();
-        for folder in fs::read_dir(dir).into_iter().flatten().flatten() {
+        for folder in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             for file in fs::read_dir(folder.path()).into_iter().flatten().flatten() {
                 if let Ok(meta) = file.metadata() {
                     let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -203,11 +207,11 @@ impl Files {
             }
         }
         let mut total: u64 = found.iter().map(|(_, len, _)| len).sum();
-        if total > MAX_TOTAL {
+        if total > most {
             found.sort();
             // (A tenth more, so that this is rare.)
             for (_, len, path) in found {
-                if total <= MAX_TOTAL / 10 * 9 {
+                if total <= most / 10 * 9 {
                     break;
                 }
                 if fs::remove_file(path).is_ok() {
@@ -215,11 +219,9 @@ impl Files {
                 }
             }
         }
-        self.total = Some(total);
+        *lock(&self.total) = Some(total);
     }
-}
 
-impl Shared {
     /// The folder of a URL's entries, and how their names begin.
     fn place(&self, url: &str) -> (PathBuf, String) {
         let name = hex(digest(url));
@@ -240,51 +242,60 @@ impl Shared {
                 next
             };
             let Some((key, entry)) = next else { return };
-            let mut files = lock(&self.files);
-            // (It may have been dropped meanwhile.)
-            let front = |w: &Waiting| {
-                (w.entries.front()).is_some_and(|(_, front)| Arc::ptr_eq(front, &entry))
-            };
-            if !front(&lock(&self.waiting)) {
-                continue;
-            }
             let path = self.path(&key);
-            files.remove(&path);
-            if let Ok(len) = self.write(&path, &key, &entry) {
-                files.add(&self.dir, len);
-            }
-            let mut waiting = lock(&self.waiting);
-            if front(&waiting) {
-                waiting.entries.pop_front();
+            // (Under its name only when whole.)
+            let aside = path.with_extension(format!("{}.tmp", std::process::id()));
+            let written = self.write(&aside, &key, &entry);
+            let kept = {
+                let _files = lock(&self.files);
+                let mut waiting = lock(&self.waiting);
+                // (It may have been dropped meanwhile.)
+                let front = waiting.entries.front();
+                if front.is_some_and(|(_, front)| Arc::ptr_eq(front, &entry)) {
+                    waiting.entries.pop_front();
+                    drop(waiting);
+                    self.remove(&path);
+                    written.ok().filter(|_| fs::rename(&aside, &path).is_ok())
+                } else {
+                    None
+                }
+            };
+            match kept {
+                Some(len) => self.add(len, MAX_TOTAL),
+                None => drop(fs::remove_file(&aside)),
             }
         }
     }
 
     fn write(&self, path: &Path, key: &str, entry: &Entry) -> io::Result<u64> {
         fs::create_dir_all(path.parent().unwrap_or(&self.dir))?;
-        let meta = describe(key, entry);
+        let head = head(key, entry);
         let body = &entry.response.body;
-        let mut head = Vec::with_capacity(HEADER + meta.len());
-        head.extend_from_slice(MAGIC);
-        head.extend_from_slice(&entry.fresh_until.to_le_bytes());
-        head.extend_from_slice(&checksum(&meta, body).to_le_bytes());
-        head.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-        head.extend_from_slice(&meta);
-        // (Under its name only when whole.)
-        let aside = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = File::create(&aside)?;
-        let written = file
-            .write_all(&head)
-            .and_then(|()| file.write_all(body))
-            .and_then(|()| {
-                drop(file);
-                fs::rename(&aside, path)
-            });
-        written.inspect_err(|_| {
-            let _ = fs::remove_file(&aside);
-        })?;
+        let mut file = File::create(path)?;
+        file.write_all(&head)?;
+        file.write_all(body)?;
         Ok((head.len() + body.len()) as u64)
     }
+}
+
+/// The part of [`HEADER`] that says until when an entry is fresh.
+fn lifetime(fresh_until: u64) -> [u8; LIFETIME] {
+    let mut out = [0; LIFETIME];
+    out[..8].copy_from_slice(&fresh_until.to_le_bytes());
+    out[8..].copy_from_slice(&checksum(&fresh_until.to_le_bytes(), &[]).to_le_bytes());
+    out
+}
+
+/// What is in front of the body.
+fn head(key: &str, entry: &Entry) -> Vec<u8> {
+    let meta = describe(key, entry);
+    let mut head = Vec::with_capacity(HEADER + meta.len());
+    head.extend_from_slice(MAGIC);
+    head.extend_from_slice(&lifetime(entry.fresh_until));
+    head.extend_from_slice(&checksum(&meta, &entry.response.body).to_le_bytes());
+    head.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    head.extend_from_slice(&meta);
+    head
 }
 
 fn checksum(meta: &[u8], body: &[u8]) -> u64 {
@@ -315,21 +326,26 @@ fn describe(key: &str, entry: &Entry) -> Vec<u8> {
     out
 }
 
-fn read(file: &mut File, key: &str) -> Option<Entry> {
-    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+/// The entry for `key` in a file of `len` bytes.
+fn read(mut file: impl Read, len: u64, key: &str) -> Option<Entry> {
+    let len = usize::try_from(len).ok()?;
     let mut head = [0; HEADER];
     file.read_exact(&mut head).ok()?;
     let number = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("8 bytes"));
-    let meta_len = u32::from_le_bytes(head[24..].try_into().expect("4 bytes")) as usize;
-    let body_len = len.checked_sub(HEADER + meta_len)?;
+    let meta_len = u32::from_le_bytes(head[HEADER - 4..].try_into().expect("4 bytes")) as usize;
+    let body_len = len.checked_sub(HEADER)?.checked_sub(meta_len)?;
     if &head[..8] != MAGIC || meta_len > MAX_META || body_len > MAX_FILE {
+        return None;
+    }
+    let fresh_until = number(8);
+    if head[8..8 + LIFETIME] != lifetime(fresh_until) {
         return None;
     }
     let mut meta = vec![0; meta_len];
     file.read_exact(&mut meta).ok()?;
     let mut body = Vec::with_capacity(body_len);
     file.take(body_len as u64).read_to_end(&mut body).ok()?;
-    if body.len() != body_len || checksum(&meta, &body) != number(16) {
+    if body.len() != body_len || checksum(&meta, &body) != number(8 + LIFETIME) {
         return None;
     }
     let mut meta = Meta(&meta);
@@ -358,7 +374,7 @@ fn read(file: &mut File, key: &str) -> Option<Entry> {
             tainting: Tainting::Basic,
         },
         vary,
-        fresh_until: number(8),
+        fresh_until,
     })
 }
 
@@ -378,5 +394,70 @@ impl<'a> Meta<'a> {
     fn text(&mut self) -> Option<String> {
         let len = self.number()? as usize;
         String::from_utf8(self.bytes(len)?.to_vec()).ok()
+    }
+}
+
+/// For `crate::damaged`: a file as it is written, and what reads it.
+#[cfg(test)]
+pub(crate) fn sample(key: &str, entry: &Entry) -> Vec<u8> {
+    let mut out = head(key, entry);
+    out.extend_from_slice(&entry.response.body);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn read_sample(bytes: &[u8], key: &str) -> Option<Entry> {
+    read(bytes, bytes.len() as u64, key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(len: usize) -> Arc<Entry> {
+        Arc::new(Entry {
+            response: Response {
+                url: Url::parse("http://a/").unwrap(),
+                status: 200,
+                headers: vec![("a".into(), "b".into())],
+                body: vec![7; len],
+                tainting: Tainting::Basic,
+            },
+            vary: Vec::new(),
+            fresh_until: 9,
+        })
+    }
+
+    /// The files used longest ago go when there are too many bytes, also
+    /// those an earlier process wrote; nothing half written stays.
+    #[test]
+    fn the_files_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("lumen-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = |i: u64| format!("k http://a/{i}");
+        let old = Disk::new(dir.clone());
+        for i in 0..10 {
+            old.write(&key(i), entry(1000));
+            old.settle();
+            let at = SystemTime::now() - Duration::from_secs(1000 - i);
+            let path = old.shared.path(&key(i));
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        }
+        let disk = Disk::new(dir.clone());
+        disk.shared.add(0, 6000);
+        let there: Vec<u64> = (0..10).filter(|i| disk.read(&key(*i)).is_some()).collect();
+        assert_eq!(there, [5, 6, 7, 8, 9]);
+        // Counted from now on, also what goes.
+        let counted = lock(&disk.shared.total).unwrap();
+        assert!((4000..5400).contains(&counted), "{counted}");
+        disk.remove(&key(9));
+        assert!(lock(&disk.shared.total).unwrap() < counted - 1000);
+        // Too large for a file: the older copy goes, too.
+        disk.write(&key(8), entry(MAX_FILE + 1));
+        disk.settle();
+        assert!(disk.read(&key(8)).is_none());
+        disk.clear();
+        assert!(!dir.exists());
     }
 }

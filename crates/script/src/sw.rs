@@ -1271,6 +1271,7 @@ impl ServiceWorkers {
             cache: match request.cache {
                 CacheMode::Default => "default",
                 CacheMode::Stored => "force-cache",
+                CacheMode::OnlyStored => "only-if-cached",
                 CacheMode::Validate => "no-cache",
                 CacheMode::Reload => "reload",
                 CacheMode::NoStore => "no-store",
