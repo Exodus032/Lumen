@@ -24795,6 +24795,17 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                     else
                         *pv = js_int32(r);
                     sp--;
+                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(*pv)) ||
+                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(sp[-1]))) {
+                    /* Lumen patch: as in OP_add */
+                    double d1, d2;
+                    if (!js_arith_to_float64(*pv, &d1) ||
+                        !js_arith_to_float64(sp[-1], &d2))
+                        goto add_loc_slow;
+                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
+                    *pv = js_float64(d1 + d2);
+                    JS_X87_FPCW_RESTORE(fpcw);
+                    sp--;
                 } else if (JS_VALUE_GET_TAG(*pv) == JS_TAG_STRING) {
                     JSValue op1;
                     op1 = sp[-1];
@@ -24809,6 +24820,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                     set_value(ctx, pv, op1);
                 } else {
                     JSValue ops[2];
+                add_loc_slow:
                     /* In case of exception, js_add_slow frees ops[0]
                        and ops[1], so we must duplicate *pv */
                     sf->cur_pc = pc;
