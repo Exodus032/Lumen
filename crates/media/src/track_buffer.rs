@@ -36,6 +36,9 @@ pub struct Sample {
     pub span: Option<Span>,
     /// How `data` is encrypted, if it is.
     pub crypt: Option<Arc<Crypt>>,
+    /// The picture's transparency, coded like `data` as the brightness of a
+    /// picture of its own (VP8 and VP9 in WebM).
+    pub alpha: Option<Vec<u8>>,
 }
 
 /// Coded samples of one track.
@@ -398,6 +401,7 @@ mod tests {
             data: vec![0u8; size],
             codec: None,
             crypt: None,
+            alpha: None,
             span: None,
         }
     }
@@ -424,6 +428,7 @@ mod tests {
                 data: vec![1; 1],
                 codec: None,
                 crypt: None,
+                alpha: None,
                 span: None,
             }])
             .unwrap();
@@ -571,6 +576,7 @@ mod tests {
                 data: vec![0; 4],
                 codec: None,
                 crypt: None,
+                alpha: None,
                 span: None,
             }))
             .expect("fits");

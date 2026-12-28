@@ -92,6 +92,8 @@ pub struct Nv12Frame {
     /// It is this many times smaller than the video's picture, whose visible
     /// size follows: enough for where it is shown.
     pub reduced: Option<(u32, (u32, u32))>,
+    /// Another picture whose brightness is how opaque this one is.
+    pub alpha: Option<Box<Nv12Frame>>,
 }
 
 impl Nv12Frame {
@@ -310,8 +312,8 @@ pub struct Converter {
 }
 
 impl Converter {
-    /// Convert `frame` into `out` (RGBA8, opaque), each `shrink`² pixels to
-    /// one. Returns the pixel dimensions written. `out` is resized as needed.
+    /// Convert `frame` into `out` (premultiplied RGBA8), each `shrink`² pixels
+    /// to one. Returns the pixel dimensions written. `out` is resized as needed.
     pub fn convert(
         &mut self,
         frame: &Nv12Frame,
@@ -337,6 +339,14 @@ impl Converter {
     // Single-threaded: per-frame thread spawning measured slower and, worse,
     // highly variable under CPU load (which shows up as dropped frames).
     fn rows(&mut self, frame: &Nv12Frame, opts: &Options, shrink: u32, out: &mut [u8]) {
+        self.opaque_rows(frame, opts, shrink, out);
+        if let Some(alpha) = &frame.alpha {
+            let size = converted_size(&frame.crop, shrink, Turn::default());
+            see_through(alpha, size, out);
+        }
+    }
+
+    fn opaque_rows(&mut self, frame: &Nv12Frame, opts: &Options, shrink: u32, out: &mut [u8]) {
         let width = converted_size(&frame.crop, shrink, Turn::default()).0 as usize;
         let factors = Factors::new(opts);
         let look = opts.look.needed().then(|| {
@@ -369,6 +379,34 @@ impl Converter {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Make the pixels of `out`, a picture of `size`, as opaque as `alpha` is
+/// bright: 0 to 255, whatever its range says.
+fn see_through(alpha: &Nv12Frame, size: (u32, u32), out: &mut [u8]) {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let (columns, rows) = (alpha.crop.width as usize, alpha.crop.height as usize);
+    if columns == 0 || rows == 0 {
+        return;
+    }
+    for (y, row) in out.chunks_exact_mut(width * 4).enumerate() {
+        let line = alpha.crop.y as usize + (2 * y + 1) * rows / (2 * height);
+        let line = alpha.row(line, alpha.crop.x as usize, columns);
+        // (The upper byte of two.)
+        let (step, first) = (alpha.depth(), alpha.depth() - 1);
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = if columns == width {
+                x
+            } else {
+                (2 * x + 1) * columns / (2 * width)
+            };
+            let a = u32::from(line[x * step + first]);
+            for part in &mut pixel[..3] {
+                *part = ((u32::from(*part) * a + 127) / 255) as u8;
+            }
+            pixel[3] = a as u8;
         }
     }
 }

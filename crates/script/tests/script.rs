@@ -162,6 +162,14 @@ fn text_classlist_attributes_and_style() {
         );
     }
     assert_eq!(f.eval("document.getElementById('a').dataset.k"), "v");
+    // (TikTok asks a `dataset` for its own properties.)
+    assert_eq!(
+        f.eval(
+            "(d => [d.hasOwnProperty('k'), d.hasOwnProperty('no'), \
+             'k' in d, 'toString' in d, 'no' in d, d.no, String(d)].join())(document.getElementById('a').dataset)"
+        ),
+        "true,false,true,true,false,,[object DOMStringMap]"
+    );
     assert_eq!(
         f.eval("document.getElementById('a').style.marginTop"),
         "4px"

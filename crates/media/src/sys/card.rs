@@ -42,7 +42,7 @@ const KEPT: usize = 5;
 const HELD: u32 = (AHEAD + KEPT) as u32;
 /// A card that takes longer for a copy hangs, or is too busy for video. (4 to
 /// 33 ms are usual; Windows resets a card after two seconds.)
-const PATIENCE: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(750);
 /// The same for a decoder, which takes its time to begin.
 const DECODER_PATIENCE: Duration = Duration::from_secs(1);
 
@@ -344,6 +344,7 @@ impl Reader {
             pts,
             dur,
             reduced: None,
+            alpha: None,
         })
     }
 
@@ -477,6 +478,7 @@ impl CardFrame {
                 pts: frame.pts,
                 dur: frame.dur,
                 reduced: (shrink > 1).then_some((shrink, frame.size())),
+                alpha: None,
             },
             staging,
             since: Instant::now(),

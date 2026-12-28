@@ -2402,10 +2402,10 @@ function dataset(el) {
   const t = Object.create(DOMStringMap.prototype);
   const attrOf = k => 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
   return new Proxy(t, {
-    get(o, k) { if (typeof k !== 'string') return o[k]; const v = N.getAttr(id, attrOf(k)); return v === null ? undefined : v; },
+    get(o, k) { if (typeof k !== 'string') return o[k]; const v = N.getAttr(id, attrOf(k)); return v === null ? o[k] : v; },
     set(o, k, v) { if (typeof k !== 'string') return false; if (/-[a-z]/.test(k)) throw domErr('SyntaxError'); setAttr(id, attrOf(k), v); return true; },
     deleteProperty(o, k) { if (typeof k === 'string') removeAttr(id, attrOf(k)); return true; },
-    has(o, k) { return typeof k === 'string' && N.getAttr(id, attrOf(k)) !== null; },
+    has(o, k) { return typeof k === 'string' && N.getAttr(id, attrOf(k)) !== null || k in o; },
     ownKeys() { return N.attrs(id).filter((_, i) => i % 2 === 0).filter(n => n.startsWith('data-')).map(n => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())); },
     getOwnPropertyDescriptor(o, k) { const v = typeof k === 'string' ? N.getAttr(id, attrOf(k)) : null; return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; },
   });
@@ -4724,6 +4724,8 @@ function currentTimeOf(s) {
 // (Before the metadata nobody learns it.)
 function setDuration(el, s, d) {
   d = Number(d);
+  // (Chrome counts microseconds in 64 bits: Twitch says "for ever" so.)
+  if (d >= 9223372036854.775) d = Infinity;
   if (s.readyState < HAVE_METADATA) { s.durations.push(d); return; }
   if (d === s.duration || (isNaN(d) && isNaN(s.duration))) return;
   s.duration = d;
@@ -5099,11 +5101,9 @@ function onEnded(el, s) {
   // (Moved there while paused: nothing played to its end.)
   if (s.paused) { s.ended = !has(el, 'loop'); return; }
   if (has(el, 'loop')) {
-    s.ended = false;
-    s.current = 0;
-    if (s.player) M.seek(s.player, 0);
+    // A seek like any other: who feeds a `MediaSource` has to hear of it.
+    setCurrentTime(el, s, 0);
     if (!s.paused) run(s);
-    fire(el, 'timeupdate');
     return;
   }
   s.paused = true;
