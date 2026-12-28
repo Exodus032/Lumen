@@ -3,10 +3,13 @@
 //! tables, uniform blocks), queries and transform feedback objects.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use lumen_common::canvas::CanvasService;
 
+use super::card::{self, CardBuffer, CardProgram, Gpu, Place};
 use super::exec::LaneProgram;
 use super::glsl;
 use super::lower::{Input, Wiring};
@@ -366,6 +369,38 @@ pub struct Buffer {
     /// Bound as ELEMENT_ARRAY_BUFFER (or other targets) at least once; WebGL
     /// forbids mixing the two.
     pub kind: u8,
+    /// Another one after every change ([`Buffer::touch`]).
+    pub version: u64,
+    /// Its bytes on the graphics card, without the changes in `dirty`.
+    pub card: Option<CardBuffer>,
+    pub dirty: Option<Range<usize>>,
+}
+
+impl Buffer {
+    pub fn new(data: Vec<u8>, usage: u32, kind: u8) -> Buffer {
+        let mut buffer = Buffer {
+            data,
+            usage,
+            kind,
+            version: 0,
+            card: None,
+            dirty: None,
+        };
+        buffer.touch(0..0);
+        buffer
+    }
+
+    /// The bytes `part` of [`Buffer::data`] changed.
+    pub fn touch(&mut self, part: Range<usize>) {
+        static VERSIONS: AtomicU64 = AtomicU64::new(1);
+        self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
+        if self.card.is_some() && !part.is_empty() {
+            self.dirty = Some(match self.dirty.take() {
+                Some(d) => d.start.min(part.start)..d.end.max(part.end),
+                None => part,
+            });
+        }
+    }
 }
 
 pub struct Texture {
@@ -562,6 +597,8 @@ pub struct Program {
     pub tf_mode: u32,
     /// The shaders as lane programs, compiled by the first draw.
     pub lanes: OnceLock<Result<LinkedLanes, String>>,
+    /// The shaders on the graphics card, or why there are none.
+    pub card: Option<Result<CardProgram, String>>,
 }
 
 /// Both stages of a linked program, ready to run.
@@ -668,6 +705,7 @@ impl Program {
             tf_items: Vec::new(),
             tf_mode: g::INTERLEAVED_ATTRIBS,
             lanes: OnceLock::new(),
+            card: None,
         }
     }
 
@@ -775,7 +813,14 @@ impl TransformFeedback {
 }
 
 pub struct GlContext {
-    canvas: Arc<dyn CanvasService>,
+    pub canvas: Arc<dyn CanvasService>,
+    /// The graphics card, if the context is there.
+    pub gpu: Option<Gpu>,
+    /// Makes what tells the page (from any thread) that a picture of the card
+    /// arrived on the canvas.
+    pub arrival: Option<Box<dyn Fn() -> Box<dyn Fn() + Send>>>,
+    /// Why the context left the card.
+    pub left: Option<String>,
     /// The canvas's surface in the canvas service (0: none yet).
     pub surface: u32,
     pub webgl2: bool,
@@ -808,8 +853,8 @@ pub struct GlContext {
     /// Cleared after the page showed the last frame.
     pub blank: bool,
     /// Revision of the surface with the last frame, until the drawing buffer
-    /// was cleared for it (0: nothing to wait for).
-    presented: u64,
+    /// was cleared for it (0: nothing to wait for; [`card::UNDER_WAY`]).
+    presented: Arc<AtomicU64>,
     pub state: GlState,
     pub buffers: HashMap<u32, Buffer>,
     pub textures: HashMap<u32, Texture>,
@@ -867,6 +912,9 @@ impl GlContext {
         if std::mem::take(&mut self.metered) {
             self.share.set(self.bytes());
         }
+        if let Some(gpu) = &self.gpu {
+            gpu.trickle();
+        }
     }
 
     pub fn new(
@@ -876,6 +924,7 @@ impl GlContext {
         width: u32,
         height: u32,
         opts: &ContextOptions,
+        gpu: Option<Gpu>,
     ) -> GlContext {
         let mut vaos = HashMap::new();
         vaos.insert(0, VertexArray::default());
@@ -885,6 +934,9 @@ impl GlContext {
             share: Arc::new(share),
             metered: false,
             canvas,
+            gpu,
+            arrival: None,
+            left: None,
             surface,
             webgl2: opts.webgl2,
             width: 0,
@@ -910,7 +962,7 @@ impl GlContext {
             })),
             dirty: false,
             blank: false,
-            presented: 0,
+            presented: Arc::default(),
             state: GlState::new([0; 4]),
             buffers: HashMap::new(),
             textures: HashMap::new(),
@@ -967,22 +1019,39 @@ impl GlContext {
     fn allocate(&mut self, format: Format, width: u32, height: u32) {
         self.width = width;
         self.height = height;
-        let (iw, ih) = internal_size(width, height);
+        let (iw, ih) = match &self.gpu {
+            Some(_) => (width, height),
+            None => internal_size(width, height),
+        };
         self.iw = iw;
         self.ih = ih;
         self.sx = iw as f32 / width as f32;
         self.sy = ih as f32 / height as f32;
-        let samples = if self.antialias { ANTIALIAS_SAMPLES } else { 1 };
+        let mut samples = if self.antialias { ANTIALIAS_SAMPLES } else { 1 };
+        if let Some(gpu) = &self.gpu {
+            samples = samples.min(gpu.card.samples[0]);
+            if u64::from(iw) * u64::from(ih) > MAX_ANTIALIASED {
+                samples = 1;
+            }
+        }
+        let place = Place::of(self, None);
         let plane = |format, samples| {
-            // (At most `MAX_INTERNAL_PIXELS`.)
-            Image::multisampled(format, iw, ih, samples).expect("a drawing buffer")
+            // (At most `MAX_INTERNAL_PIXELS`, or what the card takes.)
+            place
+                .target(format, iw, ih, samples, !self.alpha)
+                .expect("a drawing buffer")
         };
         self.color = Arc::new(plane(format, 1));
         self.samples = (samples > 1).then(|| Arc::new(plane(format, samples)));
         self.unresolved = false;
         self.depth_buf = Arc::new(plane(self.depth_buf.format, samples));
-        self.presented = 0;
+        self.presented = Arc::default();
         self.dirty = true;
+    }
+
+    /// A drawing buffer as large as before, here instead of on the card.
+    pub fn reallocate(&mut self) {
+        self.allocate(self.color.format, self.width, self.height);
     }
 
     pub fn next_id(&mut self) -> u32 {
@@ -1301,6 +1370,14 @@ impl GlContext {
 
     /// The drawing buffer after its frame was shown or taken.
     fn clear_drawing_buffer(&mut self) {
+        self.unresolved = false;
+        self.presented = Arc::default();
+        self.dirty = false;
+        self.blank = true;
+        if self.gpu.is_some() {
+            card::clear_drawing_buffer(self);
+            return;
+        }
         for image in [Some(&mut self.color), self.samples.as_mut()] {
             match image.map(|i| &mut Arc::make_mut(i).data) {
                 Some(Texels::U8(c)) => c.fill(0),
@@ -1313,18 +1390,29 @@ impl GlContext {
             d.fill(1.0);
         }
         depth.stencil.fill(0);
-        self.unresolved = false;
-        self.presented = 0;
-        self.dirty = false;
-        self.blank = true;
     }
 
     /// Before anything uses the drawing buffer: without
     /// `preserveDrawingBuffer` it is cleared once the page showed its frame.
     /// (A canvas that is never shown keeps it, as in Chrome.)
     pub fn settle_frame(&mut self) {
-        let waiting = self.presented != 0 && !self.preserve && !self.dirty;
-        if waiting && self.canvas.shown(self.surface) >= self.presented {
+        if self.preserve || self.dirty {
+            return;
+        }
+        let mut presented = self.presented.load(Ordering::Acquire);
+        if presented == card::UNDER_WAY {
+            // (A canvas the page shows will show this picture, too.)
+            if self.canvas.shown(self.surface) > 0 {
+                self.clear_drawing_buffer();
+                return;
+            }
+            if let Some(gpu) = &self.gpu {
+                gpu.card.settle();
+            }
+            presented = self.presented.load(Ordering::Acquire);
+        }
+        let arrived = presented != 0 && presented != card::UNDER_WAY;
+        if arrived && self.canvas.shown(self.surface) >= presented {
             self.clear_drawing_buffer();
         }
     }
@@ -1341,6 +1429,10 @@ impl GlContext {
         if std::mem::take(&mut self.unresolved)
             && let Some(samples) = &self.samples
         {
+            if self.gpu.is_some() {
+                card::resolve(&self.color, samples);
+                return;
+            }
             Arc::make_mut(&mut self.color).resolve_from(samples);
         }
     }
@@ -1413,8 +1505,15 @@ impl GlContext {
             return false;
         }
         self.dirty = false;
-        self.presented = self.write_frame(self.surface);
-        self.presented != 0
+        if self.gpu.is_some() {
+            self.resolve();
+            let arrived = self.arrival.as_ref().map(|make| make());
+            card::show(self, self.surface, self.shown, &self.presented, arrived);
+            return false;
+        }
+        let revision = self.write_frame(self.surface);
+        self.presented.store(revision, Ordering::Release);
+        revision != 0
     }
 
     /// Something reads the canvas: bring its surface up to date. `false`:
@@ -1423,19 +1522,33 @@ impl GlContext {
     pub fn frame(&mut self) -> bool {
         self.settle_frame();
         self.upload();
+        if let Some(gpu) = &self.gpu {
+            gpu.card.settle();
+        }
         !self.blank
     }
 
     /// Move the drawing buffer into `surface` (`transferToImageBitmap`).
     pub fn take_frame(&mut self, surface: u32) {
         self.settle_frame();
-        self.write_frame(surface);
+        if let Some(gpu) = &self.gpu {
+            let samples = self.samples.as_ref().filter(|_| self.unresolved);
+            if let Some(samples) = samples {
+                card::resolve(&self.color, samples);
+            }
+            card::show(self, surface, self.shown, &Arc::default(), None);
+            gpu.card.settle();
+        } else {
+            self.write_frame(surface);
+        }
         self.clear_drawing_buffer();
     }
 }
 
 /// Samples of an antialiased drawing buffer (Chrome's `SAMPLES`).
 const ANTIALIAS_SAMPLES: u32 = 4;
+/// Pixels of the largest antialiased one on the graphics card.
+const MAX_ANTIALIASED: u64 = 4096 * 2304;
 
 /// A sampler with its level images held for the duration of a draw.
 pub struct SamplerSpec {
@@ -1789,6 +1902,7 @@ pub fn link_program(program: &mut Program) {
     program.vs = Some(vs);
     program.fs = Some(fs);
     program.lanes = OnceLock::new();
+    program.card = None;
     program.linked = true;
     program.log = String::new();
 }

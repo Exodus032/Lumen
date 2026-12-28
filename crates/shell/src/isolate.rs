@@ -6,8 +6,8 @@
 //! assembly. A fault there would otherwise be a fault in the process that has
 //! the user's cookies and files. So that code (and the raster picture and web
 //! font decoders) runs in helper processes, one each for pictures and fonts,
-//! for sound and video, for video on the graphics card, and for PDF, which
-//! start when first needed and end when idle.
+//! for sound and video, for video on the graphics card, for WebGL there, and for
+//! PDF, which start when first needed and end when idle.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +42,8 @@ fn failed(role: Role, here: bool, why: &std::io::Error) {
     let what = match role {
         // (The others decode video, too.)
         Role::Video => return,
+        // (The software draws then.)
+        Role::Webgl => return,
         Role::Pictures => "Pictures and compressed fonts",
         Role::Media => "Sound and video",
         Role::Pdf => "PDF files",
@@ -74,6 +76,7 @@ pub struct Decoders {
     pub pictures: Arc<Broker>,
     pub media: Arc<Broker>,
     pub video: Arc<Broker>,
+    pub webgl: Arc<Broker>,
     pub pdf: Arc<Broker>,
 }
 
@@ -95,11 +98,15 @@ pub fn start(program: PathBuf) -> &'static Decoders {
         // decodes it then, never this process.)
         let video = Broker::new(program.clone(), Role::Video, Fallback::Never, failed);
         lumen_media::remote::isolate(media.clone(), video.clone(), pdf.clone());
+        // (Never here: without it the software draws.)
+        let webgl = Broker::new(program.clone(), Role::Webgl, Fallback::Never, failed);
+        lumen_gpu::isolate(webgl.clone());
         Decoders {
             images: Arc::new(lumen_paint::remote::IsolatedImages::new(pictures.clone())),
             pictures,
             media,
             video,
+            webgl,
             pdf,
         }
     })
@@ -110,6 +117,7 @@ pub fn start(program: PathBuf) -> &'static Decoders {
 pub fn run_helper(args: &[String]) -> bool {
     broker::run_helper(args, |role, to| match role {
         Role::Pictures => pictures(to),
+        Role::Webgl => lumen_gpu::serve(to),
         Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
     })
 }

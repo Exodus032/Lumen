@@ -313,6 +313,11 @@ impl crate::webgl::Host for Rc<Shared> {
     }
 
     fn painted(&self) {}
+
+    fn arrival_notice(&self) -> Box<dyn Fn() -> Box<dyn Fn() + Send>> {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.arrival_notice(realm))
+    }
 }
 
 /// One live WebSocket (the thread is owned by lumen-net).

@@ -95,6 +95,7 @@ pub struct DrawRequest<'a> {
     pub tf: Option<&'a TfSpec>,
 }
 
+#[derive(Clone)]
 pub struct DrawCall {
     pub mode: u32,
     pub first: i32,

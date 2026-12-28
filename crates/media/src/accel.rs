@@ -9,8 +9,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
-
 /// Videos on the card at the same time.
 const MOST: usize = 4;
 /// Pixels of the smallest one, also as it is shown.
@@ -23,9 +21,6 @@ const JOINS: u64 = 1920 * 1080;
 /// Pixels a second that make one of [`JOINS`] worth the driver: 1080p with 60
 /// pictures a second takes most of a processor core, on the card a sixth.
 const BUSY: u64 = 1920 * 1080 * 45;
-/// How often to look whether a game runs.
-const LOOK: Duration = Duration::from_secs(2);
-
 /// `0`: never, `1`: always, whatever the settings say.
 pub const SWITCH: &str = "LUMEN_VIDEO_HARDWARE";
 
@@ -55,29 +50,7 @@ fn switch() -> Option<bool> {
 }
 
 fn allowed() -> bool {
-    switch().unwrap_or_else(|| ENABLED.load(Ordering::Relaxed)) && !game_runs()
-}
-
-/// Whether a program has the whole screen to itself. (Asking costs a few
-/// microseconds, but some hundred times a second would be too much.)
-#[cfg(windows)]
-fn game_runs() -> bool {
-    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    match *seen {
-        Some((when, runs)) if when.elapsed() < LOOK => runs,
-        _ => {
-            let runs = crate::sys::full_screen_game();
-            *seen = Some((Instant::now(), runs));
-            runs
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn game_runs() -> bool {
-    let _ = (LOOK, Instant::now, None::<Mutex<()>>);
-    false
+    switch().unwrap_or_else(|| ENABLED.load(Ordering::Relaxed)) && !lumen_gpu::game_runs()
 }
 
 /// A video that would like to use the card.

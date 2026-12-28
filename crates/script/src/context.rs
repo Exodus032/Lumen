@@ -948,6 +948,8 @@ impl JsContext {
             }
             // (The page asks for the next frame's time again.)
             HubEvent::WebGlPace => s.gl_pace.borrow_mut().woken(),
+            // (The rendering update after this event finds it.)
+            HubEvent::WebGlShown => {}
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }

@@ -25,6 +25,7 @@ use crate::natives::Nullable;
 
 pub(crate) mod api;
 mod bc;
+pub(crate) mod card;
 #[cfg(test)]
 mod damaged;
 #[cfg(test)]
@@ -63,6 +64,8 @@ pub(crate) trait Host {
     fn warn(&self, text: &str);
     /// A frame reached a canvas surface.
     fn painted(&self);
+    /// Makes what says the same from any thread.
+    fn arrival_notice(&self) -> Box<dyn Fn() -> Box<dyn Fn() + Send>>;
     /// Makes what tells the realm (from any thread) that its animation frame
     /// loops may run sooner.
     fn pace_notice(&self) -> Box<dyn Fn() -> pace::Notify>;
@@ -89,10 +92,29 @@ impl Store {
     }
 
     /// Drop the contexts lost to newer ones of the tab and return their
-    /// handles.
-    fn take_evicted(&mut self) -> Vec<u32> {
-        let evicted = self.contexts.extract_if(|_, c| c.share.evicted());
-        evicted.map(|(handle, _)| handle).collect()
+    /// handles; those the graphics card lost, which may have another one, are
+    /// negative.
+    fn take_evicted(&mut self) -> Vec<f64> {
+        let lost = |c: &state::GlContext| card::loss(c);
+        let gone = self
+            .contexts
+            .extract_if(|_, c| c.share.evicted() || lost(c).is_some());
+        gone.map(|(handle, c)| {
+            if let Some(loss) = lost(&c).filter(|_| !c.share.evicted()) {
+                if loss != lumen_gpu::Loss::Gone
+                    && let Some(tab) = &self.tab
+                {
+                    tab.leave_card();
+                }
+                return -f64::from(handle);
+            }
+            f64::from(handle)
+        })
+        .collect()
+    }
+
+    fn on_card(&self) -> bool {
+        self.contexts.values().any(|c| c.gpu.is_some())
     }
 }
 
@@ -112,9 +134,12 @@ fn gpu_work<T>(sh: &Realm, f: impl FnOnce() -> T) -> T {
     if let Some(deadline) = sh.deadline.get() {
         sh.deadline.set(Some(deadline + taken));
     }
-    sh.pace
-        .borrow_mut()
-        .spend(taken + raster::take_helper_time());
+    // (On the card it is waiting, not work.)
+    if !sh.gl.borrow().on_card() {
+        sh.pace
+            .borrow_mut()
+            .spend(taken + raster::take_helper_time());
+    }
     out
 }
 
@@ -192,7 +217,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
         gpu_work(&sh, || api::take(&sh, handle, surface));
     });
     // Handles of this realm's contexts lost to newer ones (gone natively).
-    def!("evicted", |sh| -> Vec<u32> {
+    def!("evicted", |sh| -> Vec<f64> {
         sh.gl.borrow_mut().take_evicted()
     });
     def!("release", |sh, handle: u32| {

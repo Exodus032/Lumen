@@ -98,8 +98,9 @@ const lostError = s => { if (!s.lostErrors.includes(K.INVALID_OPERATION)) s.lost
 // The contexts by native handle, as long as the page can reach them.
 const LIVE = new Map();
 const unreachable = new FinalizationRegistry(id => { LIVE.delete(id); C.release(id); });
-I.glEvicted = () => { for (const id of C.evicted()) lose(LIVE.get(id)?.deref()?.[KEY]); };
-function lose(s) {
+// (Negative: the graphics card is gone. There will be another context.)
+I.glEvicted = () => { for (const id of C.evicted()) lose(LIVE.get(Math.abs(id))?.deref()?.[KEY], id < 0); };
+function lose(s, again) {
   if (!s || s.lost) return;
   DIRTY.delete(s);
   s.lost = true;
@@ -113,7 +114,10 @@ function lose(s) {
   if (!s.offscreen) CV.reset(nid(s.el), s.w >>> 0, s.h >>> 0);
   else if (s.offscreen.handle) CV.resetHandle(s.offscreen.handle, s.w, s.h, s.alpha);
   s.w = s.h = s.format = 0;
-  tell(s, 'webglcontextlost', true, ev => { s.restorable = ev.defaultPrevented; });
+  tell(s, 'webglcontextlost', true, ev => {
+    s.restorable = ev.defaultPrevented;
+    if (again && s.restorable) setTimeout(() => restore(s), 0);
+  });
 }
 function tell(s, type, cancelable, then) {
   setTimeout(() => {
@@ -411,6 +415,7 @@ function texData(ctx, nums, pixels, srcOffset, method) {
     const src = pixelSource(pixels, ctx, method);
     if (!src || !src.pixels) return;
     if (nums[7] < 0) { nums[7] = src.w; nums[8] = src.h; }
+    nums.push(src.w, src.h);
     C.texData(s.glid, nums, src.pixels, src.bitmap ? 6 : 2 | (src.premultiplied ? 1 : 0));
     return;
   }

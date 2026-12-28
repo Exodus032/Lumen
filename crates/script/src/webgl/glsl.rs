@@ -20,6 +20,8 @@ use super::vm::{
     vector_of,
 };
 
+pub mod hlsl;
+
 /// Array length placeholder of an unsized declaration (`float a[] = …`).
 const UNSIZED: u32 = u32::MAX;
 
@@ -2099,7 +2101,9 @@ pub fn compile(source: &str, stage: Stage) -> Result<Compiled, String> {
     let toks = lex(&pre)?;
     let ast = Parser::new(toks).parse_shader()?;
     let mut c = Compiler::new(stage, version);
-    c.compile_ast(ast)
+    let mut compiled = c.compile_ast(ast)?;
+    compiled.source = source.into();
+    Ok(compiled)
 }
 
 fn align_up(v: u32, a: u32) -> u32 {
@@ -2511,6 +2515,7 @@ impl Compiler {
             .collect();
         Ok(Compiled {
             stage: self.stage,
+            source: Box::default(),
             version: self.version,
             funcs,
             entry,
@@ -2555,7 +2560,7 @@ impl Compiler {
         if name == "main" && params.is_empty() {
             for (init, ty, off) in std::mem::take(&mut self.global_inits) {
                 let value_ty = self.compile_expr(&init)?;
-                self.promote(value_ty, ty)?;
+                expect(value_ty, ty)?;
                 self.emit(Instr::StoreGlobal { off, ty });
             }
         }
@@ -2658,7 +2663,7 @@ impl Compiler {
     }
 
     fn check_boolish(&self, ty: Ty) -> Result<(), String> {
-        if ty.base.is_bool() || matches!(ty.base, Base::Int | Base::UInt) {
+        if ty.base == Base::Bool && !ty.is_array() {
             Ok(())
         } else {
             Err(format!("condition is not a boolean ({ty})"))
@@ -2690,7 +2695,7 @@ impl Compiler {
                 let off = self.declare_local(name, *ty)?;
                 if let Some(init) = init {
                     let t = self.compile_expr(init)?;
-                    self.promote(t, *ty)?;
+                    expect(t, *ty)?;
                     self.emit(Instr::StoreLocal { off, ty: *ty });
                 }
                 Ok(())
@@ -2824,7 +2829,7 @@ impl Compiler {
                         .as_ref()
                         .ok_or_else(|| "missing return value".to_string())?;
                     let t = self.compile_expr(expr)?;
-                    self.promote(t, self.fn_ret)?;
+                    expect(t, self.fn_ret)?;
                     self.push_outs();
                     self.emit(Instr::Return(Some(self.fn_ret)));
                 }
@@ -3026,7 +3031,9 @@ impl Compiler {
             RawExpr::Ternary(_, a, b) => {
                 let ta = self.infer_type(a)?;
                 let tb = self.infer_type(b)?;
-                unify(ta, tb).ok_or_else(|| format!("incompatible ternary branches {ta} and {tb}"))
+                (ta == tb)
+                    .then_some(ta)
+                    .ok_or_else(|| format!("incompatible ternary branches {ta} and {tb}"))
             }
             RawExpr::Call(name, args) => {
                 if let Some(base) = Base::from_name(name) {
@@ -3046,7 +3053,7 @@ impl Compiler {
                     return Ok(ret);
                 }
                 if name == "modf" && arg_types.len() == 2 {
-                    return Ok(float_want(arg_types[0]));
+                    return Ok(arg_types[0]);
                 }
                 if let Some((_, ret, _)) = resolve_builtin(name, &arg_types) {
                     return Ok(ret);
@@ -3101,7 +3108,7 @@ impl Compiler {
                 .params
                 .iter()
                 .zip(args)
-                .all(|((_, want, _), got)| promotable(*got, *want))
+                .all(|((_, want, _), got)| got == want)
             {
                 let found = (i as u32, sig.params.iter().map(|p| p.1).collect(), sig.ret);
                 if sig.raw.is_some() {
@@ -3154,7 +3161,7 @@ impl Compiler {
                 let mut types = Vec::with_capacity(args.len());
                 for arg in args {
                     let t = self.compile_expr(arg)?;
-                    self.promote(t, *elem)?;
+                    expect(t, *elem)?;
                     types.push(*elem);
                 }
                 let ty = elem.with_array(len);
@@ -3196,9 +3203,9 @@ impl Compiler {
                 let tb = self.infer_type(b)?;
                 let (la, lb, out) = binary_types(*op, ta, tb)?;
                 let actual_a = self.compile_expr(a)?;
-                self.promote(actual_a, la)?;
+                expect(actual_a, la)?;
                 let actual_b = self.compile_expr(b)?;
-                self.promote(actual_b, lb)?;
+                expect(actual_b, lb)?;
                 self.emit(Instr::Bin {
                     op: *op,
                     lhs: la,
@@ -3213,16 +3220,17 @@ impl Compiler {
                 self.check_boolish(ct)?;
                 let ta = self.infer_type(a)?;
                 let tb = self.infer_type(b)?;
-                let out = unify(ta, tb)
+                let out = (ta == tb)
+                    .then_some(ta)
                     .ok_or_else(|| format!("incompatible ternary branches {ta} and {tb}"))?;
                 let jf = self.emit(Instr::JumpIfFalse(0));
                 let actual_a = self.compile_expr(a)?;
-                self.promote(actual_a, out)?;
+                expect(actual_a, out)?;
                 let jend = self.emit(Instr::Jump(0));
                 let else_at = self.here();
                 self.patch(jf, else_at);
                 let actual_b = self.compile_expr(b)?;
-                self.promote(actual_b, out)?;
+                expect(actual_b, out)?;
                 let end = self.here();
                 self.patch(jend, end);
                 Ok(out)
@@ -3244,7 +3252,7 @@ impl Compiler {
                 if let Some((func, params, ret)) = self.select_user_fn(name, &arg_types) {
                     for (arg, want) in args.iter().zip(params.iter()) {
                         let t = self.compile_expr(arg)?;
-                        self.promote(t, *want)?;
+                        expect(t, *want)?;
                     }
                     let outs: Vec<(usize, Ty)> = self.funcs[func as usize]
                         .params
@@ -3269,7 +3277,7 @@ impl Compiler {
                             let lty = lvalue_type(&lv);
                             self.begin_store(&lv)?;
                             self.emit(Instr::LoadLocal { off: tmp, ty: *ty });
-                            self.promote(*ty, lty).or_else(|_| {
+                            expect(*ty, lty).or_else(|_| {
                                 if lty == *ty {
                                     Ok(())
                                 } else {
@@ -3299,7 +3307,7 @@ impl Compiler {
                     }
                     for (arg, want) in args.iter().zip(expected.iter()) {
                         let t = self.compile_expr(arg)?;
-                        self.promote(t, *want)?;
+                        expect(t, *want)?;
                     }
                     self.emit(Instr::CallBuiltin {
                         f,
@@ -3358,14 +3366,21 @@ impl Compiler {
                 self.emit(Instr::Index { src, out });
                 Ok(out)
             }
-            RawExpr::Incr(inc, inner, _prefix) => {
-                let one = if self.infer_type(inner)?.base.scalar() == Base::UInt {
-                    RawExpr::UInt(1)
-                } else {
-                    RawExpr::Int(1)
+            RawExpr::Incr(inc, inner, prefix) => {
+                if !prefix {
+                    self.compile_expr(inner)?;
+                }
+                let one = match self.infer_type(inner)?.base.scalar() {
+                    Base::UInt => RawExpr::UInt(1),
+                    Base::Int => RawExpr::Int(1),
+                    _ => RawExpr::Float(1.0),
                 };
                 let op = if *inc { BinOp::Add } else { BinOp::Sub };
-                self.compile_assign(&Some(op), inner, &one)
+                let ty = self.compile_assign(&Some(op), inner, &one)?;
+                if !prefix {
+                    self.emit(Instr::Pop(ty.slots() as u32));
+                }
+                Ok(ty)
             }
             RawExpr::Comma(a, b) => {
                 let ta = self.compile_expr(a)?;
@@ -3426,12 +3441,12 @@ impl Compiler {
     /// `modf(x, out i)`: `i = trunc(x)`, returns `x - trunc(x)`.
     fn compile_modf(&mut self, x: &RawExpr, out: &RawExpr) -> Result<Ty, String> {
         let xt = self.infer_type(x)?;
-        if !(xt.base.is_float() || xt.base.is_integer()) {
+        if !xt.base.is_float() {
             return Err("modf needs a float argument".to_string());
         }
-        let ty = float_want(xt);
+        let ty = xt;
         let actual = self.compile_expr(x)?;
-        self.promote(actual, ty)?;
+        expect(actual, ty)?;
         let tmp = self.alloc_local(ty);
         self.emit(Instr::StoreLocal { off: tmp, ty });
         let lv = self.resolve_lvalue(out)?;
@@ -3507,29 +3522,14 @@ impl Compiler {
             .map_or(Vec::new(), |s| s.fields.iter().map(|f| f.1).collect());
         let mut types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
-            let mut t = self.compile_expr(arg)?;
-            if let Some(want) = fields.get(i)
-                && promotable(t, *want)
-            {
-                self.promote(t, *want)?;
-                t = *want;
+            let t = self.compile_expr(arg)?;
+            if let Some(want) = fields.get(i) {
+                expect(t, *want)?;
             }
             types.push(t);
         }
         self.emit(Instr::Construct { ty, args: types });
         Ok(ty)
-    }
-
-    fn promote(&mut self, from: Ty, to: Ty) -> Result<(), String> {
-        if from == to {
-            return Ok(());
-        }
-        if promotable(from, to) {
-            self.emit(Instr::Convert { from, to });
-            Ok(())
-        } else {
-            Err(format!("cannot convert {from} to {to}"))
-        }
     }
 
     fn compile_assign(
@@ -3544,7 +3544,7 @@ impl Compiler {
             None => {
                 self.begin_store(&lv)?;
                 let actual = self.compile_expr(rhs)?;
-                self.promote(actual, lty)?;
+                expect(actual, lty)?;
                 self.finish_store(&lv)?;
                 self.load_lvalue(&lv)?;
                 Ok(lty)
@@ -3554,16 +3554,16 @@ impl Compiler {
                 let (la, lb, out) = binary_types(*op, lty, rty)?;
                 self.begin_store(&lv)?;
                 self.load_lvalue(&lv)?;
-                self.promote(lty, la)?;
+                expect(lty, la)?;
                 let actual = self.compile_expr(rhs)?;
-                self.promote(actual, lb)?;
+                expect(actual, lb)?;
                 self.emit(Instr::Bin {
                     op: *op,
                     lhs: la,
                     rhs: lb,
                     out,
                 });
-                self.promote(out, lty)?;
+                expect(out, lty)?;
                 self.finish_store(&lv)?;
                 self.load_lvalue(&lv)?;
                 Ok(lty)
@@ -3951,26 +3951,12 @@ fn swizzle_mask(field: &str, components: usize) -> Result<([u8; 4], usize), Stri
     Ok((mask, field.len()))
 }
 
-/// Implicit conversions accepted: int/uint → float (ES 1.00 is stricter
-/// than browsers need; ES 3.00 shaders that compile in Chrome never rely on
-/// more).
-fn promotable(from: Ty, to: Ty) -> bool {
-    from == to
-        || (from.array == to.array
-            && from.base.is_integer()
-            && to.base.is_float()
-            && to.base == from.base.to_float())
-}
-
-fn unify(a: Ty, b: Ty) -> Option<Ty> {
-    if a == b {
-        Some(a)
-    } else if promotable(a, b) {
-        Some(b)
-    } else if promotable(b, a) {
-        Some(a)
+/// GLSL ES converts nothing by itself.
+fn expect(is: Ty, want: Ty) -> Result<(), String> {
+    if is == want {
+        Ok(())
     } else {
-        None
+        Err(format!("cannot convert {is} to {want}"))
     }
 }
 
@@ -3978,27 +3964,20 @@ fn is_floatish(base: Base) -> bool {
     base.is_float() || base.is_matrix()
 }
 
-fn binary_types(op: BinOp, lhs: Ty, rhs: Ty) -> Result<(Ty, Ty, Ty), String> {
+fn binary_types(op: BinOp, l: Ty, r: Ty) -> Result<(Ty, Ty, Ty), String> {
     if matches!(op, BinOp::Equal | BinOp::NotEqual)
-        && (lhs.is_array() || rhs.is_array() || lhs.is_struct() || rhs.is_struct())
+        && (l.is_array() || r.is_array() || l.is_struct() || r.is_struct())
     {
-        if lhs != rhs {
-            return Err(format!("comparison of {lhs} and {rhs}"));
+        if l != r {
+            return Err(format!("comparison of {l} and {r}"));
         }
-        return Ok((lhs, rhs, Ty::new(Base::Bool)));
+        return Ok((l, r, Ty::new(Base::Bool)));
     }
-    if lhs.is_array() || rhs.is_array() {
+    if l.is_array() || r.is_array() {
         return Err("arrays have no operators".to_string());
     }
-    if lhs.base.is_struct() || rhs.base.is_struct() {
+    if l.base.is_struct() || r.base.is_struct() {
         return Err("structs have no operators".to_string());
-    }
-    let mut l = lhs;
-    let mut r = rhs;
-    if is_floatish(l.base) && r.base.is_integer() {
-        r.base = r.base.to_float();
-    } else if is_floatish(r.base) && l.base.is_integer() {
-        l.base = l.base.to_float();
     }
     let same_scalar = l.base.scalar() == r.base.scalar();
     let out = match op {
@@ -4169,7 +4148,7 @@ fn resolve_texture(name: &str, args: &[Ty]) -> Option<(BuiltinFn, Ty, Vec<Ty>)> 
         expected.push(int(dims)?);
         expected.push(Ty::new(Base::Int));
     } else {
-        if !(coord.base.is_float() || coord.base.is_integer()) {
+        if !coord.base.is_float() {
             return None;
         }
         let base_n = dims + usize::from(kind.shadow);
@@ -4236,10 +4215,7 @@ fn resolve_builtin(name: &str, args: &[Ty]) -> Option<(BuiltinFn, Ty, Vec<Ty>)> 
         return Some(found);
     }
     let a = |i: usize| args.get(i).copied().filter(|t| !t.is_array());
-    let float_gen = |i: usize| {
-        a(i).filter(|t| t.base.is_float() || t.base.is_integer())
-            .map(float_want)
-    };
+    let float_gen = |i: usize| a(i).filter(|t| t.base.is_float());
     let compatible =
         |scalar: Ty, whole: Ty| scalar.base.components() == 1 || scalar.base == whole.base;
     // Integer overloads (abs/sign/min/max/clamp): every argument an integer

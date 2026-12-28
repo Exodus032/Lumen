@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 encoding_rs.workspace = true
 lumen-common.workspace = true
+lumen-gpu.workspace = true
+lumen-sandbox.workspace = true
 rquickjs.workspace = true
 flate2.workspace = true
 lumen-wasm.workspace = true
