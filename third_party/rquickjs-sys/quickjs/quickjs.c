@@ -524,6 +524,7 @@ struct JSRuntime {
     int shape_hash_size;
     int shape_hash_count; /* number of hashed shapes */
     JSShape **shape_hash;
+    uint8_t prop_places[4096]; /* Lumen patch: see find_own_property_at() */
     /* Lumen patch: see js_shape_transition_add(); NULL until needed */
     struct JSShapeTransition *shape_transitions;
     void *user_opaque;
@@ -1058,6 +1059,7 @@ typedef enum JSIteratorHelperKindEnum {
 
 typedef struct JSForInIterator {
     JSValue obj;
+    JSShape *shape; /* Lumen patch: the names are those of this one, else NULL */
     bool is_array;
     bool has_proxy; /* obj or one of its prototypes is one */
     uint32_t array_length;
@@ -7713,6 +7715,29 @@ static JSShapeProperty *find_own_property(JSProperty **ppr, JSObject *p, JSAtom 
     return find_own_property_inline(ppr, p, atom);
 }
 
+/* Lumen patch: the same for the instruction before 'pc'. An instruction mostly
+   finds its property at the same place in objects of the same kind, so that
+   place is tried first. The table only holds guesses (instructions share its
+   entries, code moves): the shape says whether it is right. The processor
+   goes on with the value at the guessed place while it checks that. */
+static force_inline JSShapeProperty *find_own_property_at(JSRuntime *rt, const uint8_t *pc,
+                                                          JSProperty **ppr, JSObject *p, JSAtom atom)
+{
+    uint8_t *place = &rt->prop_places[(uintptr_t)pc % countof(rt->prop_places)];
+    unsigned i = *place;
+    JSShape *sh = p->shape;
+    JSShapeProperty *prs = get_shape_prop(sh) + i;
+
+    if (likely(i < sh->prop_count && prs->atom == atom)) {
+        *ppr = &p->prop[i];
+        return prs;
+    }
+    prs = find_own_property_inline(ppr, p, atom);
+    if (prs)
+        *place = min_int(prs - get_shape_prop(sh), 255);
+    return prs;
+}
+
 /* Release a counted reference an open var_ref held on the coroutine
    (async function / generator / async generator) owning the frame it
    points into. */
@@ -7897,6 +7922,8 @@ static void js_for_in_iterator_finalizer(JSRuntime *rt, JSValueConst val)
     JSObject *p = JS_VALUE_GET_OBJ(val);
     JSForInIterator *it = p->u.for_in_iterator;
     JS_FreeValueRT(rt, it->obj);
+    if (it->shape)
+        js_free_shape(rt, it->shape);
     js_free_rt(rt, it);
 }
 
@@ -7906,6 +7933,8 @@ static void js_for_in_iterator_mark(JSRuntime *rt, JSValueConst val,
     JSObject *p = JS_VALUE_GET_OBJ(val);
     JSForInIterator *it = p->u.for_in_iterator;
     JS_MarkValue(rt, it->obj, mark_func);
+    if (it->shape)
+        mark_func(rt, &it->shape->header);
 }
 
 static void free_object(JSRuntime *rt, JSObject *p)
@@ -19521,6 +19550,25 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
     return JS_EXCEPTION;
 }
 
+/* Lumen patch: whether a loop can take the names from the shape of `p`: a hashed
+   one stays as it is for as long as somebody holds it, and names that are no
+   indices come in its order. */
+static bool js_for_in_from_shape(JSContext *ctx, JSObject *p)
+{
+    JSShape *sh = p->shape;
+    JSShapeProperty *prs;
+    uint32_t index;
+    int i;
+
+    if (p->is_exotic || p->has_late_own || !sh->is_hashed)
+        return false;
+    for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        if (prs->atom != JS_ATOM_NULL && JS_AtomIsArrayIndex(ctx, &index, prs->atom))
+            return false;
+    }
+    return true;
+}
+
 static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
 {
     JSObject *p;
@@ -19550,6 +19598,7 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
     }
     it->is_array = false;
     it->has_proxy = false;
+    it->shape = NULL;
     it->obj = obj;
     it->idx = 0;
     p = JS_VALUE_GET_OBJ(enum_obj);
@@ -19574,6 +19623,20 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
             goto fail;
         if (JS_VALUE_GET_OBJ(obj1)->class_id == JS_CLASS_PROXY)
             goto proxy;
+        /* Lumen patch: most prototypes have nothing enumerable at all */
+        if (!JS_VALUE_GET_OBJ(obj1)->is_exotic) {
+            JSShape *sh = JS_VALUE_GET_OBJ(obj1)->shape;
+            JSShapeProperty *prs = get_shape_prop(sh);
+            for(i = 0; i < sh->prop_count && !(prs[i].flags & JS_PROP_ENUMERABLE); i++)
+                continue;
+            if (i == sh->prop_count) {
+                if (js_poll_interrupts(ctx)) {
+                    JS_FreeValue(ctx, obj1);
+                    goto fail;
+                }
+                continue;
+            }
+        }
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
                                            JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY)) {
@@ -19606,6 +19669,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
         /* for fast arrays, we only store the number of elements */
         it->is_array = true;
         it->array_length = p->u.array.count;
+    } else if (js_for_in_from_shape(ctx, p)) {
+        it->shape = js_dup_shape(p->shape);
     } else {
     normal_case:
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
@@ -19717,7 +19782,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             prop = __JS_AtomFromUInt32(it->idx);
             it->idx++;
         } else {
-            JSShape *sh = p->shape;
+            JSShape *sh = it->shape ? it->shape : p->shape;
             JSShapeProperty *prs;
             if (it->idx >= sh->prop_count)
                 goto done;
@@ -19726,6 +19791,12 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             it->idx++;
             if (prop == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
                 continue;
+            if (it->shape) {
+                if (JS_AtomGetKind(ctx, prop) != JS_ATOM_KIND_STRING)
+                    continue;
+                if (JS_VALUE_GET_OBJ(it->obj)->shape == sh)
+                    break; /* nothing was deleted */
+            }
         }
         // check if the property was deleted
         JSValue obj = it->obj;
@@ -21170,6 +21241,23 @@ static force_inline int js_strict_eq_fast(JSValueConst op1, JSValueConst op2)
     if (tag1 == JS_TAG_UNDEFINED || tag1 == JS_TAG_NULL ||
         tag2 == JS_TAG_UNDEFINED || tag2 == JS_TAG_NULL)
         return false;
+    return -1;
+}
+
+/* Lumen patch: the same for `==` */
+static force_inline int js_eq_fast(JSValueConst op1, JSValueConst op2)
+{
+    int tag1 = JS_VALUE_GET_TAG(op1);
+    int tag2 = JS_VALUE_GET_TAG(op2);
+
+    if (tag1 == tag2)
+        return js_strict_eq_fast(op1, op2);
+    if (tag1 == JS_TAG_UNDEFINED || tag1 == JS_TAG_NULL) {
+        return tag2 == JS_TAG_UNDEFINED || tag2 == JS_TAG_NULL ||
+            (tag2 == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(op2)->is_HTMLDDA);
+    }
+    if (tag2 == JS_TAG_UNDEFINED || tag2 == JS_TAG_NULL)
+        return tag1 == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(op1)->is_HTMLDDA;
     return -1;
 }
 
@@ -23475,7 +23563,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 JSShapeProperty *prs;
                 JSAtom atom = get_u32(pc + 1);
 
-                prs = find_own_property_inline(&pr, p1, atom);
+                prs = find_own_property_at(rt, pc, &pr, p1, atom);
                 pc += 5;
                 if (likely(prs && !(prs->flags & JS_PROP_TMASK))) {
                     *sp++ = js_dup(pr->u.value);
@@ -24088,7 +24176,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                     p = JS_VALUE_GET_OBJ(obj);
-                    prs = find_own_property_inline(&pr, p, get_u32(pc - 4));
+                    prs = find_own_property_at(rt, pc, &pr, p, get_u32(pc - 4));
                     if (likely(prs && !(prs->flags & JS_PROP_TMASK))) {
                         val = js_dup(pr->u.value);
                         JS_FreeValue(ctx, obj);
@@ -24117,7 +24205,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                     p = JS_VALUE_GET_OBJ(obj);
-                    prs = find_own_property_inline(&pr, p, get_u32(pc - 4));
+                    prs = find_own_property_at(rt, pc, &pr, p, get_u32(pc - 4));
                     if (prs && likely(!(prs->flags & JS_PROP_TMASK))) {
                         *sp++ = js_dup(pr->u.value);
                         BREAK;
@@ -24146,7 +24234,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 obj = sp[-2];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                     p = JS_VALUE_GET_OBJ(obj);
-                    prs = find_own_property_inline(&pr, p, atom);
+                    prs = find_own_property_at(rt, pc, &pr, p, atom);
                     if (!prs) {
                         ret = js_put_new_field(ctx, p, atom, js_regs(sp[-1]));
                         if (unlikely(ret == 0))
@@ -25159,8 +25247,6 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
             OP_CMP(OP_lte, <=, js_relational_slow(ctx, sp, opcode));
             OP_CMP(OP_gt, >, js_relational_slow(ctx, sp, opcode));
             OP_CMP(OP_gte, >=, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_eq, ==, js_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_neq, !=, js_eq_slow(ctx, sp, 1));
 
 #define OP_STRICT_EQ(opcode, is_neq)                                    \
             CASE(opcode):                                               \
@@ -25180,6 +25266,27 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
             BREAK
             OP_STRICT_EQ(OP_strict_eq, 0);
             OP_STRICT_EQ(OP_strict_neq, 1);
+
+#define OP_EQ(opcode, is_neq)                                           \
+            CASE(opcode):                                               \
+                {                                                       \
+                    int res = js_eq_fast(sp[-2], sp[-1]);               \
+                    if (likely(res >= 0)) {                             \
+                        JS_FreeValue(ctx, sp[-2]);                      \
+                        JS_FreeValue(ctx, sp[-1]);                      \
+                        res ^= is_neq;                                  \
+                        JS_FUSE_BRANCH(res, 2);                         \
+                        sp[-2] = js_bool(res);                          \
+                    } else {                                            \
+                        sf->cur_pc = pc;                                \
+                        if (js_eq_slow(ctx, sp, is_neq))                \
+                            goto exception;                             \
+                    }                                                   \
+                    sp--;                                               \
+                }                                                       \
+            BREAK
+            OP_EQ(OP_eq, 0);
+            OP_EQ(OP_neq, 1);
 
         CASE(OP_in):
             sf->cur_pc = pc;
