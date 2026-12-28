@@ -184,6 +184,21 @@ fn is_google_host(host: &str) -> bool {
     }
 }
 
+/// Whether `url` is on this computer: `localhost`, the names below it (never
+/// looked up elsewhere, RFC 6761) and the loopback addresses. Pages there are
+/// as trustworthy as over `https:`.
+pub fn on_this_computer(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let name = d.strip_suffix('.').unwrap_or(d);
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// HTTP method.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Method {
