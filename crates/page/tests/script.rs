@@ -5,8 +5,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::script::*;
@@ -39,6 +39,48 @@ impl Fetcher for SlowScripts {
             self.peak.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(60));
             self.current.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.inner.fetch(request)
+    }
+}
+
+/// Fetcher whose responses wait until enough requests are under way.
+struct Together {
+    inner: MapFetcher,
+    /// The paths that wait end like this.
+    suffixes: &'static [&'static str],
+    count: usize,
+    waiting: Mutex<usize>,
+    all: Condvar,
+}
+
+impl Together {
+    fn new(inner: MapFetcher, suffixes: &'static [&'static str], count: usize) -> Arc<Together> {
+        Arc::new(Together {
+            inner,
+            suffixes,
+            count,
+            waiting: Mutex::new(0),
+            all: Condvar::new(),
+        })
+    }
+
+    fn came_together(&self) -> bool {
+        *self.waiting.lock().unwrap() >= self.count
+    }
+}
+
+impl Fetcher for Together {
+    fn fetch(&self, request: &Request) -> Result<Response> {
+        let path = request.url.path();
+        if self.suffixes.iter().any(|s| path.ends_with(s)) {
+            let mut waiting = self.waiting.lock().unwrap();
+            *waiting += 1;
+            self.all.notify_all();
+            let missing = |n: &mut usize| *n < self.count;
+            // (Whoever comes later finds everybody there; if nobody comes the
+            // count stays too low.)
+            drop(self.all.wait_timeout_while(waiting, TIMEOUT / 4, missing));
         }
         self.inner.fetch(request)
     }
@@ -913,6 +955,52 @@ fn wait_for_request(fetcher: &MapFetcher, path: &str) {
         assert!(Instant::now() < deadline, "{path} never requested");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Neither waits for the other: a page needs one round trip for both.
+#[test]
+fn scripts_are_fetched_beside_the_style_sheets() {
+    let doc = page(|b| {
+        b.open("link", &[("rel", "stylesheet"), ("href", "a.css")])
+            .close()
+            .open("script", &[("src", "b.js")])
+            .close()
+            .open("script", &[("src", "m.js"), ("type", "module")])
+            .close()
+    });
+    let files = html_fetcher()
+        .with("https://example.com/a.css", "text/css", "p { color: red }")
+        .with("https://example.com/b.js", "text/javascript", "log b")
+        .with("https://example.com/m.js", "text/javascript", "log m");
+    let fetcher = Together::new(files, &[".css", ".js"], 3);
+    let (h, _) = scripted(fetcher.clone(), vec![doc]);
+    h.navigate(HOME);
+    assert_eq!(consoles(&h.until_loaded()), ["b", "m"]);
+    let paths: Vec<String> = (fetcher.inner.requests().iter())
+        .map(|u| u.path().to_owned())
+        .collect();
+    assert!(fetcher.came_together(), "{paths:?}");
+    assert_eq!(paths.len(), 4, "each once: {paths:?}");
+    h.shutdown();
+}
+
+#[test]
+fn many_pictures_load_at_once() {
+    let names: Vec<String> = (0..20).map(|i| format!("{i}.png")).collect();
+    let doc = page(|b| {
+        (names.iter()).fold(b, |b, name| b.open("img", &[("src", name)]).close())
+    });
+    let files = names.iter().fold(html_fetcher(), |f, name| {
+        f.with(&format!("https://example.com/{name}"), "image/png", "PNG")
+    });
+    let fetcher = Together::new(files, &[".png"], 12);
+    let h = Harness::new(fetcher.clone(), vec![doc]);
+    h.navigate(HOME);
+    let started = Instant::now();
+    h.until_loaded();
+    assert!(started.elapsed() < TIMEOUT / 4, "fewer than 12 at once");
+    assert_eq!(fetcher.inner.requests().len(), 21);
+    h.shutdown();
 }
 
 #[test]

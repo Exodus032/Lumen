@@ -376,6 +376,8 @@ pub(crate) struct ParserScript {
     depth: usize,
     /// File line of an inline script's first line (1 when unknown).
     line: u32,
+    /// [`ParserRun::prepare`] was there.
+    prepared: bool,
 }
 
 impl ParserScript {
@@ -413,6 +415,7 @@ impl ParserScript {
             fetch: ScriptFetch::of(doc, node, kind, by)?,
             depth: 0,
             line: 1,
+            prepared: false,
         })
     }
 
@@ -478,10 +481,23 @@ pub(crate) struct ParserRun {
 }
 
 impl ParserRun {
+    /// The document's scripts: the blocking ones, the deferred, the `async`.
+    fn in_order(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = (0..self.scripts.len()).collect();
+        all.sort_by_key(|&i| {
+            let script = &self.scripts[i];
+            (script.runs_async(), !script.blocking())
+        });
+        all
+    }
+
     /// Queue what `scripts[index]` needs before it can run. Classic scripts
     /// are compiled off the tab thread as soon as their text is known.
-    fn prepare(&self, index: usize) {
-        let script = &self.scripts[index];
+    fn prepare(&mut self, index: usize) {
+        let script = &mut self.scripts[index];
+        if std::mem::replace(&mut script.prepared, true) {
+            return;
+        }
         let classic = script.kind == ScriptKind::Classic;
         let job = match (&script.src, &script.source) {
             (Some(Some(url)), _) => ScriptJob::Fetch {
@@ -500,7 +516,10 @@ impl ParserRun {
     /// Take over the fetches that ended.
     fn collect(&mut self) {
         while let Some((index, source)) = self.jobs.take() {
-            let script = &mut self.scripts[index];
+            // (There are none if the document got no context.)
+            let Some(script) = self.scripts.get_mut(index) else {
+                continue;
+            };
             if script.fetched {
                 continue; // an inline script was compiled
             }
@@ -567,27 +586,25 @@ impl ParserRun {
 }
 
 impl Engine {
-    /// Steps 3–4 for a freshly installed document: collect its parser
-    /// scripts and start fetching them (≤ 6 in parallel; the `async` ones,
-    /// which nothing waits for, last).
-    pub(crate) fn parser_scripts(
-        &mut self,
+    /// Step 3 for a freshly parsed document: collect its parser scripts and
+    /// start fetching them, beside the style sheets (the `async` ones, which
+    /// nothing waits for, last).
+    pub(crate) fn collect_scripts(
+        &self,
+        doc: &Document,
         cx: FetchCx,
         encoding: &'static Encoding,
         lines: &HashMap<NodeId, u32>,
         scripting: bool,
     ) -> ParserRun {
         let service = cx.script.clone();
-        let state = self.state();
-        let doc_url = state
-            .as_ref()
-            .map_or_else(|| cx.client.url.clone(), |s| s.borrow().doc.url.clone());
+        let doc_url = doc.url.clone();
         let mut run = ParserRun {
             scripts: Vec::new(),
             order: VecDeque::new(),
             arrived: VecDeque::new(),
             awaited: 0,
-            parsed: state.as_ref().map_or(0, |s| s.borrow().doc.len()),
+            parsed: 0,
             reached: None,
             jobs: Jobs::new(self.wake.clone(), move |job| match job {
                 ScriptJob::Fetch {
@@ -614,41 +631,63 @@ impl Engine {
             content_loaded: false,
             started: Instant::now(),
         };
-        let Some(state) = state.filter(|_| scripting) else {
+        if !scripting {
+            return run;
+        }
+        run.scripts = script_elements(doc)
+            .filter_map(|n| ParserScript::new(doc, n, InsertedBy::Parser))
+            .map(|mut s| {
+                if s.src.is_none() {
+                    s.line = lines.get(&s.node).copied().unwrap_or(1);
+                }
+                s
+            })
+            .collect();
+        // (A service worker wants to know the document first, and import maps
+        // may say what modules have to be.)
+        let service = self.services.script.as_ref();
+        if !service.is_some_and(|s| s.serves(&doc.origin())) {
+            let mapped = run.scripts.iter().any(|s| s.kind == ScriptKind::ImportMap);
+            for i in run.in_order() {
+                if !mapped || run.scripts[i].kind != ScriptKind::Module {
+                    run.prepare(i);
+                }
+            }
+        }
+        run
+    }
+
+    /// Step 4 once the document is installed: a context for the scripts of
+    /// `run`, and their order.
+    pub(crate) fn parser_scripts(&mut self, mut run: ParserRun) -> ParserRun {
+        run.started = Instant::now();
+        let Some(state) = self.state() else {
             return run;
         };
-        let mut scripts = {
+        let origin = {
             let mut st = state.borrow_mut();
-            let doc = &st.doc;
-            let nodes: Vec<NodeId> = script_elements(doc).collect();
-            st.started.extend(nodes.iter().copied());
-            let doc = &st.doc;
-            nodes
-                .into_iter()
-                .filter_map(|n| ParserScript::new(doc, n, InsertedBy::Parser))
-                .map(|mut s| {
-                    if s.src.is_none() {
-                        s.line = lines.get(&s.node).copied().unwrap_or(1);
-                    }
-                    s
-                })
-                .collect::<Vec<_>>()
+            run.parsed = st.doc.len();
+            if !run.scripts.is_empty() {
+                let nodes: Vec<NodeId> = script_elements(&st.doc).collect();
+                st.started.extend(nodes);
+            }
+            st.doc.origin()
         };
         // (A service worker knows the documents of its origin, also those
         // without a script.)
-        let origin = state.borrow().doc.origin();
         let service = self.services.script.as_ref();
         if service.is_some_and(|s| s.serves(&origin)) && self.ensure_context() {
             self.with_script(|ctx| ctx.run_pending(Instant::now()));
         }
-        if scripts.is_empty() || !self.ensure_context() {
+        if run.scripts.is_empty() || !self.ensure_context() {
+            run.scripts.clear();
             return run;
         }
         // Module scripts are fetched before the import maps run.
-        if scripts.iter().any(|s| s.kind == ScriptKind::ImportMap) {
+        if run.scripts.iter().any(|s| s.kind == ScriptKind::ImportMap) {
             let base = state.borrow().doc.base_url();
             let mut map = HashMap::new();
-            for script in &mut scripts {
+            for script in &mut run.scripts {
                 if script.kind != ScriptKind::ImportMap {
                     if let Some(Some(url)) = &script.src {
                         script.fetch.map_integrity(script.kind, url, &map);
@@ -666,18 +705,16 @@ impl Engine {
         }
 
         run.runs = true;
-        run.scripts = scripts;
-        let all = 0..run.scripts.len();
-        let blocking = |&i: &usize| run.scripts[i].blocking();
-        let asynchronous = |&i: &usize| run.scripts[i].runs_async();
-        let mut order: Vec<usize> = all.clone().filter(blocking).collect();
-        order.extend(all.clone().filter(|i| !blocking(i) && !asynchronous(i)));
-        let last: Vec<usize> = all.filter(asynchronous).collect();
-        for &i in order.iter().chain(&last) {
+        let mut last = run.in_order();
+        for &i in &last {
             run.prepare(i);
         }
+        let order: Vec<usize> = (last.iter().copied())
+            .filter(|&i| !run.scripts[i].runs_async())
+            .collect();
         run.order = order.into();
         self.parser_moves(run.parser_at());
+        last.retain(|&i| run.scripts[i].runs_async());
         for i in last {
             if run.scripts[i].fetched {
                 run.arrived.push_back(i);

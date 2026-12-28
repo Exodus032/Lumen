@@ -868,7 +868,7 @@ impl DocState {
             snap_events: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
-            loader: Loader::new(parts.fetch),
+            loader: Loader::new(parts.fetch, parts.wake.clone()),
             wake: parts.wake,
             place: parts.place,
             engines: parts.engines,

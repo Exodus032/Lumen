@@ -16,10 +16,10 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use lumen_common::Error;
+use lumen_common::{Error, Url};
 use rustls::ClientConnection;
 use rustls::client::Resumption;
 use ureq::ProxyProtocol;
@@ -95,6 +95,62 @@ struct Slot {
     failed: Option<(Instant, Error)>,
 }
 
+/// Most HTTP/1.1 exchanges with one server at once, as in every browser.
+pub(crate) const H1_PER_HOST: usize = 6;
+
+/// Whose HTTP/1.1 exchanges are counted together: scheme, host and port.
+type H1Key = (String, String, u16);
+
+/// How many HTTP/1.1 exchanges each server has.
+#[derive(Default)]
+pub(crate) struct H1Slots {
+    used: Mutex<HashMap<H1Key, usize>>,
+    freed: Condvar,
+}
+
+impl H1Slots {
+    /// A place for an exchange with the server of `url`; waits for one until
+    /// `limit` is over (then the server gets one more).
+    pub(crate) fn take(self: &Arc<Self>, url: &Url, limit: Duration) -> H1Slot {
+        let key = (
+            url.scheme().to_owned(),
+            url.host_str().unwrap_or_default().to_owned(),
+            url.port_or_known_default().unwrap_or_default(),
+        );
+        let full = |used: &mut HashMap<H1Key, usize>| {
+            used.get(&key).is_some_and(|n| *n >= H1_PER_HOST)
+        };
+        let waited = self.freed.wait_timeout_while(lock(&self.used), limit, full);
+        let (mut used, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        *used.entry(key.clone()).or_default() += 1;
+        drop(used);
+        H1Slot {
+            slots: self.clone(),
+            key,
+        }
+    }
+}
+
+/// A place among a server's HTTP/1.1 exchanges, until it is dropped.
+pub(crate) struct H1Slot {
+    slots: Arc<H1Slots>,
+    key: H1Key,
+}
+
+impl Drop for H1Slot {
+    fn drop(&mut self) {
+        let mut used = lock(&self.slots.used);
+        if let Some(n) = used.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                used.remove(&self.key);
+            }
+        }
+        drop(used);
+        self.slots.freed.notify_all();
+    }
+}
+
 /// Shared TCP/TLS state of a fetcher.
 pub(crate) struct Tcp {
     certs: Arc<Verifier>,
@@ -104,6 +160,8 @@ pub(crate) struct Tcp {
     /// One slot per key; its mutex is held while connecting so concurrent
     /// requests to a new origin share one connection.
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Slot>>>>,
+    /// The HTTP/1.1 exchanges under way.
+    pub(crate) h1: Arc<H1Slots>,
     /// The HTTP/3 connections.
     pub(crate) quic: crate::quic::Pool,
     /// Origins whose server selected HTTP/1.1, until when.
@@ -155,6 +213,7 @@ impl Tcp {
             config,
             sessions: Mutex::default(),
             pool: Mutex::default(),
+            h1: Arc::default(),
             quic: Default::default(),
             h1_only: Mutex::default(),
             handoff: Mutex::default(),

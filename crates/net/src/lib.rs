@@ -942,6 +942,7 @@ impl NetFetcher {
         for (name, value) in &x.headers {
             builder = builder.header(name, &*wire(value));
         }
+        let slot = self.tcp.h1.take(x.url, TIMEOUT);
         let result = match x.body {
             Some(body) => run(agent, builder.body(body)?, by),
             None => run(agent, builder.body(())?, by),
@@ -980,8 +981,8 @@ impl NetFetcher {
             status,
             headers,
             body: match coding {
-                Some(coding) => HopBody::H1Coded(res.into_body(), coding),
-                None => HopBody::H1(res.into_body()),
+                Some(coding) => HopBody::H1Coded(Held::new(res, slot), coding),
+                None => HopBody::H1(Held::new(res, slot)),
             },
         })
     }
@@ -1157,10 +1158,26 @@ struct Hop {
     body: HopBody,
 }
 
+/// An HTTP/1.1 body on its way; its connection is one of those the server
+/// has ([`tcp::H1Slots`]).
+struct Held {
+    body: ureq::Body,
+    _slot: tcp::H1Slot,
+}
+
+impl Held {
+    fn new(response: ureq::http::Response<ureq::Body>, slot: tcp::H1Slot) -> Held {
+        Held {
+            body: response.into_body(),
+            _slot: slot,
+        }
+    }
+}
+
 enum HopBody {
-    H1(ureq::Body),
+    H1(Held),
     /// An HTTP/1.1 body in a content coding.
-    H1Coded(ureq::Body, &'static str),
+    H1Coded(Held, &'static str),
     H2(H2Reader<'static>),
     /// An HTTP/3 body, complete and decoded.
     H3(std::io::Cursor<Vec<u8>>),
@@ -1183,7 +1200,7 @@ impl Hop {
 
     fn protocol(&self) -> &'static str {
         match self.body {
-            HopBody::H1(_) | HopBody::H1Coded(..) => "http/1.1",
+            HopBody::H1(..) | HopBody::H1Coded(..) => "http/1.1",
             HopBody::H2(_) => "h2",
             HopBody::H3(_) => "h3",
             HopBody::Stored(_, protocol) => protocol,
@@ -1198,10 +1215,10 @@ impl Hop {
     /// [`read_error`].
     fn reader(&mut self, limit: u64) -> Box<dyn Read + '_> {
         match &mut self.body {
-            HopBody::H1(body) => Box::new(body.with_config().limit(limit).reader()),
-            HopBody::H1Coded(body, coding) => {
+            HopBody::H1(held) => Box::new(held.body.with_config().limit(limit).reader()),
+            HopBody::H1Coded(held, coding) => {
                 let coding: &'static str = coding;
-                let raw = body.with_config().limit(limit).reader();
+                let raw = held.body.with_config().limit(limit).reader();
                 Box::new(H2Reader {
                     inner: content_decoder(coding, raw),
                     encoding: Some(coding),
@@ -1646,6 +1663,8 @@ fn new_agent(tcp: &Arc<tcp::Tcp>, anonymous: bool) -> ureq::Agent {
         .timeout_send_body(Some(TIMEOUT))
         .timeout_recv_response(Some(TIMEOUT))
         .timeout_per_read(Some(TIMEOUT))
+        .max_idle_connections_per_host(tcp::H1_PER_HOST)
+        .max_idle_connections(32)
         .build();
     ureq::Agent::with_parts(
         config,

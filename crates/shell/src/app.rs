@@ -17,7 +17,7 @@ use lumen_common::forms::SelectedFile;
 use lumen_common::prefs::EnginePrefs;
 
 use lumen_common::display::{DisplayItem, DisplayList, FrameBufferMut, RasterParams, Rasterizer};
-use lumen_common::msg::{self, EngineEvent, InputEvent, Modifiers, MouseButton, TabId};
+use lumen_common::msg::{self, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId};
 use lumen_common::net::Initiator;
 use lumen_common::style::{Color, ColorScheme, Cursor};
 use lumen_common::text::TextSystem;

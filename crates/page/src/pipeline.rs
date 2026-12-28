@@ -41,7 +41,7 @@ use crate::group::OpenerPolicy;
 use crate::host::Reservation;
 use crate::load::{Jobs, Load};
 use crate::loader::{Asker, FetchCx};
-use crate::scripts::{self, FragmentMarks};
+use crate::scripts::{self, FragmentMarks, ParserRun};
 use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource, Task};
 use crate::viewer::Viewer;
@@ -103,8 +103,8 @@ pub(crate) struct Unstyled {
     doc: Document,
     images: ImageMap,
     title: Option<String>,
-    html: bool,
-    script_lines: HashMap<NodeId, u32>,
+    /// Its scripts, on their way.
+    scripts: Box<ParserRun>,
     pdf: Option<Box<crate::pdf::PdfView>>,
     viewer: Option<Box<Viewer>>,
     scripting: bool,
@@ -908,13 +908,14 @@ impl Engine {
         for (index, job) in wanted {
             jobs.push(index, job);
         }
+        let runs = html && scripting;
+        let scripts = self.collect_scripts(&doc, cx.clone(), encoding, &script_lines, runs);
         let page = Unstyled {
             empty,
             doc,
             images,
             title,
-            html,
-            script_lines,
+            scripts: Box::new(scripts),
             pdf,
             viewer,
             scripting,
@@ -939,8 +940,7 @@ impl Engine {
             mut doc,
             images,
             title,
-            html,
-            script_lines,
+            scripts,
             pdf,
             viewer,
             scripting,
@@ -976,7 +976,7 @@ impl Engine {
         });
         drop((sheets, scoped));
         let marks = Arc::new(Mutex::new(FragmentMarks::default()));
-        let parts = self.doc_parts(cx.clone(), marks.clone(), encoding, false, scripting, title);
+        let parts = self.doc_parts(cx, marks.clone(), encoding, false, scripting, title);
         self.install(
             DocState::new(doc, sources, styles, media, images, parts),
             marks,
@@ -1020,7 +1020,7 @@ impl Engine {
 
         self.load_fragment = !restored;
         // Steps 3–6, first frame, step 7.
-        let run = self.parser_scripts(cx, encoding, &script_lines, html && scripting);
+        let run = self.parser_scripts(*scripts);
         self.load = Some(Load::Scripts(Box::new(run)));
     }
 

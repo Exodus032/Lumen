@@ -1813,3 +1813,28 @@ fn requests_say_how_they_use_the_cache() {
     assert_eq!(ask(NoStore, ""), (true, 7));
     assert_eq!(ask(Default, ""), (true, 7));
 }
+
+/// A server that speaks HTTP/1.1 is not flooded, however many files a page
+/// wants from it at once.
+#[test]
+fn http11_servers_get_six_connections() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+    let server = Server::start(|_| {
+        MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        NOW.fetch_sub(1, Ordering::SeqCst);
+        reply(200, &[("Cache-Control", "no-store")], b"body")
+    });
+    let fetcher = NetFetcher::new();
+    thread::scope(|scope| {
+        for i in 0..24 {
+            let request = get(server.url(&format!("/{i}")));
+            let fetcher = &fetcher;
+            scope.spawn(move || assert_eq!(fetcher.fetch(&request).unwrap().body, b"body"));
+        }
+    });
+    let most = MOST.load(Ordering::SeqCst);
+    assert!((2..=6).contains(&most), "{most} at once");
+}
