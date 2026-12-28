@@ -7856,17 +7856,14 @@ static void js_bytecode_function_finalizer(JSRuntime *rt, JSValueConst val)
     }
 }
 
-static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
-                                      JS_MarkFunc *mark_func)
+static force_inline void js_mark_function(JSRuntime *rt, JSObject *p, JS_MarkFunc *mark_func)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(val);
     JSVarRef **var_refs = p->u.func.var_refs;
     JSFunctionBytecode *b = p->u.func.function_bytecode;
     int i;
 
     if (p->u.func.home_object) {
-        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, p->u.func.home_object),
-                     mark_func);
+        mark_func(rt, &p->u.func.home_object->header);
     }
     if (b) {
         if (var_refs) {
@@ -7886,6 +7883,12 @@ static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
         if (unlikely(!b->is_acyclic))
             mark_func(rt, &b->header);
     }
+}
+
+static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
+                                      JS_MarkFunc *mark_func)
+{
+    js_mark_function(rt, JS_VALUE_GET_OBJ(val), mark_func);
 }
 
 static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
@@ -8179,8 +8182,20 @@ static void mark_weak_map_value(JSRuntime *rt, JSWeakRefRecord *first_weak_ref, 
     }
 }
 
-static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
-                          JS_MarkFunc *mark_func)
+/* Lumen patch: JS_MarkValue() for a 'mark_func' known at compile time */
+static force_inline void gc_mark_value(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
+{
+    int tag = JS_VALUE_GET_TAG(val);
+    if (tag == JS_TAG_OBJECT ||
+        (tag == JS_TAG_FUNCTION_BYTECODE &&
+         !((JSFunctionBytecode *)JS_VALUE_GET_PTR(val))->is_acyclic))
+        mark_func(rt, JS_VALUE_GET_PTR(val));
+}
+
+/* Lumen patch: made part of each pass of the collector, with its 'mark_func';
+   so are the marks of arrays and functions, most objects with one. */
+static force_inline void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
+                                       JS_MarkFunc *mark_func)
 {
     switch(JS_GC_TYPE(gp)) {
     case JS_GC_OBJ_TYPE_JS_OBJECT:
@@ -8213,7 +8228,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                             js_autoinit_mark(rt, pr, mark_func);
                         }
                     } else {
-                        JS_MarkValue(rt, pr->u.value, mark_func);
+                        gc_mark_value(rt, pr->u.value, mark_func);
                     }
                 }
                 prs++;
@@ -8223,7 +8238,12 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                 mark_weak_map_value(rt, p->first_weak_ref, mark_func);
             }
 
-            if (p->class_id != JS_CLASS_OBJECT) {
+            if (p->class_id == JS_CLASS_ARRAY) {
+                for(i = 0; i < p->u.array.count; i++)
+                    gc_mark_value(rt, p->u.array.u.values[i], mark_func);
+            } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+                js_mark_function(rt, p, mark_func);
+            } else if (p->class_id != JS_CLASS_OBJECT) {
                 JSClassGCMark *gc_mark;
                 gc_mark = rt->class_array[p->class_id].gc_mark;
                 if (gc_mark)
@@ -8246,7 +8266,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             JSVarRef *var_ref = (JSVarRef *)gp;
             if (var_ref->is_detached) {
                 /* the var_ref owns its value */
-                JS_MarkValue(rt, *var_ref->pvalue, mark_func);
+                gc_mark_value(rt, *var_ref->pvalue, mark_func);
             } else {
                 /* open var_ref: the value lives in the coroutine's frame
                    and is marked by the coroutine itself; only keep that
