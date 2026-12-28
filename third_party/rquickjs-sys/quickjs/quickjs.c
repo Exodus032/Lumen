@@ -26481,6 +26481,8 @@ typedef struct LabelSlot {
     int pos;    /* phase 1 address, -1 means not resolved yet */
     int pos2;   /* phase 2 address, -1 means not resolved yet */
     int addr;   /* phase 3 address, -1 means not resolved yet */
+    int from;   /* Lumen patch: phase 1 address of the first jump to it that
+                   resolve_variables() has seen, see js_var_ready() */
     RelocEntry *first_reloc;
 } LabelSlot;
 
@@ -26632,6 +26634,13 @@ typedef struct JSFunctionDef {
     int source_len;
 
     JSModuleDef *module; /* != NULL when parsing a module */
+
+    /* Lumen patch: see js_var_ready(). VAR_READY and VAR_TDZ of the first
+       'flags_size' variables; the same for closure variables */
+    uint8_t *var_flags[2];
+    int var_flags_size[2];
+    struct { int pos, idx; } *ready; /* in the order of 'pos' */
+    int ready_count, ready_size;
 } JSFunctionDef;
 
 typedef struct JSToken {
@@ -28497,6 +28506,7 @@ static int new_label_fd(JSFunctionDef *fd)
     ls->pos = -1;
     ls->pos2 = -1;
     ls->addr = -1;
+    ls->from = INT32_MAX;
     ls->first_reloc = NULL;
     return label;
 }
@@ -34631,7 +34641,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_SWITCH:
         {
             int label_case, label_break, label1;
-            int default_label_pos;
+            int default_label_pos, start_pos;
             BlockEnv break_entry;
             int line_num = s->token.line_num, col_num = js_col(s);
 
@@ -34652,6 +34662,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
 
             default_label_pos = -1;
+            start_pos = s->cur_func->byte_code.size;
             label_case = -1;
             while (s->token.val != '}') {
                 if (s->token.val == TOK_CASE) {
@@ -34747,6 +34758,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 put_u32(s->cur_func->byte_code.buf + default_label_pos,
                         label_case);
                 s->cur_func->label_slots[label_case].pos = default_label_pos + 4;
+                s->cur_func->label_slots[label_case].from = start_pos;
             } else {
                 emit_label(s, label_case);
             }
@@ -37972,6 +37984,17 @@ static void free_bytecode_atoms(JSRuntime *rt,
 
 #ifndef QJS_DISABLE_PARSER
 
+static void js_free_var_flags(JSContext *ctx, JSFunctionDef *fd)
+{
+    js_free(ctx, fd->var_flags[0]);
+    js_free(ctx, fd->var_flags[1]);
+    js_free(ctx, fd->ready);
+    fd->var_flags[0] = fd->var_flags[1] = NULL;
+    fd->var_flags_size[0] = fd->var_flags_size[1] = 0;
+    fd->ready = NULL;
+    fd->ready_count = fd->ready_size = 0;
+}
+
 static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
 {
     int i;
@@ -38028,6 +38051,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     dbuf_free(&fd->pc2line);
 
     js_free(ctx, fd->source);
+    js_free_var_flags(ctx, fd);
 
     if (fd->parent) {
         /* remove in parent list */
@@ -38798,11 +38822,86 @@ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
     }
 }
 
+/* Lumen patch: which `let`, `const` and `class` variables are initialized for
+   sure where resolve_variables() is. It goes through the code once, from start
+   to end. After the initialization of a variable, or a check that passed, the
+   variable is ready: later code needs no check, unless it can be reached from
+   before that place. That takes a jump over it, to a label further on, so a
+   label ends the readiness of every variable that got it after the first jump
+   to that label. (Exceptions count as jumps from OP_catch to its label.) What
+   makes a variable uninitialized again is entering its scope once more, and all
+   uses are in that scope. So jumps back need no attention: they go to the start
+   of a loop, past nothing that was jumped over. The one exception is the jump
+   from the last test of a `switch` to its `default`: the parser notes that it
+   comes from before the first case.
+   'is_ref' is true for closure variables; those are never uninitialized again
+   during a function that sees them. */
+#define VAR_READY 1
+#define VAR_TDZ   2 /* some access is checked */
+
+static uint8_t *js_var_flags(JSFunctionDef *s, int idx, bool is_ref)
+{
+    if (idx >= s->var_flags_size[is_ref]) {
+        int count = is_ref ? s->closure_var_count : s->var_count;
+        int size = max_int(max_int(count, idx + 1), s->var_flags_size[is_ref] * 3 / 2);
+        uint8_t *tab = js_realloc(s->ctx, s->var_flags[is_ref], size);
+        if (!tab) {
+            s->has_compile_error = true;
+            return NULL;
+        }
+        memset(tab + s->var_flags_size[is_ref], 0, size - s->var_flags_size[is_ref]);
+        s->var_flags[is_ref] = tab;
+        s->var_flags_size[is_ref] = size;
+    }
+    return &s->var_flags[is_ref][idx];
+}
+
+static bool js_var_ready(JSFunctionDef *s, int idx, bool is_ref)
+{
+    return idx < s->var_flags_size[is_ref] && (s->var_flags[is_ref][idx] & VAR_READY);
+}
+
+/* 'checked': the code at 'pos' checks the variable */
+static void js_set_var_ready(JSFunctionDef *s, int idx, bool is_ref, int pos, bool checked)
+{
+    uint8_t *flags = js_var_flags(s, idx, is_ref);
+
+    if (!flags)
+        return;
+    if (checked)
+        *flags |= VAR_TDZ;
+    if (pos < 0 || (*flags & VAR_READY))
+        return;
+    if (js_resize_array(s->ctx, (void **)&s->ready, sizeof(s->ready[0]),
+                        &s->ready_size, s->ready_count + 1)) {
+        s->has_compile_error = true;
+        return;
+    }
+    *flags |= VAR_READY;
+    s->ready[s->ready_count].pos = pos;
+    s->ready[s->ready_count++].idx = is_ref ? ~idx : idx;
+}
+
+static void js_note_jump(JSFunctionDef *s, int label, int pos)
+{
+    s->label_slots[label].from = min_int(s->label_slots[label].from, pos);
+}
+
+static void js_note_label(JSFunctionDef *s, int label)
+{
+    int from = s->label_slots[label].from;
+
+    while (s->ready_count > 0 && s->ready[s->ready_count - 1].pos > from) {
+        int idx = s->ready[--s->ready_count].idx;
+        s->var_flags[idx < 0][idx < 0 ? ~idx : idx] &= ~VAR_READY;
+    }
+}
+
 /* return the position of the next opcode */
 static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                              JSAtom var_name, int scope_level, int op,
                              DynBuf *bc, uint8_t *bc_buf,
-                             LabelSlot *ls, int pos_next)
+                             LabelSlot *ls, int pos_next, int pos)
 {
     int idx, var_idx, is_put;
     int label_done;
@@ -38863,6 +38962,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             var_idx = add_func_var(ctx, s, var_name);
         }
     }
+    if (label_done >= 0)
+        pos = -1; /* the access to the variable can be jumped over */
     if (var_idx >= 0) {
         if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
             !(var_idx & ARGUMENT_VAR_OFFSET) &&
@@ -38896,10 +38997,14 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     get_op = OP_get_arg;
                     var_idx -= ARGUMENT_VAR_OFFSET;
                 } else {
-                    if (s->vars[var_idx].is_lexical)
+                    if (s->vars[var_idx].is_lexical && !js_var_ready(s, var_idx, false)) {
                         get_op = OP_get_loc_check;
-                    else
+                        /* (`x = v` checks later) */
+                        js_set_var_ready(s, var_idx, false,
+                                         bc_buf[pos_next] == OP_get_ref_value ? pos : -1, true);
+                    } else {
                         get_op = OP_get_loc;
+                    }
                 }
                 pos_next = optimize_scope_make_ref(ctx, s, bc, bc_buf, ls,
                                                    pos_next, get_op, var_idx);
@@ -38943,19 +39048,26 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     if (s->vars[var_idx].is_lexical) {
                         if (op == OP_scope_put_var_init) {
                             /* 'this' can only be initialized once */
-                            if (var_name == JS_ATOM_this)
+                            if (var_name == JS_ATOM_this) {
                                 dbuf_putc(bc, OP_put_loc_check_init);
-                            else
+                                js_set_var_ready(s, var_idx, false, pos, true);
+                            } else {
                                 dbuf_putc(bc, OP_put_loc);
+                                js_set_var_ready(s, var_idx, false, pos, false);
+                            }
+                        } else if (js_var_ready(s, var_idx, false)) {
+                            dbuf_putc(bc, OP_put_loc);
                         } else {
                             dbuf_putc(bc, OP_put_loc_check);
+                            js_set_var_ready(s, var_idx, false, pos, true);
                         }
                     } else {
                         dbuf_putc(bc, OP_put_loc);
                     }
                 } else {
-                    if (s->vars[var_idx].is_lexical) {
+                    if (s->vars[var_idx].is_lexical && !js_var_ready(s, var_idx, false)) {
                         dbuf_putc(bc, OP_get_loc_check);
+                        js_set_var_ready(s, var_idx, false, pos, true);
                     } else {
                         dbuf_putc(bc, OP_get_loc);
                     }
@@ -39101,6 +39213,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         }
     }
 
+    if (label_done >= 0)
+        pos = -1;
     if (var_idx >= 0) {
         /* find the corresponding closure variable */
         if (var_idx & ARGUMENT_VAR_OFFSET) {
@@ -39141,10 +39255,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                 if (label_done == -1 &&
                     can_opt_put_ref_value(bc_buf, ls->pos)) {
                     int get_op;
-                    if (s->closure_var[idx].is_lexical)
+                    if (s->closure_var[idx].is_lexical && !js_var_ready(s, idx, true)) {
                         get_op = OP_get_var_ref_check;
-                    else
+                        if (bc_buf[pos_next] == OP_get_ref_value)
+                            js_set_var_ready(s, idx, true, pos, true);
+                    } else {
                         get_op = OP_get_var_ref;
+                    }
                     pos_next = optimize_scope_make_ref(ctx, s, bc, bc_buf, ls,
                                                        pos_next,
                                                        get_op, idx);
@@ -39182,15 +39299,20 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                                 dbuf_putc(bc, OP_put_var_ref_check_init);
                             else
                                 dbuf_putc(bc, OP_put_var_ref);
+                            js_set_var_ready(s, idx, true, pos, false);
+                        } else if (js_var_ready(s, idx, true)) {
+                            dbuf_putc(bc, OP_put_var_ref);
                         } else {
                             dbuf_putc(bc, OP_put_var_ref_check);
+                            js_set_var_ready(s, idx, true, pos, true);
                         }
                     } else {
                         dbuf_putc(bc, OP_put_var_ref);
                     }
                 } else {
-                    if (s->closure_var[idx].is_lexical) {
+                    if (s->closure_var[idx].is_lexical && !js_var_ready(s, idx, true)) {
                         dbuf_putc(bc, OP_get_var_ref_check);
+                        js_set_var_ready(s, idx, true, pos, true);
                     } else {
                         dbuf_putc(bc, OP_get_var_ref);
                     }
@@ -40195,7 +40317,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             var_name = get_u32(bc_buf + pos + 1);
             scope = get_u16(bc_buf + pos + 5);
             pos_next = resolve_scope_var(ctx, s, var_name, scope, op, &bc_out,
-                                         NULL, NULL, pos_next);
+                                         NULL, NULL, pos_next, pos);
             JS_FreeAtom(ctx, var_name);
             break;
         case OP_scope_make_ref:
@@ -40208,7 +40330,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 ls = &s->label_slots[label];
                 ls->ref_count--;  /* always remove label reference */
                 pos_next = resolve_scope_var(ctx, s, var_name, scope, op, &bc_out,
-                                             bc_buf, ls, pos_next);
+                                             bc_buf, ls, pos_next, pos);
                 JS_FreeAtom(ctx, var_name);
             }
             break;
@@ -40235,6 +40357,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 
                 label = get_u32(bc_buf + pos + 1);
                 assert(label >= 0 && label < s->label_count);
+                js_note_jump(s, label, pos);
                 ls = &s->label_slots[label];
                 if (code_match(&cc, ls->pos, OP_ret, -1)) {
                     ls->ref_count--;
@@ -40265,6 +40388,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             if (code_match(&cc, pos_next, M2(OP_if_false, OP_if_true), -1)) {
                 dbuf_putc(&bc_out, cc.op ^ OP_if_false ^ OP_if_true);
                 dbuf_put_u32(&bc_out, cc.label);
+                js_note_jump(s, cc.label, pos);
                 pos_next = cc.pos;
                 s->jump_size++;
                 break;
@@ -40272,6 +40396,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             goto no_change;
         case OP_goto:
             s->jump_size++;
+            js_note_jump(s, get_u32(bc_buf + pos + 1), pos);
             /* fall thru */
         case OP_tail_call:
         case OP_tail_call_method:
@@ -40311,6 +40436,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 assert(label >= 0 && label < s->label_count);
                 ls = &s->label_slots[label];
                 ls->pos2 = bc_out.size + opcode_info[op].size;
+                js_note_label(s, label);
             }
             goto no_change;
 
@@ -40333,9 +40459,10 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                                 dbuf_put_u32(&bc_out, vd->func_pool_idx);
                                 dbuf_putc(&bc_out, OP_put_loc);
                                 dbuf_put_u16(&bc_out, scope_idx);
+                                js_set_var_ready(s, scope_idx, false, pos, false);
                             } else {
-                                /* XXX: should check if variable can be used
-                                   before initialization */
+                                /* (resolve_labels() removes it if no access
+                                   needs it) */
                                 dbuf_putc(&bc_out, OP_set_loc_uninitialized);
                                 dbuf_put_u16(&bc_out, scope_idx);
                             }
@@ -40436,6 +40563,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         case OP_if_true:
         case OP_catch:
             s->jump_size++;
+            js_note_jump(s, get_u32(bc_buf + pos + 1), pos);
             goto no_change;
 
         case OP_dup:
@@ -40454,6 +40582,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 }
                 if (code_match(&cc, pos2, op1, -1)) {
                     s->jump_size++;
+                    js_note_jump(s, cc.label, pos);
                     update_label(s, lab0, -1);
                     update_label(s, cc.label, +1);
                     dbuf_putc(&bc_out, op1);
@@ -41543,6 +41672,17 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
             }
             goto no_change;
 
+        case OP_set_loc_uninitialized:
+            {
+                /* Lumen patch: not needed if nothing looks at it: all
+                   accesses come after the initialization */
+                int idx = get_u16(bc_buf + pos + 1);
+                if (!s->vars[idx].is_captured && s->vars[idx].var_kind == JS_VAR_NORMAL &&
+                    !(idx < s->var_flags_size[0] && (s->var_flags[0][idx] & VAR_TDZ)))
+                    break;
+            }
+            goto no_change;
+
         case OP_object:
             if (code_match(&cc, pos_next, OP_null, OP_set_proto, -1)) {
                 if (cc.line_num >= 0) line_num = cc.line_num;
@@ -42057,6 +42197,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         goto fail;
     if (fd->has_compile_error)
         goto fail;
+    js_free_var_flags(ctx, fd);
 
     if (compute_stack_size(ctx, fd, &stack_size) < 0)
         goto fail;
