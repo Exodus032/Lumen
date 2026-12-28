@@ -299,7 +299,7 @@ const tagged = name => `Object.defineProperty(${name}.prototype, Symbol.toString
 const WORKER_PARTS = {
   geometry: ['', '({ ...I.geometry });'],
   crypto: ['class Crypto { constructor() { illegal(); } }', interfaceMembers.replaceAll('OBJ', 'crypto').replaceAll('CLASS', 'Crypto') + tagged('Crypto') + '({ Crypto, CryptoKey, SubtleCrypto, crypto });'],
-  performance: ['class Performance extends EventTarget { constructor() { illegal(); } }', "for (const k of ['timing', 'navigation', 'eventCounts', 'memory']) delete Performance.prototype[k];\nI.performance = performanceObj;\n" + tagged('Performance') + "({ Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, performance: performanceObj });"],
+  performance: ['const { getHandler, setHandler } = I;\nclass Performance extends EventTarget { constructor() { illegal(); } }', "for (const k of ['timing', 'navigation', 'eventCounts', 'memory']) delete Performance.prototype[k];\nI.performance = performanceObj;\n" + tagged('Performance') + "({ Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, performance: performanceObj });"],
   observer: ['', '({ PerformanceObserver, PerformanceObserverEntryList });'],
   locks: ['', 'I.locks = Object.create(LockManager.prototype);\n({ Lock, LockManager });'],
   connection: ['', 'I.connection = Object.create(NetworkInformation.prototype);\n({ NetworkInformation });'],

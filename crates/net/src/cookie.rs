@@ -214,15 +214,7 @@ fn is_host(domain: &str) -> bool {
 /// Where `Secure` cookies are accepted and sent: encrypted schemes, and the
 /// local machine as in Chrome.
 pub(crate) fn trustworthy(url: &Url) -> bool {
-    matches!(url.scheme(), "https" | "wss")
-        || url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host.ends_with(".localhost")
-                || host == "[::1]"
-                || host
-                    .parse::<std::net::Ipv4Addr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
+    matches!(url.scheme(), "https" | "wss") || lumen_common::net::on_this_computer(url)
 }
 
 fn unix_now() -> u64 {
