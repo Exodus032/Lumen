@@ -2726,6 +2726,9 @@ pub struct ComputedStyle {
     /// line) rather than where an inline box would have been. Not
     /// inherited.
     pub block_origin: bool,
+    /// The children are flex or grid items: a flex or grid container, or a
+    /// `display: contents` element inside one. Not inherited.
+    pub holds_items: bool,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
@@ -3272,6 +3275,7 @@ impl Default for ComputedStyle {
             appearance: Appearance::None,
             native_frame: false,
             block_origin: false,
+            holds_items: false,
             accent_color: None,
             caret_color: None,
             text_fill_color: None,
@@ -3630,6 +3634,10 @@ pub enum PseudoElement {
     /// (`::-webkit-meter-suboptimum-value`), and even less.
     BarFair,
     BarPoor,
+    /// `::-webkit-slider-runnable-track` and `::-webkit-slider-thumb` of an
+    /// `<input type=range>` (where author rules match).
+    SliderTrack,
+    SliderThumb,
     /// `::file-selector-button` of `<input type=file>` (where author rules
     /// match; layout knows the look of others).
     FileButton,
@@ -3688,7 +3696,7 @@ impl PseudoElement {
     }
 
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
-    pub const ALL: [PseudoElement; 18] = [
+    pub const ALL: [PseudoElement; 20] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -3705,6 +3713,8 @@ impl PseudoElement {
         PseudoElement::BarValue,
         PseudoElement::BarFair,
         PseudoElement::BarPoor,
+        PseudoElement::SliderTrack,
+        PseudoElement::SliderThumb,
         PseudoElement::FileButton,
         PseudoElement::TargetText,
     ];

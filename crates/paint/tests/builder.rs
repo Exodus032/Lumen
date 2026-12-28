@@ -634,51 +634,44 @@ fn hidden_fragments_are_skipped_but_visible_children_paint() {
     assert_eq!(ops(&list), [Op::Fill(GREEN)]);
 }
 
+/// Parts of a translucent element that lie over each other do not show
+/// through (a disabled button's label on its background): the element is a
+/// layer. Apart from each other they take the opacity into their colors.
 #[test]
-fn opacity_multiplies_into_colors() {
-    let mut tb = TreeBuilder::new();
-    let html = root(&mut tb);
-    let half = ComputedStyle {
-        opacity: 0.5,
-        color: Color::rgba(0, 0, 0, 200),
-        ..bg(RED)
+fn translucent_groups_are_layers_only_where_they_overlap() {
+    let half = |s: ComputedStyle| ComputedStyle { opacity: 0.5, ..s };
+    let label = |background: ComputedStyle, text_y: f32| {
+        let mut tb = TreeBuilder::new();
+        let html = root(&mut tb);
+        let outer = tb.block(
+            Some(html),
+            half(ComputedStyle::default()),
+            r(0.0, 0.0, 50.0, 90.0),
+        );
+        tb.block(Some(outer), background, r(0.0, 0.0, 50.0, 40.0));
+        tb.text(outer, ComputedStyle::default(), 0.0, text_y);
+        tb.build()
     };
-    let div = tb.block(Some(html), half, r(0.0, 0.0, 50.0, 50.0));
-    tb.text(
-        div,
-        ComputedStyle {
-            opacity: 0.5,
-            color: Color::rgba(0, 0, 0, 200),
-            ..ComputedStyle::default()
-        },
-        0.0,
-        10.0,
-    );
-    tb.block(
-        Some(div),
-        ComputedStyle {
-            opacity: 0.5,
-            ..bg(BLUE)
-        },
-        r(0.0, 0.0, 5.0, 5.0),
-    );
-    tb.block(
-        Some(div),
-        ComputedStyle {
-            opacity: 0.0,
-            ..bg(GREEN)
-        },
-        r(0.0, 0.0, 5.0, 5.0),
-    );
-    let list = tb.build();
-    assert_eq!(
-        ops(&list),
-        [
-            Op::Fill(Color::rgba(255, 0, 0, 128)),
-            Op::Text(Color::rgba(0, 0, 0, 100)), // text uses its element's (already counted) opacity
-            Op::Fill(Color::rgba(0, 0, 255, 64)), // 0.5 × 0.5
-        ]
-    );
+    let layer = |list: &DisplayList| {
+        list.items.iter().find_map(|i| match i {
+            DisplayItem::PushFilter { ops, .. } => Some(ops.to_vec()),
+            _ => None,
+        })
+    };
+    let over = label(bg(RED), 10.0);
+    assert_eq!(layer(&over), Some(vec![FilterOp::Opacity(0.5)]));
+    assert_eq!(ops(&over), [Op::Fill(RED), Op::Text(Color::BLACK)]);
+    let below = label(bg(RED), 60.0);
+    assert_eq!(layer(&below), None);
+    let faded = [
+        Op::Fill(RED.with_opacity(0.5)),
+        Op::Text(Color::BLACK.with_opacity(0.5)),
+    ];
+    assert_eq!(ops(&below), faded);
+    // A group in a group: both apply, once each.
+    let nested = label(half(bg(BLUE)), 60.0);
+    assert_eq!(layer(&nested), None);
+    assert_eq!(ops(&nested)[0], Op::Fill(BLUE.with_opacity(0.25)));
 }
 
 /// Every decorating box's lines paint in order: under and over the text
@@ -1519,8 +1512,8 @@ fn accent_color_scheme_and_disabled() {
     assert_eq!(icon_of(&dark).unwrap().2, Color::BLACK);
 
     // Disabledness comes from the element state, not from the style: a
-    // gray-text control is not disabled, and a disabled one is gray
-    // (`GrayText` of its scheme) whatever its colors.
+    // gray-text control is not disabled, and a disabled one is gray (as
+    // Chromium's) whatever its colors.
     let gray = Color::rgb(0x6D, 0x6D, 0x6D);
     let gray_text = checkbox(
         ComputedStyle {
@@ -1540,7 +1533,8 @@ fn accent_color_scheme_and_disabled() {
         ..bare_control()
     };
     let disabled = checkbox_in(author_colored.clone(), true, false, ElementState::DISABLED);
-    assert_eq!(ops(&disabled), [Op::Fill(gray), Op::Icon(Icon::Check)]);
+    let light = Color::rgb(0xD1, 0xD1, 0xD1);
+    assert_eq!(ops(&disabled), [Op::Fill(light), Op::Icon(Icon::Check)]);
     let dark_disabled = checkbox_in(
         ComputedStyle {
             color_scheme: ColorScheme::Dark,
@@ -1553,7 +1547,7 @@ fn accent_color_scheme_and_disabled() {
     assert_eq!(
         ops(&dark_disabled),
         [
-            Op::Fill(Color::rgb(0x8E, 0x8E, 0x8E)),
+            Op::Fill(Color::rgb(0x75, 0x75, 0x75)),
             Op::Icon(Icon::Check)
         ]
     );
@@ -1561,7 +1555,7 @@ fn accent_color_scheme_and_disabled() {
     let frame = checkbox_in(author_colored, false, false, ElementState::DISABLED);
     match frame.items.last() {
         Some(DisplayItem::Border { colors, .. }) => {
-            assert_eq!(colors.top, FRAME.with_opacity(0.3));
+            assert_eq!(colors.top, light);
         }
         other => panic!("expected the native frame, got {other:?}"),
     }
