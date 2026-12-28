@@ -1912,6 +1912,9 @@ pub fn leave(ctx: &mut GlContext, why: &str) {
     let Some(gpu) = ctx.gpu.take() else {
         return;
     };
+    if *crate::profile::TRACE {
+        eprintln!("lumen-engine: WebGL goes on without the graphics card: {why}");
+    }
     ctx.left = Some(why.to_owned());
     gpu.flush();
     gpu.card.settle();

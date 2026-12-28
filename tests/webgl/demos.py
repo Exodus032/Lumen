@@ -184,7 +184,7 @@ def main():
     for name in a.only or DEMOS:
         pictures = []
         for way in a.ways:
-            os.environ["LUMEN_WEBGL_GPU"] = "1" if way == "card" else "0"
+            os.environ["LUMEN_WEBGL_HARDWARE"] = "1" if way == "card" else "0"
             browser = wpt.Lumen(a.exe, a.out)
             try:
                 got, took = draw(browser, name, a.out / f"{name}-{way}.png", a.seconds)

@@ -8,17 +8,19 @@
 //! buffer) does nothing. One the card cannot do is an error: the page loses
 //! its context.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lumen_sandbox::wire::{Reader, Writer};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
 use windows::core::{Interface, Result, s};
 
 use super::device::{Device, Making, lock, some};
@@ -33,6 +35,9 @@ const CONSTANTS: usize = 14;
 const TARGETS: usize = 8;
 /// Largest buffer.
 const MAX_BUFFER: u32 = 1 << 30;
+/// Longest wait for what a page has the card do. (Windows resets a card that
+/// does not get on with a draw after two seconds; many slow ones it lets be.)
+const LONGEST: Duration = Duration::from_secs(10);
 
 /// An image: one level of a texture.
 #[derive(Clone)]
@@ -144,6 +149,9 @@ pub struct Page {
     /// Flat targets that stand in for layers of 3D textures: Direct3D does
     /// not draw to those and to others at a time.
     flat: Vec<(Image, Layer)>,
+    /// [`LONGEST`], and whether something took longer.
+    limit: Duration,
+    late: Cell<bool>,
 }
 
 fn d3d_compare(c: Compare) -> D3D11_COMPARISON_FUNC {
@@ -320,13 +328,16 @@ impl Page {
             shown: None,
             reading: None,
             flat: Vec::new(),
+            limit: LONGEST,
+            late: Cell::new(false),
             shared,
         })
     }
 
-    /// The device is gone; `true`: because of what it was told to do.
+    /// The device is gone, or the page takes too long; `true`: because of
+    /// what it was told to do.
     pub fn lost(&self) -> Option<bool> {
-        self.shared.lost()
+        self.shared.lost().or(self.late.get().then_some(true))
     }
 
     /// Run a batch of commands.
@@ -630,15 +641,12 @@ impl Page {
         };
         let memory = &image.memory;
         let format = memory.picture.format;
-        let whole = image.size();
-        let (row, layer) = (
-            size[0] as usize * format.bytes(),
-            size[0] as usize * size[1] as usize * format.bytes(),
-        );
-        let fits = inside(at, size, whole)
-            && memory.picture.samples == 1
-            && layer.checked_mul(size[2] as usize) == Some(data.len());
-        if !fits {
+        if !inside(at, size, image.size()) || memory.picture.samples != 1 {
+            return Ok(());
+        }
+        let row = size[0] as usize * format.bytes();
+        let layer = row * size[1] as usize;
+        if layer * size[2] as usize != data.len() {
             return Ok(());
         }
         if format.is_depth() {
@@ -1128,10 +1136,10 @@ impl Page {
         if whole && stencil.is_none_or(|s| s.1 == 0xFF) {
             let mut flags = 0;
             if depth.is_some() {
-                flags |= D3D11_CLEAR_DEPTH.0 as u32;
+                flags |= D3D11_CLEAR_DEPTH.0;
             }
             if stencil.is_some() {
-                flags |= D3D11_CLEAR_STENCIL.0 as u32;
+                flags |= D3D11_CLEAR_STENCIL.0;
             }
             let values = (depth.unwrap_or(1.0), stencil.map_or(0, |s| s.0));
             // SAFETY: a view of this device.
@@ -1852,7 +1860,7 @@ impl Page {
         let Some(query) = self.queries.get(&id) else {
             return Ok(Some(0));
         };
-        let mut sum = 0;
+        let (mut sum, mut left) = (0, self.limit);
         for part in &query.parts {
             loop {
                 let held = lock(&self.shared.context);
@@ -1874,17 +1882,24 @@ impl Page {
                 if !wait {
                     return Ok(None);
                 }
-                self.pause()?;
+                self.pause(&mut left)?;
             }
         }
         Ok(Some(sum))
     }
 
-    /// Give the card a moment.
-    fn pause(&self) -> Result<()> {
+    /// Give the card a moment of what is `left`.
+    fn pause(&self, left: &mut Duration) -> Result<()> {
         // SAFETY: plain call.
         unsafe { self.device().GetDeviceRemovedReason()? };
+        if left.is_zero() {
+            self.late.set(true);
+            return Err(DXGI_ERROR_DEVICE_HUNG.into());
+        }
+        let start = Instant::now();
         std::thread::sleep(Duration::from_millis(1));
+        // (The computer may have slept, too.)
+        *left = left.saturating_sub(start.elapsed().min(Duration::from_millis(50)));
         Ok(())
     }
 
@@ -1977,6 +1992,7 @@ impl Page {
     /// The rows of `staging`, once the card is done.
     fn fetch(&self, staging: &Staging, out: &mut [u8]) -> Result<()> {
         let row = staging.size.0 as usize * staging.format.bytes();
+        let mut left = self.limit;
         loop {
             let held = lock(&self.shared.context);
             let done = staging.rows(&held.context, D3D11_MAP_READ, false, |y, from| {
@@ -1986,7 +2002,7 @@ impl Page {
             if done {
                 return Ok(());
             }
-            self.pause()?;
+            self.pause(&mut left)?;
         }
     }
 
@@ -2047,5 +2063,72 @@ impl Page {
     /// Samples the card has for a format of at most 8.
     pub fn samples(&self, format: Format) -> u32 {
         samples(self.device(), format, 8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws that keep the card busy for longer than a page may wait end its
+    /// context, as its fault.
+    #[test]
+    fn a_draw_has_a_time_limit() {
+        const VERTEX: &str = "\
+float4 main(uint i : SV_VertexID) : SV_Position {
+return float4(i == 1u ? 3.0f : -1.0f, i == 2u ? 3.0f : -1.0f, 0, 1); }";
+        const PIXEL: &str = "\
+float4 main(float4 p : SV_Position) : SV_Target {
+float v = p.x; [loop] for (uint i = 0u; i < 20000u; i++) v = frac(v * 1.7f + p.y);
+return v; }";
+        let mut page = Page::open(true).expect("Windows' own rasterizer");
+        page.limit = Duration::ZERO;
+        let target = Layer { image: 1, layer: 0 };
+        let shader = |id, stage, code| Command::Shader {
+            id,
+            stage,
+            code,
+            again: "",
+        };
+        let commands = [
+            Command::Images {
+                ids: vec![1],
+                picture: Picture {
+                    format: Format::Rgba8,
+                    shape: Shape::Flat,
+                    size: [256, 256, 1],
+                    samples: 1,
+                    opaque: false,
+                },
+            },
+            shader(2, Stage::Vertex, VERTEX),
+            shader(3, Stage::Pixel, PIXEL),
+            Command::Shaders {
+                vertex: 2,
+                geometry: None,
+                pixel: 3,
+            },
+            Command::Targets {
+                colors: vec![Some(target)],
+                depth: None,
+            },
+            Command::Viewport {
+                rect: [0, 0, 256, 256],
+                depth: [0.0, 1.0],
+            },
+            Command::Draw {
+                topology: Topology::Triangles,
+                indices: None,
+                first: 0,
+                count: 3,
+                instances: 1,
+            },
+        ];
+        let mut w = Writer::new();
+        commands.iter().for_each(|c| c.write(&mut w));
+        page.run(&w.finish()).unwrap();
+        assert_eq!(page.lost(), None);
+        assert!(page.read(target, [0, 0, 1, 1], &mut [0; 4]).is_err());
+        assert_eq!(page.lost(), Some(true));
     }
 }

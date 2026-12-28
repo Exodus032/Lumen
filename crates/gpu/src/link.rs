@@ -2,7 +2,7 @@
 //! hands over its commands and brings the pictures back, so that the page
 //! waits for neither.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -14,14 +14,15 @@ use lumen_sandbox::wire::{Malformed, Reader, Result as WireResult, Writer};
 use crate::command::{Format, Id, Layer};
 use crate::sys::{self, Page};
 
-/// `1`: WebGL runs on the graphics card, `0`: it does not.
-const SWITCH: &str = "LUMEN_WEBGL_GPU";
-/// Without [`SWITCH`].
-const DEFAULT: bool = false;
+/// `0`: WebGL never runs on the graphics card.
+const SWITCH: &str = "LUMEN_WEBGL_HARDWARE";
 /// How often to look whether a game runs.
 const LOOK: Duration = Duration::from_secs(2);
 /// Pictures on their way to the page: with more than this it waits.
 const AHEAD: usize = 2;
+/// So often may contexts bring the card down (a draw without an end resets it
+/// after two seconds, for every program) before Lumen leaves it alone.
+const FORGIVEN: usize = 3;
 
 // Questions.
 const OPEN: u8 = 1;
@@ -50,16 +51,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a new context may have the card. Never while a program has the
-/// whole screen to itself.
+/// Contexts that brought the card down.
+static RESETS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a new context may have the card: never without a helper process
+/// for the driver, nor while a program has the whole screen to itself.
 pub fn allowed() -> bool {
     static SWITCHED: OnceLock<bool> = OnceLock::new();
-    let on = *SWITCHED.get_or_init(|| match std::env::var(SWITCH).as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => DEFAULT,
-    });
-    on && !game_runs()
+    let on = *SWITCHED.get_or_init(|| std::env::var_os(SWITCH).is_none_or(|v| v != "0"));
+    on && PROCESS.get().is_some() && RESETS.load(Ordering::Relaxed) < FORGIVEN && !game_runs()
 }
 
 /// Whether a program has the whole screen to itself. (Asking costs a few
@@ -97,6 +97,9 @@ struct Server {
     broken: Option<(Loss, String)>,
 }
 
+/// Has a place for that many bytes written.
+type Room<'a> = &'a mut dyn FnMut(usize, &mut dyn FnMut(&mut [u8]));
+
 /// An answer; its pixels are in the buffer that was asked for.
 struct Reply {
     tag: u8,
@@ -129,12 +132,7 @@ impl Server {
 
     /// `room(len)`: a place for that many bytes of pixels, all of which are
     /// written.
-    fn answer(
-        &mut self,
-        tag: u8,
-        body: &[u8],
-        room: &mut dyn FnMut(usize, &mut dyn FnMut(&mut [u8])),
-    ) -> WireResult<Reply> {
+    fn answer(&mut self, tag: u8, body: &[u8], room: Room<'_>) -> WireResult<Reply> {
         let mut r = Reader::new(body);
         if tag == OPEN {
             match Page::open(r.bool()?) {
@@ -243,7 +241,7 @@ fn refused(why: &str) -> Reply {
     }
     Reply {
         tag: REFUSED,
-        body: why[..end].as_bytes().to_vec(),
+        body: why.as_bytes()[..end].to_vec(),
     }
 }
 
@@ -332,8 +330,8 @@ pub struct Card {
 
 enum Link {
     Remote(Box<Session>),
-    /// In this process (tests, or no helpers at all).
-    Here(Server, Vec<u8>),
+    /// In this process (tests).
+    Here(Box<Server>, Vec<u8>),
 }
 
 struct Answered {
@@ -494,7 +492,7 @@ fn open(software: bool) -> Result<(Link, [u32; 3]), (Loss, String)> {
             let session = session.map_err(|e| (Loss::Refused, e.to_string()))?;
             Link::Remote(Box::new(session))
         }
-        None => Link::Here(Server::new(), Vec::new()),
+        None => Link::Here(Box::new(Server::new()), Vec::new()),
     };
     let stopped = |loss| (loss, "the helper process stopped".to_owned());
     let answer = link.ask(OPEN, &[software.into()], &[]).map_err(stopped)?;
@@ -549,6 +547,9 @@ fn run(
             shared.1.notify_all();
         }
         if let Err((loss, why)) = result {
+            if loss == Loss::Guilty && !software {
+                RESETS.fetch_add(1, Ordering::Relaxed);
+            }
             ended.lose(loss, why);
             return;
         }

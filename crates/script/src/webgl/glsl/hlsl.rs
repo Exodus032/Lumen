@@ -1383,10 +1383,10 @@ impl Writer<'_> {
                     });
                     return Ok(format!("resize{name}{old}({code})"));
                 }
-            } else if single || from.base.components() == ty.base.components() {
-                if !from.base.is_matrix() {
-                    return Ok(format!("(({name})({code}))"));
-                }
+            } else if (single || from.base.components() == ty.base.components())
+                && !from.base.is_matrix()
+            {
+                return Ok(format!("(({name})({code}))"));
             }
         }
         let mut left = ty.slots();

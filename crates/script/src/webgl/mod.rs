@@ -54,6 +54,9 @@ pub struct Store {
     tab: Option<Arc<tabs::Tab>>,
 }
 
+/// Makes what tells a realm something, once, from any thread.
+pub(crate) type Notices = Box<dyn Fn() -> Box<dyn Fn() + Send>>;
+
 /// The document or worker contexts live in.
 pub(crate) trait Host {
     /// Who shares the memory budget.
@@ -65,7 +68,7 @@ pub(crate) trait Host {
     /// A frame reached a canvas surface.
     fn painted(&self);
     /// Makes what says the same from any thread.
-    fn arrival_notice(&self) -> Box<dyn Fn() -> Box<dyn Fn() + Send>>;
+    fn arrival_notice(&self) -> Notices;
     /// Makes what tells the realm (from any thread) that its animation frame
     /// loops may run sooner.
     fn pace_notice(&self) -> Box<dyn Fn() -> pace::Notify>;

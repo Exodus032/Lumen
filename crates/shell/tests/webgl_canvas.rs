@@ -5,6 +5,8 @@
 
 mod support;
 
+use lumen_common::display::DisplayItem;
+use lumen_common::msg::EngineEvent;
 use support::Page;
 
 const SCRIPT: &str = include_str!("fixtures/webgl_canvas.js");
@@ -116,6 +118,25 @@ fn webgl_on_offscreen_canvases() {
 #[test]
 fn webgl_in_a_worker() {
     check("worker");
+}
+
+/// Script that asks for a box before the first frame has the canvas laid out
+/// without a picture.
+#[test]
+fn canvases_laid_out_before_their_first_frame_show() {
+    let page = Page::open("<!doctype html><body>");
+    page.eval(
+        "const c = document.body.appendChild(document.createElement('canvas')); \
+         c.getContext('2d').fillRect(0, 0, 9, 9); c.getBoundingClientRect().width",
+    );
+    page.until(|event| {
+        let EngineEvent::FrameReady(frame) = event else {
+            return false;
+        };
+        let items = &frame.display_list.items;
+        items.iter().any(|i| matches!(i, DisplayItem::Image { .. }))
+    });
+    page.close();
 }
 
 /// A page and its workers share the tab's memory (1 GiB) and its 16 live

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{E_FAIL, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
@@ -233,6 +234,8 @@ struct Known {
 
 /// Most of [`Known::bytes`].
 const KNOWN: usize = 8 << 20;
+/// How long a page waits for a shader.
+const PATIENCE: Duration = Duration::from_secs(20);
 /// Shaders compiled at the same time.
 const AT_ONCE: usize = 3;
 
@@ -302,14 +305,16 @@ impl Making {
         self.0.1.notify_all();
     }
 
+    /// The code, or why there is none; also after [`PATIENCE`]. (Some shaders
+    /// keep the compiler busy for hours.)
     pub fn wait(&self) -> Compiled {
-        let mut made = lock(&self.0.0);
-        loop {
-            match &*made {
-                Some(made) => return made.clone(),
-                None => made = self.0.1.wait(made).unwrap_or_else(PoisonError::into_inner),
-            }
-        }
+        let made = self
+            .0
+            .1
+            .wait_timeout_while(lock(&self.0.0), PATIENCE, |made| made.is_none());
+        let (made, _) = made.unwrap_or_else(PoisonError::into_inner);
+        let late = || Err("the compiler takes too long".to_owned());
+        made.clone().unwrap_or_else(late)
     }
 }
 

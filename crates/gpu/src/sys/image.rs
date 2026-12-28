@@ -15,6 +15,8 @@ use crate::command::{Format, Picture, Shape};
 /// Longest side, and most layers.
 const MAX_SIDE: u32 = 16_384;
 const MAX_LAYERS: u32 = 2048;
+/// All layers of a volume.
+const ALL_SLICES: u32 = u32::MAX - 1;
 
 /// How a format is called: the memory, as a target, as a texture.
 fn names(format: Format) -> [DXGI_FORMAT; 3] {
@@ -228,11 +230,17 @@ impl Memory {
     /// What was in this memory before is nobody's business.
     pub fn clear(&self, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
         for level in 0..self.levels {
-            for layer in 0..level_size(&self.picture, level)[2] {
+            // (An Intel driver leaves texels in the depths of a volume that is
+            // cleared slice by slice.)
+            let layers = match self.picture.shape {
+                Shape::Volume => ALL_SLICES..ALL_SLICES + 1,
+                _ => 0..self.picture.size[2],
+            };
+            for layer in layers {
                 // SAFETY: views of this device.
                 unsafe {
                     if self.picture.format.is_depth() {
-                        let both = (D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0) as u32;
+                        let both = D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0;
                         let view = self.depth(device, level, layer)?;
                         context.ClearDepthStencilView(&view, both, 0.0, 0);
                     } else {
@@ -255,6 +263,7 @@ impl Memory {
         }
     }
 
+    /// `layer`: also [`ALL_SLICES`].
     pub fn target(
         &self,
         device: &ID3D11Device,
@@ -272,8 +281,8 @@ impl Memory {
             desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
             desc.Anonymous.Texture3D = D3D11_TEX3D_RTV {
                 MipSlice: level,
-                FirstWSlice: layer,
-                WSize: 1,
+                FirstWSlice: if layer == ALL_SLICES { 0 } else { layer },
+                WSize: if layer == ALL_SLICES { u32::MAX } else { 1 },
             };
         } else if self.picture.samples > 1 {
             desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;

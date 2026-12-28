@@ -101,7 +101,7 @@ def one(browser, url, patience):
 
 
 def run(a):
-    os.environ["LUMEN_WEBGL_GPU"] = "1" if a.card else "0"
+    os.environ["LUMEN_WEBGL_HARDWARE"] = "1" if a.card else "0"
     serve(a.suite)
     wpt.BASE = f"http://webgl.localhost:{PORT}"
     blank = a.suite / "common/blank.html"

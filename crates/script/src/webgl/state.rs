@@ -818,7 +818,7 @@ pub struct GlContext {
     pub gpu: Option<Gpu>,
     /// Makes what tells the page (from any thread) that a picture of the card
     /// arrived on the canvas.
-    pub arrival: Option<Box<dyn Fn() -> Box<dyn Fn() + Send>>>,
+    pub arrival: Option<super::Notices>,
     /// Why the context left the card.
     pub left: Option<String>,
     /// The canvas's surface in the canvas service (0: none yet).
