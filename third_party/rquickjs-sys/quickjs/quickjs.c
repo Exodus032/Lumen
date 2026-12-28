@@ -22382,30 +22382,45 @@ static no_inline JSValue lumen_adopted_twin(JSContext *realm, JSValueConst func_
 /* Lumen patch: the value of `obj[atom]` when it is not a plain property of the
    object itself: those of its prototypes, then everything else. `sf->cur_pc`
    is set. */
-static no_inline JS_CALL_ABI JSValue js_get_field_slow(JSContext *ctx, JSValueConst obj, JSAtom atom)
+static no_inline JS_CALL_ABI JSValue js_get_field_slow(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                                                       const uint8_t *pc)
 {
-    JSValueConst holder = obj;
+    JSValueConst holder;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+    int tag = JS_VALUE_GET_TAG(obj);
 
-    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-        JSObject *p = JS_VALUE_GET_OBJ(obj);
-        JSShapeProperty *prs;
-        JSProperty *pr;
-
-        for(;;) {
-            prs = find_own_property_inline(&pr, p, atom);
-            if (prs) {
-                if (likely(!(prs->flags & JS_PROP_TMASK)))
-                    return js_dup(pr->u.value);
-                break;
-            }
-            if (unlikely(p->is_exotic && !is_plain_array_miss(p, atom)))
-                break;
-            p = p->shape->proto;
-            if (!p)
-                return JS_UNDEFINED;
-        }
-        holder = JS_MKPTR(JS_TAG_OBJECT, p);
+    if (likely(tag == JS_TAG_OBJECT)) {
+        p = JS_VALUE_GET_OBJ(obj);
+        prs = find_own_property_inline(&pr, p, atom);
+    } else if (tag == JS_TAG_STRING && atom != JS_ATOM_length && !__JS_AtomIsTaggedInt(atom)) {
+        p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]);
+        prs = find_own_property_at(ctx->rt, pc, &pr, p, atom);
+    } else {
+        return JS_GetPropertyInternal(ctx, obj, atom, obj, false);
     }
+    for(;;) {
+        if (prs) {
+            if (likely(!(prs->flags & JS_PROP_TMASK)))
+                return js_dup(pr->u.value);
+            if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+                if (!pr->u.getset.getter)
+                    return JS_UNDEFINED;
+                /* (the getter can remove itself) */
+                return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)),
+                                   obj, 0, NULL);
+            }
+            break;
+        }
+        if (unlikely(p->is_exotic && !is_plain_array_miss(p, atom)))
+            break;
+        p = p->shape->proto;
+        if (!p)
+            return JS_UNDEFINED;
+        prs = find_own_property_at(ctx->rt, pc, &pr, p, atom);
+    }
+    holder = JS_MKPTR(JS_TAG_OBJECT, p);
     return JS_GetPropertyInternal(ctx, holder, atom, obj, false);
 }
 
@@ -24206,7 +24221,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 }
             get_field_slow_path:
                 sf->cur_pc = pc;
-                val = js_get_field_slow(ctx, sp[-1], get_u32(pc - 4));
+                val = js_get_field_slow(ctx, sp[-1], get_u32(pc - 4), pc);
                 if (unlikely(JS_IsException(val)))
                     goto exception;
                 JS_FreeValue(ctx, sp[-1]);
@@ -24232,7 +24247,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                     }
                 }
                 sf->cur_pc = pc;
-                val = js_get_field_slow(ctx, obj, get_u32(pc - 4));
+                val = js_get_field_slow(ctx, obj, get_u32(pc - 4), pc);
                 if (unlikely(JS_IsException(val)))
                     goto exception;
                 *sp++ = val;
