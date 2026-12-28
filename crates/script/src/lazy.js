@@ -1444,7 +1444,7 @@ class TextDecoder {
 {
 const { I, N } = this;
 I.loadChunk('win');
-const { KEY, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite, illegal } = I;
+const { KEY, EV, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite, illegal } = I;
 const G = globalThis;
 let moSeq = 0;
 class MutationObserver {
@@ -16723,16 +16723,23 @@ function deleteRange(r, host) {
   const startBlock = blockOf(r.startContainer, host), endBlock = blockOf(r.endContainer, host);
   let n = r.startContainer, o = r.startOffset;
   r.deleteContents();
-  if (startBlock !== endBlock && endBlock !== host && endBlock.parentNode) {
-    // Merge what is left of the end block into the start block.
-    while (endBlock.firstChild) startBlock.appendChild(endBlock.firstChild);
-    endBlock.remove();
+  // (A place in its text stays where it is when more text is joined.)
+  const near = n.nodeType === 1 && n.childNodes[o - 1];
+  if (near && near.nodeType === 3) [n, o] = [near, near.length];
+  // What is left of the last line joins the first.
+  if (startBlock !== endBlock && endBlock.parentNode && !FIXED.test(startBlock.nodeName) && !FIXED.test(endBlock.nodeName)) {
+    const child = (of, inside) => { let e = inside; while (e.parentNode !== of) e = e.parentNode; return e; };
+    if (startBlock.contains(endBlock)) moveLine(endBlock, null, startBlock, child(startBlock, endBlock), host);
+    else moveLine(endBlock, endBlock.contains(startBlock) ? child(endBlock, startBlock) : null, startBlock, null, host);
   }
   // Out of emptied inline wrappers (`<b></b>` after deleting its text),
   // and no other emptied inline element stays in the block.
   const empty = e => (e.nodeType === 3 && !e.length) || (e.nodeType === 1 && !e.textContent.length && !e.querySelector('br,img,input,video,iframe') && !/^(BR|IMG|INPUT|VIDEO|IFRAME)$/.test(e.nodeName));
+  // What is typed next still looks as what was here.
+  const styles = new Map();
   while (n !== host && n.parentNode && !isBlock(n) && empty(n)) {
     const parent = n.parentNode;
+    if (n.nodeType === 1) for (const name of Object.values(COMMAND_OF)) if (!styles.has(name) && has(name, n) && !has(name, parent)) styles.set(name, true);
     o = [...parent.childNodes].indexOf(n);
     n.remove();
     n = parent;
@@ -16745,13 +16752,15 @@ function deleteRange(r, host) {
   }
   keepLine(startBlock);
   if (!n.isConnected) return [host, 0];
-  // A plain space now ending the line would collapse: no-break space.
-  if (n.nodeType === 3 && o === n.length && o > 0 && n.data[o - 1] === ' ') {
-    const after = document.createRange();
-    after.setStart(n, o);
-    after.setEnd(startBlock, startBlock.childNodes.length);
-    if (!after.toString().length) n.replaceData(o - 1, 1, '\u00a0');
+  // Texts that are neighbours now are one.
+  const [left, right] = n.nodeType === 1 ? [n.childNodes[o - 1], n.childNodes[o]] : [];
+  if (left && right && left.nodeType === 3 && right.nodeType === 3) {
+    [n, o] = [left, left.length];
+    left.appendData(right.data);
+    right.remove();
   }
+  evenSpaces(n, o);
+  if (styles.size) typing = { node: n, offset: Math.min(o, n.nodeType === 3 ? n.length : n.childNodes.length), styles };
   return [n, Math.min(o, n.nodeType === 3 ? n.length : n.childNodes.length)];
 }
 // The `<br>` keeping an empty line goes once the line has text: the BR
@@ -16772,39 +16781,154 @@ function atBlockEdge(r, block, end) {
   else { p.setStart(block, 0); p.setEnd(r.startContainer, r.startOffset); }
   return !p.toString().length && !p.cloneContents().querySelector('img,input,video,iframe') && !(end && p.cloneContents().querySelector('br:not(:last-child)'));
 }
-// Join `block` with the content before it (Backspace at its start):
-// its children move to the end of the previous block (or beside the
-// inline content before it); a placeholder `<br>` goes. Returns the caret.
-function joinWithPrevious(block) {
-  const prev = block.previousSibling;
-  const onlyPlaceholder = el => !el.textContent.length && !el.querySelector('img,input,video,iframe');
-  if (onlyPlaceholder(block)) {
-    // An empty line: just remove it.
-    const at = prev && isBlock(prev) ? [prev, prev.childNodes.length] : [block.parentNode, [...block.parentNode.childNodes].indexOf(block)];
-    block.remove();
-    if (prev && isBlock(prev)) { const t = texts(prev).pop(); if (t) return [t, t.length]; }
-    return at;
+// Joining lines keeps how the moved text looks, as in Chrome: what the
+// author's styles gave it and the new line does not have goes along, on a
+// `<span>` around text or on the inline element itself. What a tag alone does
+// (the size of a heading) stays behind.
+const LOOKS = ['color', 'font-family', 'font-size', 'font-style', 'font-weight', 'letter-spacing', 'text-align', 'text-indent', 'text-transform', 'white-space', 'word-spacing'];
+const TAG_LOOKS = { ADDRESS: 'font-style', CENTER: 'text-align', TH: 'font-weight text-align', PRE: 'white-space font-family font-size', LISTING: 'white-space font-family font-size', H1: 'font-size font-weight', H2: 'font-size font-weight', H3: 'font-size font-weight', H4: 'font-weight', H5: 'font-size font-weight', H6: 'font-size font-weight' };
+const lookOf = (e, k) => I.styleOf(e).getPropertyValue(k);
+const byTag = (e, k) => (TAG_LOOKS[e.nodeName] || '').split(' ').includes(k) && !e.style.getPropertyValue(k);
+function looksOf(from, to, host) {
+  const out = [];
+  for (let e = to; e && e !== host; e = e.parentNode) if (e.nodeName === 'LI') return out;
+  const inner = [];
+  for (let e = from; e && e !== host && !e.contains(to); e = e.parentNode) inner.push(e);
+  const put = (k, e, v) => { const said = e.style.getPropertyValue(k); out.push([k, said && !/em|%|ex|ch|lh|var|inherit|unset|revert|er$/.test(said) ? said : v]); };
+  for (const [k, none] of [['background-color', 'rgba(0, 0, 0, 0)'], ['text-decoration-line', 'none']]) {
+    const e = inner.find(e => lookOf(e, k) !== none);
+    if (e) put(k, e, lookOf(e, k));
   }
-  if (prev && isBlock(prev)) {
-    const last = prev.lastChild;
-    if (last && last.nodeName === 'BR' && onlyPlaceholder(prev)) last.remove();
-    const t = texts(prev).pop();
-    const at = t ? [t, t.length] : [prev, prev.childNodes.length];
-    while (block.firstChild) prev.appendChild(block.firstChild);
-    block.remove();
-    return at;
+  for (const k of LOOKS) {
+    const v = lookOf(from, k);
+    if (v === lookOf(to, k)) continue;
+    const e = inner.find(e => lookOf(e.parentNode, k) !== v);
+    if (e && !byTag(e, k)) put(k, e, v);
+    else if (k === 'white-space' && v === 'normal') {
+      // (A `<pre>` takes the line as it is.)
+      let e = to;
+      while (e !== host && lookOf(e.parentNode, k) === lookOf(to, k)) e = e.parentNode;
+      if (!byTag(e, k)) out.push([k, v]);
+    }
   }
-  const parent = block.parentNode;
-  const at = [parent, [...parent.childNodes].indexOf(block)];
-  while (block.firstChild) parent.insertBefore(block.firstChild, block);
-  block.remove();
-  return at;
+  return out;
 }
-// A typed space renders: no-break space where a plain one would collapse.
-function spaceFor(node, off) {
-  const prev = node.nodeType === 3 ? node.data[off - 1] : undefined;
-  const next = node.nodeType === 3 ? node.data[off] : undefined;
-  return (prev === undefined || /\s/.test(prev) || next === undefined || /\s/.test(next)) ? '\u00a0' : ' ';
+// (Space between blocks is nothing.)
+const idle = n => n.nodeType === 8 || (n.nodeType === 3 && !/[^ \t\n\r\f]/.test(n.data) && (!n.length || /^(normal|nowrap)$/.test(lookOf(n.parentNode, 'white-space'))));
+const besides = (n, way) => { let x = n[way]; while (x && idle(x)) x = x[way]; return x; };
+const firstOf = e => { const c = e.firstChild; return c && idle(c) ? besides(c, 'nextSibling') : c; };
+const lastOf = e => { const c = e.lastChild; return c && idle(c) ? besides(c, 'previousSibling') : c; };
+const FIXED = /^(HR|TABLE|TBODY|THEAD|TFOOT|TR|TD|TH|CAPTION)$/;
+const bare = e => !e.textContent.length && !e.querySelector('br,hr,img,input,video,iframe,table');
+// Move the first line of `src` after its child `after` (null: its start) to
+// the end of the line `to`, before `before`. Emptied blocks go.
+function moveLine(src, after, to, before, host) {
+  while (!after) { const c = firstOf(src); if (!c || !isBlock(c) || FIXED.test(c.nodeName)) break; src = c; }
+  const start = after ? [...src.childNodes].indexOf(after) + 1 : 0;
+  const line = document.createRange();
+  line.setStart(src, start);
+  line.setEnd(src, src.childNodes.length);
+  const lines = /^(pre|pre-wrap|pre-line|break-spaces)$/.test(lookOf(src, 'white-space'));
+  let end = null;
+  const find = e => {
+    for (let c = e === src ? src.childNodes[start] : e.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3 && lines && c.data.includes('\n')) { const at = c.data.indexOf('\n'); end = c.splitText(at); line.setEndBefore(end); end.deleteData(0, 1); return true; }
+      if (c.nodeType !== 1) continue;
+      if (c.nodeName === 'BR') { line.setEndBefore(c); end = c; return true; }
+      if (isBlock(c)) { line.setEndBefore(c); return true; }
+      if (find(c)) return true;
+    }
+    return false;
+  };
+  find(src);
+  const looks = looksOf(src, to, host);
+  // Which of them each inline element has from the line.
+  const passed = looks.length ? [...src.childNodes].slice(start).map(c => c.nodeType !== 1 || c.nodeName === 'BR' ? null
+    : looks.filter(([k]) => !c.style.getPropertyValue(k) && (k === 'background-color' ? lookOf(c, k) === 'rgba(0, 0, 0, 0)' : k === 'text-decoration-line' || lookOf(c, k) === lookOf(src, k)))) : [];
+  const moved = line.extractContents();
+  if (end && end.nodeName === 'BR') end.remove();
+  [...moved.childNodes].forEach((c, k) => {
+    if (c.nodeType === 1 && passed[k]) for (const [name, v] of passed[k]) c.style.setProperty(name, v);
+    else if (c.nodeType === 3 && c.length && looks.length) { const span = document.createElement('span'); for (const [name, v] of looks) span.style.setProperty(name, v); c.replaceWith(span); span.append(c); }
+  });
+  // (Space at the start of a line does not show.)
+  const head = !after && moved.firstChild && texts(moved)[0];
+  if (head && /^(normal|nowrap|pre-line)$/.test(lookOf(src, 'white-space'))) head.data = head.data.replace(/^[ \t\n\r\f]+/, '');
+  const last = before ? before.previousSibling : to.lastChild;
+  if (last && last.nodeType === 3 && moved.firstChild && moved.firstChild.nodeType === 3) { last.appendData(moved.firstChild.data); moved.firstChild.remove(); }
+  to.insertBefore(moved, before);
+  for (let e = src; !after && e !== host && !e.contains(to) && !FIXED.test(e.nodeName) && bare(e);) { const up = e.parentNode; e.remove(); e = up; }
+}
+// Join `block` with the line before it (Backspace at its start). Returns the
+// caret; null: there is none, or one nothing joins with.
+function joinWithPrevious(block, host) {
+  if (FIXED.test(block.nodeName)) return null;
+  let at = block, prev;
+  while (!(prev = besides(at, 'previousSibling'))) { at = at.parentNode; if (at === host || FIXED.test(at.nodeName)) return null; }
+  if (prev.nodeName === 'HR') { prev.remove(); return [block, 0]; }
+  let to = prev;
+  if (isBlock(prev)) { for (let c; (c = lastOf(to)) && isBlock(c);) to = c; if (FIXED.test(to.nodeName)) return null; }
+  else to = at.parentNode;
+  while (at.previousSibling !== prev) at.previousSibling.remove();
+  return joinLines(block, to, to === at.parentNode ? at : null, host);
+}
+function joinLines(src, to, before, host, after = null) {
+  let last = before ? before.previousSibling : lastOf(to);
+  while (last && last.nodeType === 1 && last.lastChild && !isBlock(last)) last = last.lastChild;
+  if (last && last.nodeName === 'BR') last.remove();
+  const list = texts(to).filter(t => !before || before.compareDocumentPosition(t) & 2), t = list[list.length - 1];
+  const caret = t ? [t, t.length] : [to, before ? [...to.childNodes].indexOf(before) : to.childNodes.length];
+  const rest = before && besides(before, 'nextSibling');
+  moveLine(src, after, to, before, host);
+  // Beside other inline content the line stays one.
+  if (rest && rest.isConnected && !isBlock(rest) && rest.nodeName !== 'BR' && !(before.isConnected)) to.insertBefore(document.createElement('br'), rest);
+  keepLine(to);
+  return caret;
+}
+// Join the line after `block` to it (Delete at its end); false: there is none.
+function joinWithNext(block, host) {
+  if (FIXED.test(block.nodeName)) return false;
+  let at = block, next;
+  while (!(next = besides(at, 'nextSibling'))) { at = at.parentNode; if (at === host || FIXED.test(at.nodeName)) return false; }
+  if (next.nodeName === 'HR') { next.remove(); return true; }
+  if (FIXED.test(next.nodeName)) return false;
+  while (at.nextSibling !== next) at.nextSibling.remove();
+  if (isBlock(next)) joinLines(next, block, null, host); else joinLines(at.parentNode, block, null, host, at);
+  return true;
+}
+// Spaces around an edit all render: of a run every other one is a no-break
+// space, and so is one at the end of its text; a single one between words is
+// a plain space. (`typed`: whatever is there is to show.)
+function evenSpaces(node, off, typed = false) {
+  if (node.nodeType !== 3) {
+    // (The texts on both sides of a place between nodes.)
+    const [before, after] = [node.childNodes[off - 1], node.childNodes[off]];
+    if (before && before.nodeType === 3) evenSpaces(before, before.length);
+    if (after && after.nodeType === 3) evenSpaces(after, 0);
+    return;
+  }
+  if (!/^(normal|nowrap|pre-line)$/.test(lookOf(node.parentNode, 'white-space'))) return;
+  const d = node.data, space = k => d[k] === ' ' || d[k] === '\u00a0';
+  let a = off, b = off;
+  while (a > 0 && space(a - 1)) a--;
+  while (b < d.length && space(b)) b++;
+  if (a === b) return;
+  // Plain ones at the start or end of the line never showed.
+  const edge = (from, to, way) => {
+    if (from === to || d.slice(from, to).includes('\u00a0')) return from === to;
+    for (let e = node; !isBlock(e); e = e.parentNode) if (besides(e, way)) return false;
+    return true;
+  };
+  if (!typed && (a === off || a === 0 && edge(a, off, 'previousSibling')) && (b === off || b === d.length && edge(off, b, 'nextSibling'))) return;
+  const text = n => n && n.nodeType === 3 && n.length > 0;
+  const last = b === d.length && !text(node.nextSibling);
+  const run = b - a === 1 && (a > 0 || text(node.previousSibling)) && !last ? ' ' : '\u00a0 '.repeat((b - a + 1) >> 1).slice(0, b - a - last) + (last ? '\u00a0' : '');
+  if (d.slice(a, b) !== run) {
+    const r = range();
+    const at = r && r.startContainer === node ? r.startOffset : -1;
+    node.replaceData(a, b - a, run);
+    if (at >= 0 && r.collapsed) caret(node, at);
+  }
 }
 // Undo: per host, snapshots of its markup and selection (child-index
 // paths) taken before each edit; consecutive typing is one step.
@@ -16851,12 +16975,13 @@ function insertText(r, host, data) {
   if (!r.collapsed && r.startContainer.nodeType === 3 && r.startOffset < r.startContainer.length && blockOf(r.startContainer, host) === blockOf(r.endContainer, host)) {
     // Its new text goes before what is deleted.
     const t = r.startContainer, o = r.startOffset;
-    if (data === ' ') data = spaceFor(t, o);
     t.insertData(o, data);
     const rest = document.createRange();
     rest.setStart(t, o + data.length);
     rest.setEnd(r.endContainer, r.endOffset);
     deleteRange(rest, host);
+    evenSpaces(t, o, true);
+    evenSpaces(t, o + data.length, true);
     caret(t, o + data.length);
     return;
   }
@@ -16874,11 +16999,10 @@ function insertText(r, host, data) {
       node = t; off = 0;
     }
   }
-  if (data === ' ') data = spaceFor(node, off);
-  // The no-break space typed before becomes a plain one once text follows.
-  if (data !== '\u00a0' && !/\s/.test(data) && off > 1 && node.data[off - 1] === '\u00a0' && !/\s/.test(node.data[off - 2])) node.replaceData(off - 1, 1, ' ');
   node.insertData(off, data);
   dropPlaceholder(node, host);
+  evenSpaces(node, off, true);
+  evenSpaces(node, off + data.length, true);
   caret(node, off + data.length);
 }
 function insertParagraph(r, host) {
@@ -17180,23 +17304,23 @@ I.editCommand = (command, data, at) => {
   // Backspace at a block's start / Delete at its end joins the lines.
   if ((command === 'deleteContentBackward' || command === 'deleteWordBackward') && r.collapsed) {
     const block = blockOf(r.startContainer, host);
-    if (block !== host && atBlockEdge(r, block, false) && block.previousSibling) {
+    if (block !== host && atBlockEdge(r, block, false)) {
       if (!fire(host, 'beforeinput', command, null, [r])) return true;
       record(host, command);
-      const [n, o] = joinWithPrevious(block);
-      caret(n, o);
+      const at = joinWithPrevious(block, host);
+      if (!at) { HISTORY.get(host).undo.pop(); return true; }
+      caret(at[0], at[1]);
       fire(host, 'input', command, null);
       return true;
     }
   }
   if ((command === 'deleteContentForward' || command === 'deleteWordForward') && r.collapsed) {
     const block = blockOf(r.startContainer, host);
-    const next = block === host ? null : block.nextSibling;
-    if (next && isBlock(next) && atBlockEdge(r, block, true)) {
+    if (block !== host && atBlockEdge(r, block, true)) {
       if (!fire(host, 'beforeinput', command, null, [r])) return true;
       record(host, command);
       const keep = [r.startContainer, r.startOffset];
-      joinWithPrevious(next);
+      if (!joinWithNext(block, host)) { HISTORY.get(host).undo.pop(); return true; }
       caret(keep[0].isConnected ? keep[0] : block, keep[0].isConnected ? keep[1] : 0);
       fire(host, 'input', command, null);
       return true;
@@ -17286,9 +17410,41 @@ function clipboardCommand(type) {
   I.dispatch(control, input);
   return true;
 }
+// Commands with a text control focused go to it. They edit its text and
+// nothing else: it has no lists, links or colors.
+const focusedControl = () => { const f = document.activeElement; return f && (f.localName === 'textarea' || (f.localName === 'input' && /^(text|search|url|tel|email|password|number)$/.test(f.type))) ? f : null; };
+const controlForms = () => I.F || (I.F = N.forms());
+// The `inputType` of a command there; null: it is not enabled.
+function controlCommand(f, name) {
+  const [editable, undo, redo] = controlForms().edits(f[I.ID]);
+  if (name === 'selectall') return 'selectAll';
+  if (!editable) return null;
+  switch (name) {
+    case 'undo': return undo ? 'historyUndo' : null;
+    case 'redo': return redo ? 'historyRedo' : null;
+    case 'inserttext': case 'inserthtml': return 'insertText';
+    case 'delete': case 'forwarddelete': return EXEC[name];
+    case 'insertparagraph': case 'insertlinebreak': return f.localName === 'textarea' ? EXEC[name] : null;
+    default: return null;
+  }
+}
+function editControl(f, name, value) {
+  const kind = controlCommand(f, name);
+  if (!kind) return false;
+  if (kind === 'selectAll') { f.select(); return true; }
+  const text = name === 'inserthtml' ? new G.DOMParser().parseFromString(value, 'text/html').body.textContent : /^insert(Paragraph|LineBreak)$/.test(kind) ? '\n' : value;
+  if (controlForms().edit(f[I.ID], kind, text)) {
+    const ev = new G.InputEvent('input', { bubbles: true, composed: true, inputType: kind, data: kind === 'insertText' ? text : null });
+    ev[EV].trusted = true;
+    I.dispatch(f, ev);
+  }
+  return true;
+}
 I.execCommand = (cmd, value) => {
   const name = String(cmd).toLowerCase();
   if (name === 'copy' || name === 'cut') return clipboardCommand(name);
+  const control = focusedControl();
+  if (control && !SETTINGS.test(name)) return editControl(control, name, String(value ?? ''));
   // (Settings, whatever is selected.)
   if (name === 'defaultparagraphseparator') { const v = String(value ?? '').toLowerCase(); if (v === 'div' || v === 'p') separator = v; return true; }
   if (name === 'stylewithcss' || name === 'usecss') { withCss = (String(value ?? '').toLowerCase() !== 'false') === (name === 'stylewithcss'); return true; }
@@ -17345,6 +17501,8 @@ const VALUES = {
 I.queryCommand = (cmd, doc) => {
   const name = String(cmd).toLowerCase(), out = { enabled: false, state: false, mixed: false, value: '' };
   if (doc !== document || !I.queryCommandSupported(name)) return out;
+  const control = SETTINGS.test(name) ? null : focusedControl();
+  if (control && name !== 'copy' && name !== 'cut') { out.enabled = controlCommand(control, name) !== null; return out; }
   const r = range(), host = r && hostOf(r.startContainer), styled = STYLED[name];
   if (name === 'selectall') out.enabled = true;
   else if (name === 'copy' || name === 'cut') out.enabled = selectedText()[1] !== '' && (name === 'copy' || !!host || selectedText()[0] !== null);

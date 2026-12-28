@@ -99,6 +99,27 @@ pub(crate) fn insertion(
     }
 }
 
+/// What Backspace (`backward`) or Delete takes away: the selection, else a
+/// character or (`word`) a word.
+pub(crate) fn deletion(
+    value: &str,
+    sel: TextSelection,
+    backward: bool,
+    word: bool,
+) -> Option<(Range<usize>, String)> {
+    if !sel.is_collapsed() {
+        return Some((sel.start as usize..sel.end as usize, String::new()));
+    }
+    let at = sel.start as usize;
+    let range = match (backward, word) {
+        (true, false) => editing::prev_char(value, at)..at,
+        (true, true) => editing::prev_word(value, at)..at,
+        (false, false) => at..editing::next_grapheme(value, at),
+        (false, true) => at..editing::next_word(value, at),
+    };
+    (!range.is_empty()).then_some((range, String::new()))
+}
+
 /// The nearest caret stop at/after (`forward`) or at/before `target`.
 fn snap(
     g: Option<&lumen_common::layout::TextControlGeometry>,
@@ -540,19 +561,7 @@ impl Engine {
             (false, false) => InputKind::DeleteContentForward,
             (false, true) => InputKind::DeleteWordForward,
         };
-        let op = move |value: &str, sel: TextSelection| {
-            if !sel.is_collapsed() {
-                return Some((sel.start as usize..sel.end as usize, String::new()));
-            }
-            let at = sel.start as usize;
-            let range = match (backward, word) {
-                (true, false) => editing::prev_char(value, at)..at,
-                (true, true) => editing::prev_word(value, at)..at,
-                (false, false) => at..editing::next_grapheme(value, at),
-                (false, true) => at..editing::next_word(value, at),
-            };
-            (!range.is_empty()).then_some((range, String::new()))
-        };
+        let op = |value: &str, sel: TextSelection| deletion(value, sel, backward, word);
         self.edit(el, kind, None, &op, false);
     }
 
