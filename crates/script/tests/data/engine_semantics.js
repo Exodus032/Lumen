@@ -352,5 +352,13 @@ searches_start_where_a_match_can() {
   out.push('a'.repeat(3000).search(/b/), 'a'.repeat(3000).concat('b').search(/[bc]/), 'aaab'.match(/(a*)*b/)[1], 'x'.repeat(9).replace(/x{2,3}?/g, 'y'), 'ab12'.split(/(\d)/).join('.'));
   return out.join();
 },
+regular_expressions_have_many_groups() {
+  const out = [], many = n => Array.from({ length: n }, (_, i) => '(' + (i % 7 ? 'a' + i : '\\d{' + (1 + i % 3) + '}') + ')?').join('');
+  const re = new RegExp('^' + many(400) + '$'), m = re.exec('1a1a300a399'); out.push(m.length, m[1], m[2], m[301], m[400], m.filter(Boolean).length, re.test('a300a1'));
+  out.push(/x/.source, new RegExp('(?:' + '(z)|'.repeat(299) + '(ab))\\300').exec('--abab')?.index, new RegExp('(?:' + '(z)|'.repeat(299) + '(ab)c?)+', 'g').exec('zabcz').map(x => x ?? '').join(''));
+  out.push('k5v'.replace(new RegExp('(q)?'.repeat(260) + '(\\d)'), (...a) => a.length + a[261]), new RegExp('(q)?'.repeat(256) + '(?<last>v)').exec('k5v').groups.last, new RegExp('(?<n>b)' + '()'.repeat(300) + '\\k<n>').test('abb'), new RegExp('(?<=(b)' + '()'.repeat(300) + '(c)\\1)d').exec('bcbd')?.length);
+  for (const n of [32767, 32768]) try { out.push(new RegExp('(a)|'.repeat(n)).exec('ba').length); } catch (e) { out.push(e.name + e.message.slice(-19)); }
+  return out.join();
+},
 };
 const report = () => Object.entries(cases).map(([name, f]) => { let r; try { r = f(); } catch (e) { r = 'THROWN ' + e; } return name + ' => ' + r; }).join('\n');
