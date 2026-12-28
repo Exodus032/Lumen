@@ -425,6 +425,7 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. List of allocated GC objects (used
        by the garbage collector) */
     struct list_head gc_obj_list;
+    struct list_head code_list; /* Lumen patch: see js_untrack_bytecode() */
     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
     struct list_head gc_zero_ref_count_list;
     struct list_head tmp_obj_list; /* used during GC */
@@ -1005,7 +1006,7 @@ typedef struct JSFunctionBytecode {
        after 'inferred_prefix' and a dot if that is not JS_ATOM_NULL. Only
        stack traces show it. */
     uint8_t is_name_inferred : 1;
-    /* XXX: 1 bit available */
+    uint8_t is_acyclic : 1; /* Lumen patch: js_untrack_bytecode() */
     JSAtom inferred_prefix;
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
@@ -2777,6 +2778,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
+    init_list_head(&rt->code_list);
     init_list_head(&rt->gc_zero_ref_count_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
 
@@ -3185,6 +3187,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_stress_objects(rt);
 #endif
     assert(list_empty(&rt->gc_obj_list));
+    assert(list_empty(&rt->code_list));
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -7848,7 +7851,8 @@ static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
         }
         /* must mark the function bytecode because template objects may be
            part of a cycle */
-        JS_MarkValue(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b), mark_func);
+        if (unlikely(!b->is_acyclic))
+            mark_func(rt, &b->header);
     }
 }
 
@@ -8014,7 +8018,11 @@ static void js_free_value_rt(JSRuntime *rt, JSValue v)
     case JS_TAG_FUNCTION_BYTECODE:
         {
             JSGCObjectHeader *p = JS_VALUE_GET_PTR(v);
-            if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
+            if (tag == JS_TAG_FUNCTION_BYTECODE && rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES &&
+                ((JSFunctionBytecode *)p)->is_acyclic) {
+                /* (the collector does not know it) */
+                free_function_bytecode(rt, (JSFunctionBytecode *)p);
+            } else if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
                 list_del(&p->link);
                 list_add(&p->link, &rt->gc_zero_ref_count_list);
                 if (rt->gc_phase == JS_GC_PHASE_NONE) {
@@ -8082,12 +8090,35 @@ static void remove_gc_object(JSGCObjectHeader *h)
     list_del(&h->link);
 }
 
+/* Lumen patch: a function's code refers to constants, to the code of the
+   functions in it and, with a tagged template, to that template's object. Only
+   the last can be part of a cycle: all other code is none of the collector's
+   business. A large page has as many of these as closures. */
+static void js_untrack_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    int i;
+
+    for(i = 0; i < b->cpool_count; i++) {
+        JSValue v = b->cpool[i];
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ||
+            (JS_VALUE_GET_TAG(v) == JS_TAG_FUNCTION_BYTECODE &&
+             !((JSFunctionBytecode *)JS_VALUE_GET_PTR(v))->is_acyclic))
+            return;
+    }
+    b->is_acyclic = 1;
+    remove_gc_object(&b->header);
+    list_add_tail(&b->header.link, &rt->code_list);
+}
+
 void JS_MarkValue(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 {
     if (JS_VALUE_HAS_REF_COUNT(val)) {
         switch(JS_VALUE_GET_TAG(val)) {
-        case JS_TAG_OBJECT:
         case JS_TAG_FUNCTION_BYTECODE:
+            if (((JSFunctionBytecode *)JS_VALUE_GET_PTR(val))->is_acyclic)
+                break;
+            /* fall thru */
+        case JS_TAG_OBJECT:
             mark_func(rt, JS_VALUE_GET_PTR(val));
             break;
         default:
@@ -8592,6 +8623,10 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         }
     }
 
+    list_for_each(el, &rt->code_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        compute_bytecode_size((JSFunctionBytecode *)gp, hp);
+    }
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
         JSObject *p;
@@ -9840,8 +9875,11 @@ static void js_stress_objects(JSRuntime *rt)
     struct list_head *el;
     int n = 0;
 
-    if (list_empty(&rt->gc_obj_list))
+    if (list_empty(&rt->gc_obj_list)) {
+        if (!list_empty(&rt->code_list))
+            js_stress_fail("code leaked", js_stress_block(list_entry(rt->code_list.next, JSGCObjectHeader, link)));
         return;
+    }
     fprintf(stderr, "JS STRESS: objects leaked\n");
     fflush(NULL);
     list_for_each(el, &rt->gc_obj_list) {
@@ -42296,6 +42334,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->backtrace_barrier = fd->backtrace_barrier;
 
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+    js_untrack_bytecode(ctx->rt, b);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_FINAL
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
@@ -45361,6 +45400,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc_read_trace(s, "}\n");
 
  nodebug:
+    js_untrack_bytecode(ctx->rt, b);
     return obj;
 
  fail:
