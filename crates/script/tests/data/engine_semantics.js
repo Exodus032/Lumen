@@ -325,5 +325,32 @@ declarations_and_jumps() {
     "return {...(\"a\"+\"bc\"),...\"z\"}",
   ].map(run).join(' | ');
 },
+for_in_names() {
+  const keys = o => { const r = []; for (const k in o) r.push(k); return r.join(); };
+  return [
+    ()=>keys({b:1,a:2,1:1,0:1}),
+    ()=>keys({a:1,[Symbol()]:2,b:3}),
+    ()=>keys(Object.create({x:1,y:2},{y:{value:1},z:{value:2,enumerable:true}})),
+    ()=>{const o={a:1,b:2,c:3,d:4};const r=[];for(const k in o){r.push(k);if(k=='a')delete o.c;if(k=='b')o.e=5}return r.join()+keys(o)},
+    ()=>{const o={a:1,b:2,c:3};const r=[];for(const k in o){r.push(k);if(k=='a'){delete o.c;o.c=9}}return r.join()+keys(o)},
+    ()=>{const o={a:1};const r=[];for(const k in o){r.push(k);o.z=1;o.y=2}return r.join()},
+    ()=>{const o={a:1,b:2,c:3};const r=[];for(const k in o){r.push(k);if(k=='a')Object.defineProperty(o,'b',{enumerable:false})}return r.join()+'|'+keys(o)},
+    ()=>{const p={m:1},o=Object.create(p);o.a=1;o.b=2;const r=[];for(const k in o){r.push(k);if(k=='a')Object.setPrototypeOf(o,null)}return r.join()},
+    ()=>{const o={a:1,toString:1,b:2};const r=[];for(const k in o){r.push(k);if(k=='a')delete o.toString}return r.join()},
+    ()=>{const o={a:1,b:2};let r='';for(const k in o)for(const j in o)r+=k+j+' ';return r},
+    ()=>keys([1,,3])+keys(Object.assign([1],{x:1}))+keys('ab')+keys(5)+keys(null)+keys(new Uint8Array(2)),
+    ()=>{class A{constructor(){this.p=1;this.q=2}m(){}}A.prototype.en=1;return keys(new A)},
+    ()=>keys({b:1,4294967294:1,4294967295:2,2147483648:3,a:1}),
+    ()=>{const o={};for(let i=0;i<500;i++)o['k'+i]=i;for(let i=0;i<500;i+=3)delete o['k'+i];let n=0,s=0;for(const k in o){n++;s+=o[k];if(n%7==0)delete o['k'+(o[k]+40)]}return [n,s]},
+  ].map(f => { const r = f(); return typeof r === 'string' ? r : JSON.stringify(r); }).join(' | ');
+},
+searches_start_where_a_match_can() {
+  const s = 'xx foo="a b" FOO=\'c\' é\u212a k1 \u{1F600}z\n<a href="q">t</a>', out = [];
+  for (const re of [/foo/, /foo/i, /"[^"]*"/g, /[é-ü]/, /k/i, /\bk\d/, /(?=<)./, /(?!x)x/, /(?<=o)=/g, /(a|b|<)\s*(\w*)/, /z|$/, /^z/m, /\u{1F600}z/u, /[\u{1F600}]/u, /\ud83d/, /\ude00/u, /(?:f|(F))(o)\2/g, /(q)?">/, /x*?=/, /[^]$/, /\s+\S/g, /(a)|(b)/g, /(?:)/, /[]/, /\u212a/i, /é|É/i, /(?:ab?|<)a?/])
+    out.push(JSON.stringify([s.match(re), s.search(re), re.exec(s)?.index, s.replace(re, '[$&]').length]));
+  const y = /o=/y; y.lastIndex = 5; out.push(y.test(s), y.lastIndex, y.test(s)); const g = /a|b/g; out.push(g.exec('ccacb').index, g.lastIndex, g.exec('ccacb').index, g.exec('ccacb'));
+  out.push('a'.repeat(3000).search(/b/), 'a'.repeat(3000).concat('b').search(/[bc]/), 'aaab'.match(/(a*)*b/)[1], 'x'.repeat(9).replace(/x{2,3}?/g, 'y'), 'ab12'.split(/(\d)/).join('.'));
+  return out.join();
+},
 };
 const report = () => Object.entries(cases).map(([name, f]) => { let r; try { r = f(); } catch (e) { r = 'THROWN ' + e; } return name + ' => ' + r; }).join('\n');
