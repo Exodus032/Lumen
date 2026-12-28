@@ -43398,6 +43398,70 @@ bool JS_IsShareableCode(JSContext *ctx, JSValueConst code)
         lumen_is_shareable(ctx, JS_VALUE_GET_PTR(code));
 }
 
+static bool lumen_global_names(JSContext *ctx, JSFunctionBytecode *b, JSValueConst names,
+                               uint32_t *pcount)
+{
+    int i, pos = 0;
+
+    if (js_check_stack_overflow(ctx->rt, 0) ||
+        JS_SetPropertyUint32(ctx, names, (*pcount)++, js_new_string8(ctx, "")) < 0)
+        return false;
+    while (pos < b->byte_code_len) {
+        const uint8_t *pc = b->byte_code_buf + pos;
+        const char *mark = NULL;
+        switch (*pc) {
+        case OP_get_var:
+        case OP_put_var:
+        case OP_make_var_ref:
+            mark = "";
+            break;
+        case OP_define_var:
+        case OP_check_define_var:
+            mark = "=";
+            break;
+        case OP_get_var_undef:
+            mark = "?";
+            break;
+        }
+        if (mark) {
+            const char *name = JS_AtomToCString(ctx, get_u32(pc + 1));
+            JSValue text;
+            if (!name)
+                return false;
+            text = js_new_string8(ctx, mark);
+            text = JS_ConcatString(ctx, text, JS_NewString(ctx, name));
+            JS_FreeCString(ctx, name);
+            if (JS_IsException(text) ||
+                JS_SetPropertyUint32(ctx, names, (*pcount)++, text) < 0)
+                return false;
+        }
+        pos += short_opcode_info(*pc).size;
+    }
+    for(i = 0; i < b->cpool_count; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE &&
+            !lumen_global_names(ctx, JS_VALUE_GET_PTR(b->cpool[i]), names, pcount))
+            return false;
+    }
+    return true;
+}
+
+/* The global variables the compiled script `code` and the functions in it use:
+   an empty string starts a function; "=name" is one it declares, "?name" one
+   it asks `typeof` of. */
+JS_EXTERN JSValue JS_GlobalNames(JSContext *ctx, JSValueConst code);
+JSValue JS_GlobalNames(JSContext *ctx, JSValueConst code)
+{
+    uint32_t count = 0;
+    JSValue names = JS_NewArray(ctx);
+    if (JS_IsException(names) || JS_VALUE_GET_TAG(code) != JS_TAG_FUNCTION_BYTECODE)
+        return names;
+    if (!lumen_global_names(ctx, JS_VALUE_GET_PTR(code), names, &count)) {
+        JS_FreeValue(ctx, names);
+        return JS_EXCEPTION;
+    }
+    return names;
+}
+
 /* JS_EvalFunction() with a `this`. */
 JS_EXTERN JSValue JS_EvalFunctionThis(JSContext *ctx, JSValue code, JSValueConst this_obj);
 JSValue JS_EvalFunctionThis(JSContext *ctx, JSValue code, JSValueConst this_obj)

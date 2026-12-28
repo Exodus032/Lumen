@@ -127,7 +127,7 @@ pub(crate) fn type_name(tainting: Tainting) -> &'static str {
 fn potentially_trustworthy(url: &Url) -> bool {
     match url.scheme() {
         "https" | "wss" | "file" | "data" | "about" | "blob" => true,
-        _ => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => lumen_common::net::on_this_computer(url),
     }
 }
 
