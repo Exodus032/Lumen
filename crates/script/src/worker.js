@@ -22,7 +22,11 @@ const getters = (o, map) => {
   }
 };
 const members = (o, map) => { for (const k of Object.keys(map)) Object.defineProperty(o, k, { value: map[k], writable: true, enumerable: true, configurable: true }); };
-const domErr = (name, msg) => new DOMException(msg || name, name);
+// (Exceptions of the browser say where script was; one that script makes does
+// not.)
+const captureStack = Error.captureStackTrace;
+const withStack = e => { captureStack(e, domErr); return e; };
+const domErr = (name, msg) => withStack(new DOMException(msg || name, name));
 
 // ---------------------------------------------------------------------------
 // Events (single target: no tree, no retargeting).
@@ -276,9 +280,19 @@ const replaceable = (o, k, get) => Object.defineProperty(o, k, {
   get, set(value) { Object.defineProperty(G, k, { value, writable: true, enumerable: true, configurable: true }); },
   enumerable: true, configurable: true,
 });
+// The engine's own classes by name (as in `prelude.js`).
+const chunkOf = { __proto__: null };
+const ours = Object.create(new Proxy({ __proto__: null }, {
+  get(t, k) {
+    if (chunkOf[k]) loadChunk(chunkOf[k]);
+    return Object.hasOwn(ours, k) ? ours[k] : undefined;
+  },
+}));
+ours.DOMException = DOMException;
 function expose(exports) {
   for (const k of Object.keys(exports)) {
     const value = exports[k];
+    if (typeof value === 'function' && /^[A-Z]/.test(k)) ours[k] = value;
     if (!SCOPE_MEMBERS.has(k)) {
       // (Unless the script assigned or deleted the lazy name before.)
       const d = Object.getOwnPropertyDescriptor(G, k);
@@ -345,10 +359,11 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null, isolated: W.meta()[9] };
+const I = { __proto__: null, ours, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null, isolated: W.meta()[9] };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
+    chunkOf[k] = chunk;
     const get = function () {
       loadChunk(chunk);
       const d = Object.getOwnPropertyDescriptor(SCOPE_MEMBERS.has(k) ? SCOPE : G, k);

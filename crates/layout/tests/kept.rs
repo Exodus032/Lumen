@@ -56,7 +56,7 @@ const PAGE: &str = r#"<!doctype html>
 <div class="cols"><p>Columns of text that go on for some time</p><p>and are cut into pieces</p><ul><li>one<li>two<li>three</ul><p>as they come.</p></div>
 <div class="num"><div>counted</div><div><p>counted too</p></div><div>and again</div></div>
 <section><p class="first">First line and letter of a paragraph that has more than one line of text, so that both show.</p><div class="stick"><p>Sticks</p></div></section>
-<form><input value="abc"><p>Label <textarea rows="2">text</textarea></p><button><span>Press</span></button><select><option>a</option></select></form>
+<form><input value="abc"><p>Label <textarea rows="2">text</textarea></p><button><span>Press</span></button> in a line <button style="overflow: auto; height: 31px">that <b>clips</b></button> with buttons<select><option>a</option></select></form>
 <div class="v"><p>Upright</p></div>
 <math><mfrac><mi>a</mi><mn>2</mn></mfrac></math><fieldset><legend>Legend</legend><p>In a fieldset</p></fieldset>
 <footer><p>The end</p><p>really</p></footer>"#;

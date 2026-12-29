@@ -990,7 +990,8 @@ fn hidden_and_none_sides_are_not_drawn() {
     assert_eq!(buf.at(5, 0), WHITE);
     assert_eq!(buf.at(9, 5), WHITE);
     assert_eq!(buf.at(5, 9), 0);
-    assert_eq!(buf.at(0, 5), 0x54_54_54, "the outer half of the groove");
+    assert_eq!(buf.at(0, 5), 0, "the outer half of the groove");
+    assert_eq!(buf.at(1, 5), 0x54_54_54, "its inner half");
 }
 
 #[test]

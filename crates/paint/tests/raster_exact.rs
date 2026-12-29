@@ -515,15 +515,17 @@ fn scenes() -> Vec<(&'static str, u64)> {
 /// had stayed the same. And when images came to be scaled in integers: with
 /// tiny-skia scaling them the scenes had stayed the same; 1 670 of the 3.4
 /// million channels moved, by at most 3, and one pixel of an unsmoothed image
-/// took its neighbour, both being equally near.)
+/// took its neighbour, both being equally near. And with the shades of
+/// Chromium 150 for 3D borders: with the ones before in their place the
+/// scenes had stayed the same.)
 const EXPECTED: &[u64] = &[
-    0x1483_227e_fe7b_0204,
-    0x89a9_a2a2_b01b_78ca,
-    0x8517_efe1_f144_1184,
-    0xb77f_f528_7383_bb62,
+    0x6238_4105_3d77_89c9,
+    0x37f4_5daf_4e47_d2ad,
+    0xb4b2_fe6d_b0a3_a1c9,
+    0x2f65_b1cc_8bda_8c3d,
     0xbf5a_b2cb_00f8_f218,
-    0x942b_5c5f_3cd8_0c76,
-    0x41ec_ef6f_e567_52e2,
+    0xd283_9218_8f6f_cb1c,
+    0x5ad7_119e_fef1_0e91,
 ];
 
 #[test]
