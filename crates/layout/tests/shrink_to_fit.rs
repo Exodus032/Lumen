@@ -1,0 +1,219 @@
+//! Boxes sized by their contents, end to end (real parsing and cascade).
+//! Every number is Chromium's for the same page; the boxes have fixed sizes,
+//! so no font matters.
+
+use std::sync::Arc;
+
+use lumen_common::Url;
+use lumen_common::dom::{Document, HtmlParser, NodeId};
+use lumen_common::fakes::FixedWidthText;
+use lumen_common::geom::{Rect, Size};
+use lumen_common::layout::{ImageMap, LayoutEngine, LayoutInput, LayoutTree};
+use lumen_common::style::{ColorScheme, MediaContext, StyleEngine, StyleInput, Stylesheet};
+use lumen_css::CssEngine;
+use lumen_html::Html5everParser;
+use lumen_layout::TaffyLayout;
+
+const VIEWPORT: Size = Size::new(1280.0, 800.0);
+
+struct Page {
+    doc: Document,
+    tree: LayoutTree,
+}
+
+impl Page {
+    fn el(&self, id: &str) -> NodeId {
+        let doc = &self.doc;
+        doc.descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+            .unwrap_or_else(|| panic!("no #{id}"))
+    }
+
+    fn rect(&self, id: &str) -> Rect {
+        self.tree.first_fragment_for(self.el(id)).unwrap().rect
+    }
+}
+
+fn load(html: &str) -> Page {
+    let url = Url::parse("https://example.com/").unwrap();
+    let doc = Html5everParser::new().parse(html.as_bytes(), None, &url, false);
+    let engine = CssEngine::new();
+    let sheets: Vec<Arc<dyn Stylesheet>> = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is("style")))
+        .map(|n| engine.parse_stylesheet(&doc.text_content(n), &url, &[]))
+        .collect();
+    let media = MediaContext {
+        viewport: VIEWPORT,
+        device_pixel_ratio: 1.0,
+        color_scheme: ColorScheme::Light,
+        scripting: false,
+        print: false,
+    };
+    let styles = engine.compute_styles(&StyleInput {
+        document: &doc,
+        author_sheets: &sheets,
+        scoped_sheets: &[],
+        media: &media,
+        container_sizes: &std::collections::HashMap::new(),
+        text: &FixedWidthText,
+    });
+    let tree = TaffyLayout::new().layout(&LayoutInput {
+        document: &doc,
+        styles: &styles,
+        viewport: VIEWPORT,
+        text: &FixedWidthText,
+        images: &ImageMap::new(),
+        css_images: None,
+        videos: lumen_common::media::empty_video_map(),
+    });
+    Page { doc, tree }
+}
+
+const BASE: &str = "<!DOCTYPE html><style>body { margin: 0 } \
+    div, span, a, i { font-size: 0; line-height: 0 } b { display: block; height: 1px } \
+    .w { width: 90px; height: 10px } .n { width: 44px; height: 10px } i { display: block }</style>";
+
+fn check(html: &str, expected: &[(&str, [f32; 4])]) {
+    let page = load(&format!("{BASE}{html}"));
+    for &(id, want) in expected {
+        let r = page.rect(id);
+        let got = [r.x, r.y, r.width, r.height];
+        let near = got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6);
+        assert!(near, "#{id}: {got:?}, Chromium: {want:?}");
+    }
+}
+
+/// Percentages in a float or an inline block refer to the width its
+/// contents gave it (they were `auto`: rust-lang.org's underlines).
+#[test]
+fn percentages_in_shrink_to_fit_boxes() {
+    let parts = "<b class=w></b><b id=p1 style='width: 50%'></b><b id=p2 style='width: 120%'></b>\
+        <b id=p3 style='max-width: 50%'></b><b id=p4 style='min-width: 120%'></b>";
+    for outer in ["float: left", "display: inline-block", "position: absolute"] {
+        check(
+            &format!("<div id=f style='{outer}'>{parts}</div>"),
+            &[
+                ("f", [0.0, 0.0, 90.0, 14.0]),
+                ("p1", [0.0, 10.0, 45.0, 1.0]),
+                ("p2", [0.0, 11.0, 108.0, 1.0]),
+                ("p3", [0.0, 12.0, 45.0, 1.0]),
+                ("p4", [0.0, 13.0, 108.0, 1.0]),
+            ],
+        );
+    }
+}
+
+/// A row that is as high as its contents is no basis for percentages, though
+/// its own container centres it (Wikipedia's logo).
+#[test]
+fn percentage_heights_in_rows_that_are_not_stretched() {
+    let row = "<div id=r style='display: flex'><a id=r1 style='height: 100%'>\
+        <i class=n style='height: 20px'></i></a><i class=n style='height: 44px'></i></div>";
+    check(
+        &format!("<div style='display: flex; align-items: center; height: 60px'>{row}</div>"),
+        &[
+            ("r", [0.0, 8.0, 88.0, 44.0]),
+            ("r1", [0.0, 8.0, 44.0, 20.0]),
+        ],
+    );
+    check(
+        &format!("<div style='display: flex; height: 60px'>{row}</div>"),
+        &[("r1", [0.0, 0.0, 44.0, 60.0])],
+    );
+}
+
+/// `flex: 1` items count with their contents where the container is sized by
+/// them, clipped or not (GitHub's release name was 0 px wide).
+#[test]
+fn growing_items_give_their_container_their_contents_width() {
+    check(
+        "<div style='float: left'><div id=g style='display: flex'>\
+         <a id=g1 style='flex: 1 1 0px; min-width: 0; overflow: hidden'><i class=w></i></a>\
+         <a id=g2 style='flex-shrink: 0'><i class=n></i></a></div></div>",
+        &[
+            ("g", [0.0, 0.0, 134.0, 10.0]),
+            ("g1", [0.0, 0.0, 90.0, 10.0]),
+            ("g2", [90.0, 0.0, 44.0, 10.0]),
+        ],
+    );
+    check(
+        "<div id=h style='float: left; display: flex'><a id=h1 style='flex: 1 1 0'><i class=w></i></a>\
+         <a id=h2 style='flex: 3'><i class=n></i></a></div>",
+        &[
+            ("h", [0.0, 0.0, 134.0, 10.0]),
+            ("h2", [90.0, 0.0, 44.0, 10.0]),
+        ],
+    );
+}
+
+/// Flex items with `aspect-ratio`: they do not shrink below what the ratio
+/// makes of their height (The Verge's thumbnails), and a `max-width` alone
+/// is no size (Stripe's cards wrapped).
+#[test]
+fn aspect_ratio_items() {
+    check(
+        "<div style='display: flex; width: 100px'>\
+         <div id=a style='contain: inline-size; height: 75px; aspect-ratio: 1'></div><i class=w></i></div>",
+        &[("a", [0.0, 0.0, 75.0, 75.0])],
+    );
+    check(
+        "<div style='display: flex; flex-wrap: wrap; gap: 16px; width: 1214px'>\
+         <div id=c1 style='display: flex; flex: 1; aspect-ratio: 816/676; max-width: 816px; \
+         flex-basis: calc(66.666% - 8px)'></div><div id=c2 style='display: flex; flex: 1; \
+         aspect-ratio: 400/676; max-width: 400px; flex-basis: calc(33.333% - 8px)'></div></div>",
+        &[
+            ("c1", [0.0, 0.0, 801.3, 670.4]),
+            ("c2", [817.3, 0.0, 396.7, 670.4]),
+        ],
+    );
+}
+
+/// An absolutely positioned inline box stands where `text-align` starts the
+/// line it is alone on (Apple's videos); a block-level one at the edge.
+#[test]
+fn static_positions_follow_text_align() {
+    let at = |align: &str, tag: &str| {
+        let page = load(&format!(
+            "{BASE}<div style='text-align: {align}; position: relative; width: 400px; height: 30px'>\
+             <{tag} id=s style='position: absolute; width: 100px; height: 20px'></{tag}></div>"
+        ));
+        page.rect("s").x
+    };
+    assert_eq!(at("center", "span"), 200.0);
+    assert_eq!(at("right", "span"), 400.0);
+    assert_eq!(at("left", "span"), 0.0);
+    assert_eq!(at("center", "div"), 0.0);
+}
+
+/// Only an inline block that clips sits on its bottom edge; an inline flex
+/// container keeps the baseline of its items (Wikipedia's menu buttons).
+#[test]
+fn clipped_inline_flex_keeps_its_baseline() {
+    let height = |display: &str| {
+        let page = load(&format!(
+            "{BASE}<div id=o style='font-size: 20px; line-height: 20px'>x<a style='display: {display}; \
+             align-items: flex-end; overflow: hidden; height: 32px; font-size: 20px; line-height: 20px'>x</a></div>"
+        ));
+        page.rect("o").height
+    };
+    assert_eq!(height("inline-flex"), 32.0);
+    assert!(height("inline-block") > 33.0);
+}
+
+/// Limited quirks mode has the line height quirk: a line with only a picture
+/// is as high as the picture (DuckDuckGo's plain results).
+#[test]
+fn limited_quirks_lines_have_no_strut() {
+    let tall = |doctype: &str| {
+        let page = load(&format!(
+            "{doctype}<style>i {{ display: inline-block; width: 16px; height: 16px; vertical-align: middle }}</style>\
+             <div id=l style='font-size: 14px; line-height: 23px'><i></i></div>"
+        ));
+        page.rect("l").height
+    };
+    let limited = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' \
+        'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>";
+    assert_eq!(tall(limited), 16.0);
+    assert!(tall("<!DOCTYPE html>") > 20.0);
+}

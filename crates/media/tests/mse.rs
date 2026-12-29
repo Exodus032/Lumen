@@ -486,3 +486,35 @@ fn one_buffer_with_pictures_and_sound_plays_to_the_end() {
         assert!((600..=920).contains(&rises), "{mime}: {rises} of 880 waves");
     }
 }
+
+/// `avc3`: the parameter sets come with the pictures, and the initialization
+/// segment may have none (the BBC's streams).
+#[test]
+fn parameter_sets_among_the_pictures_are_enough() {
+    let mut video = fixture("frag-avc3.mp4");
+    let record = video.windows(4).position(|w| w == b"avcC").expect("avcC") + 4;
+    for bare in [false, true] {
+        if bare {
+            // No SPS, no PPS; what follows is not read.
+            video[record + 5] &= 0xe0;
+            video[record + 6] = 0;
+        }
+        let mut player = Player::open_media_source(true, None);
+        let sb = player
+            .add_source_buffer("video/mp4;codecs=\"avc3.42C00B\";width=\"160\";height=\"90\"")
+            .expect("SourceBuffer");
+        assert_eq!(append_in_slices(&mut player, sb, &video, 4096), 1);
+        player.end_of_stream();
+        player.set_volume(0.0, true);
+        player.play();
+        let mut progress = Progress::new();
+        while !player.take_events().contains(&PlayerEvent::Ended) {
+            progress.check(&player);
+            let _ = player.surface().current_frame();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = player.state();
+        assert_eq!(state.video_size, Some((160, 90)), "{bare}");
+        assert_eq!(state.frames_decoded, 50, "{bare}");
+    }
+}

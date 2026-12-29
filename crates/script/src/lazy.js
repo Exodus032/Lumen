@@ -3222,7 +3222,7 @@ for (const prop of ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel'
 getters(HTMLElement.prototype, { nonce: [function () { return N.nonce(nid(this)); }, function (v) { N.setNonce(nid(this), String(v)); }] });
 reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
 // `draggable`: the attribute's state, else true for images and links.
-getters(HTMLElement.prototype, { draggable: [function () { const v = (this.getAttribute('draggable') || '').toLowerCase(); return v === 'true' || (v !== 'false' && (this.localName === 'img' || (this.localName === 'a' && this.hasAttribute('href')))); }, function (v) { this.setAttribute('draggable', v ? 'true' : 'false'); }] });
+getters(HTMLElement.prototype, { draggable: [function () { const v = (N.getAttr(nid(this), 'draggable') || '').toLowerCase(); return v === 'true' || (v !== 'false' && (this.localName === 'img' || (this.localName === 'a' && N.getAttr(nid(this), 'href') !== null))); }, function (v) { setAttr(nid(this), 'draggable', v ? 'true' : 'false'); }] });
 getters(HTMLElement.prototype, {
   hidden: [function () { const v = N.getAttr(nid(this), 'hidden'); return v === null ? false : v.toLowerCase() === 'until-found' ? 'until-found' : true; }, function (v) {
     if (typeof v === 'string' && v.toLowerCase() === 'until-found') setAttr(nid(this), 'hidden', 'until-found');
@@ -3394,7 +3394,7 @@ htmlClass('HTMLAnchorElement', ['a'], p => {
 htmlClass('HTMLTrackElement', ['track'], p => {
   reflect(p, [['src', 'src', 'url'], ['srclang'], ['label'], ['default', 'default', 'bool']]);
   getters(p, {
-    kind: [function () { return this.track.kind; }, function (v) { this.setAttribute('kind', v); }],
+    kind: [function () { return this.track.kind; }, function (v) { setAttr(nid(this), 'kind', v); }],
     track() { I.loadChunk('media'); return I.trackOf(this); },
     readyState() { I.loadChunk('media'); return I.trackState(this); },
   });
@@ -3409,8 +3409,8 @@ htmlClass('HTMLImageElement', ['img'], p => {
   getters(p, {
     // Rendered size; an image without a box reports its attribute or
     // natural size.
-    width: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[2]); const v = parseInt(this.getAttribute('width'), 10); return isNaN(v) ? N.imgState(nid(this))[0] : v; }, function (v) { this.setAttribute('width', String(v | 0)); }],
-    height: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[3]); const v = parseInt(this.getAttribute('height'), 10); return isNaN(v) ? N.imgState(nid(this))[1] : v; }, function (v) { this.setAttribute('height', String(v | 0)); }],
+    width: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[2]); const v = parseInt(N.getAttr(nid(this), 'width'), 10); return isNaN(v) ? N.imgState(nid(this))[0] : v; }, function (v) { setAttr(nid(this), 'width', String(v | 0)); }],
+    height: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[3]); const v = parseInt(N.getAttr(nid(this), 'height'), 10); return isNaN(v) ? N.imgState(nid(this))[1] : v; }, function (v) { setAttr(nid(this), 'height', String(v | 0)); }],
     naturalWidth() { return N.imgState(nid(this))[0]; },
     naturalHeight() { return N.imgState(nid(this))[1]; },
     complete() { return N.imgState(nid(this))[2] !== 1; },
@@ -3440,7 +3440,7 @@ htmlClass('HTMLImageElement', ['img'], p => {
 htmlClass('HTMLScriptElement', ['script'], p => {
   reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for']]);
   getters(p, {
-    async: [function () { return this.hasAttribute('async') || !N.connected(nid(this)); }, function (v) { this.toggleAttribute('async', !!v); }],
+    async: [function () { const id = nid(this); return N.getAttr(id, 'async') !== null || !N.scriptInOrder(id, false) && !N.connected(id); }, function (v) { N.scriptInOrder(nid(this), true); if (v) setAttr(nid(this), 'async', ''); else removeAttr(nid(this), 'async'); }],
     text: [function () { return N.text(nid(this)); }, function (v) { this.textContent = v; }],
   });
   defineProps(p.constructor, { supports(t) { return t === 'classic' || t === 'module' || t === 'importmap'; } });
@@ -4169,7 +4169,7 @@ getters(Document.prototype, {
   // The colours are attributes of `<body>` by their old names.
   ...Object.fromEntries([['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'], ['alinkColor', 'alink'], ['bgColor', 'bgcolor']].map(([k, a]) => [k, [
     function () { const b = this.body; return b && b.localName === 'body' ? b.getAttribute(a) ?? '' : ''; },
-    function (v) { const b = this.body; if (b && b.localName === 'body') b.setAttribute(a, v === null ? '' : v); },
+    function (v) { const b = this.body; if (b && b.localName === 'body') setAttr(nid(b), a, v === null ? '' : v); },
   ]])),
   applets() { nid(this); return memo(this, 'applets', () => liveElements(() => [])); },
   webkitHidden() { return this.hidden; },
@@ -5041,8 +5041,9 @@ function openUrl(el, s, url) {
   }
   s.networkState = NET_LOADING;
   s.currentSrc = url;
-  // `preload="none"` (without `autoplay`) fetches nothing until play().
-  if (!s.force && s.paused && N.getAttr(s.node, 'preload') === 'none' && !has(el, 'autoplay')) {
+  // `preload="none"` (without `autoplay`) fetches nothing until play(). (What
+  // the page itself holds is there already: `sourceopen` does not wait.)
+  if (!s.force && s.paused && !url.startsWith('blob:') && N.getAttr(s.node, 'preload') === 'none' && !has(el, 'autoplay')) {
     s.deferred = true;
     s.networkState = NET_IDLE;
     fire(el, 'suspend');
@@ -6021,7 +6022,7 @@ const videoInit = p => {
   reflect(p, [['poster', 'poster', 'url'], ['playsInline', 'playsinline', 'bool']]);
   const reflected = 'disablepictureinpicture';
   getters(p, { disablePictureInPicture: [function () { return has(this, reflected); }, function (v) {
-    if (v) { setAttr(nid(this), reflected, ''); if (PICTURE.el === this) { M.picture(null); leavePicture(false); } } else this.removeAttribute(reflected);
+    if (v) { setAttr(nid(this), reflected, ''); if (PICTURE.el === this) { M.picture(null); leavePicture(false); } } else removeAttr(nid(this), reflected);
   }] });
   getters(p, {
     videoWidth() { return stateOf(this).videoWidth; },
@@ -6306,7 +6307,7 @@ I.mediaReady = true;
 const { I, N } = this;
 I.loadChunk('dom');
 const G = globalThis;
-const { ID, KEY, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, wrap, insertNode, removeNode, staticList, document, dispatch,
+const { ID, KEY, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, removeAttr, nid, wrap, insertNode, removeNode, staticList, document, dispatch,
   Event, SubmitEvent, reflect, defineHtmlClass: htmlClass, tokenList } = I;
 // Form-control natives (`forms.rs`): the page owns control state.
 const F = I.F || (I.F = N.forms());
@@ -6326,7 +6327,7 @@ const popoverInvoker = p => getters(p, {
     const v = N.getAttr(this[ID], 'popovertarget');
     return v && root.getElementById ? root.getElementById(v) : null;
   }, function (el) {
-    if (el == null) { popoverTargets.delete(this); this.removeAttribute('popovertarget'); return; }
+    if (el == null) { popoverTargets.delete(this); removeAttr(nid(this), 'popovertarget'); return; }
     if (!I.isA(el, 1)) throw new TypeError(`Failed to set the 'popoverTargetElement' property on '${this.constructor.name}': Failed to convert value to 'Element'.`);
     popoverTargets.set(this, el);
     setAttr(this[ID], 'popovertarget', '');
@@ -6349,7 +6350,7 @@ const commandInvoker = p => getters(p, {
     if (el && v === '') return el.getRootNode() === this.getRootNode() ? el : null;
     return v ? wrap(N.byIdIn(this.getRootNode()[ID], v)) : null;
   }, function (el) {
-    if (el == null) { commandTargets.delete(this); this.removeAttribute('commandfor'); return; }
+    if (el == null) { commandTargets.delete(this); removeAttr(nid(this), 'commandfor'); return; }
     if (!I.isA(el, 1)) throw new TypeError("Failed to set the 'commandForElement' property on 'HTMLButtonElement': Failed to convert value to 'Element'.");
     commandTargets.set(this, el);
     setAttr(this[ID], 'commandfor', '');
@@ -6825,7 +6826,7 @@ htmlClass('HTMLInputElement', ['input'], p => {
       m.key = hs.join();
       m.list = v;
     }],
-    webkitdirectory: [function () { return N.getAttr(this[ID], 'webkitdirectory') !== null; }, function (v) { if (v) setAttr(this[ID], 'webkitdirectory', ''); else this.removeAttribute('webkitdirectory'); }],
+    webkitdirectory: [function () { return N.getAttr(this[ID], 'webkitdirectory') !== null; }, function (v) { if (v) setAttr(this[ID], 'webkitdirectory', ''); else removeAttr(this[ID], 'webkitdirectory'); }],
     list() { const l = N.getAttr(this[ID], 'list'); const t = l ? N.byIdIn(treeRoot(this[ID]), l) : null; return t != null && N.name(t) === 'datalist' ? wrap(t) : null; },
   });
   defineProps(p, {

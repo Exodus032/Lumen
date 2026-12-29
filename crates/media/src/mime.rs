@@ -48,7 +48,8 @@ enum Container {
 /// A codec string this crate can decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecName {
-    /// `avc1.PPCCLL` (H.264 / AVC).
+    /// `avc1.PPCCLL` (H.264 / AVC), also `avc3` (parameter sets among the
+    /// pictures).
     Avc1 {
         profile: u8,
         level: u8,
@@ -175,7 +176,10 @@ pub(crate) fn classify(codec: &str) -> Option<CodecName> {
     if let Some(rest) = codec.strip_prefix("av01.") {
         return av1(rest);
     }
-    if let Some(rest) = codec.strip_prefix("avc1.") {
+    if let Some(rest) = codec
+        .strip_prefix("avc1.")
+        .or_else(|| codec.strip_prefix("avc3."))
+    {
         if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -420,11 +424,6 @@ pub fn is_type_supported(mime: &str) -> bool {
         _ => return false,
     }
     for codec in &parsed.codecs {
-        // (Parameter sets are inside the stream anyway.)
-        let inside = codec
-            .strip_prefix("avc3.")
-            .filter(|_| parsed.container == Container::Ts);
-        let codec = &inside.map_or_else(|| codec.clone(), |rest| format!("avc1.{rest}"));
         let Some(classified) = classify(codec) else {
             return false;
         };
@@ -488,18 +487,16 @@ pub fn source_buffer_kinds(mime: &str) -> Option<Vec<mp4::Kind>> {
     }
     let parsed = parse(mime)?;
     let is_video = |codec: &String| {
-        // (`avc3` only comes in transport streams.)
-        codec.starts_with("avc3.")
-            || matches!(
-                classify(codec),
-                Some(
-                    CodecName::Avc1 { .. }
-                        | CodecName::Hevc { .. }
-                        | CodecName::Av1 { .. }
-                        | CodecName::Vp8
-                        | CodecName::Vp9
-                )
+        matches!(
+            classify(codec),
+            Some(
+                CodecName::Avc1 { .. }
+                    | CodecName::Hevc { .. }
+                    | CodecName::Av1 { .. }
+                    | CodecName::Vp8
+                    | CodecName::Vp9
             )
+        )
     };
     if parsed.codecs.is_empty() {
         // The types of bare frames say it all; a transport stream's does not.
@@ -569,6 +566,11 @@ mod tests {
             CanPlay::Maybe
         );
         assert!(is_type_supported("video/mp4; codecs=\"avc1.640033\""));
+        // What the BBC's player asks.
+        let inside = "video/mp4;codecs=\"avc3.64001F\";width=\"960\";height=\"540\"";
+        assert!(is_type_supported(inside));
+        assert_eq!(can_play(inside), CanPlay::Probably);
+        assert_eq!(source_buffer_kinds(inside), Some(vec![mp4::Kind::Video]));
         assert!(!is_type_supported("video/mp4; codecs=\"avc1.640035\""));
         // High 10 profile is not decoded.
         assert_eq!(can_play("video/mp4; codecs=\"avc1.6e001e\""), CanPlay::No);

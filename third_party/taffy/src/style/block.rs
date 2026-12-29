@@ -39,6 +39,13 @@ pub trait BlockItemStyle: CoreStyle {
         false
     }
 
+    /// Lumen patch: where the empty line an absolutely positioned box is on starts, as a part of
+    /// the container's width (`None`: at the container's start edge).
+    #[inline(always)]
+    fn static_align(&self) -> Option<f32> {
+        None
+    }
+
     /// How an out-of-flow (absolutely positioned) child is aligned in the block axis of its
     /// static-position rectangle (`align-self`). `None` corresponds to `normal`/`auto`.
     #[inline(always)]
