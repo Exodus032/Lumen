@@ -376,3 +376,134 @@ fn fit_content_rows() {
         (254.0, 230.0)
     );
 }
+
+/// Controls stand between their insets like any box (since Chromium 150), and
+/// are none of the boxes of a table.
+#[test]
+fn controls_fill_their_insets() {
+    let place = |tag: &str, style: &str| {
+        let page = load(&format!(
+            "{BASE}<div style='position: relative; width: 300px; height: 60px'>\
+             <{tag} id=c style='padding: 0; border: 0; margin: 0; {style}'></div>"
+        ));
+        page.rect("c")
+    };
+    for tag in ["button", "input", "select", "textarea", "input type=button"] {
+        let whole = place(tag, "position: absolute; inset: 0");
+        assert_eq!(whole, Rect::new(0.0, 0.0, 300.0, 60.0), "{tag}");
+        let cell = place(tag, "display: table-cell; width: 50%; height: 50px");
+        assert_eq!(cell.size(), Size::new(150.0, 50.0), "{tag}");
+    }
+    assert!(place("button", "position: absolute; top: 0; left: 0").width < 50.0);
+    let picture = place("canvas", "display: table-cell; width: 50%; height: 50px");
+    assert_eq!(picture.size(), Size::new(150.0, 50.0));
+}
+
+/// An `<svg>` without a `viewBox` has no ratio.
+#[test]
+fn svgs_without_a_view_box_have_no_ratio() {
+    let page = load(&format!(
+        "{BASE}<style>svg {{ display: block }}</style><svg id=a style='height: 48px'></svg>\
+         <svg id=b style='width: 48px'></svg><svg id=c viewBox='0 0 20 10' style='height: 48px'></svg>\
+         <svg id=d width=40 height=20 style='height: 40px'></svg>"
+    ));
+    let size = |id: &str| (page.rect(id).width, page.rect(id).height);
+    assert_eq!(size("a"), (300.0, 48.0));
+    assert_eq!(size("b"), (48.0, 150.0));
+    assert_eq!(size("c"), (96.0, 48.0));
+}
+
+/// Sizes from contents: a query container has none, whatever its `width`;
+/// `max-width: max-content` limits; a percentage height is known in the only
+/// row of a grid with a height.
+#[test]
+fn sizes_from_contents_of_containers_limits_and_rows() {
+    let page = load(&format!(
+        "{BASE}<style>s {{ display: inline-block; width: 157px; height: 10px }}
+         .o {{ width: min-content }} .f {{ display: flex; width: 700px }}</style>
+         <div class=o id=a><div style='width: 100%; container-type: inline-size'><s></s></div></div>
+         <div class=o id=b style='display: grid'><div style='width: 100%; container-type: inline-size;
+           padding: 0 5px'><s></s></div></div>
+         <div class=f><div id=c style='flex: 1; max-width: max-content'><s></s></div>\
+           <div id=d style='flex: 2; min-width: 0'></div></div>
+         <div class=f><div id=e style='flex: 1; max-width: min-content'><s></s><s></s></div></div>
+         <div class=f style='height: 40px; align-items: center'><div id=g style='display: grid;
+           height: 26px; place-items: center'><svg id=h viewBox='0 0 100 20' width='100%'
+           height='100%'></svg></div></div>"
+    ));
+    let width = |id: &str| page.rect(id).width;
+    assert_eq!(width("a"), 0.0);
+    assert_eq!(width("b"), 10.0);
+    assert_eq!((width("c"), width("d")), (157.0, 543.0));
+    assert_eq!(width("e"), 157.0);
+    assert_eq!((width("g"), width("h")), (130.0, 130.0));
+}
+
+/// The text of a button taller than it stands on the line of the text beside
+/// it, in flow, in a flex row and when the button is reused.
+#[test]
+fn tall_buttons_share_the_baseline_of_their_text() {
+    let page = load(&format!(
+        "{BASE}<style>button {{ padding: 0; border: 0; margin: 0; width: 50px; height: 50px }}
+         div, button, span {{ font: 16px/20px serif }} em {{ display: block }}</style>
+         <div id=a><button id=b>x</button><span>y</span></div>
+         <div id=c><button id=d style='overflow: hidden'><em>x</em></button><span>y</span></div>
+         <div id=e style='display: flex; align-items: baseline'><button id=f>x</button><span id=g>y</span></div>"
+    ));
+    for (line, button) in [("a", "b"), ("c", "d"), ("e", "f")] {
+        assert_eq!(page.rect(line).height, 50.0, "{line}");
+        assert_eq!(page.rect(button).y, page.rect(line).y, "{button}");
+    }
+    assert_eq!(page.rect("g").y, page.rect("e").y + 15.0);
+}
+
+/// Columns are balanced in a flex and a grid item too (openai.com's footer
+/// had everything in the first one).
+#[test]
+fn columns_of_items_are_balanced() {
+    for display in ["block", "flex", "grid"] {
+        let page = load(&format!(
+            "{BASE}<style>p {{ margin: 0; height: 100px; break-inside: avoid }}</style>
+             <div id=o style='display: {display}; width: 424px'>
+             <div id=m style='columns: 2; column-gap: 24px; flex: 1'><div><p><p></div>\
+             <div><p id=c><p id=d></div></div></div>"
+        ));
+        assert_eq!(page.rect("o").height, 200.0, "{display}");
+        assert_eq!(page.rect("m").height, 200.0, "{display}");
+        assert_eq!(
+            page.rect("c"),
+            Rect::new(224.0, 0.0, 200.0, 100.0),
+            "{display}"
+        );
+        assert_eq!(page.rect("d").y, 100.0, "{display}");
+    }
+}
+
+/// Columns are even below a given height or limit too, unless `column-fill`
+/// says otherwise or they do not fit (Chromium's numbers).
+#[test]
+fn columns_with_a_height_are_balanced() {
+    let columns = |style: &str| {
+        let page = load(&format!(
+            "{BASE}<style>i {{ height: 20px }}</style><div id=m style='columns: 2; \
+             column-gap: 20px; width: 420px; {style}'><i id=a></i><i id=b></i><i id=c></i>\
+             <i id=d></i></div>"
+        ));
+        let at = |id: &str| (page.rect(id).x, page.rect(id).y);
+        (page.rect("m").height, at("b"), at("c"), at("d"))
+    };
+    let even = ((0.0, 20.0), (220.0, 0.0), (220.0, 20.0));
+    let one = ((0.0, 20.0), (0.0, 40.0), (0.0, 60.0));
+    let each = ((220.0, 0.0), (440.0, 0.0), (660.0, 0.0));
+    for (style, height, places) in [
+        ("height: 300px", 300.0, even),
+        ("height: 300px; column-fill: auto", 300.0, one),
+        ("height: 30px", 30.0, each),
+        ("max-height: 30px", 30.0, each),
+        ("min-height: 100px", 100.0, even),
+        ("max-height: 200px; column-fill: auto", 80.0, one),
+    ] {
+        let (h, b, c, d) = columns(style);
+        assert_eq!((h, (b, c, d)), (height, places), "{style}");
+    }
+}

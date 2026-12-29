@@ -90,3 +90,7 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   min-content size does not raise it, and space beyond the limits for minimum
   contributions is shared with the other intrinsic tracks (lichess.org's
   lobby).
+- `src/compute/grid/mod.rs`: percentage heights resolve against the height of
+  a grid with a single `auto` row while its columns are sized, as after the
+  re-run, which a request for the size alone does not get to (the logo in
+  bbc.com's news heading made its box 0 px wide).
