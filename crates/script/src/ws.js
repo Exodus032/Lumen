@@ -12,7 +12,7 @@ const esById = new Map();
 const CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3;
 const ES_CLOSED = 2;
 const CloseEvent = evClass(Event, 'CloseEvent', { code: 0, reason: '', wasClean: false });
-const urlClass = () => { if (!G.URL) I.loadChunk('url'); return G.URL; };
+const urlClass = () => { if (!I.ours.URL) I.loadChunk('url'); return I.ours.URL; };
 function utf8Len(s) {
   let n = 0;
   for (let i = 0; i < s.length; i++) {

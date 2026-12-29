@@ -754,6 +754,11 @@ pub struct Document {
     dragged: HashMap<NodeId, crate::frameset::Dragged>,
     /// See [`Self::may_have_name`]; absent: nothing has a name.
     names: Option<Box<NameFilter>>,
+    /// See [`Self::unseen`]: the last node the parser got to and the end of
+    /// those it made.
+    parser: Option<(NodeId, NodeId)>,
+    /// See [`Self::open_body`].
+    opened_body: Option<NodeId>,
 }
 
 /// A Bloom filter: which names may be in a set that only grows.
@@ -833,7 +838,66 @@ impl Document {
             animated: HashMap::new(),
             dragged: HashMap::new(),
             names: None,
+            parser: None,
+            opened_body: None,
         }
+    }
+
+    /// A script element that was made by script runs as soon as it is there
+    /// (HTML's "force async"), until its `async` was set in either way: then
+    /// the attribute decides, and without it the script waits for those
+    /// inserted before it. The parser's scripts are like that from the start.
+    pub fn script_in_order(&self, id: NodeId) -> bool {
+        self.ordered_scripts.contains(&id)
+    }
+
+    /// See [`Self::script_in_order`].
+    pub fn order_script(&mut self, id: NodeId) {
+        if self.element(id).is_some_and(ElementData::is_script) {
+            self.ordered_scripts.insert(id);
+        }
+    }
+
+    /// The whole source is parsed before the first script runs. A script that
+    /// blocks the parser must not find what comes after it: the parser is at
+    /// the script `at` (`None`: at the end) and made the first `made` nodes.
+    /// Returns the nodes that came into view.
+    pub fn parser_moves(&mut self, at: Option<NodeId>, made: usize) -> std::ops::Range<usize> {
+        let from = self.parser.map_or(0, |(last, _)| last.index() + 1);
+        // (A script's text is seen with it.)
+        let to = at.map(|at| self.descendants(at).last().unwrap_or(at));
+        let parser = to.map(|last| (last, NodeId::from_index(made)));
+        if parser != self.parser {
+            self.parser = parser;
+            self.tree_version += 1;
+        }
+        from..to.map_or(made, |last| last.index() + 1)
+    }
+
+    /// Whether script cannot see `id` yet (see [`Self::parser_moves`]).
+    pub fn unseen(&self, id: NodeId) -> bool {
+        self.parser
+            .is_some_and(|(last, end)| id > last && id < end && self.opened_body != Some(id))
+    }
+
+    /// A script in the head wrote something that belongs into `body`: script
+    /// sees the body, still without what the source has in it.
+    pub fn open_body(&mut self, body: NodeId) {
+        self.opened_body = Some(body);
+        self.tree_version += 1;
+    }
+
+    /// The first child of `parent` that script cannot see yet: what it adds
+    /// at the end comes before that.
+    pub fn first_unseen_child(&self, parent: NodeId) -> Option<NodeId> {
+        self.parser?;
+        let mut first = None;
+        let mut child = self.node(parent).last_child();
+        while let Some(c) = child.filter(|&c| self.unseen(c)) {
+            first = child;
+            child = self.node(c).prev_sibling();
+        }
+        first
     }
 
     /// Whether an element may have `name` as its `id` or `name` attribute.
@@ -1132,17 +1196,6 @@ impl Document {
         } else {
             self.failed_images.remove(&id)
         }
-    }
-
-    /// Whether script has set the `async` property of the `<script>`: without
-    /// the attribute it then runs behind the others of that kind inserted
-    /// before it, not as soon as it is there (HTML's "force async").
-    pub fn script_in_order(&self, id: NodeId) -> bool {
-        self.ordered_scripts.contains(&id)
-    }
-
-    pub fn put_script_in_order(&mut self, id: NodeId) {
-        self.ordered_scripts.insert(id);
     }
 
     /// `element.nonce = nonce`: the attribute does not follow.
@@ -1512,6 +1565,11 @@ impl Document {
             self.note_names(&e.attrs);
         }
         while let Some(id) = self.free.pop() {
+            // (Their numbers say that script does not see them yet.)
+            if self.unseen(id) {
+                self.recycled.push(id);
+                continue;
+            }
             // A revived slot (linked again through a stale id) is in use.
             if self.nodes[id.index()].recycled {
                 self.nodes[id.index()] = Node::new(data);
@@ -1759,6 +1817,8 @@ impl Document {
         let value = value.into();
         if name == "nonce" {
             self.nonces.remove(&id);
+        } else if name == "async" {
+            self.order_script(id);
         }
         self.note_name(name, &value);
         if let Some(e) = self.nodes[id.index()].as_element_mut() {
