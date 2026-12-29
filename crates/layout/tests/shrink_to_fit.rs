@@ -354,8 +354,8 @@ fn fit_content_rows() {
             "{BASE}<style>i {{ display: block }}</style>
              <div style='display: grid; row-gap: 15px; grid-template-rows: {rows}'>
              <i style='grid-area: 1/1/3; height: {over}px'></i>
-             <b id=a style='grid-area: 1/2; {style}'><i style='height: 800px'></i></b>
-             <b id=b style='grid-area: 2/2; overflow: hidden'><i style='height: 200px'></i></b></div>"
+             <u id=a style='display: block; grid-area: 1/2; {style}'><i style='height: 800px'></i></u>
+             <u id=b style='display: block; grid-area: 2/2; overflow: hidden'><i style='height: 200px'></i></u></div>"
         ));
         (page.rect("a").height, page.rect("b").height)
     };
