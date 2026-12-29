@@ -93,7 +93,14 @@ impl Look {
     }
 }
 
-type Rows = [[f32; 3]; 3];
+pub(crate) type Rows = [[f32; 3]; 3];
+
+/// What linear light of BT.601's red, green and blue is on the screen.
+pub(crate) fn screen_of_bt601() -> Rows {
+    let (source, back) = (to_xyz(6), inverse(&to_xyz(1)));
+    let columns = [0, 1, 2].map(|c| apply(&back, [source[0][c], source[1][c], source[2][c]]));
+    [0, 1, 2].map(|r| columns.map(|column| column[r]))
+}
 
 /// Columns: X, Y and Z of red, green and blue.
 fn to_xyz(primaries: u8) -> Rows {

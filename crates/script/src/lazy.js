@@ -8006,11 +8006,15 @@ const importKey = (format, keyData, alg, extractable, usages) => {
     const algorithm = { name, namedCurve: curve };
     if (format === 'spki' || format === 'pkcs8') {
       const privateKey = format === 'pkcs8';
-      return makeKey(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), given(keyData));
+      const der = given(keyData);
+      let point;
+      try { point = N.subtleEcParts(der, privateKey); } catch (_) {}
+      if (!point || point[0] !== curve) throw domErr('DataError', '');
+      return makeKey(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
     }
     if (format === 'raw') {
       const p = bytesOfLatin(given(keyData));
-      const cb = CURVE_BITS[curve] / 8;
+      const cb = Math.ceil(CURVE_BITS[curve] / 8);
       if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
       const der = N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), '');
       return makeKey('public', extractable, algorithm, checkUsages(name, usages), der);
@@ -10248,7 +10252,9 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
   const open = text.indexOf('{');
   const head = (open < 0 ? text.replace(/;$/, '') : text.slice(0, open)).trim();
   const body = open < 0 ? null : text.slice(open + 1, text.lastIndexOf('}'));
-  const s = { text, sheet, parent, changed, type: 0, nested };
+  const s = { text, sheet, parent, changed, type: 0, nested, edited: false };
+  const report = changed;
+  changed = s.changed = () => { s.edited = true; if (report) report(); };
   let C;
   if (keyframe) { C = CSSKeyframeRule; s.type = 8; s.selector = head; s.style = ruleStyle(body || '', changed); }
   else if (head[0] === '@') {
@@ -10306,6 +10312,13 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
   }
   return Object.setPrototypeOf({ [KEY]: s }, C.prototype);
 }
+// What the engine reads of a rule: its source until script edits it. (Its
+// `cssText` can say less: the longhands of `font: var(--f); line-height: 1`
+// serialize as empty.)
+function engineText(rule) {
+  const { edited, text } = rule[KEY];
+  return edited || (text.includes('{') && !text.endsWith('}')) ? rule.cssText : text;
+}
 function insertInto(rules, text, index, sheet, parent, changed, nested) {
   index = index === undefined ? 0 : index >>> 0;
   if (index > rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'insertRule' on '${parent.constructor.name}': the index ${index} must be less than or equal to the length of the rule list.`);
@@ -10351,7 +10364,7 @@ function flushSheets() {
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
-    let text = s.constructed && s.disabled ? '' : s.rules.map(r => r.cssText).join('\n');
+    let text = s.constructed && s.disabled ? '' : s.rules.map(engineText).join('\n');
     // (The media of an element's sheet are its attribute's until script
     // changes the list.)
     const media = text === '' ? '' : s.constructed ? s.sheet.media.mediaText : s.ownMedia || '';
@@ -11465,7 +11478,7 @@ function docSheet(l) {
     if (sheetsPending.size || heldScript < 0) return;
     const id = heldScript;
     heldScript = -1;
-    queueMicrotask(() => { N.docUnblock(); N.docRun(id, report); docPump(-1); });
+    queueMicrotask(() => { N.docUnblock(id); N.docRun(id, report); docPump(-1); });
   };
   I.listen.call(l, 'load', done);
   I.listen.call(l, 'error', done);
@@ -11473,7 +11486,7 @@ function docSheet(l) {
 function docBlock(s) {
   // (Resumed after the event's other listeners: the page's `onerror`
   // attribute handler registers later than this.)
-  const go = () => { I.unlisten.call(s, 'load', go); I.unlisten.call(s, 'error', go); queueMicrotask(() => { N.docUnblock(); docPump(-1); }); };
+  const go = () => { I.unlisten.call(s, 'load', go); I.unlisten.call(s, 'error', go); queueMicrotask(() => { if (N.docUnblock(nid(s))) docPump(-1); }); };
   I.listen.call(s, 'load', go);
   I.listen.call(s, 'error', go);
 }

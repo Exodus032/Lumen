@@ -641,7 +641,7 @@ impl DocState {
         self.with_block_in_inline_boxes(node, rects)
     }
 
-    /// An inline element's client rects also cover the block-level children
+    /// An inline element's client rects also cover the block-level boxes
     /// it contains, each as wide as the anonymous block-in-inline box around
     /// it (its block container's content box), and drop the empty line
     /// fragments around them (Chrome: a custom element left `display:
@@ -657,19 +657,31 @@ impl DocState {
         if !inline(node) {
             return own;
         }
-        let blocks: Vec<NodeId> = self
-            .doc
-            .flat_children(node)
-            .filter(|&c| {
-                self.styles.get(c).is_some_and(|s| {
-                    !s.display.is_inline_level()
-                        && s.display != Display::None
-                        && s.display != Display::Contents
-                        && s.float == lumen_common::style::Float::None
-                        && !matches!(s.position, Position::Absolute | Position::Fixed)
-                })
-            })
-            .collect();
+        // (Also those in inline boxes and `display: contents`, such as a
+        // slot, inside.)
+        let mut blocks: Vec<NodeId> = Vec::new();
+        let mut inner: Vec<NodeId> = self.doc.flat_children(node).collect();
+        inner.reverse();
+        while let Some(c) = inner.pop() {
+            let Some(s) = self.styles.get(c) else {
+                continue;
+            };
+            if s.float != lumen_common::style::Float::None
+                || matches!(s.position, Position::Absolute | Position::Fixed)
+            {
+                continue;
+            }
+            match s.display {
+                Display::Inline | Display::Contents => {
+                    let at = inner.len();
+                    inner.extend(self.doc.flat_children(c));
+                    inner[at..].reverse();
+                }
+                Display::None => {}
+                display if display.is_inline_level() => {}
+                _ => blocks.push(c),
+            }
+        }
         if blocks.is_empty() {
             return own;
         }
@@ -871,7 +883,7 @@ impl DocState {
             snap_events: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
-            loader: Loader::new(parts.fetch),
+            loader: Loader::new(parts.fetch, parts.wake.clone()),
             wake: parts.wake,
             place: parts.place,
             engines: parts.engines,
@@ -4525,26 +4537,10 @@ impl ScriptHost for DocState {
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
         }
-
-        if self.layout.has_sticky()
-            && let Some(shifts) = self.layout.sticky_shifts()
-        {
-            let mut parent = vec![usize::MAX; shifts.len()];
-            for (i, f) in self.layout.fragments.iter().enumerate() {
-                for c in &f.children {
-                    if let Some(p) = parent.get_mut(c.index()) {
-                        *p = i;
-                    }
-                }
-            }
-            let mut i = first;
-            while let Some(shift) = shifts.get(i) {
-                for r in [&mut rect, &mut padding] {
-                    r.x += shift.x;
-                    r.y += shift.y;
-                }
-                i = parent[i];
-            }
+        let moved = self.layout.sticky_offset(first, &self.geometry);
+        for r in [&mut rect, &mut padding] {
+            r.x += moved.x;
+            r.y += moved.y;
         }
         Some((rect, padding))
     }

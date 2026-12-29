@@ -639,8 +639,13 @@ fn dynamic_import_resolves() {
         "export default 'dyn';",
     );
     let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
-    f.run("import('./m.js').then(m => console.log(m.default));");
-    assert_eq!(f.host.borrow().logs(), ["dyn"]);
+    f.run("import('./m.js').then(m => console.log(m.default)); console.log('goes on');");
+    let done = |f: &Fixture| f.host.borrow().logs().len() == 2;
+    assert!(f.pump_until(Duration::from_secs(20), done));
+    assert_eq!(f.host.borrow().logs(), ["goes on", "dyn"]);
+    // One the engine has needs no turn.
+    f.run("import('./m.js').then(m => console.log('again ' + m.default));");
+    assert_eq!(f.host.borrow().logs()[2..], ["again dyn"]);
 }
 
 /// Two modules that import each other are linked as one graph and evaluated
@@ -1262,7 +1267,7 @@ fn stripped_function_source_survives_the_module_store_round_trip() {
 #[test]
 fn stripped_function_source_is_fetched_again_and_verified() {
     let lib = format!(
-        "var answer = function named(a) {{ return a + 1; }};\n/*{}*/",
+        "var answer = function named(a) {{ return a + 1; }}, other = () => 7;\n/*{}*/",
         "x".repeat(20 << 10)
     );
     let url = Url::parse("https://example.com/lib.js").unwrap();
@@ -1277,8 +1282,8 @@ fn stripped_function_source_is_fetched_again_and_verified() {
             "function named(a) { return a + 1; }",
             2,
         ),
-        // Failed fetch: retried in the next entry.
-        (None, native, 2),
+        // Failed fetch: retried in every entry.
+        (None, native, 3),
     ];
     for (body, expected, fetches) in cases {
         let mut doc = doc();
@@ -1303,7 +1308,9 @@ fn stripped_function_source_is_fetched_again_and_verified() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(urls(), vec![url.clone()], "one fetch per entry: {body:?}");
-        f.eval("answer.toString()");
+        // (What was asked for before is known.)
+        assert_eq!(f.eval("answer.toString()"), expected);
+        f.eval("other.toString()");
         assert_eq!(urls().len(), fetches, "{body:?}");
     }
 }

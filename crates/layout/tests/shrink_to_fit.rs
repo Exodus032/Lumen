@@ -255,3 +255,40 @@ fn sizes_of_controls_without_their_native_look() {
     assert_eq!(page.rect("n").size(), Size::new(13.0, 13.0));
     assert_eq!(page.rect("s").width, 100.0, "border-box");
 }
+
+/// A float behind a full line whose last space hangs stands below the line
+/// (it was not placed at all).
+#[test]
+fn floats_after_a_full_line_are_placed() {
+    let page = load(&format!(
+        "{BASE}<style>div {{ width: 400px }} b {{ display: inline-block; width: 100%; height: 20px;
+           vertical-align: top }}
+         .f {{ float: right; width: 30px; height: 10px; margin: 5px 0 2px }}</style>
+         <div id=one style='display: flow-root'><b></b> <a class=f id=a></a> </div>
+         <div style='display: flow-root'><b></b> <a class=f id=c></a><a class=f id=d></a> </div>
+         <div style='display: flow-root'><b></b><a class=f id=e></a></div>"
+    ));
+    assert_eq!(page.rect("a"), Rect::new(370.0, 25.0, 30.0, 10.0));
+    assert_eq!(page.rect("one").height, 37.0, "it contains the float");
+    assert_eq!(page.rect("c"), Rect::new(370.0, 62.0, 30.0, 10.0));
+    assert_eq!(page.rect("d"), Rect::new(340.0, 62.0, 30.0, 10.0));
+    assert_eq!(page.rect("e"), Rect::new(370.0, 99.0, 30.0, 10.0));
+}
+
+/// The explicit grid has at least the tracks of `grid-template-areas`
+/// (Chromium's numbers; everything stood in one column).
+#[test]
+fn template_areas_make_tracks() {
+    let page = load(&format!(
+        "{BASE}<style>div {{ width: 600px; display: grid;            grid-template-areas: 'title button' 'subtitle low' }}
+         b {{ grid-area: title }} i {{ height: 10px }}</style>
+         <div style='grid-template-columns: 100px'><b></b><i id=a></i><i id=b></i></div>
+         <div style='grid-template-columns: 100px; grid-auto-columns: 50px'><b></b><i id=c></i></div>
+         <div style='grid-template-columns: 100px; grid-template-rows: 20px'>           <b></b><i id=d style='grid-column: -2'></i><i id=e></i></div>"
+    ));
+    assert_eq!(page.rect("a"), Rect::new(100.0, 0.0, 500.0, 10.0));
+    assert_eq!(page.rect("b"), Rect::new(0.0, 10.0, 100.0, 10.0));
+    assert_eq!(page.rect("c"), Rect::new(100.0, 20.0, 50.0, 10.0));
+    assert_eq!(page.rect("d"), Rect::new(100.0, 30.0, 500.0, 10.0));
+    assert_eq!(page.rect("e"), Rect::new(0.0, 50.0, 100.0, 10.0));
+}

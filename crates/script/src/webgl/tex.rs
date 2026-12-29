@@ -11,7 +11,6 @@
 use std::sync::LazyLock;
 
 use super::lanes::{from_i32, to_i32};
-use super::tabs::Room;
 
 /// GL enums of formats, types and texture parameters.
 #[allow(dead_code)]
@@ -461,6 +460,9 @@ pub struct Image {
     pub data: Texels,
     /// Stencil values of depth-stencil and stencil formats.
     pub stencil: Vec<u8>,
+    /// The texels are on the graphics card (and neither in `data` nor in
+    /// `stencil`).
+    pub card: Option<std::sync::Arc<super::card::CardImage>>,
 }
 
 /// Texel budget of one image (≈ 64 Mi texels): larger requests report
@@ -497,6 +499,7 @@ impl Image {
             format,
             data,
             stencil,
+            card: None,
         })
     }
 
@@ -579,16 +582,6 @@ impl Image {
         let mut out = Image::new(image.format, image.w, image.h, 1).expect("smaller than before");
         out.resolve_from(&image);
         std::sync::Arc::new(out)
-    }
-
-    /// [`Image::new`] if there is `room` for it.
-    pub fn new_within(room: &mut Room, format: Format, w: u32, h: u32, d: u32) -> Option<Image> {
-        let texels = u64::from(w)
-            .saturating_mul(u64::from(h))
-            .saturating_mul(u64::from(d.max(1)));
-        room.claim(texels.saturating_mul(format.texel_bytes()))
-            .then(|| Image::new(format, w, h, d))
-            .flatten()
     }
 
     /// Memory of the texels.

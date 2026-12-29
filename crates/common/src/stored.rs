@@ -9,7 +9,7 @@
 //! decodes), so nothing is ever drawn without them.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::image::ImageDecoder;
@@ -281,6 +281,31 @@ impl StoredImage {
     }
 }
 
+/// The pictures of a document. Many pages ask for one file in several ways
+/// (as an element and as a background, under two addresses): its bytes and
+/// pixels are there once.
+#[derive(Default)]
+pub struct StoredImages(Mutex<Vec<Weak<StoredImage>>>);
+
+impl StoredImages {
+    /// `image`, or the one that is there with the same file.
+    pub fn one(&self, image: Arc<StoredImage>) -> Arc<StoredImage> {
+        let Some(own) = &image.source else {
+            return image;
+        };
+        let mut images = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        images.retain(|image| image.strong_count() > 0);
+        let same = |other: &Arc<StoredImage>| {
+            (other.source.as_ref()).is_some_and(|source| source.file == own.file)
+        };
+        if let Some(there) = images.iter().filter_map(Weak::upgrade).find(same) {
+            return there;
+        }
+        images.push(Arc::downgrade(&image));
+        image
+    }
+}
+
 /// The size of mip level `level` of a `width × height` image.
 fn mip_size(width: u32, height: u32, level: u8) -> (u32, u32) {
     (
@@ -403,6 +428,21 @@ mod tests {
         assert!(!image.ready(0));
         assert!(image.pixels(0).unwrap().pixels.iter().all(|&b| b == 7));
         assert_eq!(fake.decodes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn one_file_is_there_once() {
+        let images = StoredImages::default();
+        let new = |file: &[u8]| Arc::new(open(file).1);
+        let first = images.one(new(&[100, 50, 7]));
+        assert!(Arc::ptr_eq(&images.one(new(&[100, 50, 7])), &first));
+        assert!(!Arc::ptr_eq(&images.one(new(&[100, 50, 8])), &first));
+        // Nothing is kept for it.
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        assert!(gone.upgrade().is_none());
+        let next = images.one(new(&[100, 50, 7]));
+        assert!(Arc::ptr_eq(&images.one(new(&[100, 50, 7])), &next));
     }
 
     #[test]
