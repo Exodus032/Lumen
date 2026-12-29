@@ -603,7 +603,7 @@ fn slotted_rules_reach_through_nested_slots() {
     let outer = find(&doc, "outer");
     let outer_root = doc.attach_shadow(outer, open()).unwrap();
     let inner = el(&mut doc, outer_root, "x-inner", &[]);
-    el(&mut doc, inner, "slot", &[]);
+    let slot = el(&mut doc, inner, "slot", &[]);
     let inner_root = doc.attach_shadow(inner, open()).unwrap();
     el(&mut doc, inner_root, "slot", &[]);
 
@@ -617,7 +617,10 @@ fn slotted_rules_reach_through_nested_slots() {
         },
         ScopedSheets {
             scope: inner_root,
-            sheets: sheet("::slotted(#item) { color: rgb(1,2,3); font-weight: 700 }"),
+            sheets: sheet(
+                "::slotted(#item) { color: rgb(1,2,3); font-weight: 700 }
+                 ::slotted(:not([slot])) { display: grid }",
+            ),
         },
     ];
     let map = engine.compute_styles(&StyleInput {
@@ -631,6 +634,11 @@ fn slotted_rules_reach_through_nested_slots() {
     let item = map.get(find(&doc, "item")).unwrap();
     assert_eq!(item.font_weight, FontWeight(700), "the inner tree's rule");
     assert_eq!(item.color, Color::rgb(7, 7, 7), "the outer tree wins");
+    assert_eq!(
+        map.get(slot).unwrap().display,
+        Display::Contents,
+        "a slot passed on is not itself slotted"
+    );
 }
 
 /// `::part()` in the tree of the part itself (`:host::part()`, Microsoft's

@@ -118,17 +118,19 @@ fn positioned_insets_are_used_values() {
 const BLOCK_IN_INLINE: &str = r#"<!doctype html><body style="margin:0">
 <x-wrap id="w"><nav style="display:flex;width:300px;height:40px"></nav></x-wrap>
 <x-far id="f"><x-near><i style="display:contents"><nav style="height:30px"></nav></i></x-near></x-far>
+<div style="width:200px;padding:0 20px;transform:scale(.5);transform-origin:0 0"><x-wrap id="t"><p>a</p></x-wrap></div>
 <script>
 const w = document.getElementById('w'), r = w.getBoundingClientRect();
+const t = document.getElementById('t').getBoundingClientRect();
 const f = document.getElementById('f').getBoundingClientRect();
-document.title = [r.width, r.height, w.offsetWidth, getComputedStyle(w).flex, f.width, f.height].join('|');
+document.title = [r.width, r.height, w.offsetWidth, getComputedStyle(w).flex, f.width, f.height, t.x, t.width].join('|');
 </script>"#;
 
 #[test]
 fn inline_elements_measure_their_block_children() {
     assert_eq!(
         run_page(BLOCK_IN_INLINE).as_deref(),
-        Some("800|40|800|0 1 auto|800|30")
+        Some("800|40|800|0 1 auto|800|30|10|100")
     );
 }
 

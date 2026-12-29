@@ -3255,7 +3255,11 @@ impl<'a> Ctx<'a> {
         // `::slotted()` rules of the shadow trees it is assigned into: that
         // of its slot, and further in those the slot itself is handed on to
         // (a component that puts its slot into another component).
-        let slots = std::iter::successors(doc.assigned_slot(id), |&slot| doc.assigned_slot(slot));
+        // (Not the rules of a slot itself: what it passes on takes its place.)
+        let passed_on = tree.is_some() && el.namespace == Namespace::Html && el.is("slot");
+        let slots = std::iter::successors(doc.assigned_slot(id).filter(|_| !passed_on), |&slot| {
+            doc.assigned_slot(slot)
+        });
         for (depth, slot) in slots.enumerate() {
             let Some(root) = doc.containing_shadow_root(slot) else {
                 break;

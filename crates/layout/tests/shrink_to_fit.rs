@@ -292,3 +292,54 @@ fn template_areas_make_tracks() {
     assert_eq!(page.rect("d"), Rect::new(100.0, 30.0, 500.0, 10.0));
     assert_eq!(page.rect("e"), Rect::new(0.0, 50.0, 100.0, 10.0));
 }
+
+/// The breaks Chromium chooses: `balance` leaves the least sum of squares
+/// free, in the first paragraph; `pretty` ends no paragraph with a short
+/// single word and changes no line before its last four.
+#[test]
+fn breaks_of_balanced_and_pretty_text() {
+    let lines = |style: &str, text: &str| {
+        let words: Vec<String> = (text.split(' '))
+            .map(|w| match w {
+                "br" => "<br>".to_owned(),
+                w => format!("<i style='width: {w}0px'></i>"),
+            })
+            .collect();
+        // (Without spaces: an atom may be broken after.)
+        let page = load(&format!(
+            "{BASE}<style>i {{ display: inline-block; height: 10px; vertical-align: top }}</style>\
+             <div style='width: 100px; line-height: 10px; text-wrap: {style}'>{}</div>",
+            words.concat()
+        ));
+        let mut widths: Vec<(f32, f32)> = Vec::new();
+        for f in page.tree.fragments.iter().filter(|f| f.rect.height == 10.0) {
+            if f.style.display != lumen_common::style::Display::InlineBlock {
+                continue;
+            }
+            match widths.last_mut() {
+                Some((y, w)) if *y == f.rect.y => *w += f.rect.width,
+                _ => widths.push((f.rect.y, f.rect.width)),
+            }
+        }
+        (widths.iter())
+            .map(|(_, w)| (w / 10.0).to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(lines("wrap", "4 3 3 2"), "10 2");
+    assert_eq!(lines("pretty", "4 3 3 2"), "7 5");
+    assert_eq!(lines("balance", "4 3 3 2"), "7 5");
+    // Two words, or one of a third of the width: nothing to do.
+    assert_eq!(lines("pretty", "4 3 3 1 1"), "10 2");
+    assert_eq!(lines("pretty", "4 3 3 4"), "10 4");
+    // The line before gives as little as it can.
+    assert_eq!(lines("pretty", "4 2 2 1 2"), "8 3");
+    assert_eq!(lines("balance", "4 2 2 1 2"), "6 5");
+    // Only the first paragraph is balanced.
+    assert_eq!(lines("balance", "4 3 3 2 br 4 3 3 2"), "7 5 10 2");
+    // Balanced up to six lines.
+    let long = |n: usize| ["5 5"; 9][..n].join(" ") + " 2";
+    assert_eq!(lines("balance", &long(6)), "10 10 10 10 10 10 2");
+    assert_eq!(lines("balance", &long(5)), "10 10 10 10 5 7");
+    assert_eq!(lines("pretty", &long(6)), "10 10 10 10 10 5 7");
+}
