@@ -2695,7 +2695,10 @@ impl Ctx<'_> {
         spread: f32,
         inset: bool,
     ) {
-        if color.is_transparent() || rect.is_empty() || !blur.is_finite() || !spread.is_finite() {
+        // (The outer shadow of a box without a size is its spread alone.)
+        let least = if inset { 0.0 } else { spread * 2.0 };
+        let nothing = rect.width + least <= 0.0 || rect.height + least <= 0.0;
+        if color.is_transparent() || nothing || !blur.is_finite() || !spread.is_finite() {
             return;
         }
         let m = self.map(rect);
@@ -6452,38 +6455,33 @@ fn dash_lengths(width: f32) -> (f32, f32) {
     }
 }
 
-/// The `dark` or light side of a 3D border in `color`, as Chrome (WebKit)
-/// shades them.
+/// The `dark` or light side of a 3D border in `color`, as Chromium shades
+/// them: one side is darker; the other one is the color itself, or lighter if
+/// that hardly differs from black.
 fn edge_color(color: Color, dark: bool) -> Color {
-    let scaled = |c: Color, by: f32| {
-        let part = |v: u8| (f32::from(v) / 255.0 * by * 255.999) as u8;
-        Color::rgba(part(c.r), part(c.g), part(c.b), c.a)
+    let top = f32::from(color.r.max(color.g).max(color.b)) / 255.0;
+    let to = |value: f32| {
+        let part = |v: u8| (f32::from(v) / 255.0 * (value / top) * 255.999) as u8;
+        Color::rgba(part(color.r), part(color.g), part(color.b), color.a)
     };
-    let top = |c: Color| f32::from(c.r.max(c.g).max(c.b)) / 255.0;
-    let light = |c: Color| match top(c) {
-        0.0 => Color::rgba(0x54, 0x54, 0x54, c.a),
-        v => scaled(c, (v + 0.33).min(1.0) / v),
-    };
-    let apart = |c: Color, from: u8| {
-        [c.r, c.g, c.b]
-            .map(|v| u32::from(v.abs_diff(from)).pow(2))
-            .iter()
-            .sum::<u32>()
-    };
-    // Close to black both sides are lighter.
-    let near_black = apart(color, 0) <= 3 * 0x20 * 0x20;
-    let base = if near_black { light(color) } else { color };
     if dark {
-        if near_black {
-            return base;
-        }
-        let v = top(color);
-        return scaled(color, (v - 0.33).max(0.0) / v);
+        return match top {
+            0.0 => color,
+            v => to((v - 0.33).max(0.0)),
+        };
     }
-    if apart(base, 255) >= 3 * 0x14 * 0x14 {
-        light(base)
+    let linear = |v: u8| match f32::from(v) / 255.0 {
+        v if v <= 0.04045 => v / 12.92,
+        v => ((v + 0.055) / 1.055).powf(2.4),
+    };
+    let luminance = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    // (A contrast of 1.75 with black.)
+    if luminance >= 0.0375 {
+        color
+    } else if top == 0.0 {
+        Color::rgba(0x54, 0x54, 0x54, color.a)
     } else {
-        base
+        to((top + 0.33).min(1.0))
     }
 }
 
@@ -6491,18 +6489,20 @@ fn edge_color(color: Color, dark: bool) -> Color {
 mod edge_tests {
     use super::*;
 
-    /// Dark and light sides measured in Chromium 149.
+    /// Dark and light sides measured in Chromium 150 (149 had others).
     #[test]
     fn border_shades_are_chromiums() {
         for (color, dark, light) in [
-            ([0, 0, 0], [0x54, 0x54, 0x54], [0xA8, 0xA8, 0xA8]),
-            ([0x11, 0x11, 0x11], [0x65, 0x65, 0x65], [0xB9, 0xB9, 0xB9]),
-            ([0x21, 0x21, 0x21], [0, 0, 0], [0x75, 0x75, 0x75]),
-            ([0x80, 0x80, 0x80], [0x2C, 0x2C, 0x2C], [0xD4, 0xD4, 0xD4]),
-            ([0xEE, 0xEE, 0xEE], [0x9A, 0x9A, 0x9A], [0xEE, 0xEE, 0xEE]),
-            ([0xEB, 0xEB, 0xEB], [0x97, 0x97, 0x97], [0xFF, 0xFF, 0xFF]),
-            ([0x12, 0x34, 0x56], [0, 1, 1], [0x23, 0x67, 0xAA]),
-            ([0xFF, 0x80, 0], [0xAB, 0x56, 0], [0xFF, 0x80, 0]),
+            ([0, 0, 0], [0, 0, 0], [0x54, 0x54, 0x54]),
+            ([0x10, 0x10, 0x10], [0, 0, 0], [0x64, 0x64, 0x64]),
+            ([0x36, 0x36, 0x36], [0, 0, 0], [0x8A, 0x8A, 0x8A]),
+            ([0x37, 0x37, 0x37], [0, 0, 0], [0x37, 0x37, 0x37]),
+            ([0, 0x40, 0], [0, 0, 0], [0, 0x94, 0]),
+            ([0, 0x41, 0], [0, 0, 0], [0, 0x41, 0]),
+            ([0x5F, 0, 0], [0x0B, 0, 0], [0xB3, 0, 0]),
+            ([0x38, 0x38, 0], [0, 0, 0], [0x8C, 0x8C, 0]),
+            ([0x76, 0x76, 0x76], [0x21, 0x21, 0x21], [0x76, 0x76, 0x76]),
+            ([0xAA, 0xAA, 0xAA], [0x56, 0x56, 0x56], [0xAA, 0xAA, 0xAA]),
             ([0xFF, 0xFF, 0xFF], [0xAB, 0xAB, 0xAB], [0xFF, 0xFF, 0xFF]),
         ] {
             let [r, g, b] = color;
