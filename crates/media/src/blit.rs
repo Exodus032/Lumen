@@ -9,6 +9,7 @@
 
 use lumen_common::media::{PictureTarget, PixelOrder};
 
+use crate::colour::{Rows, screen_of_bt601};
 use crate::convert::{Factors, Nv12Frame};
 
 /// Bits of a weight.
@@ -147,16 +148,22 @@ struct Fixed {
     outer: [i16; 2],
     /// …and take from green.
     green: [i16; 2],
+    /// Of the light of other primaries than the screen's.
+    primaries: Option<Rows>,
 }
 
+/// White, as the colours are before they are rounded.
+const FULL: i16 = 255 << 5;
+
 impl Fixed {
-    fn new(f: &Factors) -> Fixed {
+    fn new(f: &Factors, bt601: bool) -> Fixed {
         let part = |v: f32, bits: i32| (v * (1 << bits) as f32).round() as i16;
         Fixed {
             black: (f.black << BITS) as i16,
             light: part(f.light, 14),
             outer: [part(f.blue, 13), part(f.red, 13)],
             green: [part(f.green.0, 13), part(f.green.1, 13)],
+            primaries: bt601.then(screen_of_bt601),
         }
     }
 }
@@ -269,21 +276,23 @@ impl Fit {
 }
 
 impl Scaler {
-    /// The picture of `frame` (8 bits, upright). `false`: not in this way.
+    /// The picture of `frame` (8 bits, upright); `bt601`: with the primaries
+    /// of that. `false`: not in this way.
     pub fn nv12(
         &mut self,
         frame: &Nv12Frame,
         factors: &Factors,
+        bt601: bool,
         to: &mut PictureTarget<'_>,
     ) -> bool {
-        self.nv12_at(Level::best(), frame, factors, to)
+        self.nv12_at(Level::best(), frame, Fixed::new(factors, bt601), to)
     }
 
     fn nv12_at(
         &mut self,
         level: Level,
         frame: &Nv12Frame,
-        factors: &Factors,
+        colours: Fixed,
         to: &mut PictureTarget<'_>,
     ) -> bool {
         let crop = frame.crop;
@@ -322,7 +331,6 @@ impl Scaler {
         }
         self.lines.reset(fit.groups * 2);
         self.chroma_lines.reset(fit.groups * 2);
-        let colours = Fixed::new(factors);
         let row = |y: u32| &frame.data[y as usize * frame.stride..][..row_len];
         let chroma_bottom = (bottom / 2).min(frame.height / 2 - 1);
         let order = to.order;
@@ -432,6 +440,22 @@ mod plain {
         a.wrapping_add(part.wrapping_mul(2))
     }
 
+    /// The colour that looks on the screen as `rgb` with other primaries.
+    /// (Light is taken for the square of the value: the matrix is close to
+    /// none, and greys stay what they are.)
+    #[cfg(any(test, not(target_arch = "x86_64")))]
+    fn on_screen(m: &Rows, rgb: [i16; 3]) -> [i16; 3] {
+        let [r, g, b] = rgb.map(|v| {
+            let v = f32::from(v.wrapping_sub(16).clamp(0, FULL));
+            v * v
+        });
+        m.map(|[x, y, z]| {
+            let light = (x * r + y * g) + z * b;
+            let value = light.max(0.0).sqrt().min(f32::from(FULL));
+            value.round_ties_even() as i16 + 16
+        })
+    }
+
     pub fn across(row: &[u8], columns: &Columns, out: &mut [Block]) {
         let picks = columns.picks.iter().zip(&columns.weights);
         let to = out.as_chunks_mut::<2>().0.iter_mut();
@@ -476,7 +500,11 @@ mod plain {
                         let green = high(u, f.green[0]).wrapping_add(high(v, f.green[1]));
                         let green = y.wrapping_sub(green);
                         let blue = y.wrapping_add(high(u, f.outer[0]));
-                        let [r, g, b] = [red, green, blue].map(|v| byte(v, 5));
+                        let mut rgb = [red, green, blue];
+                        if let Some(m) = &f.primaries {
+                            rgb = on_screen(m, rgb);
+                        }
+                        let [r, g, b] = rgb.map(|v| byte(v, 5));
                         *pixel = match order {
                             PixelOrder::Rgba => [r, g, b, 255],
                             PixelOrder::Window => [b, g, r, 0],
@@ -542,6 +570,38 @@ mod sse2 {
         _mm_set_epi16(b, a, b, a, b, a, b, a)
     }
 
+    /// See [`plain::on_screen`].
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn on_screen(m: &Rows, rgb: [__m128i; 3]) -> [__m128i; 3] {
+        let (none, half, full) = (
+            _mm_setzero_si128(),
+            _mm_set1_epi16(16),
+            _mm_set1_epi16(FULL),
+        );
+        let value = |v: __m128i| {
+            let v = _mm_max_epi16(_mm_sub_epi16(v, half), none);
+            _mm_min_epi16(v, full)
+        };
+        let light = |v: __m128i| {
+            let v = _mm_cvtepi32_ps(v);
+            _mm_mul_ps(v, v)
+        };
+        let rgb = rgb.map(value);
+        let low = rgb.map(|v| light(_mm_unpacklo_epi16(v, none)));
+        let high = rgb.map(|v| light(_mm_unpackhi_epi16(v, none)));
+        m.map(|row| {
+            let [x, y, z] = row.map(|part| _mm_set1_ps(part));
+            let [low, high] = [low, high].map(|[r, g, b]| {
+                let sum = _mm_add_ps(_mm_mul_ps(x, r), _mm_mul_ps(y, g));
+                let sum = _mm_add_ps(sum, _mm_mul_ps(z, b));
+                let value = _mm_sqrt_ps(_mm_max_ps(sum, _mm_setzero_ps()));
+                _mm_cvtps_epi32(_mm_min_ps(value, _mm_set1_ps(f32::from(FULL))))
+            });
+            _mm_add_epi16(_mm_packs_epi32(low, high), half)
+        })
+    }
+
     #[target_feature(enable = "sse2")]
     pub fn run(step: Step<'_>) {
         match step {
@@ -577,10 +637,18 @@ mod sse2 {
                     let red = _mm_shufflehi_epi16::<0xf5>(_mm_shufflelo_epi16::<0xf5>(add));
                     let take = _mm_mulhi_epi16(c, inner);
                     let other = _mm_shufflehi_epi16::<0xb1>(_mm_shufflelo_epi16::<0xb1>(take));
-                    let red = _mm_srai_epi16::<5>(_mm_add_epi16(y, red));
-                    let green = _mm_sub_epi16(y, _mm_add_epi16(take, other));
+                    let mut rgb = [
+                        _mm_add_epi16(y, red),
+                        _mm_sub_epi16(y, _mm_add_epi16(take, other)),
+                        _mm_add_epi16(y, blue),
+                    ];
+                    if let Some(m) = &colours.primaries {
+                        rgb = on_screen(m, rgb);
+                    }
+                    let [red, green, blue] = rgb;
+                    let red = _mm_srai_epi16::<5>(red);
                     let green = _mm_srai_epi16::<5>(green);
-                    let blue = _mm_srai_epi16::<5>(_mm_add_epi16(y, blue));
+                    let blue = _mm_srai_epi16::<5>(blue);
                     let (first, third) = match order {
                         PixelOrder::Rgba => (red, blue),
                         PixelOrder::Window => (blue, red),
@@ -648,6 +716,38 @@ mod avx2 {
         _mm256_unpacklo_epi16(_mm256_set1_epi16(a), _mm256_set1_epi16(b))
     }
 
+    /// See [`plain::on_screen`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn on_screen(m: &Rows, rgb: [__m256i; 3]) -> [__m256i; 3] {
+        let (none, half, full) = (
+            _mm256_setzero_si256(),
+            _mm256_set1_epi16(16),
+            _mm256_set1_epi16(FULL),
+        );
+        let value = |v: __m256i| {
+            let v = _mm256_max_epi16(_mm256_sub_epi16(v, half), none);
+            _mm256_min_epi16(v, full)
+        };
+        let light = |v: __m256i| {
+            let v = _mm256_cvtepi32_ps(v);
+            _mm256_mul_ps(v, v)
+        };
+        let rgb = rgb.map(value);
+        let low = rgb.map(|v| light(_mm256_unpacklo_epi16(v, none)));
+        let high = rgb.map(|v| light(_mm256_unpackhi_epi16(v, none)));
+        m.map(|row| {
+            let [x, y, z] = row.map(|part| _mm256_set1_ps(part));
+            let [low, high] = [low, high].map(|[r, g, b]| {
+                let sum = _mm256_add_ps(_mm256_mul_ps(x, r), _mm256_mul_ps(y, g));
+                let sum = _mm256_add_ps(sum, _mm256_mul_ps(z, b));
+                let value = _mm256_sqrt_ps(_mm256_max_ps(sum, _mm256_setzero_ps()));
+                _mm256_cvtps_epi32(_mm256_min_ps(value, _mm256_set1_ps(f32::from(FULL))))
+            });
+            _mm256_add_epi16(_mm256_packs_epi32(low, high), half)
+        })
+    }
+
     #[target_feature(enable = "avx2")]
     pub fn run(step: Step<'_>) {
         match step {
@@ -697,10 +797,18 @@ mod avx2 {
                         _mm256_slli_epi32::<16>(take),
                         _mm256_srli_epi32::<16>(take),
                     );
-                    let red = _mm256_srai_epi16::<5>(_mm256_add_epi16(y, red));
-                    let green = _mm256_sub_epi16(y, _mm256_add_epi16(take, other));
+                    let mut rgb = [
+                        _mm256_add_epi16(y, red),
+                        _mm256_sub_epi16(y, _mm256_add_epi16(take, other)),
+                        _mm256_add_epi16(y, blue),
+                    ];
+                    if let Some(m) = &colours.primaries {
+                        rgb = on_screen(m, rgb);
+                    }
+                    let [red, green, blue] = rgb;
+                    let red = _mm256_srai_epi16::<5>(red);
                     let green = _mm256_srai_epi16::<5>(green);
-                    let blue = _mm256_srai_epi16::<5>(_mm256_add_epi16(y, blue));
+                    let blue = _mm256_srai_epi16::<5>(blue);
                     let (first, third) = match order {
                         PixelOrder::Rgba => (red, blue),
                         PixelOrder::Window => (blue, red),
@@ -753,8 +861,9 @@ mod tests {
     use lumen_common::geom::Rect;
 
     use super::*;
+    use crate::colour::Look;
     use crate::convert::{Converter, Crop, Options};
-    use crate::mp4::{Matrix, SampleRange};
+    use crate::mp4::{Colour, Matrix, SampleRange};
 
     fn levels() -> Vec<Level> {
         let mut all = vec![Level::Sse2];
@@ -853,18 +962,20 @@ mod tests {
             for (x, y) in PARTS {
                 for order in [PixelOrder::Rgba, PixelOrder::Window] {
                     let part = (x.clone(), y.clone());
-                    for (matrix, range) in [
-                        (Matrix::Bt601, SampleRange::Limited),
-                        (Matrix::Bt2020, SampleRange::Full),
+                    for (matrix, range, bt601) in [
+                        (Matrix::Bt601, SampleRange::Limited, false),
+                        (Matrix::Bt601, SampleRange::Limited, true),
+                        (Matrix::Bt2020, SampleRange::Full, false),
                     ] {
                         let f = Factors::new(&Options {
                             matrix,
                             range,
                             ..Options::default()
                         });
+                        let f = Fixed::new(&f, bt601);
                         let of = |level| {
                             drawn(part.clone(), place, order, |to| {
-                                Scaler::default().nv12_at(level, &nv12, &f, to)
+                                Scaler::default().nv12_at(level, &nv12, f, to)
                             })
                         };
                         let plain = of(Level::Plain);
@@ -898,7 +1009,7 @@ mod tests {
                 for kind in 0..2 {
                     let draw = |part| {
                         drawn(part, place, PixelOrder::Window, |to| match kind {
-                            0 => Scaler::default().nv12(&nv12, &f, to),
+                            0 => Scaler::default().nv12(&nv12, &f, false, to),
                             _ => Scaler::default().rgba(&rgba, (96, 60), to),
                         })
                     };
@@ -946,7 +1057,7 @@ mod tests {
             ] {
                 let part = (12..58, 12..48);
                 let ours = drawn(part.clone(), place, PixelOrder::Rgba, |to| {
-                    Scaler::default().nv12(&nv12, &Factors::new(&opts), to)
+                    Scaler::default().nv12(&nv12, &Factors::new(&opts), false, to)
                 });
                 let scaled = drawn(part.clone(), place, PixelOrder::Window, |to| {
                     Scaler::default().rgba(&rgba, (w, h), to)
@@ -979,6 +1090,44 @@ mod tests {
         }
     }
 
+    /// Colours of BT.601 look nearly as when their light is worked out, and
+    /// grey is grey.
+    #[test]
+    fn small_pictures_keep_their_colours() {
+        let look = Look::of(&Colour::from_codes([6, 6, 6], Some(false)));
+        assert!(look.is_bt601());
+        let opts = Options {
+            matrix: Matrix::Bt601,
+            look,
+            ..Options::default()
+        };
+        let mut sum = (0, 0);
+        for (y, u, v) in (16..=235u8).step_by(9).flat_map(|y| {
+            let of = (40..=220u8).step_by(12).chain([128]);
+            of.clone()
+                .flat_map(move |u| of.clone().map(move |v| (y, u, v)))
+        }) {
+            let mut data = vec![y; 32 * 32];
+            data.extend([u, v].repeat(16 * 16));
+            let nv12 = frame(32, 32, 32, whole(32, 32), data);
+            let mut exact = Vec::new();
+            Converter::default().convert(&nv12, &opts, 1, &mut exact);
+            let place = Rect::new(0.0, 0.0, 32.0, 32.0);
+            let ours = drawn((0..32, 0..32), place, PixelOrder::Rgba, |to| {
+                Scaler::default().nv12(&nv12, &Factors::new(&opts), true, to)
+            });
+            let off = [0, 1, 2].map(|c| i32::from(ours[9][c].abs_diff(exact[c])));
+            let most = if (u, v) == (128, 128) { 1 } else { 10 };
+            assert!(off.iter().all(|&o| o <= most), "{y} {u} {v}: {off:?}");
+            sum = (sum.0 + off.iter().sum::<i32>(), sum.1 + 3);
+        }
+        assert!(
+            sum.0 < sum.1,
+            "{} of 255 on average",
+            sum.0 as f32 / sum.1 as f32
+        );
+    }
+
     #[test]
     fn what_it_cannot_do_is_left_to_others() {
         let f = Factors::new(&Options::default());
@@ -993,7 +1142,7 @@ mod tests {
                 order: PixelOrder::Window,
                 place,
             };
-            Scaler::default().nv12(frame, &f, &mut to)
+            Scaler::default().nv12(frame, &f, false, &mut to)
         };
         let good = frame(96, 60, 96, whole(96, 60), vec![0; 96 * 90]);
         assert!(fits(Rect::new(0.0, 0.0, 48.0, 30.0), &good));
@@ -1034,7 +1183,7 @@ mod tests {
             let f = Factors::new(&Options::default());
             let mut bytes = vec![0u8; dw * dh * 4];
             for level in [Level::Plain, Level::Sse2, Level::best()] {
-                for kind in ["NV12", "RGBA"] {
+                for kind in ["NV12", "NV12, BT.601", "RGBA"] {
                     let mut scaler = Scaler::default();
                     let mut times: Vec<f64> = (0..60)
                         .map(|_| {
@@ -1049,7 +1198,12 @@ mod tests {
                                 place: Rect::new(0.0, 0.0, dw as f32, dh as f32),
                             };
                             assert!(match kind {
-                                "NV12" => scaler.nv12_at(level, &nv12, &f, &mut to),
+                                "NV12" | "NV12, BT.601" => scaler.nv12_at(
+                                    level,
+                                    &nv12,
+                                    Fixed::new(&f, kind == "NV12, BT.601"),
+                                    &mut to
+                                ),
                                 _ => scaler.rgba_at(level, &rgba, (w, h), &mut to),
                             });
                             start.elapsed().as_secs_f64() * 1000.0

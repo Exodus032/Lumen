@@ -67,7 +67,7 @@
 //! hashes, no strings), one fingerprint plus shared (`Arc`) custom
 //! property map per element declaring custom properties, and one bit per
 //! node (`var()` users) stay with its `StyleMap`; the selector-query cache
-//! holds ≤ 256 entries (≤ 256 KiB).
+//! holds ≤ 2048 entries (≤ 2 MiB, estimated from above).
 
 #![forbid(unsafe_code)]
 
@@ -119,10 +119,12 @@ const UA_CSS: &str = include_str!("ua.css");
 /// Additions for quirks-mode documents.
 const QUIRKS_CSS: &str = include_str!("quirks.css");
 
-/// Most entries of the parsed-selector cache.
-const SELECTOR_CACHE_ENTRIES: usize = 1024;
+/// Most entries of the parsed-selector cache. A page whose event handlers and
+/// widgets ask 500 different ones over and over must fit: one entry too few and
+/// every question parses again.
+const SELECTOR_CACHE_ENTRIES: usize = 2048;
 /// Byte budget of the parsed-selector cache (estimated, see [`entry_bytes`]).
-const SELECTOR_CACHE_BYTES: usize = 256 * 1024;
+const SELECTOR_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Conservative size estimate of a cached entry: the key plus the parsed
 /// form (≤ one ~24-byte simple selector per source byte) and map overhead.
@@ -130,40 +132,46 @@ fn entry_bytes(text: &str) -> usize {
     text.len() * 25 + 96
 }
 
-/// Cache of parsed selector lists for `select`/`matches`: those used since
-/// `recent` filled up last, and those used in the round before.
+/// LRU cache of parsed selector lists for `select`/`matches`.
 #[derive(Debug, Default)]
 struct SelectorCache {
-    recent: HashMap<Box<str>, Arc<[Selector]>>,
-    before: HashMap<Box<str>, Arc<[Selector]>>,
-    /// Of `recent`.
+    entries: HashMap<Box<str>, (Arc<[Selector]>, u64)>,
     bytes: usize,
+    tick: u64,
 }
 
 impl SelectorCache {
     fn get_or_parse(&mut self, text: &str) -> Result<Arc<[Selector]>> {
-        if let Some(list) = self.recent.get(text) {
+        self.tick += 1;
+        if let Some((list, used)) = self.entries.get_mut(text) {
+            *used = self.tick;
             return Ok(list.clone());
         }
-        let list: Arc<[Selector]> = match self.before.remove(text) {
-            Some(list) => list,
-            None => Parser::new(text)
-                .parse_entirely(parse_script_selector_list)
-                .map_err(|_| Error::Syntax(format!("'{text}' is not a valid selector")))?
-                .into(),
-        };
+        let list: Arc<[Selector]> = Parser::new(text)
+            .parse_entirely(parse_script_selector_list)
+            .map_err(|_| Error::Syntax(format!("'{text}' is not a valid selector")))?
+            .into();
         let size = entry_bytes(text);
         if size <= SELECTOR_CACHE_BYTES / 16 {
-            if self.recent.len() >= SELECTOR_CACHE_ENTRIES / 2
-                || self.bytes + size > SELECTOR_CACHE_BYTES / 2
+            while self.entries.len() >= SELECTOR_CACHE_ENTRIES
+                || self.bytes + size > SELECTOR_CACHE_BYTES
             {
-                self.before = std::mem::take(&mut self.recent);
-                self.bytes = 0;
+                self.shrink();
             }
             self.bytes += size;
-            self.recent.insert(text.into(), list.clone());
+            self.entries.insert(text.into(), (list.clone(), self.tick));
         }
         Ok(list)
+    }
+
+    /// Let go of the half used longest ago (in one go: looking for the oldest
+    /// one at every new entry would cost more than parsing it).
+    fn shrink(&mut self) {
+        let mut ticks: Vec<u64> = self.entries.values().map(|(_, used)| *used).collect();
+        let middle = ticks.len() / 2;
+        let limit = *ticks.select_nth_unstable(middle).1;
+        self.entries.retain(|_, (_, used)| *used > limit);
+        self.bytes = self.entries.keys().map(|text| entry_bytes(text)).sum();
     }
 }
 
@@ -529,32 +537,32 @@ mod tests {
     #[test]
     fn selector_cache_is_bounded() {
         let mut c = SelectorCache::default();
-        let bounded = |c: &SelectorCache| {
-            let all = || c.recent.keys().chain(c.before.keys());
-            assert!(all().count() <= SELECTOR_CACHE_ENTRIES);
-            let bytes: usize = all().map(|k| entry_bytes(k)).sum();
-            assert!(bytes <= SELECTOR_CACHE_BYTES, "{bytes} bytes");
-        };
-        let often = c.get_or_parse(".often").unwrap();
-        for i in 0..5000 {
-            c.get_or_parse(&format!(".c{i}")).unwrap();
-            if i % 100 == 0 {
-                let again = c.get_or_parse(".often").unwrap();
-                assert!(Arc::ptr_eq(&often, &again), "used all the time: kept");
+        // A page that asks 600 selectors in turn parses each once.
+        for _ in 0..2 {
+            for i in 0..600 {
+                c.get_or_parse(&format!(".c{i}")).unwrap();
             }
-            bounded(&c);
+            assert_eq!(c.entries.len(), 600);
         }
-        assert!(c.recent.contains_key(".c4999"), "most recent kept");
-        let has = |c: &SelectorCache, k: &str| c.recent.contains_key(k) || c.before.contains_key(k);
-        assert!(!has(&c, ".c0"), "unused for long: gone");
+        for i in 600..SELECTOR_CACHE_ENTRIES + 50 {
+            c.get_or_parse(&format!(".c{i}")).unwrap();
+        }
+        let kept = c.entries.len();
+        assert!(kept <= SELECTOR_CACHE_ENTRIES);
+        let last = format!(".c{}", SELECTOR_CACHE_ENTRIES + 49);
+        assert!(c.entries.contains_key(last.as_str()), "most recent kept");
+        assert!(
+            !c.entries.contains_key(".c0"),
+            "least recently used evicted"
+        );
         assert!(matches!(c.get_or_parse("a >"), Err(Error::Syntax(_))));
-        let long = "a ".repeat(2000);
-        c.get_or_parse(&long).unwrap();
-        assert!(!has(&c, long.trim()), "long selectors not cached");
-        for i in 0..100 {
+        c.get_or_parse(&"a ".repeat(4000)).unwrap();
+        assert_eq!(c.entries.len(), kept, "long selectors not cached");
+        assert!(c.bytes <= SELECTOR_CACHE_BYTES);
+        for i in 0..400 {
             c.get_or_parse(&format!("{} .d{i}", "x ".repeat(200)))
                 .unwrap();
-            bounded(&c);
         }
+        assert!(c.bytes <= SELECTOR_CACHE_BYTES, "byte budget respected");
     }
 }

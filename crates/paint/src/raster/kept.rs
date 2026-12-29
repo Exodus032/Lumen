@@ -509,7 +509,7 @@ pub(crate) fn rasterize_moving(
     regions: &[Rect],
     moving: &Moving<'_>,
 ) {
-    scratch.vectors.release_unused();
+    scratch.vectors.start(true);
     let mut kept = std::mem::take(&mut scratch.kept);
     prepare(&mut kept, list, page, moving);
     if let Some((within, _)) = destination(target, page) {
@@ -864,6 +864,21 @@ mod tests {
         assert_eq!(all, [(10..50, true), (50..72, false)]);
     }
 
+    /// From see-through to opaque.
+    fn fade() -> Gradient {
+        let stop = |a, at| lumen_common::style::ColorStop {
+            color: Color::rgba(0, 0, 0, a),
+            position: Some(LengthPercentage::Percent(at)),
+        };
+        Gradient {
+            kind: GradientKind::Linear(LinearDirection::Angle(90.0)),
+            stops: vec![stop(30, 0.0), stop(255, 0.7)],
+            repeating: false,
+            hints: Vec::new(),
+            interpolation: Default::default(),
+        }
+    }
+
     /// Numbers that look random, below `n`.
     struct Dice(u32);
 
@@ -938,6 +953,15 @@ mod tests {
                         out.push(match kind {
                             1 => layer(FilterOp::Opacity(0.6)),
                             2 => layer(FilterOp::Blend(BlendMode::Multiply)),
+                            3 if self.roll(2) == 0 => DisplayItem::PushGradientMask {
+                                gradient: fade().into(),
+                                tiling: ImageTiling {
+                                    area: rect,
+                                    tile: rect,
+                                    repeat_x: false,
+                                    repeat_y: false,
+                                },
+                            },
                             3 => DisplayItem::PushClip {
                                 rect,
                                 radii: CornerRadii::ZERO,

@@ -98,7 +98,24 @@ pub(crate) struct VectorCache {
     tick: u64,
     /// `tick` when the running frame started.
     frame: u64,
+    /// Those of gradient masks, while something moves: they are drawn again
+    /// with every frame.
+    gradients: Vec<GradientEntry>,
+    moving: bool,
 }
+
+struct GradientEntry {
+    gradient: Arc<Gradient>,
+    /// Its tile in the picture, and the scale.
+    place: [f32; 5],
+    size: (u32, u32),
+    pixels: Arc<[u8]>,
+    /// Frames since it was drawn.
+    age: u32,
+}
+
+/// All of the gradient masks kept.
+const GRADIENT_BYTES: usize = 16 << 20;
 
 struct VectorEntry {
     source: Arc<dyn VectorImage>,
@@ -162,7 +179,46 @@ impl VectorCache {
         Some(pixels)
     }
 
-    /// A frame starts.
+    /// The pixels of `gradient` in the tile `place` (and scale) of a picture
+    /// of `size`, from the cache or as `render` makes them.
+    fn gradient(
+        &mut self,
+        gradient: &Arc<Gradient>,
+        place: [f32; 5],
+        size: (u32, u32),
+        render: impl FnOnce() -> Option<Arc<[u8]>>,
+    ) -> Option<Arc<[u8]>> {
+        let same =
+            |e: &GradientEntry| (e.place, e.size) == (place, size) && e.gradient == *gradient;
+        if let Some(e) = self.gradients.iter_mut().find(|e| same(e)) {
+            e.age = 0;
+            return Some(Arc::clone(&e.pixels));
+        }
+        let pixels = render()?;
+        let held: usize = self.gradients.iter().map(|e| e.pixels.len()).sum();
+        if self.moving && held + pixels.len() <= GRADIENT_BYTES {
+            self.gradients.push(GradientEntry {
+                gradient: Arc::clone(gradient),
+                place,
+                size,
+                pixels: Arc::clone(&pixels),
+                age: 0,
+            });
+        }
+        Some(pixels)
+    }
+
+    /// A frame starts, one of many in which something moves or a single one.
+    fn start(&mut self, moving: bool) {
+        self.moving = moving;
+        for e in &mut self.gradients {
+            e.age += 1;
+        }
+        self.gradients.retain(|e| moving && e.age <= 2);
+        self.release_unused();
+    }
+
+    /// Forget the images nobody else has.
     fn release_unused(&mut self) {
         self.frame = self.tick;
         let bytes = &mut self.bytes;
@@ -547,7 +603,22 @@ impl ImageMask {
         let sx = self.pixels.width as f32 / self.tile.width();
         let sy = self.pixels.height as f32 / self.tile.height();
         let bytes = self.pixels.bytes();
-        let alpha = |c: usize, r: usize| f32::from(bytes[(r * iw + c) * 4 + 3]);
+        let columns: Vec<Option<(usize, usize, f32)>> = (area.x0..area.x1)
+            .map(|x| {
+                let u = (x as f32 + 0.5 - self.tile.x0) * sx - 0.5;
+                sample_axis(u, iw, self.repeat_x)
+            })
+            .collect();
+        // Rendered for these pixels: one is one. (The first and the last of
+        // a row of pixels as wide as the area.)
+        let same = |c: Option<&Option<(usize, usize, f32)>>, at: usize| {
+            c.is_some_and(|c| c.is_some_and(|(c0, _, f)| c0 == at && f == 0.0))
+        };
+        let first = columns.first().and_then(|c| c.map(|(c0, ..)| c0));
+        let first = first.unwrap_or_default();
+        let aligned = sx == 1.0
+            && same(columns.first(), first)
+            && same(columns.last(), first + columns.len().saturating_sub(1));
         for y in area.y0..area.y1 {
             let row = &mut data[y as usize * stride..][..area.x1 as usize];
             let v = ((y + oy) as f32 + 0.5 - self.tile.y0) * sy - 0.5;
@@ -555,15 +626,23 @@ impl ImageMask {
                 row[area.x0 as usize..].fill(0);
                 continue;
             };
-            for x in area.x0..area.x1 {
-                let m = &mut row[x as usize];
+            let row = &mut row[area.x0 as usize..];
+            let of = |r: usize| bytes[r * iw * 4..][..iw * 4].as_chunks::<4>().0;
+            let (above, below) = (of(r0), of(r1));
+            if aligned && fy == 0.0 {
+                for (m, p) in row.iter_mut().zip(&above[first..]) {
+                    *m = div255(u32::from(*m) * u32::from(p[3])) as u8;
+                }
+                continue;
+            }
+            for (m, column) in row.iter_mut().zip(&columns) {
                 if *m == 0 {
                     continue;
                 }
-                let u = (x as f32 + 0.5 - self.tile.x0) * sx - 0.5;
-                let a = sample_axis(u, iw, self.repeat_x).map_or(0.0, |(c0, c1, fx)| {
-                    let top = alpha(c0, r0) * (1.0 - fx) + alpha(c1, r0) * fx;
-                    let bottom = alpha(c0, r1) * (1.0 - fx) + alpha(c1, r1) * fx;
+                let a = column.map_or(0.0, |(c0, c1, fx)| {
+                    let alpha = |row: &[[u8; 4]], c: usize| f32::from(row[c][3]);
+                    let top = alpha(above, c0) * (1.0 - fx) + alpha(above, c1) * fx;
+                    let bottom = alpha(below, c0) * (1.0 - fx) + alpha(below, c1) * fx;
                     top * (1.0 - fy) + bottom * fy
                 });
                 *m = (f32::from(*m) * a / 255.0 + 0.5) as u8;
@@ -722,7 +801,7 @@ pub(crate) fn rasterize(
     target: &mut FrameBufferMut<'_>,
     params: &RasterParams,
 ) {
-    scratch.vectors.release_unused();
+    scratch.vectors.start(false);
     draw(scratch, list, text, target, params, params, None);
 }
 
@@ -923,6 +1002,7 @@ impl Scratch {
     /// Nothing is drawn for a while.
     pub(crate) fn rest(&mut self) {
         self.kept.clear();
+        self.vectors.gradients = Vec::new();
     }
 }
 
@@ -2512,6 +2592,43 @@ impl Ctx<'_> {
         }
     }
 
+    /// Put the opaque pixels `from`, those of `area`, over what is there,
+    /// through the clip and times `opacity`.
+    fn lay_over(&mut self, clip: Clip, area: IRect, from: &[u8], opacity: f32) {
+        let shaped = self.shape_clipped(clip, area);
+        if shaped && !self.ensure_mask(clip) {
+            return;
+        }
+        let mask = if shaped { self.mask.as_ref() } else { None };
+        let opacity = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let stride = self.pixmap.width() as usize;
+        let (x0, w) = (area.x0 as usize, (area.x1 - area.x0) as usize);
+        let data = self.pixmap.data_mut();
+        let mut cover = vec![opacity as u8; w];
+        for (from, y) in from.chunks_exact(w * 4).zip(area.y0 as usize..) {
+            if let Some(mask) = mask {
+                // (It covers the rows of the clip, which `area` lies in.)
+                let row = &mask.data()[(y - self.mask_y0) * stride + x0..][..w];
+                for (c, m) in cover.iter_mut().zip(row) {
+                    *c = div255(u32::from(*m) * opacity) as u8;
+                }
+            }
+            let to = &mut data[(y * stride + x0) * 4..][..w * 4];
+            if cover.iter().all(|&c| c == 255) {
+                to.copy_from_slice(from);
+                continue;
+            }
+            let pixels = to.as_chunks_mut::<4>().0.iter_mut();
+            for ((to, from), &c) in pixels.zip(from.as_chunks::<4>().0).zip(&cover) {
+                let (c, rest) = (u16::from(c), 255 - u16::from(c));
+                *to = std::array::from_fn(|k| {
+                    let v = u16::from(from[k]) * c + u16::from(to[k]) * rest + 128;
+                    ((v + (v >> 8)) >> 8) as u8
+                });
+            }
+        }
+    }
+
     /// Solid, pixel-aligned rectangle fill, clipped geometrically (and through
     /// the mask where a rounded clip cuts it).
     fn fill_irect(&mut self, clip: Clip, r: IRect, color: Color) {
@@ -3847,13 +3964,7 @@ impl Ctx<'_> {
                 if !draw_picture(surface, &picture, part, order, &mut pixels, w, at) {
                     return false;
                 }
-                let source = PixmapRef::from_bytes(&pixels, w as u32, h as u32);
-                if let (Some(source), Some(rect)) = (source, part.to_rect()) {
-                    let place = [1.0, 1.0, part.x0 as f32, y0 as f32];
-                    let nearest = FilterQuality::Nearest;
-                    let paint = image_paint(source, SpreadMode::Pad, nearest, opacity, place);
-                    self.fill_rect(clip, part, rect, &paint);
-                }
+                self.lay_over(clip, part, &pixels, opacity);
             }
         }
         true
@@ -4345,7 +4456,7 @@ impl Ctx<'_> {
     /// [`Self::push_mask`] with the gradient rendered as the image. Only the
     /// visible part is rendered when one tile covers it; a repeated tile is
     /// rendered once and repeated by the mask.
-    fn push_gradient_mask(&mut self, gradient: &Gradient, tiling: &ImageTiling) {
+    fn push_gradient_mask(&mut self, gradient: &Arc<Gradient>, tiling: &ImageTiling) {
         let parent = self.clip();
         let tile = self.map(&tiling.tile);
         let mut area = self.map(&tiling.area);
@@ -4391,20 +4502,26 @@ impl Ctx<'_> {
                     x1: tile.x1 - target.x0,
                     y1: tile.y1 - target.y0,
                 };
-                let shader = gradient_shader(gradient, local, None, self.scale, 1.0)?;
-                let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
-                pixmap.fill_rect(
-                    tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32)?,
-                    &Paint {
-                        shader,
-                        anti_alias: false,
-                        ..Paint::default()
-                    },
-                    Transform::identity(),
-                    None,
-                );
+                let scale = self.scale;
+                let render = || {
+                    let shader = gradient_shader(gradient, local, None, scale, 1.0)?;
+                    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+                    pixmap.fill_rect(
+                        tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32)?,
+                        &Paint {
+                            shader,
+                            anti_alias: false,
+                            ..Paint::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                    Some(pixmap.take().into())
+                };
+                let place = [local.x0, local.y0, local.x1, local.y1, scale];
+                let pixels = self.vectors.gradient(gradient, place, (w, h), render)?;
                 Some(ImagePixels {
-                    data: PixelData::Rendered(pixmap.take().into()),
+                    data: PixelData::Rendered(pixels),
                     width: w,
                     height: h,
                     part: None,
@@ -5314,6 +5431,28 @@ pub(crate) fn apply_filters(
 /// Composite the premultiplied `row`, made transparent by `opacity`, onto
 /// the backdrop `back` with `mode`: `row` becomes the result.
 fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
+    if let BlendMode::Multiply | BlendMode::Screen | BlendMode::Darken | BlendMode::Lighten = mode {
+        if opacity < 255 {
+            for v in row.iter_mut() {
+                *v = div255(u32::from(*v) * opacity) as u8;
+            }
+        }
+        // Without a division by the alphas, and so alike for all pixels.
+        match mode {
+            BlendMode::Multiply => blend_row(row, back, |s, b, _| u32::from(s) * u32::from(b)),
+            BlendMode::Screen => blend_row(row, back, |s, b, [sa, ba]| {
+                let (s, b) = (u32::from(s), u32::from(b));
+                s * u32::from(ba) + b * u32::from(sa) - s * b
+            }),
+            BlendMode::Darken => blend_row(row, back, |s, b, [sa, ba]| {
+                (u32::from(s) * u32::from(ba)).min(u32::from(b) * u32::from(sa))
+            }),
+            _ => blend_row(row, back, |s, b, [sa, ba]| {
+                (u32::from(s) * u32::from(ba)).max(u32::from(b) * u32::from(sa))
+            }),
+        }
+        return;
+    }
     for (px, back) in row.chunks_exact_mut(4).zip(back.chunks_exact(4)) {
         let px: &mut [u8; 4] = px.try_into().expect("four");
         let back: [u8; 4] = back.try_into().expect("four");
@@ -5349,6 +5488,22 @@ fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
     }
 }
 
+/// Blend `row` with the backdrop `back`; `mixed` is `αs·αb·B(Cb, Cs)` (of
+/// 255²) of the premultiplied values and the two alphas.
+#[inline(always)]
+fn blend_row(row: &mut [u8], back: &[u8], mixed: impl Fn(u8, u8, [u8; 2]) -> u32) {
+    let pixels = row.as_chunks_mut::<4>().0.iter_mut();
+    for (px, back) in pixels.zip(back.as_chunks::<4>().0) {
+        let (sa, ba) = (px[3], back[3]);
+        *px = std::array::from_fn(|k| {
+            let (s, b) = (px[k], back[k]);
+            let alone = u32::from(s) * u32::from(255 - ba) + u32::from(b) * u32::from(255 - sa);
+            // (No colour is more than its alpha, but for rounding.)
+            div255((alone + mixed(s, b, [sa, ba])).min(255 * 255)) as u8
+        });
+    }
+}
+
 /// Composite premultiplied source `src` onto backdrop `dst` with `mode`
 /// (Compositing and Blending §5: `Co = Cs·(1−αb) + Cb·(1−αs) +
 /// αs·αb·B(Cb, Cs)` on premultiplied colors).
@@ -5368,9 +5523,9 @@ fn blend_pixel(mode: BlendMode, src: &[u8], dst: &mut [u8]) {
         let sc = f32::from(src[k]) / 255.0;
         let dc = f32::from(dst[k]) / 255.0;
         let co = sc * (1.0 - da) + dc * (1.0 - sa) + sa * da * mixed[k];
-        dst[k] = (co.clamp(0.0, 1.0) * 255.0).round() as u8;
+        dst[k] = (co.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     }
-    dst[3] = ((sa + da - sa * da).clamp(0.0, 1.0) * 255.0).round() as u8;
+    dst[3] = ((sa + da - sa * da).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 }
 
 /// `B(Cb, Cs)` of a blend mode on unpremultiplied colors.
@@ -6327,6 +6482,42 @@ mod tests {
         assert!(scratch.vectors.entries.is_empty());
         assert_eq!(scratch.vectors.bytes, 0);
         assert!(weak.upgrade().is_none(), "the parsed SVG is freed too");
+    }
+
+    /// The modes worked out in whole numbers are those worked out exactly.
+    #[test]
+    fn whole_rows_blend_like_single_pixels() {
+        let values = [0u8, 1, 60, 127, 200, 254, 255];
+        let pixels: Vec<[u8; 4]> = values
+            .iter()
+            .flat_map(|&a| values.iter().map(move |&c| (a, c)))
+            .map(|(a, c)| [div255(u32::from(c) * u32::from(a)) as u8, a, 0, a])
+            .collect();
+        for mode in [
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+        ] {
+            for back in &pixels {
+                let mut row = pixels.clone();
+                let backs = vec![*back; row.len()];
+                composite_row(row.as_flattened_mut(), backs.as_flattened(), 255, mode);
+                for (got, src) in row.iter().zip(&pixels) {
+                    let mut exact = *back;
+                    match (src[3], back[3]) {
+                        (_, 0) => exact = *src,
+                        (0, _) => {}
+                        _ => blend_pixel(mode, src, &mut exact),
+                    }
+                    let off = got.iter().zip(&exact).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(
+                        off <= Some(1),
+                        "{mode:?} {src:?} on {back:?}: {got:?}, {exact:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

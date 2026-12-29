@@ -25,6 +25,38 @@ pub(crate) struct PageShown {
     pub overlays: bool,
 }
 
+impl PageShown {
+    /// The page itself lies there as in `other`.
+    pub fn same_place(&self, other: &PageShown) -> bool {
+        (self.scroll, self.scale, self.dest) == (other.scroll, other.scale, other.dest)
+    }
+
+    /// The part of the page area that something drawn over it covers, in
+    /// `rect` (window px, `scale` device px each).
+    pub fn covered(&self, rect: &Rect, scale: f32) -> Option<PxRect> {
+        // (As it is drawn: to the nearest pixel.)
+        let px = |v: f32| (v * scale).round() as i64;
+        let (x, y) = (px(rect.x), px(rect.y));
+        let d = self.dest;
+        let side = |from: i64, len: i64, start: u32, size: u32| {
+            let (start, end) = (i64::from(start), i64::from(start) + i64::from(size));
+            let (lo, hi) = (from.clamp(start, end), (from + len).clamp(start, end));
+            (hi > lo).then_some((lo as u32, (hi - lo) as u32))
+        };
+        let (x, w) = side(x, px(rect.width), d.x, d.w)?;
+        let (y, h) = side(y, px(rect.height), d.y, d.h)?;
+        Some(PxRect { x, y, w, h })
+    }
+}
+
+/// Have the page redrawn in `regions` also where one of `before` was drawn
+/// over it and none of `now` is.
+pub(crate) fn uncover(regions: &mut Vec<PxRect>, before: &[PxRect], now: &[PxRect]) {
+    for r in before.iter().filter(|r| !now.contains(r)) {
+        add_region(regions, *r);
+    }
+}
+
 /// Where pixels may differ.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Damage {
@@ -1322,6 +1354,44 @@ mod tests {
             areas(live.damage(&page, now, &mut Changed::default())),
             [Rect::new(100.0, 200.0, 300.0, 250.0)]
         );
+    }
+
+    /// What lies over the page is drawn again with every redraw; the page
+    /// only where it was and is not any more.
+    #[test]
+    fn what_covered_the_page_is_uncovered() {
+        let shown = PageShown {
+            scroll: Point::ZERO,
+            scale: 1.0,
+            dest: PxRect {
+                x: 0,
+                y: 80,
+                w: 1000,
+                h: 800,
+            },
+            overlays: true,
+        };
+        assert!(shown.same_place(&PageShown {
+            overlays: false,
+            ..shown
+        }));
+        assert!(!shown.same_place(&PageShown {
+            scroll: Point::new(0.0, 1.0),
+            ..shown
+        }));
+        let px = |x, y, w, h| PxRect { x, y, w, h };
+        let status = shown.covered(&Rect::new(-2.0, 680.0, 200.0, 40.0), 1.25);
+        assert_eq!(status, Some(px(0, 850, 247, 30)));
+        // One in the chrome covers nothing.
+        assert_eq!(shown.covered(&Rect::new(0.0, 0.0, 99.0, 64.0), 1.25), None);
+        let status = [status.unwrap()];
+        let film = px(500, 100, 300, 200);
+        let mut regions = vec![film];
+        uncover(&mut regions, &status, &status);
+        assert_eq!(regions, [film]);
+        let wider = [px(0, 850, 300, 30)];
+        uncover(&mut regions, &status, &wider);
+        assert_eq!(regions, [film, status[0]]);
     }
 
     /// A new picture of a video changes the pixels it covers and no others,
