@@ -105,3 +105,27 @@ fn script_reads_pictures_that_were_never_drawn() {
     settles(&page, "after drawing", |b| b < 5 * WHOLE / 2);
     page.close();
 }
+
+/// One file is decoded once, however the page asks for it, and stays while
+/// one of its uses is near.
+#[test]
+fn an_element_and_a_background_share_a_picture() {
+    let html = "<!doctype html><body style='margin:0;height:20000px'>\
+        <img src=/a.png style='width:1600px;height:1200px'>\
+        <div style='position:absolute;top:9000px;width:1600px;height:1200px;background:url(/a.png)'></div>\
+        <img src=/copy.png style='position:absolute;top:9000px;left:0'>";
+    let web = MapFetcher::new()
+        .with("https://a.test/a.png", "image/png", picture(9))
+        .with("https://a.test/copy.png", "image/png", picture(9))
+        .with("https://a.test/", "text/html", html);
+    let page = Page::visit(Arc::new(web), "https://a.test/");
+    let once = |b: u64| (WHOLE..WHOLE * 3 / 2).contains(&b);
+    settles(&page, "at the top", once);
+    // (Longer than pixels nobody needs would rest.)
+    std::thread::sleep(Duration::from_millis(3500));
+    assert!(once(image_bytes(&page)), "{}", image_bytes(&page));
+    page.eval("scrollTo(0, 9000)");
+    std::thread::sleep(Duration::from_millis(3500));
+    assert!(once(image_bytes(&page)), "{}", image_bytes(&page));
+    page.close();
+}

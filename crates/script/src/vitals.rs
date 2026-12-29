@@ -192,7 +192,7 @@ pub(crate) fn navigation_row<'js>(ctx: &Ctx<'js>, sh: &Shared) -> Result<Option<
     row.set(
         0,
         match t.kind {
-            LoadKind::Reload | LoadKind::ScriptReload => "reload",
+            kind if kind.is_reload() => "reload",
             LoadKind::Traverse => "back_forward",
             _ => "navigate",
         },
