@@ -80,13 +80,25 @@ pub(crate) fn draw_within(
 
 /// Each pixel of `to` becomes that of `new` as far as `cover` says.
 pub(crate) fn fade_to(to: &mut [u8], new: &[u8], cover: &[u8]) {
-    let to = to.as_chunks_mut::<4>().0.iter_mut();
-    for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
-        let (c, rest) = (u16::from(c), 255 - u16::from(c));
-        *to = std::array::from_fn(|k| {
-            let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
-            ((v + (v >> 8)) >> 8) as u8
-        });
+    // Most masks are set or empty but for a few corners.
+    const RUN: usize = 32;
+    let runs = to.chunks_mut(RUN * 4).zip(new.chunks(RUN * 4));
+    for ((to, new), cover) in runs.zip(cover.chunks(RUN)) {
+        if cover.iter().fold(255, |all, &c| all & c) == 255 {
+            to.copy_from_slice(new);
+            continue;
+        }
+        if cover.iter().fold(0, |any, &c| any | c) == 0 {
+            continue;
+        }
+        let to = to.as_chunks_mut::<4>().0.iter_mut();
+        for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
+            let (c, rest) = (u16::from(c), 255 - u16::from(c));
+            *to = std::array::from_fn(|k| {
+                let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
+                ((v + (v >> 8)) >> 8) as u8
+            });
+        }
     }
 }
 
