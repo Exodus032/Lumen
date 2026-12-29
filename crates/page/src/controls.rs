@@ -440,7 +440,13 @@ impl Engine {
                     );
                 } else {
                     self.implicit_submission(el);
+                    if kind == Kind::Input(InputType::Search) {
+                        self.fire(el, "search", true, false, EventDetail::None);
+                    }
                 }
+            }
+            Key::Named(NamedKey::Escape) if kind == Kind::Input(InputType::Search) => {
+                self.clear_search(el);
             }
             Key::Character(c) if ctrl => match c.to_ascii_lowercase() {
                 'a' => {
@@ -563,6 +569,21 @@ impl Engine {
         };
         let op = |value: &str, sel: TextSelection| deletion(value, sel, backward, word);
         self.edit(el, kind, None, &op, false);
+    }
+
+    /// Escape empties a search field.
+    fn clear_search(&mut self, el: NodeId) {
+        let Some(state) = self.state() else { return };
+        {
+            let mut st = state.borrow_mut();
+            let len = st.text_state(el).0.len();
+            if len == 0 || !st.is_editable_text(el) {
+                return;
+            }
+            st.apply_edit(el, 0..len, "", false);
+        }
+        self.fire(el, "input", true, false, EventDetail::None);
+        self.fire(el, "search", true, false, EventDetail::None);
     }
 
     fn history(&mut self, el: NodeId, redo: bool) {
