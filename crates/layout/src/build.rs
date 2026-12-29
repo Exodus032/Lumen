@@ -362,7 +362,8 @@ impl<'a> Builder<'a> {
         let list_item = run.container().display == Display::ListItem;
         let mut content = run.finish();
         content.list_item = list_item;
-        content.quirks = self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+        // (Limited quirks mode is this quirk.)
+        content.quirks = self.doc.quirks_mode != lumen_common::dom::QuirksMode::NoQuirks;
         content
     }
 
@@ -2163,6 +2164,21 @@ impl<'a> Builder<'a> {
     /// Wrap a finished run in an anonymous block (or drop it if it has no line content).
     fn close_run(&mut self, flow: &mut Flow<'_>, mut run: RunBuilder<'_>) {
         if !run.significant {
+            // Where `text-align` puts the start of the empty line.
+            let rtl = flow.container.direction == Direction::Rtl;
+            let part = match flow.container.text_align {
+                TextAlign::Center | TextAlign::WebkitCenter => Some(0.5),
+                TextAlign::Left | TextAlign::WebkitLeft if rtl => Some(0.0),
+                TextAlign::Right | TextAlign::WebkitRight if !rtl => Some(1.0),
+                TextAlign::End => Some(if rtl { 0.0 } else { 1.0 }),
+                _ => None,
+            };
+            for &b in &run.out_of_flow {
+                let n = self.tree.node_mut(b);
+                if part.is_some() && n.style.float == Float::None && !n.style.block_origin {
+                    n.taffy.item_static_align = part;
+                }
+            }
             flow.blocks.append(&mut run.out_of_flow);
             return;
         }
@@ -2279,6 +2295,12 @@ impl<'a> Builder<'a> {
                         run.push_abs(b);
                     }
                 }
+                // An inline-level box stands on the line, though nothing may
+                // follow to make it one.
+                _ if style.float == Float::None && !style.block_origin => flow
+                    .run
+                    .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
+                    .push_abs(b),
                 _ => flow.blocks.push(b),
             }
             return;

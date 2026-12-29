@@ -1157,13 +1157,7 @@ impl KeyUpdates {
 
     /// Decrypt a packet without header protection; the first one under the
     /// next keys makes them the ones in `keys`.
-    fn open(
-        &mut self,
-        keys: &mut Keys,
-        packet: &mut [u8],
-        pn: u64,
-        at: usize,
-    ) -> Option<Vec<u8>> {
+    fn open(&mut self, keys: &mut Keys, packet: &mut [u8], pn: u64, at: usize) -> Option<Vec<u8>> {
         let phase = packet[0] & KEY_PHASE != 0;
         if phase == self.phase {
             self.first = self.first.min(pn);
@@ -1196,7 +1190,8 @@ fn unprotect(
         .ok()?;
     let (before, rest) = packet.split_at_mut(pn_offset);
     let (pn_area, _) = rest.split_at_mut(4);
-    key.decrypt_in_place(&sample, &mut before[0], pn_area).ok()?;
+    key.decrypt_in_place(&sample, &mut before[0], pn_area)
+        .ok()?;
     let pn_len = (packet[0] & 0x03) as usize + 1;
     let mut truncated = 0u64;
     for byte in &packet[pn_offset..pn_offset + pn_len] {
@@ -1414,7 +1409,8 @@ impl Connection {
         let mut stream = SendStream::new(data, true);
         stream.flow.limit = self.params.as_ref().map_or(0, |p| p.max_stream_bidi);
         self.outgoing.insert(id, stream);
-        self.streams.insert(id, RecvStream::new(StreamKind::Request));
+        self.streams
+            .insert(id, RecvStream::new(StreamKind::Request));
         self.exchanges.insert(
             id,
             Exchange {
@@ -1976,7 +1972,10 @@ impl Connection {
             } else {
                 let packet = &data[pos..];
                 let ours = packet[1..].starts_with(&self.local_cid);
-                match ours.then(|| self.open_short(&mut packet.to_vec())).flatten() {
+                match ours
+                    .then(|| self.open_short(&mut packet.to_vec()))
+                    .flatten()
+                {
                     Some((pn, plain)) => self.on_packet(2, pn, &plain, now)?,
                     None if packet.len() > 20
                         && self.reset.is_some_and(|token| packet.ends_with(&token)) =>
@@ -2731,8 +2730,8 @@ impl Pool {
             return Err(Error::Network("QUIC DNS returned no addresses".into()));
         };
         let socket = bind_socket(addr)?;
-        let reader = (socket.try_clone())
-            .map_err(|e| Error::Network(format!("QUIC socket: {e}")))?;
+        let reader =
+            (socket.try_clone()).map_err(|e| Error::Network(format!("QUIC socket: {e}")))?;
         let shared = Arc::new(Shared {
             conn: Mutex::new(Connection::new(socket, &request.sni, request.tls.clone())?),
         });
@@ -3052,8 +3051,7 @@ mod tests {
     fn initial(conn: &Connection, scid: &[u8], pn: u64, frame: Frame) -> Vec<u8> {
         let keys = quic_suite().keys(&conn.original_dcid, Side::Server, quic::Version::V1);
         let to = &conn.local_cid;
-        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true, false)
-            .unwrap()
+        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true, false).unwrap()
     }
 
     #[test]
@@ -3423,7 +3421,10 @@ mod tests {
         cc.on_loss(sent, now);
         cc.on_loss(sent + Duration::from_millis(1), now);
         assert_eq!(cc.cwnd, before / 2);
-        cc.on_loss(now + Duration::from_millis(1), now + Duration::from_millis(60));
+        cc.on_loss(
+            now + Duration::from_millis(1),
+            now + Duration::from_millis(60),
+        );
         assert_eq!(cc.cwnd, before / 4);
     }
 

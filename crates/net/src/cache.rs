@@ -103,9 +103,8 @@ impl Entry {
             return true;
         }
         let sent = sent();
-        let same = |(name, value): &(String, Option<Digest>)| {
-            header(&sent, name).map(digest) == *value
-        };
+        let same =
+            |(name, value): &(String, Option<Digest>)| header(&sent, name).map(digest) == *value;
         self.vary.iter().all(same)
     }
 
@@ -595,15 +594,29 @@ mod tests {
     fn stale_entries_need_the_server() {
         let cache = HttpCache::default();
         let now = SystemTime::now();
-        let r = resp("http://a/x", &[("Cache-Control", "max-age=5"), ("ETag", "1")], 10);
+        let r = resp(
+            "http://a/x",
+            &[("Cache-Control", "max-age=5"), ("ETag", "1")],
+            10,
+        );
         store(&cache, &r, now);
         let later = |s| now + Duration::from_secs(s);
-        assert_eq!(get(&cache, "http://a/x", later(4)), Some(Found::Fresh(r.clone())));
-        assert_eq!(get(&cache, "http://a/x", later(5)), Some(Found::Stale(r.clone())));
+        assert_eq!(
+            get(&cache, "http://a/x", later(4)),
+            Some(Found::Fresh(r.clone()))
+        );
+        assert_eq!(
+            get(&cache, "http://a/x", later(5)),
+            Some(Found::Stale(r.clone()))
+        );
         cache.renew("http://a/x", Cow::Borrowed(&r), &[], later(5));
         assert_eq!(get(&cache, "http://a/x", later(9)), Some(Found::Fresh(r)));
         // Without anything to ask by it is of no use.
-        store(&cache, &resp("http://a/x", &[("Cache-Control", "max-age=0")], 10), now);
+        store(
+            &cache,
+            &resp("http://a/x", &[("Cache-Control", "max-age=0")], 10),
+            now,
+        );
         assert_eq!(get(&cache, "http://a/x", now), None);
         assert_eq!(cache.bytes(), 0);
     }
@@ -611,8 +624,16 @@ mod tests {
     #[test]
     fn a_304_changes_the_headers_only() {
         let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
-        let stored = vec![pair("Content-Type", "text/css"), pair("ETag", "a"), pair("X", "1")];
-        let news = [pair("etag", "b"), pair("content-length", "0"), pair("date", "now")];
+        let stored = vec![
+            pair("Content-Type", "text/css"),
+            pair("ETag", "a"),
+            pair("X", "1"),
+        ];
+        let news = [
+            pair("etag", "b"),
+            pair("content-length", "0"),
+            pair("date", "now"),
+        ];
         assert_eq!(
             updated(stored, &news),
             [
@@ -630,7 +651,15 @@ mod tests {
         let now = SystemTime::now();
         let fresh = [("Cache-Control", "max-age=60")];
         store(&cache, &resp("http://a/x", &fresh, 10), now);
-        store(&cache, &resp("http://a/x", &[("Cache-Control", "no-store"), ("ETag", "1")], 10), now);
+        store(
+            &cache,
+            &resp(
+                "http://a/x",
+                &[("Cache-Control", "no-store"), ("ETag", "1")],
+                10,
+            ),
+            now,
+        );
         assert!(get(&cache, "http://a/x", now).is_none());
         let mut r = resp("http://a/y", &fresh, 10);
         r.status = 404;
@@ -644,13 +673,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lumen-http-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = SystemTime::now();
-        let headers = [("Cache-Control", "max-age=60"), ("Vary", "cookie"), ("ETag", "7")];
+        let headers = [
+            ("Cache-Control", "max-age=60"),
+            ("Vary", "cookie"),
+            ("ETag", "7"),
+        ];
         let r = resp("http://a/x", &headers, MAX_ENTRY + 1);
         let mut with_cookie = r.clone();
         (with_cookie.headers).push(("Set-Cookie".into(), "id=secret".into()));
         let sent = || vec![("cookie".to_owned(), "id=secret".to_owned())];
         let cache = HttpCache::on_disk(dir.clone());
-        cache.store("l site http://a/x", Cow::Borrowed(&with_cookie), &sent(), now);
+        cache.store(
+            "l site http://a/x",
+            Cow::Borrowed(&with_cookie),
+            &sent(),
+            now,
+        );
         // (Also while it is still being written.)
         let found = |c: &HttpCache, at| c.get("l site http://a/x", &sent, at);
         assert_eq!(found(&cache, now), Some(Found::Fresh(r.clone())));
@@ -729,7 +767,10 @@ mod tests {
             ttl(&[("Cache-Control", "max-age=60"), ("Age", "50")]),
             Some(Duration::from_secs(10))
         );
-        assert_eq!(ttl(&[("Cache-Control", "max-age=60"), ("Age", "60")]), stale);
+        assert_eq!(
+            ttl(&[("Cache-Control", "max-age=60"), ("Age", "60")]),
+            stale
+        );
         assert_eq!(ttl(&[("Cache-Control", "max-age=60"), ("Vary", "*")]), None);
         assert_eq!(ttl(&[("Expires", "0")]), stale);
         assert_eq!(ttl(&[]), stale);
@@ -761,5 +802,4 @@ mod tests {
         );
         assert_eq!(lifetime(&r, wall), Some(Duration::from_secs(60)));
     }
-
 }

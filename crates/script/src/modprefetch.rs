@@ -164,8 +164,7 @@ impl ModulePrefetch {
     }
 
     fn start_workers(self: &Arc<Self>, state: &mut State, cx: &FetchContext) {
-        while state.workers < MAX_PARALLEL_FETCHES
-            && state.workers - state.busy < state.queue.len()
+        while state.workers < MAX_PARALLEL_FETCHES && state.workers - state.busy < state.queue.len()
         {
             state.workers += 1;
             let this = Arc::clone(self);

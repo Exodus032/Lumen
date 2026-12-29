@@ -640,7 +640,9 @@ fn modules_fetch_their_imports_side_by_side() {
 fn dynamic_imports_come_side_by_side() {
     let js = "text/javascript";
     let load = |n: u32| {
-        format!("<script>import('./r{n}.js').then(m => console.log('got ' + m.x), e => console.log(e.name + {n}))</script>")
+        format!(
+            "<script>import('./r{n}.js').then(m => console.log('got ' + m.x), e => console.log(e.name + {n}))</script>"
+        )
     };
     let page = format!(
         "{}{}{}<script>setTimeout(() => console.log('timer'), 1)</script>",
@@ -651,10 +653,18 @@ fn dynamic_imports_come_side_by_side() {
     let mut tab = Tab::open(
         &[
             ("", "text/html", &page),
-            ("r1.js", js, "import {x as y} from './d1.js'; export const x = y + 1"),
+            (
+                "r1.js",
+                js,
+                "import {x as y} from './d1.js'; export const x = y + 1",
+            ),
             ("d1.js", js, "export {x} from './e1.js'"),
             ("e1.js", js, "export const x = 10"),
-            ("r2.js", js, "import {x as y} from './d2.js'; export const x = y + 1"),
+            (
+                "r2.js",
+                js,
+                "import {x as y} from './d2.js'; export const x = y + 1",
+            ),
             ("d2.js", js, "export const x = 20"),
         ],
         &["e1.js"],
@@ -699,7 +709,11 @@ fn imports_fetched_ahead_obey_the_import_map() {
         &[],
     );
     tab.until("end");
-    assert!(!tab.log.iter().any(|l| l == "dep" || l == "ran"), "{:?}", tab.log);
+    assert!(
+        !tab.log.iter().any(|l| l == "dep" || l == "ran"),
+        "{:?}",
+        tab.log
+    );
 }
 
 #[test]

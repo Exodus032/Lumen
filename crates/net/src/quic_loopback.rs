@@ -362,7 +362,10 @@ fn on_packet(
                 data,
                 fin,
             } if id & 3 == 0 => {
-                let request = conn.requests.entry(id).or_insert_with(|| Some(Default::default()));
+                let request = conn
+                    .requests
+                    .entry(id)
+                    .or_insert_with(|| Some(Default::default()));
                 if let Some(reasm) = request {
                     reasm.insert(offset, &data);
                     // (Nothing is lost here.)
@@ -408,10 +411,7 @@ fn answer(
     };
     // The request is not decoded: what matters is that it came. (Its size
     // tells whether it carries the test's long cookie.)
-    log.lock()
-        .unwrap()
-        .requests
-        .push((kind, size > 1000));
+    log.lock().unwrap().requests.push((kind, size > 1000));
     if behaviour.closes.is_some_and(|closes| closes(number)) {
         let bye = Frame::ConnectionClose {
             app: true,
@@ -447,7 +447,7 @@ fn answer(
             data: end,
             fin: true,
         };
-        conn.send(sock, 2, &[end.clone()]);
+        conn.send(sock, 2, std::slice::from_ref(&end));
         conn.send(sock, 2, &[end]);
         conn.send(sock, 2, &[stream(id, response, false)]);
     } else {
@@ -681,7 +681,11 @@ fn requests_survive_their_connection() {
 #[test]
 fn http2_and_http11_take_over() {
     for alpn in [&b"h2"[..], b"http/1.1"] {
-        let tcp = Url::parse(&format!("https://127.0.0.1:{}/", answering(alpn, "over tcp"))).unwrap();
+        let tcp = Url::parse(&format!(
+            "https://127.0.0.1:{}/",
+            answering(alpn, "over tcp")
+        ))
+        .unwrap();
         let ask = |fetcher: &crate::NetFetcher| fetcher.fetch(&get(tcp.clone())).unwrap().body;
         // It closes every connection but the first.
         let server = Server::start(Behaviour {

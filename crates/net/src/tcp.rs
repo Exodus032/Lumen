@@ -117,9 +117,8 @@ impl H1Slots {
             url.host_str().unwrap_or_default().to_owned(),
             url.port_or_known_default().unwrap_or_default(),
         );
-        let full = |used: &mut HashMap<H1Key, usize>| {
-            used.get(&key).is_some_and(|n| *n >= H1_PER_HOST)
-        };
+        let full =
+            |used: &mut HashMap<H1Key, usize>| used.get(&key).is_some_and(|n| *n >= H1_PER_HOST);
         let waited = self.freed.wait_timeout_while(lock(&self.used), limit, full);
         let (mut used, _) = waited.unwrap_or_else(PoisonError::into_inner);
         *used.entry(key.clone()).or_default() += 1;

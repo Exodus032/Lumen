@@ -8107,10 +8107,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         // (Scroll buttons and markers are not laid out in their element.)
         let parent_is_container = !self.is_root
             && !self.el.name.starts_with("::scroll-")
-            && matches!(
-                parent.display,
-                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-            )
+            && parent.holds_items
             && !matches!(
                 self.pseudo,
                 Some(PseudoElement::Marker | PseudoElement::FirstLine | PseudoElement::FirstLetter)
@@ -8132,6 +8129,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                 s.display = display;
             }
         }
+        s.holds_items = match s.display {
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => true,
+            Display::Contents => !self.is_root && parent.holds_items,
+            _ => false,
+        };
         // Chrome: a form control with an appearance (`<button>`, `<input>`,
         // `<select>`, `<textarea>`, …) is atomic: `inline` computes to
         // `inline-block`.

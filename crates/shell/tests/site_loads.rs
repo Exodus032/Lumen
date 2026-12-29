@@ -45,6 +45,9 @@ impl Fetcher for Web {
             .lock()
             .unwrap()
             .push((url.to_string(), request.mode, request.credentials));
+        if url.path() == "/slow.js" {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
         let mut walk = Walk::new(request)?;
         let mut plain: Url = url.clone();
         plain.set_query(None);
@@ -287,5 +290,63 @@ fn prints_have_the_lazy_images() {
     };
     assert!(format!("{:?}", job.list).contains("Image"));
     page.send(EngineCommand::PrintDone);
+    page.close();
+}
+
+/// Scripts that script adds with `async = false` run in that order, whichever
+/// arrives first; one that fails holds nobody up (Shaka's demo loads itself
+/// like that). Those left alone do not wait.
+#[test]
+fn scripts_with_async_off_keep_their_order() {
+    let web = Web::new(
+        "<script>window.log = [];\
+         const add = (src, off) => { const s = document.createElement('script'); log.push(s.async);\
+         if (off) { s.async = false; log.push(s.async) } s.src = src; s.onerror = () => log.push('none'); document.head.append(s) };\
+         add('slow.js', true); add('b.js', true); add('missing.js', true); add('c.js', true); add('d.js')</script>x",
+    )
+    .file("https://a.test/slow.js", "log.push('slow')")
+    .file("https://a.test/b.js", "log.push('b')")
+    .file("https://a.test/c.js", "log.push('c')")
+    .file("https://a.test/d.js", "log.push('d')");
+    let page = Page::visit(Arc::new(web), PAGE);
+    let log = page.eval("log.join()");
+    assert_eq!(
+        log,
+        "true,false,true,false,true,false,true,false,true,d,slow,b,none,c"
+    );
+    page.close();
+}
+
+/// What a page puts over `setAttribute` and the like is not called by the
+/// properties (Osano's consent manager went round in circles).
+#[test]
+fn properties_do_not_call_the_pages_attribute_methods() {
+    let web = Web::new(
+        "<script>window.calls = 0; const P = Element.prototype;\
+         for (const k of ['setAttribute', 'getAttribute', 'hasAttribute', 'removeAttribute', 'toggleAttribute']) {\
+         const own = P[k]; P[k] = function(...a) { calls++; return own.apply(this, a) } }\
+         const s = document.createElement('script'), i = new Image, b = document.createElement('button');\
+         s.async = true; s.async = false; i.width = 5; i.draggable = false; b.popoverTargetElement = null;\
+         window.log = [calls, s.outerHTML, i.width, i.draggable, s.toggleAttribute('defer'), calls].join()</script>x",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(page.eval("log"), "0,<script></script>,5,false,true,1");
+    page.close();
+}
+
+/// `document.open()` and `close()` with nothing between them leave a document
+/// with a body (Google's ad scripts put a script there).
+#[test]
+fn an_empty_written_document_has_a_body() {
+    let web = Web::new(
+        "x<script>const f = document.createElement('iframe'); document.body.append(f);\
+         const d = f.contentDocument; d.open(); window.log = [d.body]; d.close();\
+         log.push(d.documentElement.outerHTML)</script>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(
+        page.eval("log.join('|')"),
+        "|<html><head></head><body></body></html>"
+    );
     page.close();
 }

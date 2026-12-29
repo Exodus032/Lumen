@@ -139,7 +139,10 @@ fn wanted(s: &Shared, import: &Import) -> Option<String> {
         .ok()
         .filter(|url| url.scheme() != "lumen")
         .unwrap_or_else(|| s.with_doc(|d| d.base_url()));
-    let url = s.import_map.borrow().resolve(import.name.to_str().ok()?, &base)?;
+    let url = s
+        .import_map
+        .borrow()
+        .resolve(import.name.to_str().ok()?, &base)?;
     let url = String::from(url);
     let known = s.imported.borrow().contains(&url) || s.modules.borrow().contains(&url);
     (!known).then_some(url)

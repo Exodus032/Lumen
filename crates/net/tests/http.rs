@@ -1742,9 +1742,13 @@ fn the_disk_cache_keeps_to_its_owner() {
         ..Request::from_browser(server.url("/a"), Destination::Image)
     };
     // (No folder: a private window.)
-    NetFetcher::new().fetch(&under("https://one.test/")).unwrap();
+    NetFetcher::new()
+        .fetch(&under("https://one.test/"))
+        .unwrap();
     let mut secret = under("https://one.test/");
-    secret.headers.push(("Authorization".into(), "Basic eDp5".into()));
+    secret
+        .headers
+        .push(("Authorization".into(), "Basic eDp5".into()));
     let first = profile();
     first.fetch(&secret).unwrap();
     assert_eq!(server.hits("/a"), 2);
@@ -1863,4 +1867,46 @@ fn files_asked_for_at_once_come_once() {
     };
     assert_eq!(ask("/kept", Destination::Script), 1);
     assert_eq!(ask("/not-kept", Destination::Image), 5);
+}
+
+/// Films that are paused do not keep a page from its files.
+#[test]
+fn open_ended_bodies_take_no_place() {
+    struct Paused(
+        std::sync::mpsc::Sender<()>,
+        Arc<(Mutex<bool>, std::sync::Condvar)>,
+    );
+    impl lumen_common::net::FetchStream for Paused {
+        fn head(&mut self, _: lumen_common::net::ResponseHead) -> bool {
+            self.0.send(()).unwrap();
+            let goes_on = self.1.0.lock().unwrap();
+            drop(self.1.1.wait_while(goes_on, |goes_on| !*goes_on));
+            false
+        }
+        fn chunk(&mut self, _: &[u8]) -> bool {
+            false
+        }
+    }
+    let server = Server::start(|_| reply(200, &[("Cache-Control", "no-store")], b"body"));
+    let fetcher = NetFetcher::new();
+    let play = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (paused, films) = std::sync::mpsc::channel();
+    let took = thread::scope(|scope| {
+        for i in 0..6 {
+            let mut film = get(server.url(&format!("/film{i}")));
+            film.unbounded = true;
+            let mut out = Paused(paused.clone(), play.clone());
+            let fetcher = &fetcher;
+            scope.spawn(move || fetcher.fetch_stream(&film, &mut out));
+        }
+        (0..6).for_each(|_| films.recv().unwrap());
+        let started = std::time::Instant::now();
+        fetcher.fetch(&get(server.url("/style"))).unwrap();
+        let took = started.elapsed();
+        *play.0.lock().unwrap() = true;
+        play.1.notify_all();
+        took
+    });
+    // (A place would be given after half a minute at the latest.)
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 }

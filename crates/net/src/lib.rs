@@ -674,6 +674,7 @@ impl NetFetcher {
                         headers: request_headers(prefs, request, &walk, Some(&names)),
                         destination: request.destination,
                         anonymous: true,
+                        unbounded: false,
                         partition: &partition,
                     },
                     buffered,
@@ -695,6 +696,7 @@ impl NetFetcher {
                 headers,
                 destination: request.destination,
                 anonymous: !with_cookies,
+                unbounded: request.unbounded,
                 partition: &partition,
             };
             let (started, asked) = (Instant::now(), SystemTime::now());
@@ -996,7 +998,8 @@ impl NetFetcher {
         for (name, value) in &x.headers {
             builder = builder.header(name, &*wire(value));
         }
-        let slot = self.tcp.h1.take(x.url, TIMEOUT);
+        // (A film that is paused would keep its place.)
+        let slot = (!x.unbounded).then(|| self.tcp.h1.take(x.url, TIMEOUT));
         let result = match x.body {
             Some(body) => run(agent, builder.body(body)?, by),
             None => run(agent, builder.body(())?, by),
@@ -1063,6 +1066,8 @@ struct Exchange<'a> {
     destination: Destination,
     /// Without credentials: on connections of its own.
     anonymous: bool,
+    /// The body may stay on its way for as long as its reader likes.
+    unbounded: bool,
     /// The top-level site it is made under.
     partition: &'a str,
 }
@@ -1107,7 +1112,7 @@ fn cache_mode(request: &Request) -> CacheMode {
         all.any(|(name, _)| name.eq_ignore_ascii_case(wanted))
     };
     if request.method != Method::Get
-        || request.to_file
+        || request.unbounded
         || has_authorization(&request.headers)
         || OWN.into_iter().any(header)
     {
@@ -1146,7 +1151,7 @@ fn has_authorization(headers: &[(String, String)]) -> bool {
 
 /// How long the decoded body of the response may be.
 fn body_limit(request: &Request) -> u64 {
-    if request.to_file {
+    if request.unbounded {
         u64::MAX
     } else if request.unsafe_request {
         SCRIPT_BODY_LIMIT as u64
@@ -1216,11 +1221,11 @@ struct Hop {
 /// has ([`tcp::H1Slots`]).
 struct Held {
     body: ureq::Body,
-    _slot: tcp::H1Slot,
+    _slot: Option<tcp::H1Slot>,
 }
 
 impl Held {
-    fn new(response: ureq::http::Response<ureq::Body>, slot: tcp::H1Slot) -> Held {
+    fn new(response: ureq::http::Response<ureq::Body>, slot: Option<tcp::H1Slot>) -> Held {
         Held {
             body: response.into_body(),
             _slot: slot,

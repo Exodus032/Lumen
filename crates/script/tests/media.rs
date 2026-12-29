@@ -201,6 +201,19 @@ fn preload_none_defers_until_play() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// A `MediaSource` opens at once all the same: nothing is fetched for it
+/// (hls.js on Bluesky waits for `sourceopen` before it loads anything).
+#[test]
+fn a_media_source_opens_despite_preload_none() {
+    let mut f = media_fixture(FakeMedia::new());
+    f.run(
+        "v.preload = 'none'; var ms = new MediaSource(), opened = 0;
+         ms.onsourceopen = () => opened++; v.src = URL.createObjectURL(ms)",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("opened + ms.readyState"), "1open");
+}
+
 /// An explicit `load()` fetches despite `preload="none"` (Chrome), and the
 /// deferred load reports `suspend`.
 #[test]
