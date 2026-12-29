@@ -1693,3 +1693,38 @@ fn observers_of_many_removed_nodes() {
     let times: f64 = f.eval("String(many / few)").parse().unwrap();
     assert!(times < 120.0, "{times}");
 }
+
+/// Pages have an observer for each of hundreds of buttons: a change asks only
+/// those that watch its node or one around it.
+#[test]
+fn many_observers_on_nodes_of_their_own() {
+    let mut f = fixture();
+    f.run(
+        "var told = [], box = document.createElement('div'); document.body.append(box);
+         const a = document.createElement('a'), c = document.createElement('b'); box.append(a); a.append(c);
+         const make = n => new MutationObserver(l => told.push(n + l.length));
+         const one = make('one'), two = make('two');
+         one.observe(a, { attributes: true }); one.observe(c, { attributes: true }); two.observe(box, { attributes: true, subtree: true });
+         a.title = 1; c.title = 1; box.title = 1;",
+    );
+    // (Another `observe` of the same node replaces its options.)
+    f.run("told.push('|'); two.observe(box, { attributes: true }); one.observe(a, { attributes: true, subtree: true }); a.title = 2; c.title = 2; box.title = 2;");
+    f.run("told.push('|'); one.disconnect(); a.title = 3; c.title = 3; box.title = 3;");
+    f.run("told.push('|'); one.observe(a, { attributes: true, subtree: true }); two.disconnect(); c.title = 4; box.title = 4;");
+    f.run("told.push('|'); one.disconnect(); a.title = 5; c.title = 5; box.title = 5;");
+    assert_eq!(
+        f.eval("told.join()"),
+        "one2,two3,|,one2,two1,|,two1,|,one1,|"
+    );
+    f.run(
+        "const time = () => { let best = 1e9;
+           for (let i = 0; i < 5; i++) { const s = performance.now(); for (let k = 0; k < 300; k++) box.title = k; best = Math.min(best, performance.now() - s); }
+           return best; };
+         new MutationObserver(() => {}).observe(a, { attributes: true });
+         const alone = time();
+         for (let k = 0; k < 1500; k++) new MutationObserver(() => {}).observe(document.createElement('i'), { attributes: true });
+         var slower = time() / alone;",
+    );
+    let slower: f64 = f.eval("String(slower)").parse().unwrap();
+    assert!(slower < 5.0, "{slower}");
+}

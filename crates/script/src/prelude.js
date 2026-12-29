@@ -290,23 +290,22 @@ I.collect = () => { sweepDirty = sweepAll = true; I.sweep(); };
 // ---------------------------------------------------------------------------
 // Mutation observers (script-originated mutations).
 // ---------------------------------------------------------------------------
-const observers = I.observers = []; // {mo, target, opts}
+// By the node they watch: pages have hundreds, one for each button.
+// `at`: node -> [{mo, target, opts}], `length`: how many, `deep`: how many watch
+// what is below as well.
+const observers = I.observers = { at: new Map(), length: 0, deep: 0 };
 // Observers of subtrees that nodes left, until their callbacks run.
 const left = I.left = new Map(); // node -> [{mo, opts}]
+const asks = (o, type, attr) => o[type] && (type !== 'attributes' || !o.attributeFilter || o.attributeFilter.includes(attr));
 function interested(type, id, attr) {
   let out = null;
-  let anc = null;
-  for (const r of observers) {
-    const o = r.opts;
-    if (type === 'childList' && !o.childList) continue;
-    if (type === 'attributes' && (!o.attributes || (o.attributeFilter && !o.attributeFilter.includes(attr)))) continue;
-    if (type === 'characterData' && !o.characterData) continue;
-    if (r.target !== id) {
-      if (!o.subtree) continue;
-      if (!anc) anc = N.ancestors(id);
-      if (!anc.includes(r.target)) continue;
+  const own = observers.at.get(id);
+  if (own) for (const r of own) if (asks(r.opts, type, attr)) (out || (out = [])).push(r);
+  if (observers.deep) {
+    for (const above of N.ancestors(id)) {
+      const regs = observers.at.get(above);
+      if (regs) for (const r of regs) if (r.opts.subtree && asks(r.opts, type, attr)) (out || (out = [])).push(r);
     }
-    (out || (out = [])).push(r);
   }
   return left.size ? I.interestedStill(type, id, attr, out) : out;
 }
@@ -2060,7 +2059,7 @@ Object.assign(I, {
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
+  DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, asks, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
