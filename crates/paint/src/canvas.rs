@@ -1722,6 +1722,7 @@ impl<'a> OpCtx<'a> {
                     size,
                     placed,
                     alpha,
+                    None,
                 );
                 return;
             }
