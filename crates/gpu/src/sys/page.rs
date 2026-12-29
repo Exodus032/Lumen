@@ -480,7 +480,7 @@ impl Page {
             Command::Targets { colors, depth } => {
                 self.wanted.colors = colors;
                 self.wanted.depth = depth;
-                self.changed |= part::TARGETS;
+                self.changed |= part::TARGETS | part::RASTER;
             }
             Command::Blend {
                 targets,
@@ -1636,7 +1636,19 @@ impl Page {
 
     fn apply_raster(&mut self, context: &ID3D11DeviceContext) -> Result<()> {
         let raster = self.wanted.raster;
-        let key = key(|w| Command::Raster(raster).write(w));
+        let targets = self
+            .wanted
+            .colors
+            .iter()
+            .flatten()
+            .chain(&self.wanted.depth);
+        let several = targets
+            .filter_map(|at| self.layer(*at))
+            .any(|image| image.memory.picture.samples > 1);
+        let key = key(|w| {
+            Command::Raster(raster).write(w);
+            w.bool(several);
+        });
         if !self.rasters.contains_key(&key) {
             let [units, factor] = raster.offset.unwrap_or([0.0; 2]);
             let desc = D3D11_RASTERIZER_DESC {
@@ -1653,7 +1665,7 @@ impl Page {
                 DepthClipEnable: true.into(),
                 ScissorEnable: raster.scissor.into(),
                 // (With several samples per pixel lines are rectangles.)
-                MultisampleEnable: true.into(),
+                MultisampleEnable: several.into(),
                 AntialiasedLineEnable: false.into(),
             };
             let mut state = None;

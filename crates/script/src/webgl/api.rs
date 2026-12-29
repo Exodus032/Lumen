@@ -1082,12 +1082,13 @@ pub fn uniform(
     let Some(program) = ctx.programs.get_mut(&program_id) else {
         return false;
     };
-    let Some(info) = program.uniform_at(offset).cloned() else {
+    let Some(info) = program.uniform_at(offset) else {
         return false;
     };
+    let base = info.base;
     let at = offset as usize;
     let end = (info.offset + info.slots()) as usize;
-    if info.base.slots() != slots && !(info.base.is_sampler() && slots == 1) {
+    if base.slots() != slots && !(base.is_sampler() && slots == 1) {
         ctx.set_error(g::INVALID_OPERATION);
         return false;
     }
@@ -1101,9 +1102,9 @@ pub fn uniform(
         slots
     };
     // A setter of the declared type; `bool` takes any, samplers `1i`.
-    let scalar = info.base.scalar();
+    let scalar = base.scalar();
     let fits = match k {
-        5..=8 => scalar == Base::Int || info.base.is_sampler(),
+        5..=8 => scalar == Base::Int || base.is_sampler(),
         9..=12 => scalar == Base::UInt,
         _ => scalar == Base::Float,
     };

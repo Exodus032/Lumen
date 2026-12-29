@@ -49,6 +49,22 @@ struct Waiting {
     /// Those of [`BATCH`] bytes.
     full: Vec<Vec<u8>>,
     last: Writer,
+    /// How long the last one became: so will the next.
+    length: usize,
+}
+
+impl Waiting {
+    fn last(&mut self) -> &mut Writer {
+        if self.last.is_empty() {
+            self.last = Writer::with_capacity(self.length + self.length / 4 + 256);
+        }
+        &mut self.last
+    }
+
+    fn close(&mut self) {
+        self.length = self.last.len();
+        self.full.push(std::mem::take(&mut self.last).finish());
+    }
 }
 
 impl Queue {
@@ -57,18 +73,23 @@ impl Queue {
     }
 
     fn push(&self, command: &Command<'_>) {
+        self.write(|to| command.write(to));
+    }
+
+    fn write(&self, write: impl FnOnce(&mut Writer)) {
         let mut waiting = self.waiting();
-        command.write(&mut waiting.last);
+        write(waiting.last());
         if waiting.last.len() > BATCH {
-            let batch = std::mem::take(&mut waiting.last).finish();
-            waiting.full.push(batch);
+            waiting.close();
         }
     }
 
     fn take(&self) -> Vec<Vec<u8>> {
-        let Waiting { full, last } = std::mem::take(&mut *self.waiting());
-        let last = (!last.is_empty()).then(|| last.finish());
-        full.into_iter().chain(last).collect()
+        let mut waiting = self.waiting();
+        if !waiting.last.is_empty() {
+            waiting.close();
+        }
+        std::mem::take(&mut waiting.full)
     }
 
     fn id(&self) -> Id {
@@ -164,7 +185,8 @@ pub struct Gpu {
     pub card: Card,
     pub queue: Arc<Queue>,
     /// The state the helper has, by kind: only what changed is sent.
-    sent: HashMap<(u8, u8), Vec<u8>>,
+    sent: Vec<Writer>,
+    next: Writer,
     generic: Option<([u32; 4 * ATTRIB_SLOTS], CardBuffer)>,
     kept: Kept,
 }
@@ -175,7 +197,8 @@ impl Gpu {
         Some(Gpu {
             card: Card::open(software, lost)?,
             queue: Arc::default(),
-            sent: HashMap::new(),
+            sent: Vec::new(),
+            next: Writer::new(),
             generic: None,
             kept: Kept::default(),
         })
@@ -195,31 +218,37 @@ impl Gpu {
         }
     }
 
-    fn set(&mut self, kind: u8, which: u8, command: &Command<'_>) {
-        let mut w = Writer::new();
-        command.write(&mut w);
-        let bytes = w.finish();
-        let sent = self.sent.entry((kind, which)).or_default();
-        if *sent != bytes {
-            self.queue.push(command);
-            *sent = bytes;
+    fn set(&mut self, kind: usize, command: &Command<'_>) {
+        self.next.clear();
+        command.write(&mut self.next);
+        if self.sent.len() <= kind {
+            self.sent.resize_with(kind + 1, Writer::new);
+        }
+        let sent = &mut self.sent[kind];
+        if sent.as_bytes() != self.next.as_bytes() {
+            self.queue.write(|to| {
+                to.append(self.next.as_bytes());
+            });
+            std::mem::swap(sent, &mut self.next);
         }
     }
 }
 
 /// Kinds of [`Gpu::sent`].
 mod kinds {
-    pub const BLEND: u8 = 1;
-    pub const DEPTH: u8 = 2;
-    pub const STENCIL: u8 = 3;
-    pub const RASTER: u8 = 4;
-    pub const VIEWPORT: u8 = 5;
-    pub const SCISSOR: u8 = 6;
-    pub const SHADERS: u8 = 7;
-    pub const INPUTS: u8 = 8;
-    pub const CONSTANTS: u8 = 9;
-    pub const TARGETS: u8 = 10;
-    pub const TEXTURES: u8 = 11;
+    pub const BLEND: usize = 0;
+    pub const DEPTH: usize = 1;
+    pub const STENCIL: usize = 2;
+    pub const RASTER: usize = 3;
+    pub const VIEWPORT: usize = 4;
+    pub const SCISSOR: usize = 5;
+    pub const SHADERS: usize = 6;
+    pub const INPUTS: usize = 7;
+    pub const TARGETS: usize = 8;
+    /// And the next: by stage.
+    pub const TEXTURES: usize = 9;
+    /// And up to 127 more: by stages and slot.
+    pub const CONSTANTS: usize = 11;
 }
 
 // --- formats ----------------------------------------------------------------
@@ -1550,21 +1579,19 @@ pub(super) fn draw(
         return Ok(());
     }
     let textures = textures(ctx, program_id);
-    let constants = constants(ctx, program_id);
     let Some(mut gpu) = ctx.gpu.take() else {
         return Ok(());
     };
     state(&mut gpu, ctx, dt, program_id, points);
     gpu.set(
         kinds::SHADERS,
-        0,
         &Command::Shaders {
             vertex,
             geometry,
             pixel,
         },
     );
-    gpu.set(kinds::INPUTS, 0, &Command::Inputs(list));
+    gpu.set(kinds::INPUTS, &Command::Inputs(list));
     let mut driver = [[0u32; 4]; hlsl::DRIVER];
     let [_, _, w, h] = ctx.state.viewport;
     driver[0] = [(w as f32).to_bits(), (h as f32).to_bits(), 0, 0];
@@ -1576,33 +1603,21 @@ pub(super) fn draw(
     driver[1] = [first, call.draw_id as u32, 0, 0];
     for (k, (stage, list, wraps)) in textures.into_iter().enumerate() {
         driver[2 + k * hlsl::SAMPLERS..][..wraps.len()].copy_from_slice(&wraps);
-        gpu.set(kinds::TEXTURES, k as u8, &Command::Textures { stage, list });
+        gpu.set(kinds::TEXTURES + k, &Command::Textures { stage, list });
     }
-    let driver: Vec<u8> = driver
-        .iter()
-        .flatten()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let mut bytes = [0; 16 * hlsl::DRIVER];
+    let to = bytes.as_chunks_mut().0.iter_mut();
+    to.zip(driver.iter().flatten())
+        .for_each(|(to, v)| *to = v.to_le_bytes());
     gpu.set(
-        kinds::CONSTANTS,
-        13,
+        kinds::CONSTANTS + (7 << 4 | 13),
         &Command::Constants {
             stages: 7,
             slot: 13,
-            data: &driver,
+            data: &bytes,
         },
     );
-    for (stages, slot, data) in &constants {
-        gpu.set(
-            kinds::CONSTANTS,
-            stages << 4 | slot,
-            &Command::Constants {
-                stages: *stages,
-                slot: *slot,
-                data,
-            },
-        );
-    }
+    constants(&mut gpu, ctx, program_id);
     gpu.queue.push(&Command::Draw {
         topology: from.topology,
         indices: from.indices,
@@ -1672,24 +1687,37 @@ fn textures(ctx: &GlContext, program_id: u32) -> Textures {
     out
 }
 
-/// Constant buffers of the program: stages, slot, bytes.
-fn constants(ctx: &GlContext, program_id: u32) -> Vec<(u8, u8, Vec<u8>)> {
+/// The constant buffers of the program.
+fn constants(gpu: &mut Gpu, ctx: &GlContext, program_id: u32) {
     let p = &ctx.programs[&program_id];
     let Some(Ok(card)) = &p.card else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
+    let mut set = |stages: u8, slot: u8, data: &[u8]| {
+        gpu.set(
+            kinds::CONSTANTS + usize::from(stages << 4 | slot),
+            &Command::Constants { stages, slot, data },
+        );
+    };
     for (stage, uses) in [1u8, 4].into_iter().zip(&card.stages) {
         if uses.bytes > 0 {
-            let mut bytes = vec![0; uses.bytes as usize];
+            let mut room = [0; 1024];
+            let mut large;
+            let bytes = match room.get_mut(..uses.bytes as usize) {
+                Some(few) => few,
+                None => {
+                    large = vec![0; uses.bytes as usize];
+                    &mut large[..]
+                }
+            };
             for &(byte, slot, comps) in &uses.uniforms {
                 let from = &p.uniform_values[slot as usize..][..usize::from(comps)];
-                let to = bytes[byte as usize..].chunks_exact_mut(4);
-                for (to, v) in to.zip(from) {
-                    to.copy_from_slice(&v.to_le_bytes());
+                let to = bytes[byte as usize..].as_chunks_mut().0;
+                for (to, v) in to.iter_mut().zip(from) {
+                    *to = v.to_le_bytes();
                 }
             }
-            out.push((stage, 0, bytes));
+            set(stage, 0, bytes);
         }
         for (i, block) in uses.blocks.iter().enumerate() {
             let Some(block) = p.blocks.get(*block as usize) else {
@@ -1702,11 +1730,10 @@ fn constants(ctx: &GlContext, program_id: u32) -> Vec<(u8, u8, Vec<u8>)> {
                 b.data.get(start..end)
             });
             if let Some(data) = data {
-                out.push((stage, 1 + i as u8, data.to_vec()));
+                set(stage, 1 + i as u8, data);
             }
         }
     }
-    out
 }
 
 /// The state around the shaders.
@@ -1717,7 +1744,6 @@ fn state(gpu: &mut Gpu, ctx: &GlContext, dt: &DrawTargets, program_id: u32, poin
     let depth = dt.depth.or(dt.stencil);
     gpu.set(
         kinds::TARGETS,
-        0,
         &Command::Targets {
             colors: colors.iter().map(|c| c.and_then(layer)).collect(),
             depth: image(&depth).and_then(layer),
@@ -1774,7 +1800,6 @@ fn state(gpu: &mut Gpu, ctx: &GlContext, dt: &DrawTargets, program_id: u32, poin
     };
     gpu.set(
         kinds::BLEND,
-        0,
         &Command::Blend {
             targets,
             constant,
@@ -1785,7 +1810,6 @@ fn state(gpu: &mut Gpu, ctx: &GlContext, dt: &DrawTargets, program_id: u32, poin
     let tests = st.depth_test && dt.depth.is_some();
     gpu.set(
         kinds::DEPTH,
-        0,
         &Command::Depth {
             test: tests.then(|| compare(st.depth_func)),
             write: tests && st.depth_mask,
@@ -1795,7 +1819,6 @@ fn state(gpu: &mut Gpu, ctx: &GlContext, dt: &DrawTargets, program_id: u32, poin
     let front = &st.stencil[0];
     gpu.set(
         kinds::STENCIL,
-        0,
         &Command::Stencil {
             faces: stencil.then(|| {
                 [0, 1].map(|i| {
@@ -1815,7 +1838,6 @@ fn state(gpu: &mut Gpu, ctx: &GlContext, dt: &DrawTargets, program_id: u32, poin
     );
     gpu.set(
         kinds::RASTER,
-        0,
         &Command::Raster(Raster {
             cull: match st.cull_mode {
                 _ if !st.cull_face || points => 0,
@@ -1832,13 +1854,12 @@ fn state(gpu: &mut Gpu, ctx: &GlContext, dt: &DrawTargets, program_id: u32, poin
     );
     gpu.set(
         kinds::VIEWPORT,
-        0,
         &Command::Viewport {
             rect: st.viewport,
             depth: st.depth_range,
         },
     );
-    gpu.set(kinds::SCISSOR, 0, &Command::Scissor { rect: st.scissor });
+    gpu.set(kinds::SCISSOR, &Command::Scissor { rect: st.scissor });
 }
 
 // --- queries ----------------------------------------------------------------

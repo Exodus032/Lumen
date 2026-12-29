@@ -1254,7 +1254,7 @@ fn stripped_function_source_survives_the_module_store_round_trip() {
 #[test]
 fn stripped_function_source_is_fetched_again_and_verified() {
     let lib = format!(
-        "var answer = function named(a) {{ return a + 1; }};\n/*{}*/",
+        "var answer = function named(a) {{ return a + 1; }}, other = () => 7;\n/*{}*/",
         "x".repeat(20 << 10)
     );
     let url = Url::parse("https://example.com/lib.js").unwrap();
@@ -1295,7 +1295,9 @@ fn stripped_function_source_is_fetched_again_and_verified() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(urls(), vec![url.clone()], "one fetch per entry: {body:?}");
-        f.eval("answer.toString()");
+        // (What was asked for before is known.)
+        assert_eq!(f.eval("answer.toString()"), expected);
+        f.eval("other.toString()");
         assert_eq!(urls().len(), fetches, "{body:?}");
     }
 }

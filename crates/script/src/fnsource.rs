@@ -20,6 +20,7 @@
 //! ran is never returned (`toString` then reports native code); a failed
 //! fetch is retried in a later entry, changed text never.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 
 use lumen_common::net::Credentials;
@@ -28,6 +29,38 @@ use lumen_common::net::Credentials;
 #[derive(Debug, Default)]
 pub(crate) struct StrippedSources {
     scripts: Vec<Stripped>,
+    known: Known,
+}
+
+/// Texts asked for lately, by script and start: libraries ask for the same
+/// ones in every frame (three.js tells programs apart by them), and finding
+/// one takes a walk through the script.
+#[derive(Debug, Default)]
+struct Known {
+    texts: HashMap<Box<str>, HashMap<(u32, u32), Box<str>>>,
+    bytes: usize,
+}
+
+/// Most of [`Known::bytes`].
+const KNOWN: usize = 128 << 10;
+
+impl Known {
+    fn get(&self, file: &str, at: (u32, u32)) -> Option<&str> {
+        self.texts.get(file)?.get(&at).map(|text| &**text)
+    }
+
+    fn keep(&mut self, file: &str, at: (u32, u32), text: &str) {
+        let bytes = text.len() + 64;
+        if bytes > KNOWN / 4 {
+            return;
+        }
+        if self.bytes + bytes > KNOWN {
+            *self = Known::default();
+        }
+        self.bytes += bytes;
+        let texts = self.texts.entry(file.into()).or_default();
+        texts.insert(at, text.into());
+    }
 }
 
 #[derive(Debug)]
@@ -67,6 +100,8 @@ impl StrippedSources {
     /// the text's [`digest`].
     pub(crate) fn add(&mut self, url: &str, source: &str, cors: Option<Credentials>) -> u64 {
         let hash = digest(source);
+        // (The same URL may have another text now.)
+        self.known = Known::default();
         let index = self
             .scripts
             .iter()
@@ -100,6 +135,23 @@ impl StrippedSources {
         file: &str,
         line: u32,
         column: u32,
+        fetch: impl FnOnce(&str, Option<Credentials>) -> Option<String>,
+    ) -> Option<&str> {
+        let at = (line, column);
+        if self.known.get(file, at).is_none() {
+            let text = self.find(file, at, fetch)?.to_owned();
+            if text.len() + 64 > KNOWN / 4 {
+                return self.find(file, at, |_, _| None);
+            }
+            self.known.keep(file, at, &text);
+        }
+        self.known.get(file, at)
+    }
+
+    fn find(
+        &mut self,
+        file: &str,
+        (line, column): (u32, u32),
         fetch: impl FnOnce(&str, Option<Credentials>) -> Option<String>,
     ) -> Option<&str> {
         let script = self.scripts.iter_mut().rev().find(|s| *s.url == *file)?;
@@ -591,6 +643,10 @@ mod tests {
     /// what ran is never returned.
     #[test]
     fn text_is_fetched_once_per_entry_and_verified() {
+        let forget = |s: &mut StrippedSources| {
+            s.release();
+            s.known = Known::default();
+        };
         let mut s = StrippedSources::default();
         s.add("a.js", A, None);
         let fetches = std::cell::Cell::new(0);
@@ -600,18 +656,18 @@ mod tests {
         };
         assert!(s.function_source("a.js", 2, 9, counted).is_some());
         assert_eq!(fetches.get(), 0, "the evaluating entry has the text");
-        s.release();
+        forget(&mut s);
         assert!(matches!(s.scripts[0].text, Text::Released));
         assert!(s.function_source("a.js", 2, 9, counted).is_some());
         assert!(s.function_source("a.js", 2, 9, counted).is_some());
         assert_eq!(fetches.get(), 1, "kept until the entry ends");
-        s.release();
+        forget(&mut s);
 
         // A failed fetch is retried in the next entry.
         assert_eq!(s.function_source("a.js", 2, 9, |_, _| None), None);
-        s.release();
+        forget(&mut s);
         assert!(s.function_source("a.js", 2, 9, serve).is_some());
-        s.release();
+        forget(&mut s);
 
         // Changed text (same length too) is refused for good.
         let changed = A.replace("return", "RETURN");
@@ -619,7 +675,29 @@ mod tests {
             s.function_source("a.js", 2, 9, |_, _| Some(changed.clone())),
             None
         );
-        s.release();
+        forget(&mut s);
         assert_eq!(s.function_source("a.js", 2, 9, serve), None);
+    }
+
+    /// What was asked for once needs neither the script nor a walk through
+    /// it, until its URL has another text.
+    #[test]
+    fn sources_asked_for_again_are_known() {
+        let mut s = StrippedSources::default();
+        s.add("a.js", A, None);
+        let first = source(&mut s, "a.js", 2, 9).unwrap();
+        s.release();
+        let again = s.function_source("a.js", 2, 9, |_, _| panic!("known"));
+        assert_eq!(again, Some(&*first));
+        let other = A.replace("return", "RETURN");
+        s.add("a.js", &other, None);
+        let now = source(&mut s, "a.js", 2, 9).unwrap();
+        assert_eq!(now, first.replace("return", "RETURN"));
+        // They stay few.
+        for i in 0..5000 {
+            s.known.keep("a.js", (i, 1), &first);
+        }
+        assert!(s.known.bytes <= KNOWN);
+        assert!(s.known.texts["a.js"].len() * first.len() <= KNOWN);
     }
 }

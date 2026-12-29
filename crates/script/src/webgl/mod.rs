@@ -21,7 +21,7 @@ use lumen_common::canvas::CanvasService;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Result, Value};
 
 use crate::canvas::Handles;
-use crate::natives::Nullable;
+use crate::natives::{Nullable, Numbers};
 
 pub(crate) mod api;
 mod bc;
@@ -230,7 +230,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
                   ctx: Ctx<'js>,
                   handle: u32,
                   op: u32,
-                  nums: Vec<f64>,
+                  nums: Numbers,
                   strs: Vec<String>|
      -> Result<Value<'js>> {
         gpu_work(&sh, || {
@@ -311,7 +311,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
                      program: u32,
                      offset: u32,
                      kind: u32,
-                     values: Vec<f64>|
+                     values: Numbers|
      -> bool {
         api::uniform(&sh, handle, program, offset, kind, &values)
     });

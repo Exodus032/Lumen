@@ -24,6 +24,26 @@ impl Writer {
         Writer::default()
     }
 
+    pub fn with_capacity(bytes: usize) -> Writer {
+        Writer(Vec::with_capacity(bytes))
+    }
+
+    /// What was written so far.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Fields another writer wrote.
+    pub fn append(&mut self, fields: &[u8]) -> &mut Writer {
+        self.0.extend_from_slice(fields);
+        self
+    }
+
+    /// Begin again, with the memory there is.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub fn u8(&mut self, v: u8) -> &mut Writer {
         self.0.push(v);
         self

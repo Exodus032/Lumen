@@ -29,7 +29,7 @@ const OLD: DrawFn = reference::raster::draw;
 /// One draw with everything it reads.
 struct Scene {
     program: Program,
-    buffers: HashMap<u32, Buffer>,
+    buffers: super::state::IdMap<Buffer>,
     state: GlState,
     vao: VertexArray,
     specs: Vec<Option<SamplerSpec>>,
@@ -93,7 +93,7 @@ impl Scene {
     fn new(vs: &str, fs: &str, w: u32, h: u32) -> Scene {
         Scene {
             program: program(vs, fs),
-            buffers: HashMap::new(),
+            buffers: Default::default(),
             state: GlState::new([0, 0, w as i32, h as i32]),
             vao: VertexArray::default(),
             specs: (0..TEXTURE_UNITS * 4).map(|_| None).collect(),

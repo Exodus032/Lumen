@@ -32,8 +32,8 @@ use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::{
-    Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Persistent, Result, TypedArray,
-    Value,
+    Array, ArrayBuffer, Ctx, Exception, FromJs, Function, IntoJs, Object, Persistent, Result,
+    TypedArray, Value,
 };
 
 use crate::code::OwnFile;
@@ -1291,6 +1291,70 @@ pub(crate) fn font_face_urls(
         .filter_map(|s| s.url())
         .map(|u| u.to_string())
         .collect()
+}
+
+/// A list of numbers from script, an array or a typed one of 32-bit elements;
+/// short ones without an allocation.
+pub(crate) struct Numbers {
+    few: [f64; 16],
+    len: usize,
+    many: Vec<f64>,
+}
+
+impl Numbers {
+    fn collect(len: usize, mut at: impl FnMut(usize) -> Result<f64>) -> Result<Numbers> {
+        let mut out = Numbers {
+            few: [0.0; 16],
+            len,
+            many: Vec::new(),
+        };
+        if len <= out.few.len() {
+            for (i, to) in out.few[..len].iter_mut().enumerate() {
+                *to = at(i)?;
+            }
+        } else {
+            out.many = (0..len).map(at).collect::<Result<_>>()?;
+        }
+        Ok(out)
+    }
+}
+
+impl std::ops::Deref for Numbers {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        if self.len <= self.few.len() {
+            &self.few[..self.len]
+        } else {
+            &self.many
+        }
+    }
+}
+
+impl<'js> FromJs<'js> for Numbers {
+    #[allow(unsafe_code)]
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Numbers> {
+        macro_rules! typed {
+            ($($element:ty),*) => {$(
+                if let Ok(list) = TypedArray::<$element>::from_value(value.clone()) {
+                    // SAFETY: no JavaScript runs while the numbers are copied.
+                    let bytes = unsafe { list.as_bytes() };
+                    if bytes.is_none() && ctx.has_exception() {
+                        // (Detached: it has no elements.)
+                        let _ = ctx.catch();
+                    }
+                    let (list, _) = bytes.unwrap_or_default().as_chunks();
+                    let at = |i: usize| Ok(<$element>::from_ne_bytes(list[i]).into());
+                    return Numbers::collect(list.len(), at);
+                }
+            )*};
+        }
+        if !value.is_array() {
+            typed!(f32, i32, u32);
+        }
+        let array = Array::from_js(ctx, value)?;
+        Numbers::collect(array.len(), |i| array.get(i))
+    }
 }
 
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).

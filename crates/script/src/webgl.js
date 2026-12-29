@@ -353,11 +353,14 @@ function uniform(ctx, loc, kind, values, srcOffset, srcLength) {
   let vals = values;
   if (kind > 12) {
     if (values === null || typeof values !== 'object') throw new TypeError(failed(ctx, UNIFORMS[kind & 0x2ff]) + 'The provided value cannot be converted to a sequence.');
-    vals = Array.prototype.slice.call(values, srcOffset ? srcOffset >>> 0 : 0,
-      srcLength ? (srcOffset >>> 0) + (srcLength >>> 0) : undefined);
+    // (The numbers of a typed array are read natively.)
+    if (srcOffset || srcLength || !(values instanceof Float32Array || values instanceof Int32Array || values instanceof Uint32Array)) {
+      vals = Array.prototype.slice.call(values, srcOffset ? srcOffset >>> 0 : 0,
+        srcLength ? (srcOffset >>> 0) + (srcLength >>> 0) : undefined);
+    }
   }
   if (unset) return;
-  for (let i = 0; i < vals.length; i++) vals[i] = +vals[i];
+  if (vals !== values || kind <= 12) for (let i = 0; i < vals.length; i++) vals[i] = +vals[i];
   if (m.ctx !== s.ctx || m.epoch !== s.epoch) { setError(s, K.INVALID_OPERATION); return; }
   if (kind & 0x100 && !s.v2) { setError(s, K.INVALID_VALUE); return; }
   if (!s.lost) C.uniform(s.glid, m.program, m.offset, kind, vals);

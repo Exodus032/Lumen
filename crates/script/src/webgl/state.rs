@@ -3,6 +3,7 @@
 //! tables, uniform blocks), queries and transform feedback objects.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -17,6 +18,28 @@ use super::raster::TfItem;
 use super::tabs::{Room, Share};
 use super::tex::{self, Format, Image, Texels};
 use super::vm::{Base, BlockLeaf, Compiled, Dim, Stage, Ty};
+
+/// Things by their GL names, which this side gives out one after the other.
+pub type IdMap<T> = HashMap<u32, T, BuildHasherDefault<IdHasher>>;
+
+#[derive(Default)]
+pub struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("names are numbers");
+    }
+
+    fn write_u32(&mut self, name: u32) {
+        // (The table looks at the highest bits, and at the lowest.)
+        let spread = u64::from(name).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = spread ^ spread >> 32;
+    }
+}
 
 /// GL enum values the software implementation cares about.
 #[allow(dead_code)]
@@ -856,18 +879,18 @@ pub struct GlContext {
     /// was cleared for it (0: nothing to wait for; [`card::UNDER_WAY`]).
     presented: Arc<AtomicU64>,
     pub state: GlState,
-    pub buffers: HashMap<u32, Buffer>,
-    pub textures: HashMap<u32, Texture>,
-    pub samplers: HashMap<u32, SamplerObject>,
-    pub shaders: HashMap<u32, Shader>,
-    pub programs: HashMap<u32, Program>,
-    pub framebuffers: HashMap<u32, Framebuffer>,
-    pub renderbuffers: HashMap<u32, Renderbuffer>,
-    pub vaos: HashMap<u32, VertexArray>,
-    pub queries: HashMap<u32, Query>,
+    pub buffers: IdMap<Buffer>,
+    pub textures: IdMap<Texture>,
+    pub samplers: IdMap<SamplerObject>,
+    pub shaders: IdMap<Shader>,
+    pub programs: IdMap<Program>,
+    pub framebuffers: IdMap<Framebuffer>,
+    pub renderbuffers: IdMap<Renderbuffer>,
+    pub vaos: IdMap<VertexArray>,
+    pub queries: IdMap<Query>,
     /// Active query per target.
-    pub active_queries: HashMap<u32, u32>,
-    pub transform_feedbacks: HashMap<u32, TransformFeedback>,
+    pub active_queries: IdMap<u32>,
+    pub transform_feedbacks: IdMap<TransformFeedback>,
     pub extensions: HashSet<String>,
     pub next_object: u32,
     pub error: u32,
@@ -926,9 +949,9 @@ impl GlContext {
         opts: &ContextOptions,
         gpu: Option<Gpu>,
     ) -> GlContext {
-        let mut vaos = HashMap::new();
+        let mut vaos = IdMap::default();
         vaos.insert(0, VertexArray::default());
-        let mut transform_feedbacks = HashMap::new();
+        let mut transform_feedbacks = IdMap::default();
         transform_feedbacks.insert(0, TransformFeedback::new());
         let mut ctx = GlContext {
             share: Arc::new(share),
@@ -964,16 +987,16 @@ impl GlContext {
             blank: false,
             presented: Arc::default(),
             state: GlState::new([0; 4]),
-            buffers: HashMap::new(),
-            textures: HashMap::new(),
-            samplers: HashMap::new(),
-            shaders: HashMap::new(),
-            programs: HashMap::new(),
-            framebuffers: HashMap::new(),
-            renderbuffers: HashMap::new(),
+            buffers: IdMap::default(),
+            textures: IdMap::default(),
+            samplers: IdMap::default(),
+            shaders: IdMap::default(),
+            programs: IdMap::default(),
+            framebuffers: IdMap::default(),
+            renderbuffers: IdMap::default(),
             vaos,
-            queries: HashMap::new(),
-            active_queries: HashMap::new(),
+            queries: IdMap::default(),
+            active_queries: IdMap::default(),
             transform_feedbacks,
             extensions: HashSet::new(),
             next_object: 1,
