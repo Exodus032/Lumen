@@ -14002,7 +14002,13 @@ const { I, N } = this;
 const G = globalThis;
 const { KEY, Event, getters, defineProps, illegal, domErr, dispatch, evClass, getHandler, setHandler } = I;
 const schedule = fn => setTimeout(fn, 0);
-const cloneValue = v => { I.loadChunk('win'); return I.structuredCloneLite(v); };
+const cloneValue = v => {
+  if (!I.plainClone) I.loadChunk('worker');
+  const copy = I.plainClone(v);
+  if (copy !== undefined) return copy;
+  I.loadChunk('win');
+  return I.structuredCloneLite(v);
+};
 const err = (name, m) => domErr(name, m);
 // Persistence (Rust `idb_store.rs`): each committed transaction appends its
 // operations, as one structured-clone string, before `complete`; a database

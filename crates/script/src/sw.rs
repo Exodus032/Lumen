@@ -1244,11 +1244,7 @@ impl ServiceWorkers {
             preload: preload.is_some(),
             url: request.url.as_str().to_owned(),
             method: method_name(request.method).to_owned(),
-            headers: request
-                .headers
-                .iter()
-                .flat_map(|(k, v)| [k.clone(), v.clone()])
-                .collect(),
+            headers: headers_with_accept(request),
             body: request.body.clone(),
             destination: destination_name(request.destination).to_owned(),
             // (The page follows the redirects of a navigation.)
@@ -1453,6 +1449,24 @@ fn path_within(child: &str, parent: &str) -> bool {
     }
     child == parent
         || (child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/'))
+}
+
+/// The headers of `request`, names and values in turn. `Accept` is set before
+/// a worker sees the request (Fetch §4.1): workers tell documents by it.
+fn headers_with_accept(request: &Request) -> Vec<String> {
+    let mut headers: Vec<String> = Vec::with_capacity(2 * request.headers.len() + 2);
+    for (name, value) in &request.headers {
+        headers.extend([name.clone(), value.clone()]);
+    }
+    let known = request.headers.iter();
+    if !known
+        .into_iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+    {
+        let accept = lumen_common::net::accept_for(request.destination, &request.url);
+        headers.extend(["accept".to_owned(), accept.to_owned()]);
+    }
+    headers
 }
 
 fn destination_name(destination: Destination) -> &'static str {

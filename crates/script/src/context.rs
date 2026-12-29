@@ -2646,11 +2646,13 @@ fn nonce_of(s: &Shared, url: &str) -> String {
 fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
     let cx = module_fetch_context(s);
     let nonce = nonce_of(s, name);
-    let source = s.paused(|| {
-        s.module_prefetch
-            .take(name)
-            .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
-    })?;
+    let source = s
+        .paused(|| {
+            s.module_prefetch
+                .take(name)
+                .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
+        })?
+        .source;
     s.module_prefetch
         .prefetch_imports(&cx, name, &source, &nonce);
     Ok(source)

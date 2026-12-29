@@ -431,7 +431,8 @@ function setAttr(id, name, value, cssom = false, ns = '') {
   epoch++; labels++;
 }
 function removeAttr(id, name, ns = '') {
-  if (observers.length && N.getAttr(id, String(name)) !== null) I.attributeRecord(id, String(name), ns);
+  if (N.getAttr(id, String(name)) === null) return;
+  if (observers.length) I.attributeRecord(id, String(name), ns);
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
   if (N.removeAttr(id, String(name))) keepLoading(id);

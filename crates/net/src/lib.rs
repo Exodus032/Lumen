@@ -1516,25 +1516,6 @@ pub(crate) fn without_fragment(url: &Url) -> &str {
     }
 }
 
-/// Chrome's `Accept` for navigations (documents and frames).
-const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,\
-     image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
-
-/// `Accept` header value per destination: Chrome's values, except Lumen's
-/// own (shorter) document list for non-Chrome-UA hosts and no JPEG XL in
-/// image requests (Lumen cannot decode it, and CDNs negotiate on it).
-fn accept_for(destination: Destination, chrome: bool) -> &'static str {
-    match destination {
-        Destination::Document | Destination::Frame if chrome => CHROME_DOCUMENT_ACCEPT,
-        Destination::Document | Destination::Frame => {
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-        }
-        Destination::Style => "text/css,*/*;q=0.1",
-        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        Destination::Script | Destination::Font | Destination::Track | Destination::Other => "*/*",
-    }
-}
-
 /// Chrome's `Accept-Encoding`: brotli and zstd only where the transfer is
 /// opaque to proxies (HTTPS) or local, like Chromium's
 /// `URLRequestHttpJob::AddExtraHeaders`.
@@ -1609,7 +1590,7 @@ fn request_headers(
     let top_level_navigation = destination == Destination::Document;
 
     let accept = take_header(&mut own, "accept")
-        .unwrap_or_else(|| accept_for(destination, chrome).to_owned());
+        .unwrap_or_else(|| lumen_common::net::accept_for(destination, url).to_owned());
     let accept_language =
         take_header(&mut own, "accept-language").unwrap_or_else(|| ACCEPT_LANGUAGE.to_owned());
     let encoding =
