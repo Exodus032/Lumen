@@ -42,7 +42,7 @@ use crate::convert::{self, Conv, Inner, Role};
 use crate::fallback::{self, Fallback};
 use crate::generated::{Generated, marker_text};
 use crate::inline_build::{RunBuilder, first_letter_range};
-use crate::keep::{Keeper, Kept, flags};
+use crate::keep::{Keeper, Kept, Outside, flags};
 use crate::subtree;
 use crate::table::{self, CellInfo, RowInfo, TableData};
 use lumen_common::media::ControlsBar;
@@ -437,12 +437,15 @@ impl<'a> Builder<'a> {
             return None;
         }
         self.counters.skip_content(record.ends);
+        let is_button = |e: &ElementData| e.namespace == Namespace::Html && e.name == "button";
         Some(self.tree.push(BoxNode::new(
             BoxKind::Kept(Kept {
                 el: id,
                 first: record.first,
                 flags: record.flags,
                 outside: record.outside,
+                button: record.outside == Outside::Block
+                    && self.doc.element(id).is_some_and(is_button),
             }),
             Some(id),
             style.clone(),
@@ -2285,6 +2288,13 @@ impl<'a> Builder<'a> {
     fn place_box(&mut self, b: NodeId, style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {
         let text = self.text;
         if is_out_of_flow(style) {
+            // An inline-level box stands on the line, though nothing may
+            // follow to make it one; a block-level one after such stays
+            // behind it (boxes are positioned in the order of the document,
+            // which anchors rely on).
+            let line = flow.run.as_ref();
+            let on_line = style.float == Float::None
+                && (!style.block_origin || line.is_some_and(|r| !r.out_of_flow.is_empty()));
             match flow.run.as_mut() {
                 Some(run) if run.significant => {
                     if style.float != Float::None
@@ -2295,9 +2305,7 @@ impl<'a> Builder<'a> {
                         run.push_abs(b);
                     }
                 }
-                // An inline-level box stands on the line, though nothing may
-                // follow to make it one.
-                _ if style.float == Float::None && !style.block_origin => flow
+                _ if on_line => flow
                     .run
                     .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
                     .push_abs(b),
