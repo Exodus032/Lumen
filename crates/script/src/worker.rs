@@ -1949,7 +1949,8 @@ fn module_fetch_context(shared: &WorkerShared) -> crate::modprefetch::FetchConte
         client: shared.client.clone(),
         base: shared.url.clone(),
         fetcher: shared.services.fetcher.clone(),
-        integrity: Arc::default(),
+        // (Workers have no import maps.)
+        map: Arc::default(),
     }
 }
 
