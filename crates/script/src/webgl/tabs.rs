@@ -3,7 +3,7 @@
 //! live contexts.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lumen_common::msg::TabId;
@@ -61,6 +61,9 @@ pub(crate) struct Tab {
     members: Mutex<Vec<Member>>,
     /// What decides how often they draw.
     pub watch: super::pace::Watch,
+    /// One of its contexts asked too much of the graphics card: the tab goes
+    /// on without it.
+    left_card: AtomicBool,
 }
 
 struct Member {
@@ -80,6 +83,14 @@ pub(crate) struct Share {
 }
 
 impl Tab {
+    pub fn may_use_card(&self) -> bool {
+        !self.left_card.load(Ordering::Relaxed)
+    }
+
+    pub fn leave_card(&self) {
+        self.left_card.store(true, Ordering::Relaxed);
+    }
+
     /// Add a context, losing the oldest one when there are too many.
     /// `notify` runs once this one is lost. Returns whether one was lost.
     pub fn join(self: &Arc<Tab>, notify: impl Fn() + Send + 'static) -> (Share, bool) {

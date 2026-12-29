@@ -162,6 +162,14 @@ fn text_classlist_attributes_and_style() {
         );
     }
     assert_eq!(f.eval("document.getElementById('a').dataset.k"), "v");
+    // (TikTok asks a `dataset` for its own properties.)
+    assert_eq!(
+        f.eval(
+            "(d => [d.hasOwnProperty('k'), d.hasOwnProperty('no'), \
+             'k' in d, 'toString' in d, 'no' in d, d.no, String(d)].join())(document.getElementById('a').dataset)"
+        ),
+        "true,false,true,true,false,,[object DOMStringMap]"
+    );
     assert_eq!(
         f.eval("document.getElementById('a').style.marginTop"),
         "4px"
@@ -1254,7 +1262,7 @@ fn stripped_function_source_survives_the_module_store_round_trip() {
 #[test]
 fn stripped_function_source_is_fetched_again_and_verified() {
     let lib = format!(
-        "var answer = function named(a) {{ return a + 1; }};\n/*{}*/",
+        "var answer = function named(a) {{ return a + 1; }}, other = () => 7;\n/*{}*/",
         "x".repeat(20 << 10)
     );
     let url = Url::parse("https://example.com/lib.js").unwrap();
@@ -1269,8 +1277,8 @@ fn stripped_function_source_is_fetched_again_and_verified() {
             "function named(a) { return a + 1; }",
             2,
         ),
-        // Failed fetch: retried in the next entry.
-        (None, native, 2),
+        // Failed fetch: retried in every entry.
+        (None, native, 3),
     ];
     for (body, expected, fetches) in cases {
         let mut doc = doc();
@@ -1295,7 +1303,9 @@ fn stripped_function_source_is_fetched_again_and_verified() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(urls(), vec![url.clone()], "one fetch per entry: {body:?}");
-        f.eval("answer.toString()");
+        // (What was asked for before is known.)
+        assert_eq!(f.eval("answer.toString()"), expected);
+        f.eval("other.toString()");
         assert_eq!(urls().len(), fetches, "{body:?}");
     }
 }

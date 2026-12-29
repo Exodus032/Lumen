@@ -80,6 +80,18 @@ pub(crate) fn draw(
         })
         .collect();
     let fade = (opacity.clamp(0.0, 1.0) * 32767.0 + 0.5) as i32;
+    let first = columns[0].0 as usize;
+    // Only moved (canvases mostly are): the rows as they are.
+    if fade == 32767 && placed.nearest && columns.iter().map(|c| c.0 as usize).eq(first..first + n)
+    {
+        for y in area.y.clone() {
+            let (row, ..) = sample(y, placed.y0, placed.sy, height, true);
+            let from = (y * area.width + area.x.start) * 4;
+            let row = &src[row * width + first..][..n];
+            over(&mut dst[from..from + 4 * n], row.as_flattened());
+        }
+        return;
+    }
     // The sampled source rows last used.
     let mut rows = [vec![[0i16; 4]; n], vec![[0i16; 4]; n]];
     let mut held = [usize::MAX; 2];
@@ -121,7 +133,7 @@ fn mix(first: &[[i16; 4]], second: &[[i16; 4]], weight: i32, out: &mut [[u8; 4]]
 /// `src` over `dst`, both premultiplied.
 pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     let (src, _) = src.as_chunks::<4>();
-    if src.iter().all(|p| p[3] == 255) {
+    if src.iter().fold(255, |all, p| all & p[3]) == 255 {
         dst.copy_from_slice(src.as_flattened());
         return;
     }
@@ -170,6 +182,9 @@ mod tests {
             // (Which does not mix pixels that are only moved.)
             (false, 0.35, 1.0, 1.0, 0.3, 0.0),
             (true, 1.0, 1.0, 1.0, 7.0, 9.0),
+            (false, 1.0, 1.0, 1.0, 11.0, -3.0),
+            (true, 1.0, 1.0, 1.0, -15.0, 2.0),
+            (true, 1.0, 1.0, 1.0, 30.0, 40.0),
         ] {
             let src = noise(w * h, opaque);
             let (dw, dh) = (120usize, 90usize);

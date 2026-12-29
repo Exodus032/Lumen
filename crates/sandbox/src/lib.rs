@@ -6,7 +6,7 @@
 //!   mitigations) for the decoders of pictures, fonts, sound, video and PDF.
 //!   The helper is this program again, started with [`HELPER_ARG`]; what it
 //!   does is up to the crates that own the decoders (`remote` modules of
-//!   lumen-paint, lumen-text and lumen-media).
+//!   lumen-paint, lumen-text and lumen-media; lumen-gpu).
 //! - [`channel`]: how both sides talk: length-checked frames over pipes, and
 //!   one block of shared memory for pixels.
 //! - [`wire`]: typed, bounds-checked fields inside a frame.
@@ -41,18 +41,27 @@ pub enum Role {
     Media,
     /// Video on the graphics card, and nothing else.
     Video,
+    /// WebGL on the graphics card (lumen-gpu).
+    Webgl,
     /// Windows' PDF renderer.
     Pdf,
 }
 
 impl Role {
-    pub const ALL: [Role; 4] = [Role::Pictures, Role::Media, Role::Video, Role::Pdf];
+    pub const ALL: [Role; 5] = [
+        Role::Pictures,
+        Role::Media,
+        Role::Video,
+        Role::Webgl,
+        Role::Pdf,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Role::Pictures => "pictures",
             Role::Media => "media",
             Role::Video => "video",
+            Role::Webgl => "webgl",
             Role::Pdf => "pdf",
         }
     }

@@ -55,6 +55,8 @@ struct Pictures {
     shrink: u32,
     /// What it was made of, unless it has all of it.
     source: Option<Decoded>,
+    /// The last source was not opaque everywhere.
+    clear: bool,
     /// The size of the last source, and its turn.
     whole: ((u32, u32), Turn),
     converter: Converter,
@@ -86,6 +88,7 @@ impl Pictures {
     /// smaller than the video's will do.
     fn drawable(&self, shrink: u32) -> bool {
         self.reduced() >= shrink
+            && !self.clear
             && self.source.as_ref().is_some_and(|s| {
                 let look = s.opts.look;
                 !s.frame.deep
@@ -94,8 +97,12 @@ impl Pictures {
             })
     }
 
-    /// Draw the current picture; `shrink`: how much smaller it may be.
+    /// Draw the current picture; `shrink`: how much smaller it may be. Not
+    /// one that shows what is behind it: that takes its image.
     fn draw(&mut self, shrink: u32, clean: bool, to: &mut PictureTarget<'_>) -> bool {
+        if self.clear {
+            return false;
+        }
         if self.drawable(shrink)
             && let Some(source) = &self.source
             && let factors = Factors::new(&source.opts)
@@ -122,6 +129,7 @@ impl Pictures {
 
     fn set_source(&mut self, source: Decoded) -> Option<Decoded> {
         self.whole = (source.frame.size(), source.opts.turn);
+        self.clear = source.frame.alpha.is_some();
         self.source.replace(source)
     }
 
@@ -479,6 +487,9 @@ impl SharedSurface {
         let mut pictures = self.pictures();
         if let Some(source) = &mut pictures.source {
             source.frame.data.detach();
+            if let Some(alpha) = &mut source.frame.alpha {
+                alpha.data.detach();
+            }
             pictures.image = None;
             return;
         }
@@ -486,7 +497,7 @@ impl SharedSurface {
             return;
         };
         let (width, height) = (image.width, image.height);
-        if width % 2 != 0 || height % 2 != 0 {
+        if width % 2 != 0 || height % 2 != 0 || pictures.clear {
             return;
         }
         let rgba = VideoFrame {

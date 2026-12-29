@@ -98,8 +98,9 @@ const lostError = s => { if (!s.lostErrors.includes(K.INVALID_OPERATION)) s.lost
 // The contexts by native handle, as long as the page can reach them.
 const LIVE = new Map();
 const unreachable = new FinalizationRegistry(id => { LIVE.delete(id); C.release(id); });
-I.glEvicted = () => { for (const id of C.evicted()) lose(LIVE.get(id)?.deref()?.[KEY]); };
-function lose(s) {
+// (Negative: the graphics card is gone. There will be another context.)
+I.glEvicted = () => { for (const id of C.evicted()) lose(LIVE.get(Math.abs(id))?.deref()?.[KEY], id < 0); };
+function lose(s, again) {
   if (!s || s.lost) return;
   DIRTY.delete(s);
   s.lost = true;
@@ -113,7 +114,10 @@ function lose(s) {
   if (!s.offscreen) CV.reset(nid(s.el), s.w >>> 0, s.h >>> 0);
   else if (s.offscreen.handle) CV.resetHandle(s.offscreen.handle, s.w, s.h, s.alpha);
   s.w = s.h = s.format = 0;
-  tell(s, 'webglcontextlost', true, ev => { s.restorable = ev.defaultPrevented; });
+  tell(s, 'webglcontextlost', true, ev => {
+    s.restorable = ev.defaultPrevented;
+    if (again && s.restorable) setTimeout(() => restore(s), 0);
+  });
 }
 function tell(s, type, cancelable, then) {
   setTimeout(() => {
@@ -349,11 +353,14 @@ function uniform(ctx, loc, kind, values, srcOffset, srcLength) {
   let vals = values;
   if (kind > 12) {
     if (values === null || typeof values !== 'object') throw new TypeError(failed(ctx, UNIFORMS[kind & 0x2ff]) + 'The provided value cannot be converted to a sequence.');
-    vals = Array.prototype.slice.call(values, srcOffset ? srcOffset >>> 0 : 0,
-      srcLength ? (srcOffset >>> 0) + (srcLength >>> 0) : undefined);
+    // (The numbers of a typed array are read natively.)
+    if (srcOffset || srcLength || !(values instanceof Float32Array || values instanceof Int32Array || values instanceof Uint32Array)) {
+      vals = Array.prototype.slice.call(values, srcOffset ? srcOffset >>> 0 : 0,
+        srcLength ? (srcOffset >>> 0) + (srcLength >>> 0) : undefined);
+    }
   }
   if (unset) return;
-  for (let i = 0; i < vals.length; i++) vals[i] = +vals[i];
+  if (vals !== values || kind <= 12) for (let i = 0; i < vals.length; i++) vals[i] = +vals[i];
   if (m.ctx !== s.ctx || m.epoch !== s.epoch) { setError(s, K.INVALID_OPERATION); return; }
   if (kind & 0x100 && !s.v2) { setError(s, K.INVALID_VALUE); return; }
   if (!s.lost) C.uniform(s.glid, m.program, m.offset, kind, vals);
@@ -411,6 +418,7 @@ function texData(ctx, nums, pixels, srcOffset, method) {
     const src = pixelSource(pixels, ctx, method);
     if (!src || !src.pixels) return;
     if (nums[7] < 0) { nums[7] = src.w; nums[8] = src.h; }
+    nums.push(src.w, src.h);
     C.texData(s.glid, nums, src.pixels, src.bitmap ? 6 : 2 | (src.premultiplied ? 1 : 0));
     return;
   }

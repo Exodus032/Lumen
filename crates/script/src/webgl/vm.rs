@@ -794,6 +794,8 @@ pub struct FragOutput {
 #[derive(Clone, Debug)]
 pub struct Compiled {
     pub stage: Stage,
+    /// For the graphics card's compiler, once it is linked.
+    pub source: Box<str>,
     /// 100 or 300.
     pub version: u32,
     pub funcs: Vec<Func>,

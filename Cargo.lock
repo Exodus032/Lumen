@@ -1602,6 +1602,14 @@ name = "lumen-damage"
 version = "0.1.0"
 
 [[package]]
+name = "lumen-gpu"
+version = "0.1.0"
+dependencies = [
+ "lumen-sandbox",
+ "windows",
+]
+
+[[package]]
 name = "lumen-html"
 version = "0.1.0"
 dependencies = [
@@ -1643,6 +1651,7 @@ dependencies = [
  "lumen-av1",
  "lumen-common",
  "lumen-damage",
+ "lumen-gpu",
  "lumen-net",
  "lumen-sandbox",
  "nanomp3-core",
@@ -1734,9 +1743,11 @@ dependencies = [
  "lumen-common",
  "lumen-css",
  "lumen-damage",
+ "lumen-gpu",
  "lumen-media",
  "lumen-paint",
  "lumen-rtc",
+ "lumen-sandbox",
  "lumen-text",
  "lumen-wasm",
  "rquickjs",
@@ -1751,6 +1762,7 @@ dependencies = [
  "flate2",
  "lumen-common",
  "lumen-css",
+ "lumen-gpu",
  "lumen-html",
  "lumen-import",
  "lumen-layout",
