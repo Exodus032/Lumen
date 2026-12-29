@@ -1072,7 +1072,8 @@ impl Engine {
                         next.at(t);
                     }
                 }
-                let paints = self.frame_dirty || st.needs_update();
+                // (Out of view nothing is painted, whatever changes.)
+                let paints = self.renders() && (self.frame_dirty || st.needs_update());
                 if let Some(t) = st.refresh.as_ref().and_then(|r| r.at) {
                     next.at(t);
                 }
@@ -1103,8 +1104,11 @@ impl Engine {
                     if let Some(t) = ctx.next_wakeup() {
                         next.at(t);
                     }
-                    let frame = ctx.animation_frame_due().map(|due| raf_at.max(due));
-                    if animates && let Some(t) = frame {
+                    let frame = ctx
+                        .animation_frame_due()
+                        .filter(|_| animates)
+                        .map(|due| raf_at.max(due));
+                    if let Some(t) = frame {
                         next.at(t);
                     }
                     drop(ctx);

@@ -36,7 +36,9 @@ use crate::codec::fit_vector_size;
 use lumen_common::image::{ImageRef, VectorImage};
 use lumen_common::layout::PositionedGlyph;
 use lumen_common::matrix::Projective;
-use lumen_common::media::{ControlsBar, ControlsState, MediaPart, VideoSurfaceRef};
+use lumen_common::media::{
+    ControlsBar, ControlsState, MediaPart, PictureTarget, PixelOrder, VideoSurfaceRef,
+};
 use lumen_common::style::{
     BlendMode, BorderStyle, Color, FilterOp, FontFamily, FontStyle, FontWeight, Gradient,
     GradientKind, GradientLayer, LayerSize, LengthPercentage, LengthPercentageAuto,
@@ -50,6 +52,10 @@ use tiny_skia::{
     Path, PathBuilder, Pattern, PixmapMut, PixmapRef, RadialGradient, SpreadMode, Stroke,
     SweepGradient, Transform,
 };
+
+mod kept;
+
+pub(crate) use kept::rasterize_moving;
 
 /// A clip mask (1 byte per pixel of a band of full-width rows) larger than
 /// this is freed after the frame instead of kept for the next one.
@@ -79,6 +85,7 @@ pub(crate) struct Scratch {
     clips: Vec<Clip>,
     shapes: Vec<ClipShape>,
     vectors: VectorCache,
+    kept: kept::Kept,
 }
 
 /// Renders of vector images at device sizes, least recently used evicted
@@ -316,6 +323,28 @@ impl IRect {
         }
     }
 
+    fn union(self, o: IRect) -> IRect {
+        if self.is_empty() {
+            return o;
+        }
+        if o.is_empty() {
+            return self;
+        }
+        IRect {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+
+    fn pixels(self) -> usize {
+        match self.is_empty() {
+            true => 0,
+            false => (self.x1 - self.x0) as usize * (self.y1 - self.y0) as usize,
+        }
+    }
+
     fn contains(self, o: IRect) -> bool {
         o.x0 >= self.x0 && o.y0 >= self.y0 && o.x1 <= self.x1 && o.y1 <= self.y1
     }
@@ -406,7 +435,7 @@ fn clamp_i32(v: f32) -> i32 {
 }
 
 /// The pixels of a shadow's coverage along one axis: those of the drawn
-/// area, or those of the whole shadow without the run of equal ones in its
+/// area and what a blur mixes into it, or those of the whole shadow without the run of equal ones in its
 /// middle (from `cut` on, all but one of them).
 struct ShadowAxis {
     start: i32,
@@ -429,8 +458,13 @@ impl ShadowAxis {
             lo = lo.max(clamp_i32((start + radius).ceil()) + reach);
             hi = hi.min(clamp_i32((end - radius).floor()) - reach);
         }
+        // (What the blur brings into the area from around it.)
+        let (first, last) = (
+            whole.0.max(area.0.saturating_sub(reach)),
+            whole.1.min(area.1.saturating_add(reach)),
+        );
         let kept = (whole.1 - whole.0) - (hi - lo - 1);
-        if hi - lo > 1 && kept < area.1 - area.0 {
+        if hi - lo > 1 && kept < last - first {
             return ShadowAxis {
                 start: whole.0,
                 len: kept as usize,
@@ -439,9 +473,9 @@ impl ShadowAxis {
             };
         }
         ShadowAxis {
-            start: area.0,
-            len: (area.1 - area.0) as usize,
-            cut: area.1,
+            start: first,
+            len: (last - first) as usize,
+            cut: last,
             removed: 0,
         }
     }
@@ -688,9 +722,15 @@ pub(crate) fn rasterize(
     target: &mut FrameBufferMut<'_>,
     params: &RasterParams,
 ) {
+    scratch.vectors.release_unused();
+    draw(scratch, list, text, target, params, params, None);
+}
+
+/// The pixels of `target` that `params` draws to, and the whole window.
+fn destination(target: &FrameBufferMut<'_>, params: &RasterParams) -> Option<(IRect, IRect)> {
     let tw = target.width as usize;
     if tw == 0 {
-        return;
+        return None;
     }
     let th = (target.height as usize).min(target.pixels.len() / tw);
     let dx0 = (params.dest.x.round().max(0.0) as usize).min(tw);
@@ -698,94 +738,191 @@ pub(crate) fn rasterize(
     let dx1 = (params.dest.max_x().round().max(0.0) as usize).clamp(dx0, tw);
     let dy1 = (params.dest.max_y().round().max(0.0) as usize).clamp(dy0, th);
     if dx1 == dx0 || dy1 == dy0 || !params.scale.is_finite() || params.scale <= 0.0 {
-        return;
+        return None;
     }
+    let rect = |x0: usize, y0: usize, x1: usize, y1: usize| IRect {
+        x0: x0 as i32,
+        y0: y0 as i32,
+        x1: x1 as i32,
+        y1: y1 as i32,
+    };
+    Some((rect(dx0, dy0, dx1, dy1), rect(0, 0, tw, th)))
+}
 
-    let Scratch {
-        mask,
-        clips,
-        shapes,
-        vectors,
-    } = scratch;
-    vectors.release_unused();
+/// Draw `params.dest` of the page laid out in the window as `page` says, with
+/// the pictures `kept` of it.
+fn draw(
+    scratch: &mut Scratch,
+    list: &DisplayList,
+    text: &dyn TextSystem,
+    target: &mut FrameBufferMut<'_>,
+    params: &RasterParams,
+    page: &RasterParams,
+    kept: Option<&kept::Kept>,
+) {
+    let Some((full, window)) = destination(target, params) else {
+        return;
+    };
+    for part in parts(&list.items, page, full).into_iter().flatten() {
+        draw_part(scratch, list, text, target, page, kept, (part, window));
+    }
+}
+
+/// `full` cut into the pixels that a video alone covers and what is around
+/// them (a rounded corner, the edge of a control bar): these take much less
+/// work without the rest.
+fn parts(items: &[DisplayItem], page: &RasterParams, full: IRect) -> [Option<IRect>; 5] {
+    let (scrolled, fixed) = origins(page);
+    let space = Space {
+        scale: page.scale,
+        scrolled,
+        fixed,
+        depth: 0,
+    };
+    let video = video_part(items, space, full, full.pixels() / 2);
+    let Some(video) = video.filter(|video| *video != full) else {
+        return [Some(full), None, None, None, None];
+    };
+    let (y0, y1) = (video.y0, video.y1);
+    let left = IRect {
+        x0: full.x0,
+        x1: video.x0,
+        ..video
+    };
+    let right = IRect {
+        x0: video.x1,
+        x1: full.x1,
+        ..video
+    };
+    let (above, below) = (IRect { y1: y0, ..full }, IRect { y0: y1, ..full });
+    [video, above, below, left, right].map(|part| (!part.is_empty()).then_some(part))
+}
+
+/// The device origins of scrolled and of viewport-fixed content.
+fn origins(page: &RasterParams) -> ((f32, f32), (f32, f32)) {
+    let of = |p: Point| {
+        (
+            device_origin(page.dest.x, p.x, page.scale),
+            device_origin(page.dest.y, p.y, page.scale),
+        )
+    };
+    (of(page.scroll), of(page.fixed_offset))
+}
+
+/// Draw the pixels `full` of the `window`.
+fn draw_part(
+    scratch: &mut Scratch,
+    list: &DisplayList,
+    text: &dyn TextSystem,
+    target: &mut FrameBufferMut<'_>,
+    page: &RasterParams,
+    kept: Option<&kept::Kept>,
+    (full, window): (IRect, IRect),
+) {
+    let tw = window.x1 as usize;
+    let (dx0, dx1) = (full.x0 as usize, full.x1 as usize);
+    let (dy0, dy1) = (full.y0 as usize, full.y1 as usize);
 
     // The whole window as RGBA bytes; only the destination pixels are
     // touched. Every drawn pixel is opaque (opaque background, source-over),
     // so premultiplied RGB equals straight RGB.
-    let band: &mut [u8] = bytemuck::cast_slice_mut(&mut target.pixels[..th * tw]);
-    let bg = opaque_over_white(list.background);
-    let bg = [bg.r, bg.g, bg.b, 255];
-    for row in band[dy0 * tw * 4..dy1 * tw * 4].chunks_exact_mut(tw * 4) {
-        for px in row[dx0 * 4..dx1 * 4].chunks_exact_mut(4) {
-            px.copy_from_slice(&bg);
-        }
-    }
-    let Some(pixmap) = PixmapMut::from_bytes(band, tw as u32, th as u32) else {
+    let band: &mut [u8] = bytemuck::cast_slice_mut(&mut target.pixels[..window.y1 as usize * tw]);
+    let Some(pixmap) = PixmapMut::from_bytes(band, tw as u32, window.y1 as u32) else {
         return;
     };
-
-    let full = IRect {
-        x0: dx0 as i32,
-        y0: dy0 as i32,
-        x1: dx1 as i32,
-        y1: dy1 as i32,
-    };
-    let window = IRect {
-        x0: 0,
-        y0: 0,
-        x1: tw as i32,
-        y1: th as i32,
-    };
-    clips.clear();
-    clips.push(Clip {
-        rect: full,
-        geo: window,
-        shapes: 0,
-        id: 0,
-    });
-    shapes.clear();
-    let base_ox = device_origin(params.dest.x, params.scroll.x, params.scale);
-    let base_oy = device_origin(params.dest.y, params.scroll.y, params.scale);
-    let mut ctx = Ctx {
-        pixmap,
-        layers: Vec::new(),
-        mask_buf: mask,
-        mask: None,
-        mask_key: None,
-        mask_y0: 0,
-        clips,
-        shapes,
-        vectors,
-        next_id: 1,
-        full,
-        window,
-        scale: params.scale,
-        ox: base_ox,
-        oy: base_oy,
-        base: (base_ox, base_oy),
-        fixed_origin: (
-            device_origin(params.dest.x, params.fixed_offset.x, params.scale),
-            device_origin(params.dest.y, params.fixed_offset.y, params.scale),
-        ),
-        fixed_depth: 0,
-        text,
-    };
-    ctx.draw_items(&list.items);
-    // Release the mask images' references until the next call.
-    ctx.shapes.clear();
-    if let Some(m) = ctx.mask.take() {
-        *ctx.mask_buf = m.take();
+    let (base, fixed) = origins(page);
+    let mut ctx = scratch.context(pixmap, full, window, page.scale, base, fixed, text);
+    if let Some((surface, picture)) = ctx.only_video(list) {
+        let bytes = ctx.pixmap.data_mut();
+        let order = PixelOrder::Window;
+        if draw_picture(&surface, &picture, full, order, bytes, tw, (0, 0)) {
+            return;
+        }
     }
-    if ctx.mask_buf.capacity() > MASK_KEEP_BYTES {
-        *ctx.mask_buf = Vec::new();
+    let cover = ctx.cover(&list.items);
+    ctx.bare = cover.is_some();
+    if cover.is_none() {
+        let bg = opaque_over_white(list.background);
+        let bg = [bg.r, bg.g, bg.b, 255];
+        for row in ctx.pixmap.data_mut()[dy0 * tw * 4..dy1 * tw * 4].chunks_exact_mut(tw * 4) {
+            row[dx0 * 4..dx1 * 4].as_chunks_mut::<4>().0.fill(bg);
+        }
     }
-    drop(ctx);
+    let hidden = cover.unwrap_or(0);
+    match kept {
+        None => ctx.draw_from(&list.items, hidden),
+        Some(kept) => ctx.draw_steps(&list.items, kept, hidden),
+    }
+    let mask = ctx.finish();
+    scratch.keep_mask(mask);
 
     // RGBA bytes → `0x00RRGGBB`, over the destination pixels only.
     for row in target.pixels[dy0 * tw..dy1 * tw].chunks_exact_mut(tw) {
         for px in &mut row[dx0..dx1] {
             *px = u32::from_be_bytes(px.to_ne_bytes()) >> 8;
         }
+    }
+}
+
+impl Scratch {
+    /// A drawing of `full`, a part of the pixmap `window`, with the origins
+    /// of scrolled and of viewport-fixed content there.
+    #[allow(clippy::too_many_arguments)]
+    fn context<'a>(
+        &'a mut self,
+        pixmap: PixmapMut<'a>,
+        full: IRect,
+        window: IRect,
+        scale: f32,
+        base: (f32, f32),
+        fixed: (f32, f32),
+        text: &'a dyn TextSystem,
+    ) -> Ctx<'a> {
+        self.clips.clear();
+        self.clips.push(Clip {
+            rect: full,
+            geo: window,
+            shapes: 0,
+            id: 0,
+        });
+        self.shapes.clear();
+        Ctx {
+            pixmap,
+            layers: Vec::new(),
+            mask_buf: &mut self.mask,
+            mask: None,
+            mask_key: None,
+            mask_y0: 0,
+            clips: &mut self.clips,
+            shapes: &mut self.shapes,
+            vectors: &mut self.vectors,
+            next_id: 1,
+            full,
+            window,
+            scale,
+            ox: base.0,
+            oy: base.1,
+            base,
+            fixed_origin: fixed,
+            fixed_depth: 0,
+            bare: false,
+            text,
+        }
+    }
+
+    /// `mask`: what [`Ctx::finish`] gave.
+    fn keep_mask(&mut self, mask: Option<Mask>) {
+        if let Some(m) = mask {
+            self.mask = m.take();
+        }
+        if self.mask.capacity() > MASK_KEEP_BYTES {
+            self.mask = Vec::new();
+        }
+    }
+
+    /// Nothing is drawn for a while.
+    pub(crate) fn rest(&mut self) {
+        self.kept.clear();
     }
 }
 
@@ -815,33 +952,7 @@ pub(crate) fn picture(
         y1: h as i32,
     };
     let mut scratch = Scratch::default();
-    scratch.clips.push(Clip {
-        rect: full,
-        geo: full,
-        shapes: 0,
-        id: 0,
-    });
-    let mut ctx = Ctx {
-        pixmap,
-        layers: Vec::new(),
-        mask_buf: &mut scratch.mask,
-        mask: None,
-        mask_key: None,
-        mask_y0: 0,
-        clips: &mut scratch.clips,
-        shapes: &mut scratch.shapes,
-        vectors: &mut scratch.vectors,
-        next_id: 1,
-        full,
-        window: full,
-        scale,
-        ox: origin.0,
-        oy: origin.1,
-        base: origin,
-        fixed_origin: fixed,
-        fixed_depth: 0,
-        text,
-    };
+    let mut ctx = scratch.context(pixmap, full, full, scale, origin, fixed, text);
     ctx.draw_items(&list.items);
     drop(ctx);
     Some(buf)
@@ -907,6 +1018,8 @@ struct Ctx<'a> {
     fixed_origin: (f32, f32),
     /// Nesting depth of `PushFixed`; the origin changes only at 0 ↔ 1.
     fixed_depth: u32,
+    /// The background was left out: an item covers it.
+    bare: bool,
     text: &'a dyn TextSystem,
 }
 
@@ -945,6 +1058,32 @@ fn image_paint(
     }
 }
 
+/// Have `surface` draw `area` of its picture, which as a whole lies at
+/// `picture`, into `bytes`, whose first pixel is `origin`.
+fn draw_picture(
+    surface: &VideoSurfaceRef,
+    picture: &FRect,
+    area: IRect,
+    order: PixelOrder,
+    bytes: &mut [u8],
+    stride: usize,
+    origin: (usize, usize),
+) -> bool {
+    surface.shown_at(
+        picture.width().ceil() as u32,
+        picture.height().ceil() as u32,
+    );
+    surface.draw(&mut PictureTarget {
+        bytes,
+        stride,
+        origin,
+        x: area.x0 as usize..area.x1 as usize,
+        y: area.y0 as usize..area.y1 as usize,
+        order,
+        place: Rect::new(picture.x0, picture.y0, picture.width(), picture.height()),
+    })
+}
+
 fn solid_paint(color: Color, anti_alias: bool) -> Paint<'static> {
     let mut paint = Paint {
         anti_alias,
@@ -952,6 +1091,284 @@ fn solid_paint(color: Color, anti_alias: bool) -> Paint<'static> {
     };
     paint.set_color_rgba8(color.r, color.g, color.b, color.a);
     paint
+}
+
+/// Where the px of a list lie in the pixmap.
+#[derive(Clone, Copy)]
+struct Space {
+    scale: f32,
+    /// The device positions of the points 0 of scrolled and of
+    /// viewport-fixed content.
+    scrolled: (f32, f32),
+    fixed: (f32, f32),
+    /// How many `PushFixed` are open.
+    depth: u32,
+}
+
+impl Space {
+    fn at(&self, r: &Rect) -> FRect {
+        let (ox, oy) = match self.depth {
+            0 => self.scrolled,
+            _ => self.fixed,
+        };
+        FRect {
+            x0: r.x * self.scale + ox,
+            y0: r.y * self.scale + oy,
+            x1: r.max_x() * self.scale + ox,
+            y1: r.max_y() * self.scale + oy,
+        }
+    }
+
+    /// Follow `PushFixed` and `PopFixed`.
+    fn step(&mut self, item: &DisplayItem) {
+        match item {
+            DisplayItem::PushFixed => self.depth += 1,
+            DisplayItem::PopFixed => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    /// Of what an embedded frame in `rect` shows, scrolled by `scroll`.
+    fn inside(&self, rect: &Rect, scroll: Point) -> Space {
+        let r = self.at(rect);
+        Space {
+            scale: self.scale,
+            scrolled: (r.x0 - scroll.x * self.scale, r.y0 - scroll.y * self.scale),
+            fixed: (r.x0, r.y0),
+            depth: 0,
+        }
+    }
+
+    /// Where the whole picture of a video lies, and the part of it that its
+    /// box in `rect` shows.
+    fn picture(
+        &self,
+        rect: &Rect,
+        size: (u32, u32),
+        fit: ObjectFit,
+        position: (LengthPercentage, LengthPercentage),
+    ) -> (FRect, FRect) {
+        let size = (size.0 as f32, size.1 as f32);
+        let picture = self.at(&object_fit_rect(*rect, size, fit, position));
+        let rect = self.at(rect);
+        let shown = FRect {
+            x0: rect.x0.max(picture.x0),
+            y0: rect.y0.max(picture.y0),
+            x1: rect.x1.min(picture.x1),
+            y1: rect.y1.min(picture.y1),
+        };
+        (picture, shown)
+    }
+}
+
+/// See [`Ctx::cover`]; also the space the item found is in.
+fn cover_in(items: &[DisplayItem], mut space: Space, area: IRect) -> Option<(usize, Space)> {
+    let mut cover = None;
+    // Scopes open around the item, and those of them that change what the
+    // item draws.
+    let (mut open, mut cut) = (0usize, None::<usize>);
+    for (i, item) in items.iter().enumerate() {
+        let fills = |rect: &Rect, radii: &CornerRadii| {
+            let r = space.at(rect);
+            if r.width() <= 0.0 || r.height() <= 0.0 {
+                return false;
+            }
+            let radii = scaled_radii(radii, space.scale, &r);
+            if radii.iter().all(|&(x, _)| x <= 0.0) {
+                r.snap().contains(area)
+            } else {
+                RoundedShape::new(r, radii).covers(area)
+            }
+        };
+        let opaque = match item {
+            DisplayItem::PushFixed | DisplayItem::PopFixed => {
+                space.step(item);
+                false
+            }
+            DisplayItem::PopClip => {
+                open = open.saturating_sub(1);
+                cut = cut.filter(|&c| c < open);
+                false
+            }
+            item if item.opens() => {
+                let whole = matches!(item, DisplayItem::PushClip { rect, radii } if cut.is_none() && fills(rect, radii));
+                if !whole {
+                    cut = cut.or(Some(open));
+                }
+                open += 1;
+                false
+            }
+            _ if cut.is_some() => false,
+            DisplayItem::Rect { rect, color, radii } => color.a == 255 && fills(rect, radii),
+            DisplayItem::Frame { rect, content } => {
+                fills(rect, &CornerRadii::ZERO)
+                    && content
+                        .snapshot()
+                        .0
+                        .is_some_and(|list| list.background.a == 255)
+            }
+            DisplayItem::Video {
+                rect,
+                surface,
+                poster,
+                fit,
+                position,
+                opacity,
+                ..
+            } => {
+                *opacity >= 1.0
+                    && fills(rect, &CornerRadii::ZERO)
+                    && !surface.is_away()
+                    && !(poster.is_some() && surface.untouched())
+                    && surface.has_frame()
+                    && surface.video_size().is_some_and(|size| {
+                        let (_, shown) = space.picture(rect, size, *fit, *position);
+                        shown.width() > 0.0 && shown.height() > 0.0 && shown.snap().contains(area)
+                    })
+            }
+            _ => false,
+        };
+        if opaque {
+            cover = Some((i, space));
+        }
+    }
+    cover
+}
+
+/// The last video of `items` that makes at least `least` pixels of `area`
+/// alone: which ones.
+fn video_part(items: &[DisplayItem], mut space: Space, area: IRect, least: usize) -> Option<IRect> {
+    let mut found = None;
+    // Where the open scopes leave whole pixels as they are.
+    let mut whole = vec![area];
+    for item in items {
+        let within = *whole.last().unwrap_or(&area);
+        let shown = match item {
+            DisplayItem::PushFixed | DisplayItem::PopFixed => {
+                space.step(item);
+                continue;
+            }
+            DisplayItem::PopClip => {
+                whole.pop();
+                continue;
+            }
+            item if item.opens() => {
+                whole.push(match item {
+                    DisplayItem::PushClip { rect, radii } => {
+                        let r = space.at(rect);
+                        let radii = scaled_radii(radii, space.scale, &r);
+                        let cut = radii.iter().fold(0f32, |most, r| most.max(r.1));
+                        let inner = match cut > 0.0 {
+                            true => r.interior(),
+                            false => r.snap(),
+                        };
+                        let cut = clamp_i32(cut.ceil());
+                        within.intersect(IRect {
+                            y0: inner.y0.saturating_add(cut),
+                            y1: inner.y1.saturating_sub(cut),
+                            ..inner
+                        })
+                    }
+                    _ => IRect {
+                        y1: area.y0,
+                        ..area
+                    },
+                });
+                continue;
+            }
+            _ if within.pixels() < least => continue,
+            DisplayItem::Video {
+                rect,
+                surface,
+                fit,
+                position,
+                ..
+            } => match surface.video_size().filter(|_| surface.has_frame()) {
+                Some(size) => space.picture(rect, size, *fit, *position).1.snap(),
+                None => continue,
+            },
+            DisplayItem::Frame { rect, content } => {
+                let (Some(list), scroll, _) = content.snapshot() else {
+                    continue;
+                };
+                let seen = space.at(rect).snap().intersect(within);
+                let inside = space.inside(rect, scroll);
+                match video_part(&list.items, inside, seen, least) {
+                    Some(part) => part,
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        let part = shown.intersect(within);
+        if part.pixels() >= least {
+            found = Some(part);
+        }
+    }
+    found
+}
+
+/// See [`Ctx::only_video`].
+fn only_video(
+    items: &[DisplayItem],
+    space: Space,
+    area: IRect,
+) -> Option<(VideoSurfaceRef, FRect)> {
+    let (cover, space) = cover_in(items, space, area)?;
+    let above = || !paints(&items[cover + 1..], space, area);
+    match &items[cover] {
+        DisplayItem::Video {
+            rect,
+            surface,
+            fit,
+            position,
+            controls: ControlsBar::None,
+            ..
+        } if above() => {
+            let size = surface.video_size()?;
+            let (picture, _) = space.picture(rect, size, *fit, *position);
+            Some((surface.clone(), picture))
+        }
+        DisplayItem::Frame { rect, content } if above() => {
+            let (list, scroll, _) = content.snapshot();
+            only_video(&list?.items, space.inside(rect, scroll), area)
+        }
+        _ => None,
+    }
+}
+
+/// Whether any of `items` may paint in `area`.
+fn paints(items: &[DisplayItem], mut space: Space, area: IRect) -> bool {
+    let near = |space: &Space, r: &Rect| {
+        // (Antialiased edges reach a little further.)
+        let r = space.at(r).bounds();
+        let r = IRect {
+            x0: r.x0.saturating_sub(2),
+            y0: r.y0.saturating_sub(2),
+            x1: r.x1.saturating_add(2),
+            y1: r.y1.saturating_add(2),
+        };
+        !r.intersect(area).is_empty()
+    };
+    let mut i = 0;
+    while let Some(item) = items.get(i) {
+        i += 1;
+        space.step(item);
+        if item.opens() {
+            if !near(&space, &item.scope_area()) {
+                i = scope_end(items, i - 1);
+            } else if matches!(item, DisplayItem::PushFilter { .. }) {
+                // (May paint elsewhere than its items say.)
+                return true;
+            }
+            continue;
+        }
+        let seen = !matches!(item, DisplayItem::Rect { color, .. } if color.is_transparent());
+        if seen && item.bounds().is_some_and(|r| near(&space, &r)) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Ctx<'_> {
@@ -972,7 +1389,6 @@ impl Ctx<'_> {
         if area.is_empty() {
             return;
         }
-        self.fill_irect(clip, area, list.background);
         let saved = (
             self.ox,
             self.oy,
@@ -998,7 +1414,11 @@ impl Ctx<'_> {
                 ..parent
             });
         }
-        self.draw_items(&list.items);
+        let cover = self.cover(&list.items);
+        if cover.is_none() {
+            self.fill_irect(clip, area, list.background);
+        }
+        self.draw_from(&list.items, cover.unwrap_or(0));
         self.clips.truncate(saved_clips);
         (
             self.ox,
@@ -1010,10 +1430,21 @@ impl Ctx<'_> {
     }
 
     fn draw_items(&mut self, items: &[DisplayItem]) {
+        self.draw_from(items, self.cover(items).unwrap_or(0));
+    }
+
+    /// The end of the drawing: the clip mask, to be used again.
+    fn finish(self) -> Option<Mask> {
+        // (Releases the mask images' references until the next call.)
+        self.shapes.clear();
+        self.mask
+    }
+
+    /// Draw `items`. Nothing drawn by those before `hidden` would show; only
+    /// what is open there matters.
+    fn draw_from(&mut self, items: &[DisplayItem], hidden: usize) {
         // Items up to here belong to a layer already drawn through its map.
         let mut done = 0;
-        // Up to here nothing drawn would show; only what is open matters.
-        let hidden = self.hidden_items(items);
         for (i, item) in items.iter().enumerate() {
             if i < done {
                 continue;
@@ -1127,68 +1558,35 @@ impl Ctx<'_> {
         }
     }
 
-    /// How many of `items` come before the last one that fills everything
-    /// that shows of them with an opaque color: a card, the page behind a
-    /// dialog's sheet. Redrawing a small part of the page mostly meets one.
-    fn hidden_items(&self, items: &[DisplayItem]) -> usize {
+    /// The number of the last of `items` that fills everything that shows of
+    /// them with opaque pixels: a card, the page behind a dialog's sheet, a
+    /// video. Nothing before it need be drawn. Redrawing a small part of the
+    /// page mostly meets one.
+    fn cover(&self, items: &[DisplayItem]) -> Option<usize> {
         let clip = self.clip();
         let area = clip.rect;
         if area.is_empty() || !self.layers.is_empty() || self.shape_clipped(clip, area) {
-            return 0;
+            return None;
         }
-        let mut hidden = 0;
-        // Scopes open around the item, and those of them that change what
-        // the item draws.
-        let (mut open, mut cut) = (0usize, None::<usize>);
-        let mut fixed = self.fixed_depth;
-        for (i, item) in items.iter().enumerate() {
-            let at = |r: &Rect| {
-                let (ox, oy) = match fixed {
-                    0 => self.base,
-                    _ => self.fixed_origin,
-                };
-                FRect {
-                    x0: r.x * self.scale + ox,
-                    y0: r.y * self.scale + oy,
-                    x1: r.max_x() * self.scale + ox,
-                    y1: r.max_y() * self.scale + oy,
-                }
-            };
-            let fills = |rect: &Rect, radii: &CornerRadii| {
-                let r = at(rect);
-                if r.width() <= 0.0 || r.height() <= 0.0 {
-                    return false;
-                }
-                let radii = scaled_radii(radii, self.scale, &r);
-                if radii.iter().all(|&(x, _)| x <= 0.0) {
-                    r.snap().contains(area)
-                } else {
-                    RoundedShape::new(r, radii).covers(area)
-                }
-            };
-            match item {
-                DisplayItem::PushFixed => fixed += 1,
-                DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
-                DisplayItem::PopClip => {
-                    open = open.saturating_sub(1);
-                    cut = cut.filter(|&c| c < open);
-                }
-                item if item.opens() => {
-                    let whole = matches!(item, DisplayItem::PushClip { rect, radii } if cut.is_none() && fills(rect, radii));
-                    if !whole {
-                        cut = cut.or(Some(open));
-                    }
-                    open += 1;
-                }
-                DisplayItem::Rect { rect, color, radii }
-                    if color.a == 255 && cut.is_none() && fills(rect, radii) =>
-                {
-                    hidden = i;
-                }
-                _ => {}
-            }
-        }
-        hidden
+        let space = Space {
+            scale: self.scale,
+            scrolled: self.base,
+            fixed: self.fixed_origin,
+            depth: self.fixed_depth,
+        };
+        cover_in(items, space, area).map(|(item, _)| item)
+    }
+
+    /// The video that alone makes all pixels of the destination, and where
+    /// its whole picture lies.
+    fn only_video(&self, list: &DisplayList) -> Option<(VideoSurfaceRef, FRect)> {
+        let space = Space {
+            scale: self.scale,
+            scrolled: self.base,
+            fixed: self.fixed_origin,
+            depth: 0,
+        };
+        only_video(&list.items, space, self.full)
     }
 
     fn map(&self, r: &Rect) -> FRect {
@@ -1554,6 +1952,7 @@ impl Ctx<'_> {
             base: (-x0, -y0),
             fixed_origin: (-x0, -y0),
             fixed_depth: 0,
+            bare: false,
             text: self.text,
         };
         inner.draw_items(items);
@@ -3346,6 +3745,12 @@ impl Ctx<'_> {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
         let still = poster.filter(|_| surface.untouched());
+        if still.is_none() && self.moving_picture(clip, rect, surface, fit, position, opacity) {
+            if controls != ControlsBar::None {
+                self.video_controls(clip, rect, controls, &surface.controls(), opacity);
+            }
+            return;
+        }
         let frame = match still {
             Some(poster) => Some(ImageRef::clone(poster)),
             None => {
@@ -3372,10 +3777,89 @@ impl Ctx<'_> {
                 repeat_y: false,
             };
             self.tiled_image(clip, &image, &tiling, opacity);
+        } else if self.bare {
+            // (Its frame went away after it was counted on.)
+            self.rect(clip, rect, Color::BLACK, &CornerRadii::ZERO);
         }
         if controls != ControlsBar::None {
             self.video_controls(clip, rect, controls, &surface.controls(), opacity);
         }
+    }
+
+    /// Have the surface of a video draw its picture into the pixmap itself.
+    /// `false`: it does not.
+    #[allow(clippy::too_many_arguments)]
+    fn moving_picture(
+        &mut self,
+        clip: Clip,
+        rect: &Rect,
+        surface: &VideoSurfaceRef,
+        fit: ObjectFit,
+        position: (LengthPercentage, LengthPercentage),
+        opacity: f32,
+    ) -> bool {
+        let Some(size) = surface.video_size() else {
+            return false;
+        };
+        let here = Space {
+            scale: self.scale,
+            scrolled: (self.ox, self.oy),
+            fixed: (self.ox, self.oy),
+            depth: 0,
+        };
+        let (picture, shown) = here.picture(rect, size, fit, position);
+        if shown.width() <= 0.0 || shown.height() <= 0.0 {
+            return false;
+        }
+        let shown = shown.snap();
+        let area = shown.intersect(clip.rect);
+        if area.is_empty() {
+            return false;
+        }
+        let straight = match opacity >= 1.0 {
+            true => self.uncut_rows(clip, shown).intersect(area),
+            false => IRect {
+                y1: area.y0,
+                ..area
+            },
+        };
+        let rest = if straight.is_empty() {
+            [area, straight]
+        } else {
+            let stride = self.pixmap.width() as usize;
+            let bytes = self.pixmap.data_mut();
+            let order = PixelOrder::Rgba;
+            if !draw_picture(surface, &picture, straight, order, bytes, stride, (0, 0)) {
+                return false;
+            }
+            let (y0, y1) = (straight.y0, straight.y1);
+            [IRect { y1: y0, ..area }, IRect { y0: y1, ..area }]
+        };
+        // What a rounded clip cuts, or shows through: from a picture of it as
+        // large as it is shown.
+        const ROWS: i32 = 64;
+        let mut pixels = Vec::new();
+        for part in rest.into_iter().filter(|part| !part.is_empty()) {
+            for y0 in (part.y0..part.y1).step_by(ROWS as usize) {
+                let y1 = (y0 + ROWS).min(part.y1);
+                let part = IRect { y0, y1, ..part };
+                let (w, h) = ((part.x1 - part.x0) as usize, (y1 - y0) as usize);
+                pixels.resize(w * h * 4, 0);
+                let at = (part.x0 as usize, y0 as usize);
+                let order = PixelOrder::Rgba;
+                if !draw_picture(surface, &picture, part, order, &mut pixels, w, at) {
+                    return false;
+                }
+                let source = PixmapRef::from_bytes(&pixels, w as u32, h as u32);
+                if let (Some(source), Some(rect)) = (source, part.to_rect()) {
+                    let place = [1.0, 1.0, part.x0 as f32, y0 as f32];
+                    let nearest = FilterQuality::Nearest;
+                    let paint = image_paint(source, SpreadMode::Pad, nearest, opacity, place);
+                    self.fill_rect(clip, part, rect, &paint);
+                }
+            }
+        }
+        true
     }
 
     /// Where a video would be that has a window of its own: black, with the
