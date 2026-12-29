@@ -398,7 +398,10 @@ impl VideoDecoder {
         if self.alpha.is_none() {
             return self.pull_picture();
         }
-        let Some(mut frame) = self.bare.take().map_or_else(|| self.pull_picture(), |f| Ok(Some(f)))?
+        let Some(mut frame) = self
+            .bare
+            .take()
+            .map_or_else(|| self.pull_picture(), |f| Ok(Some(f)))?
         else {
             return Ok(None);
         };

@@ -38,7 +38,7 @@ use crate::chrome::{
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
-use crate::damage::{Live, PageShown, list_damage, page_regions};
+use crate::damage::{Changed, Live, Movers, PageShown, changes, page_regions};
 use crate::dialog::{Dialog, DialogInput};
 use crate::downloads::{
     self, BubbleHit, BubbleLayout, Download, DownloadEvent, DownloadState, Downloads,
@@ -403,6 +403,8 @@ struct App {
     page_of: Option<TabId>,
     /// What its videos, animated images and frames showed then.
     live_shown: Live,
+    /// What keeps changing in the page as last drawn.
+    movers: Movers,
     /// `LUMEN_TRACE_FRAMES`: per-key latency report on stderr.
     trace: Option<FrameTrace>,
     /// Blink state of the active tab's caret.
@@ -644,6 +646,7 @@ impl App {
             page_shown: None,
             page_of: None,
             live_shown: Live::default(),
+            movers: Movers::default(),
             trace: std::env::var_os("LUMEN_TRACE_FRAMES").map(|_| FrameTrace::default()),
             caret: Caret::default(),
             overlay: Overlay::default(),
@@ -4399,15 +4402,17 @@ impl App {
                     || dialog_layout.is_some(),
             };
             let now = Instant::now();
+            let mut changed = None;
             let regions = match (&self.page_shown, frame) {
                 (Some((old_list, old)), Some((new_list, _)))
                     if plan == Redraw::Page && *old == shown && !shown.overlays =>
                 {
-                    let mut changed = self.live_shown.damage(list, now);
+                    let items = changed.insert(Changed::default());
+                    let mut damage = self.live_shown.damage(list, now, items);
                     if !Arc::ptr_eq(old_list, new_list) {
-                        changed = changed.and(list_damage(old_list, new_list));
+                        damage = damage.and(changes(old_list, new_list, items));
                     }
-                    page_regions(&changed, list, &shown)
+                    page_regions(&damage, list, &shown)
                 }
                 _ => vec![dest],
             };
@@ -4422,27 +4427,42 @@ impl App {
                 height: h,
                 pixels: &mut buffer,
             };
-            for r in regions {
-                let params = RasterParams {
-                    dest: Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32),
-                    scroll: Point::new(
-                        scroll.x + (r.x - dest.x) as f32 / page_scale,
-                        scroll.y + (r.y - dest.y) as f32 / page_scale,
-                    ),
-                    scale: page_scale,
-                    fixed_offset: Point::new(
-                        (r.x - dest.x) as f32 / page_scale,
-                        (r.y - dest.y) as f32 / page_scale,
-                    ),
-                };
-                let counted = lumen_common::tally::start();
-                self.rasterizer
-                    .rasterize(list, &*self.text, &mut target, &params);
-                lumen_common::tally::add(counted, 1, || {
-                    format!("raster {}x{} at {},{}", r.w, r.h, r.x, r.y)
-                });
-                damage.push(r);
+            let px = |r: &PxRect| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+            let page = RasterParams {
+                dest: px(&dest),
+                scroll,
+                scale: page_scale,
+                fixed_offset: Point::ZERO,
+            };
+            let counted = lumen_common::tally::start();
+            match changed {
+                Some(changed) => {
+                    let areas: Vec<Rect> = regions.iter().map(px).collect();
+                    let moving = self.movers.step(changed, now);
+                    self.rasterizer.rasterize_moving(
+                        list,
+                        &*self.text,
+                        &mut target,
+                        &page,
+                        &areas,
+                        &moving,
+                    );
+                }
+                None => {
+                    self.movers.clear();
+                    self.rasterizer.rest();
+                    self.rasterizer
+                        .rasterize(list, &*self.text, &mut target, &page);
+                }
             }
+            lumen_common::tally::add(counted, regions.len() as u64, || {
+                let parts: Vec<String> = regions
+                    .iter()
+                    .map(|r| format!("{}x{} at {},{}", r.w, r.h, r.x, r.y))
+                    .collect();
+                format!("raster {}", parts.join(" + "))
+            });
+            damage.extend(regions);
             self.page_shown = frame.map(|(l, _)| (Arc::clone(l), shown));
             self.page_of = active.map(|t| t.id());
             self.live_shown = Live::of(list, now);
@@ -4890,12 +4910,18 @@ impl App {
         if image_due {
             self.request_page_redraw();
         }
+        // The pictures kept while something moves go once nothing does.
+        if self.movers.until().is_some_and(|t| t <= now) {
+            self.movers.clear();
+            self.rasterizer.rest();
+        }
         let tick = self.as_tabs_close(|tabs| tabs.tick(now));
         let drag = self.drive_resize_drag(now);
         let os_drag = self.flush_os_drop(now);
         [
             tick,
             image_next,
+            self.movers.until(),
             self.caret.next_toggle(now),
             self.tabs.bubble().map(|b| b.deadline()),
             self.zoom_bubble,

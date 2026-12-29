@@ -281,7 +281,11 @@ mod tests {
             (480, 30, false),
             (480, 60, true),
         ] {
-            assert_eq!(places.claim(fast(height, rate)).is_some(), card, "{height}p{rate}");
+            assert_eq!(
+                places.claim(fast(height, rate)).is_some(),
+                card,
+                "{height}p{rate}"
+            );
         }
     }
 }

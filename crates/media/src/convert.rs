@@ -266,17 +266,17 @@ pub fn converted_size(crop: &Crop, shrink: u32, turn: Turn) -> (u32, u32) {
 }
 
 /// Factors from coded samples to colours.
-struct Factors {
-    light: f32,
-    red: f32,
-    green: (f32, f32),
-    blue: f32,
+pub(crate) struct Factors {
+    pub light: f32,
+    pub red: f32,
+    pub green: (f32, f32),
+    pub blue: f32,
     /// Where black is, of 8 bits.
-    black: i32,
+    pub black: i32,
 }
 
 impl Factors {
-    fn new(opts: &Options) -> Factors {
+    pub fn new(opts: &Options) -> Factors {
         let (kr, kb) = match opts.matrix {
             Matrix::Bt601 => (0.299_f32, 0.114_f32),
             Matrix::Bt709 => (0.2126_f32, 0.0722_f32),

@@ -119,7 +119,7 @@ fn mix(first: &[[i16; 4]], second: &[[i16; 4]], weight: i32, out: &mut [[u8; 4]]
 }
 
 /// `src` over `dst`, both premultiplied.
-fn over(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     let (src, _) = src.as_chunks::<4>();
     if src.iter().all(|p| p[3] == 255) {
         dst.copy_from_slice(src.as_flattened());

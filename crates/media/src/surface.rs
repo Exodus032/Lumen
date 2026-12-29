@@ -1,6 +1,8 @@
-//! The shared video surface: the current picture as RGBA, no larger than it is
-//! shown, plus the serial the shell uses to detect changes.
+//! The shared video surface: the current picture, plus the serial the shell
+//! uses to detect changes.
 //!
+//! What is on the screen is drawn from the decoder's frame straight into the
+//! window. Whoever wants an image gets RGBA, no larger than it is shown.
 //! The decoder's frame stays next to a picture that is smaller than it, or
 //! instead of one that nobody looks at: whoever asks for more later gets it
 //! converted then.
@@ -10,10 +12,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumen_common::image::{DecodedImage, ImageRef};
-use lumen_common::media::{ControlsState, MediaPart, VideoSurface};
+use lumen_common::media::{ControlsState, MediaPart, PictureTarget, VideoSurface};
 use lumen_common::tracks::{PixelFormat, VideoFrame};
 
-use crate::convert::{Converter, Crop, Nv12Frame, Options, Turn, converted_size, shrink_to};
+use crate::blit::Scaler;
+use crate::convert::{
+    Converter, Crop, Factors, Nv12Frame, Options, Turn, converted_size, shrink_to,
+};
 use crate::frame_queue::Decoded;
 use crate::mp4::Matrix;
 
@@ -55,6 +60,7 @@ struct Pictures {
     /// The size of the last source, and its turn.
     whole: ((u32, u32), Turn),
     converter: Converter,
+    scaler: Scaler,
 }
 
 impl Pictures {
@@ -76,6 +82,45 @@ impl Pictures {
         }
         self.source = Some(source);
         None
+    }
+
+    /// Whether the source can be drawn as it is where a picture that much
+    /// smaller than the video's will do.
+    fn drawable(&self, shrink: u32) -> bool {
+        self.reduced() >= shrink
+            && !self.clear
+            && self.source.as_ref().is_some_and(|s| {
+                !s.frame.deep && !s.opts.look.needed() && s.opts.turn == Turn::default()
+            })
+    }
+
+    /// Draw the current picture; `shrink`: how much smaller it may be. Not
+    /// one that shows what is behind it: that takes its image.
+    fn draw(&mut self, shrink: u32, clean: bool, to: &mut PictureTarget<'_>) -> bool {
+        if self.clear {
+            return false;
+        }
+        if self.drawable(shrink)
+            && let Some(source) = &self.source
+            && let factors = Factors::new(&source.opts)
+            && self.scaler.nv12(&source.frame, &factors, to)
+        {
+            return true;
+        }
+        self.make_image(shrink, clean);
+        self.image.as_ref().is_some_and(|image| {
+            let size = (image.width, image.height);
+            self.scaler.rgba(&image.pixels, size, to)
+        })
+    }
+
+    /// Have an image that is no more than `shrink` times smaller than the
+    /// video's picture, as far as the source goes.
+    fn make_image(&mut self, shrink: u32, clean: bool) {
+        let best = shrink.max(self.reduced());
+        if self.source.is_some() && (self.image.is_none() || self.shrink > best) {
+            self.convert(shrink, clean);
+        }
     }
 
     fn set_source(&mut self, source: Decoded) -> Option<Decoded> {
@@ -128,8 +173,10 @@ pub struct SharedSurface {
     captions: AtomicBool,
     /// In a window of its own.
     away: AtomicBool,
-    /// Last time `current_frame()` was called.
+    /// Last time `current_frame()` or `draw()` was called.
     last_read_ms: AtomicU64,
+    /// The last of these was `draw()`: no image is needed.
+    drawn: AtomicBool,
     presented: AtomicBool,
     /// Near the viewport ([`VideoSurface::set_near`]).
     near: AtomicBool,
@@ -168,6 +215,7 @@ impl SharedSurface {
             captions: AtomicBool::new(false),
             away: AtomicBool::new(false),
             last_read_ms: AtomicU64::new(0),
+            drawn: AtomicBool::new(false),
             presented: AtomicBool::new(false),
             near: AtomicBool::new(true),
             gone: AtomicBool::new(false),
@@ -269,8 +317,14 @@ impl SharedSurface {
     pub fn present(&self, picture: Decoded) -> Option<Decoded> {
         let mut pictures = self.pictures();
         let old = pictures.set_source(picture);
-        let shrink = self.shrink(&pictures, self.read_whole_recently());
-        let done = pictures.convert(shrink, !self.is_opaque());
+        let whole = self.read_whole_recently();
+        let shrink = self.shrink(&pictures, whole);
+        let done = if !whole && self.drawn.load(Ordering::Acquire) && pictures.drawable(shrink) {
+            pictures.image = None;
+            None
+        } else {
+            pictures.convert(shrink, !self.is_opaque())
+        };
         self.arrive();
         self.serial.fetch_add(1, Ordering::Release);
         self.presented.store(true, Ordering::Release);
@@ -383,25 +437,39 @@ impl SharedSurface {
         }
         if pictures.source.is_some() {
             let shrink = self.shrink(&pictures, whole);
-            if pictures.reduced() > shrink {
-                self.coarse.store(true, Ordering::Release);
-                self.wake();
-                if whole {
-                    // (Script gets all of it; the screen shows this one until
-                    // the other is there.)
-                    pictures = self
-                        .arrived
-                        .wait_timeout_while(pictures, RECALL, |p| p.reduced() > shrink)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
+            if self.too_coarse(&pictures, shrink) && whole {
+                // (Script gets all of it; the screen shows this one until
+                // the other is there.)
+                pictures = self
+                    .arrived
+                    .wait_timeout_while(pictures, RECALL, |p| p.reduced() > shrink)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
-            let best = shrink.max(pictures.reduced());
-            if pictures.image.is_none() || pictures.shrink > best {
-                pictures.convert(shrink, !self.is_opaque());
-            }
+            pictures.make_image(shrink, !self.is_opaque());
         }
         pictures.image.clone()
+    }
+
+    /// Whether the decoder made the picture smaller than it is wanted; it is
+    /// told so.
+    fn too_coarse(&self, pictures: &Pictures, shrink: u32) -> bool {
+        let coarse = pictures.reduced() > shrink;
+        if coarse {
+            self.coarse.store(true, Ordering::Release);
+            self.wake();
+        }
+        coarse
+    }
+
+    /// See [`VideoSurface::draw`].
+    fn draw(&self, to: &mut PictureTarget<'_>) -> bool {
+        let mut pictures = self.pictures();
+        let shrink = self.shrink(&pictures, false);
+        self.too_coarse(&pictures, shrink);
+        let drawn = pictures.draw(shrink, !self.is_opaque(), to);
+        self.drawn.store(drawn, Ordering::Release);
+        drawn
     }
 
     fn read_whole_recently(&self) -> bool {
@@ -544,7 +612,18 @@ impl std::fmt::Debug for Surface {
 impl VideoSurface for Surface {
     fn current_frame(&self) -> Option<ImageRef> {
         self.0.last_read_ms.store(now_ms(), Ordering::Release);
+        self.0.drawn.store(false, Ordering::Release);
         self.0.picture(false)
+    }
+
+    fn has_frame(&self) -> bool {
+        let pictures = self.0.pictures();
+        pictures.image.is_some() || pictures.source.is_some()
+    }
+
+    fn draw(&self, to: &mut PictureTarget<'_>) -> bool {
+        self.0.last_read_ms.store(now_ms(), Ordering::Release);
+        self.0.draw(to)
     }
 
     fn whole_frame(&self) -> Option<ImageRef> {
@@ -676,6 +755,61 @@ mod tests {
         assert!(surface.0.present(decoded(64, 32, 16)).is_none());
         surface.shown_at(64, 32);
         assert_eq!(size(surface.current_frame().unwrap()), (64, 32, 0));
+    }
+
+    /// `surface` drawn at 40 × 20: the first pixel.
+    fn drawn(surface: &Surface) -> Option<[u8; 4]> {
+        let mut bytes = vec![9; 40 * 20 * 4];
+        surface.shown_at(40, 20);
+        let drawn = surface.draw(&mut PictureTarget {
+            bytes: &mut bytes,
+            stride: 40,
+            origin: (0, 0),
+            x: 0..40,
+            y: 0..20,
+            order: lumen_common::media::PixelOrder::Rgba,
+            place: lumen_common::geom::Rect::new(0.0, 0.0, 40.0, 20.0),
+        });
+        drawn.then(|| {
+            let (pixels, _) = bytes.as_chunks::<4>();
+            assert!(pixels.iter().all(|p| *p == pixels[0]));
+            pixels[0]
+        })
+    }
+
+    #[test]
+    fn a_picture_that_is_drawn_needs_no_image() {
+        let surface = Surface::new();
+        assert!(!surface.has_frame());
+        assert_eq!(drawn(&surface), None);
+        // Before anybody looked nobody knows how.
+        assert!(surface.0.present(decoded(64, 32, 235)).is_some());
+        assert!(surface.has_frame());
+        assert_eq!(drawn(&surface), Some([255; 4]));
+        assert!(surface.0.present(decoded(64, 32, 16)).is_none());
+        assert!(surface.0.pictures().image.is_none());
+        assert_eq!(drawn(&surface), Some([0, 0, 0, 255]));
+        assert!(surface.0.pictures().image.is_none());
+        // The decoder gets the frame before back.
+        assert!(surface.0.present(decoded(64, 32, 235)).is_some());
+        // Script still gets an image, and the screen what script left.
+        assert_eq!(surface.whole_frame().unwrap().pixels[0], 255);
+        assert_eq!(drawn(&surface), Some([255; 4]));
+        surface.0.whole_read_ms.store(0, Ordering::Release);
+        // A turned picture has to be converted first.
+        let mut turned = decoded(64, 32, 16);
+        turned.opts.turn = Turn::from_degrees(180.0, false);
+        assert!(surface.0.present(turned).is_some());
+        assert!(surface.0.pictures().image.is_some());
+        assert_eq!(drawn(&surface), Some([0, 0, 0, 255]));
+        // Packed it is drawn as it is.
+        surface.0.pack();
+        assert_eq!(drawn(&surface), Some([0, 0, 0, 255]));
+        assert!(surface.0.pictures().image.is_none());
+        // Whoever takes images gets one with every frame again.
+        assert!(surface.current_frame().is_some());
+        surface.0.present(decoded(64, 32, 235));
+        assert!(surface.0.pictures().image.is_some());
     }
 
     #[test]

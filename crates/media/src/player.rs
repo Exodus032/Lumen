@@ -4029,14 +4029,7 @@ fn fetch_audio(
         };
         if full {
             loader.rest();
-            signal.wait(
-                &mut woken,
-                if playing {
-                    FULL_WAIT
-                } else {
-                    IDLE_WAIT
-                },
-            );
+            signal.wait(&mut woken, if playing { FULL_WAIT } else { IDLE_WAIT });
             continue;
         }
 

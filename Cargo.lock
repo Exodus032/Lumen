@@ -1637,6 +1637,7 @@ dependencies = [
 name = "lumen-media"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "kodecs-opus",
  "lewton",
  "lumen-av1",

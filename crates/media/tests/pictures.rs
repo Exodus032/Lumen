@@ -7,8 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lumen_common::Rect;
 use lumen_common::image::ImageRef;
 use lumen_common::media::{MediaPlayer, PlayerEvent};
+use lumen_common::media::{PictureTarget, PixelOrder};
 use lumen_common::net::{Destination, Fetcher, Request, Response, Tainting};
 use lumen_media::decode::AudioDecoder;
 use lumen_media::mp4::{Movie, Track};
@@ -210,6 +212,17 @@ fn films_can_be_transparent() {
         near(at(8, 8), 0, 0);
         near(at(56, 8), 128, 128);
         near(at(56, 40), 254, 255);
+        // It is not drawn over what is behind it as if it were opaque.
+        let mut to = PictureTarget {
+            bytes: &mut [0; 64 * 48 * 4],
+            stride: 64 * 4,
+            origin: (0, 0),
+            x: 0..64,
+            y: 0..48,
+            order: PixelOrder::Window,
+            place: Rect::new(0.0, 0.0, 64.0, 48.0),
+        };
+        assert!(!player.surface().draw(&mut to));
     };
     assert!(lumen_media::MediaEngine::new().media_foundation_available());
     let bytes = fixture("alpha.webm");
