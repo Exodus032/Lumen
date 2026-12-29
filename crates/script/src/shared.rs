@@ -975,7 +975,9 @@ pub(crate) struct Shared {
     /// them too. Empty without a content security policy.
     pub module_nonces: RefCell<HashMap<String, String>>,
     /// The merged import map (`<script type="importmap">`).
-    pub import_map: RefCell<crate::importmap::ImportMap>,
+    pub import_map: RefCell<Arc<crate::importmap::ImportMap>>,
+    /// `import()`s whose modules are on their way.
+    pub imports: RefCell<Vec<crate::context::Import>>,
     /// One source copy per script compiled without function source.
     pub stripped: RefCell<StrippedSources>,
     /// URLs of classic scripts with muted errors (see `muted.rs`):
@@ -1254,6 +1256,7 @@ impl Shared {
             stripped: RefCell::new(StrippedSources::default()),
             muted_scripts: RefCell::default(),
             import_map: RefCell::default(),
+            imports: RefCell::default(),
             workers: RefCell::default(),
             waker: RefCell::new(None),
             hub,
@@ -1458,7 +1461,8 @@ impl Shared {
         // (Dropping one can run code that asks for these.)
         let element = self.frame_element.borrow_mut().take();
         let rejections = std::mem::take(&mut *self.rejections.borrow_mut());
-        drop((element, rejections));
+        let imports = std::mem::take(&mut *self.imports.borrow_mut());
+        drop((element, rejections, imports));
         // (The windows of its frames, which go with it.)
         let frames = std::mem::take(&mut *self.frames.borrow_mut());
         if !frames.is_empty() {

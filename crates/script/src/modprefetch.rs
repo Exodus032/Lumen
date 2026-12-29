@@ -7,9 +7,9 @@
 //! fetches start on a few background threads (recursively), so the loader
 //! mostly takes finished sources.
 //!
-//! Only relative and absolute URL specifiers are prefetched (bare ones need
-//! the import map, which lives on the realm's thread); a specifier the scan
-//! got wrong costs one unused fetch.
+//! A specifier the scan got wrong costs one unused fetch. `import()` waits
+//! here until its whole graph is there ([`ModulePrefetch::ready`]) instead of
+//! holding the page up.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -30,8 +30,9 @@ pub(crate) struct FetchContext {
     pub client: Client,
     pub base: Url,
     pub fetcher: Arc<dyn Fetcher>,
-    /// The import maps' `integrity` by URL.
-    pub integrity: Arc<HashMap<String, String>>,
+    pub map: Arc<crate::importmap::ImportMap>,
+    /// Called when a module that is waited for is there.
+    pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum Entry {
@@ -47,7 +48,18 @@ struct State {
     entries: HashMap<String, Entry>,
     /// URLs and the nonce of whoever imports them.
     queue: VecDeque<(String, String)>,
+    /// What each module imports statically.
+    imports: HashMap<String, Vec<String>>,
+    /// Someone waits for a graph.
+    waited: bool,
     workers: usize,
+}
+
+impl State {
+    fn enqueue(&mut self, url: &str, nonce: &str) {
+        self.entries.insert(url.to_owned(), Entry::Queued);
+        self.queue.push_back((url.to_owned(), nonce.to_owned()));
+    }
 }
 
 #[derive(Default)]
@@ -69,21 +81,30 @@ impl ModulePrefetch {
         let Ok(base) = Url::parse(url) else {
             return;
         };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut deps: Vec<String> = Vec::new();
         for spec in static_imports(source) {
+            if let Some(dep) = cx.map.resolve(spec, &base) {
+                deps.push(dep.into());
+            }
+        }
+        if deps.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for dep in &deps {
             if state.entries.len() >= MAX_ENTRIES {
                 break;
             }
-            let Ok(dep) = base.join(spec) else {
-                continue;
-            };
-            let dep: String = dep.into();
-            if state.entries.contains_key(&dep) {
-                continue;
+            if !state.entries.contains_key(dep) {
+                state.enqueue(dep, nonce);
             }
-            state.entries.insert(dep.clone(), Entry::Queued);
-            state.queue.push_back((dep, nonce.to_owned()));
         }
+        state.imports.insert(url.to_owned(), deps);
+        self.start(&mut state, cx);
+    }
+
+    /// Threads for what is queued.
+    fn start(self: &Arc<Self>, state: &mut State, cx: &FetchContext) {
         while state.workers < MAX_PARALLEL_FETCHES && state.workers < state.queue.len() {
             state.workers += 1;
             let this = Arc::clone(self);
@@ -96,6 +117,49 @@ impl ModulePrefetch {
                 break;
             }
         }
+    }
+
+    /// Whether the loader finds the module at `url` and all it imports
+    /// statically without waiting; what is missing is fetched. `loaded`: in
+    /// the realm already.
+    pub(crate) fn ready(
+        self: &Arc<Self>,
+        cx: &FetchContext,
+        url: &str,
+        nonce: &str,
+        loaded: impl Fn(&str) -> bool,
+    ) -> bool {
+        if !url.starts_with("http") || loaded(url) {
+            return true;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state;
+        // (Taken and not there: it failed before, and is tried again.)
+        if matches!(state.entries.get(url), None | Some(Entry::Taken))
+            && state.entries.len() < MAX_ENTRIES
+        {
+            state.enqueue(url, nonce);
+        }
+        self.start(state, cx);
+        let (mut left, mut seen) = (vec![url], std::collections::HashSet::from([url]));
+        while let Some(module) = left.pop() {
+            match state.entries.get(module) {
+                Some(Entry::Queued | Entry::Running) if state.workers > 0 => {
+                    state.waited = true;
+                    return false;
+                }
+                // (The import fails, with this one.)
+                Some(Entry::Done(Err(_))) => return true,
+                _ => {}
+            }
+            let imports = state.imports.get(module).into_iter().flatten();
+            left.extend(
+                imports
+                    .map(String::as_str)
+                    .filter(|&m| !loaded(m) && seen.insert(m)),
+            );
+        }
+        true
     }
 
     /// The prefetched source of `url`: waits for a running fetch; `None`
@@ -151,6 +215,11 @@ impl ModulePrefetch {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.entries.insert(url, Entry::Done(result));
             self.done.notify_all();
+            let waited = std::mem::take(&mut state.waited);
+            drop(state);
+            if waited && let Some(wake) = &cx.waker {
+                wake();
+            }
         }
     }
 }
@@ -168,7 +237,7 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String,
         destination: Destination::Script,
         cache: CacheMode::Default,
         redirect: lumen_common::net::Redirect::Follow,
-        integrity: cx.integrity.get(url).cloned().unwrap_or_default(),
+        integrity: cx.map.integrity.get(url).cloned().unwrap_or_default(),
         referrer_policy: None,
         referrer: None,
         keepalive: false,
@@ -187,8 +256,7 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String,
 }
 
 /// The specifiers of `import … from "x"`, `import "x"` and
-/// `export … from "x"` in `source` that are URLs (`./`, `../`, `/`,
-/// `http(s):`). A textual scan: keywords must not follow an identifier
+/// `export … from "x"` in `source`. A textual scan: keywords must not follow an identifier
 /// character or `.` (`Array.from("x")`); strings that merely look like an
 /// import are prefetched in vain.
 fn static_imports(source: &str) -> Vec<&str> {
@@ -211,12 +279,7 @@ fn static_imports(source: &str) -> Vec<&str> {
                 continue;
             };
             let spec = &body[..end];
-            if body[end..].starts_with(quote)
-                && ["./", "../", "/", "http://", "https://"]
-                    .iter()
-                    .any(|p| spec.starts_with(p))
-                && !spec.starts_with("//")
-            {
+            if body[end..].starts_with(quote) && !spec.starts_with("//") {
                 out.push(spec);
             }
         }
@@ -242,6 +305,7 @@ myfrom"./no.js"; import z from "//proto-relative.js";"#;
                 "../side.js",
                 "./c.js",
                 "./chunk-A.js",
+                "bare",
                 "https://cdn.example/d.mjs"
             ]
         );

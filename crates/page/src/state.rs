@@ -4005,12 +4005,29 @@ impl DocState {
     /// Scroll `from`'s nearest scroll-container ancestors by `(dx, dy)`,
     /// innermost first (overscroll chaining; `overscroll-behavior:
     /// contain|none` stops it). Returns the part no scroller applied.
-    pub fn scroll_chain(&mut self, from: NodeId, mut dx: f32, mut dy: f32) -> (f32, f32) {
-        self.update_style_query();
-        self.flush_layout();
+    pub fn scroll_chain(&mut self, from: NodeId, dx: f32, dy: f32) -> (f32, f32) {
         if dx == 0.0 && dy == 0.0 {
             return (0.0, 0.0);
         }
+        self.scroll_chain_by(from, |_| (dx, dy))
+    }
+
+    /// [`Self::scroll_chain`] by what `step` says for a container of this
+    /// height (`None`: the document, what is returned).
+    pub fn scroll_chain_by(
+        &mut self,
+        from: NodeId,
+        step: impl Fn(Option<f32>) -> (f32, f32),
+    ) -> (f32, f32) {
+        self.update_style_query();
+        self.flush_layout();
+        let (mut stopped_x, mut stopped_y) = (false, false);
+        let masked = |(dx, dy): (f32, f32), stopped_x, stopped_y| {
+            (
+                if stopped_x { 0.0 } else { dx },
+                if stopped_y { 0.0 } else { dy },
+            )
+        };
         let chain: Vec<NodeId> = crate::input::event_path(&self.doc, from)
             .filter(|&n| self.doc.node(n).is_element())
             .collect();
@@ -4041,6 +4058,8 @@ impl DocState {
                 });
             // A non-user-scrollable axis consumes nothing: the delta passes
             // on to the outer scrollers and the document.
+            let height = self.layout.scroll_extent(el).map(|(_, c)| c.height);
+            let (dx, dy) = masked(step(height), stopped_x, stopped_y);
             let offset = self.layout.scroll.offset(el);
             let nx = if user_x {
                 (offset.x + dx).clamp(0.0, range.x)
@@ -4052,8 +4071,6 @@ impl DocState {
             } else {
                 offset.y
             };
-            dx -= nx - offset.x;
-            dy -= ny - offset.y;
             if nx != offset.x || ny != offset.y {
                 self.set_scroll_offset(el, Point::new(nx, ny));
                 self.user_scrolled.push(el);
@@ -4063,17 +4080,10 @@ impl DocState {
                 // popup's list does not scroll the page below it).
                 return (0.0, 0.0);
             }
-            if stop_x {
-                dx = 0.0;
-            }
-            if stop_y {
-                dy = 0.0;
-            }
-            if dx == 0.0 && dy == 0.0 {
-                break;
-            }
+            stopped_x |= stop_x;
+            stopped_y |= stop_y;
         }
-        (dx, dy)
+        masked(step(None), stopped_x, stopped_y)
     }
 
     /// The scroll containers that move `element` (innermost first): those

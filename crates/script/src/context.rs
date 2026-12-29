@@ -19,6 +19,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
+use rquickjs::qjs;
 use rquickjs::{Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::ScriptLimits;
@@ -462,6 +463,17 @@ impl JsContext {
             },
             _ => Context::full(&runtime).expect("cannot allocate a QuickJS context"),
         };
+        if !has_shared_runtime {
+            // SAFETY: the runtime is live; the registry is that of its module
+            // loader above, which keeps it as long as the runtime runs.
+            unsafe {
+                qjs::JS_SetDynamicImportFunc(
+                    qjs::JS_GetRuntime(context.as_raw().as_ptr()),
+                    Some(import_module),
+                    Rc::as_ptr(&shared.realms).cast_mut().cast(),
+                );
+            }
+        }
         shared
             .realms
             .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
@@ -785,6 +797,24 @@ impl JsContext {
                 Ok(()) => {}
             }
         });
+    }
+
+    /// Run the `import()`s whose modules are there.
+    fn deliver_imports<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
+        let s = &self.shared;
+        let waiting = std::mem::take(&mut *s.imports.borrow_mut());
+        for import in waiting {
+            let late = Instant::now() >= until;
+            if late || s.interrupted.get() || !import_ready(s, &import.url) {
+                if late {
+                    s.wake();
+                }
+                s.imports.borrow_mut().push(import);
+                continue;
+            }
+            finish_import(ctx, import);
+            self.drain(ctx, i);
+        }
     }
 
     /// Deliver finished buffered requests and streaming response heads, each
@@ -1915,6 +1945,7 @@ impl ScriptContext for JsContext {
         self.run(|ctx, i| {
             let until = started + TURN_BUDGET;
             self.deliver_network(ctx, i, until);
+            self.deliver_imports(ctx, i, until);
             self.deliver_media(ctx, i);
             self.deliver_events(ctx, i);
             if crate::audio::pending(&s) {
@@ -2427,7 +2458,7 @@ impl ScriptContext for JsContext {
     }
 
     fn register_import_map(&mut self, json: &str, base: &Url) {
-        let errors = self.shared.import_map.borrow_mut().register(json, base);
+        let errors = Arc::make_mut(&mut self.shared.import_map.borrow_mut()).register(json, base);
         for e in errors {
             self.shared.console(ConsoleLevel::Error, &e, None);
         }
@@ -2582,16 +2613,7 @@ impl Resolver for ModuleResolver {
                 "Unknown realm",
             ));
         };
-        let base_url = Url::parse(base)
-            .ok()
-            .filter(|u| u.scheme() != "lumen")
-            .unwrap_or_else(|| shared.with_doc(|d| d.base_url()));
-        if let Some(url) = shared.import_map.borrow().resolve(name, &base_url) {
-            let url = String::from(url);
-            let nonce = nonce_of(&shared, base);
-            if !nonce.is_empty() {
-                shared.module_nonces.borrow_mut().insert(url.clone(), nonce);
-            }
+        if let Some(url) = resolve_module(&shared, base, name) {
             return Ok(url);
         }
         let msg = format!(
@@ -2600,6 +2622,111 @@ impl Resolver for ModuleResolver {
         // Static imports report the failure through the module's
         // evaluation; a caught `import()` rejection stays silent.
         Err(rquickjs::Error::new_resolving_message(base, name, msg))
+    }
+}
+
+/// The URL of the module that `base` calls `name`; it has the nonce of
+/// `base`.
+fn resolve_module(s: &Shared, base: &str, name: &str) -> Option<String> {
+    let base_url = Url::parse(base)
+        .ok()
+        .filter(|u| u.scheme() != "lumen")
+        .unwrap_or_else(|| s.with_doc(|d| d.base_url()));
+    let url = String::from(s.import_map.borrow().resolve(name, &base_url)?);
+    let nonce = nonce_of(s, base);
+    if !nonce.is_empty() {
+        s.module_nonces.borrow_mut().insert(url.clone(), nonce);
+    }
+    Some(url)
+}
+
+/// An `import()` that waits for its modules.
+pub(crate) struct Import {
+    /// What QuickJS settles the promise by.
+    token: Persistent<Value<'static>>,
+    attributes: Persistent<Value<'static>>,
+    base: std::ffi::CString,
+    name: std::ffi::CString,
+    url: String,
+}
+
+fn import_ready(s: &Shared, url: &str) -> bool {
+    let imported = s.imported.borrow();
+    s.module_prefetch.ready(
+        &module_fetch_context(s),
+        url,
+        &nonce_of(s, url),
+        |url: &str| imported.contains(url),
+    )
+}
+
+/// QuickJS's hook for `import()`: the page goes on while the modules load.
+///
+/// # Safety
+/// Called by QuickJS with a live context and strings; `opaque` is the
+/// registry of the runtime's realms, which its module loader keeps.
+#[allow(unsafe_code)]
+unsafe extern "C" fn import_module(
+    raw: *mut qjs::JSContext,
+    base: *const std::ffi::c_char,
+    name: *const std::ffi::c_char,
+    token: qjs::JSValue,
+    attributes: qjs::JSValue,
+    opaque: *mut std::ffi::c_void,
+) {
+    // SAFETY: see above; the token is ours, the attributes are borrowed.
+    let (ctx, realms, import) = unsafe {
+        let Some(live) = std::ptr::NonNull::new(raw) else {
+            return;
+        };
+        let ctx = Ctx::from_raw(live);
+        let token = Value::from_raw(ctx.clone(), token);
+        let attributes = Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw, attributes));
+        let import = Import {
+            token: Persistent::save(&ctx, token),
+            attributes: Persistent::save(&ctx, attributes),
+            base: std::ffi::CStr::from_ptr(base).to_owned(),
+            name: std::ffi::CStr::from_ptr(name).to_owned(),
+            url: String::new(),
+        };
+        (ctx, &*opaque.cast::<crate::shared::RealmRegistry>(), import)
+    };
+    let text = |s: &std::ffi::CStr| s.to_string_lossy().into_owned();
+    if let Some(s) = realms.shared_for(raw as usize)
+        && s.waker.borrow().is_some()
+        && let Some(url) = resolve_module(&s, &text(&import.base), &text(&import.name))
+        && !import_ready(&s, &url)
+    {
+        s.imports.borrow_mut().push(Import { url, ..import });
+        return;
+    }
+    finish_import(&ctx, import);
+}
+
+/// Load and run what an `import()` asked for.
+#[allow(unsafe_code)]
+fn finish_import(ctx: &Ctx<'_>, import: Import) {
+    let (Ok(token), Ok(attributes)) = (import.token.restore(ctx), import.attributes.restore(ctx))
+    else {
+        return;
+    };
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx` is live and its runtime lock held; the strings live to
+    // the end of the call, and QuickJS takes over the token and what came of
+    // loading.
+    unsafe {
+        let token = qjs::JS_DupValue(raw, token.as_raw());
+        let promise = qjs::JS_LoadModule(
+            raw,
+            import.base.as_ptr(),
+            import.name.as_ptr(),
+            attributes.as_raw(),
+        );
+        let error = match qjs::JS_IsException(promise) {
+            true => qjs::JS_GetException(raw),
+            false => qjs::JS_UNDEFINED,
+        };
+        qjs::JS_FinishDynamicImport(raw, token, promise, error);
     }
 }
 
@@ -2615,7 +2742,8 @@ fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
         client,
         base,
         fetcher: s.services.fetcher.clone(),
-        integrity: s.import_map.borrow().integrity.clone(),
+        map: s.import_map.borrow().clone(),
+        waker: s.waker.borrow().clone(),
     }
 }
 
