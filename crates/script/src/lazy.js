@@ -4733,6 +4733,8 @@ function currentTimeOf(s) {
 // (Before the metadata nobody learns it.)
 function setDuration(el, s, d) {
   d = Number(d);
+  // (Chrome counts microseconds in 64 bits: Twitch says "for ever" so.)
+  if (d >= 9223372036854.775) d = Infinity;
   if (s.readyState < HAVE_METADATA) { s.durations.push(d); return; }
   if (d === s.duration || (isNaN(d) && isNaN(s.duration))) return;
   s.duration = d;
@@ -5109,11 +5111,9 @@ function onEnded(el, s) {
   // (Moved there while paused: nothing played to its end.)
   if (s.paused) { s.ended = !has(el, 'loop'); return; }
   if (has(el, 'loop')) {
-    s.ended = false;
-    s.current = 0;
-    if (s.player) M.seek(s.player, 0);
+    // A seek like any other: who feeds a `MediaSource` has to hear of it.
+    setCurrentTime(el, s, 0);
     if (!s.paused) run(s);
-    fire(el, 'timeupdate');
     return;
   }
   s.paused = true;

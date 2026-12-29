@@ -162,6 +162,7 @@ pub fn read_frame(
         pts,
         dur,
         reduced: None,
+        alpha: None,
     })
 }
 

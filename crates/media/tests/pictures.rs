@@ -7,8 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lumen_common::Rect;
 use lumen_common::image::ImageRef;
 use lumen_common::media::{MediaPlayer, PlayerEvent};
+use lumen_common::media::{PictureTarget, PixelOrder};
 use lumen_common::net::{Destination, Fetcher, Request, Response, Tainting};
 use lumen_media::decode::AudioDecoder;
 use lumen_media::mp4::{Movie, Track};
@@ -189,4 +191,64 @@ fn quicktime_sound_is_heard() {
     // Chromium plays these without sound.
     let movie = Movie::parse(&fixture("qt-s32be.mov")).expect("demuxes");
     assert!(movie.audio_track().expect("a track").codec.is_none());
+}
+
+/// VP9 with a second picture for the transparency (Dropbox's animations): the
+/// page behind shows through, the colours are premultiplied. From a file and
+/// through a `SourceBuffer`, paused at its end and after a loop.
+#[test]
+fn films_can_be_transparent() {
+    let look = |player: &Player| {
+        let image = player.surface().current_frame().expect("a picture");
+        assert_eq!((image.width, image.height), (64, 48));
+        let at = |x: usize, y: usize| {
+            let at = (y * 64 + x) * 4;
+            <[u8; 4]>::try_from(&image.pixels[at..at + 4]).expect("four")
+        };
+        let near = |[r, g, b, a]: [u8; 4], red: u8, alpha: u8| {
+            assert!(r.abs_diff(red) < 9 && g < 9 && b < 9, "{r} {g} {b} {a}");
+            assert!(a.abs_diff(alpha) < 5, "{r} {g} {b} {a}");
+        };
+        near(at(8, 8), 0, 0);
+        near(at(56, 8), 128, 128);
+        near(at(56, 40), 254, 255);
+        // It is not drawn over what is behind it as if it were opaque.
+        let mut to = PictureTarget {
+            bytes: &mut [0; 64 * 48 * 4],
+            stride: 64 * 4,
+            origin: (0, 0),
+            x: 0..64,
+            y: 0..48,
+            order: PixelOrder::Window,
+            place: Rect::new(0.0, 0.0, 64.0, 48.0),
+        };
+        assert!(!player.surface().draw(&mut to));
+    };
+    assert!(lumen_media::MediaEngine::new().media_foundation_available());
+    let bytes = fixture("alpha.webm");
+    let mut source = Player::open_media_source(true, None);
+    let sb = source
+        .add_source_buffer("video/webm; codecs=\"vp9\"")
+        .expect("a type");
+    source.append(sb, &bytes).expect("append");
+    source.end_of_stream();
+    let url = lumen_common::Url::parse("http://media.test/file").expect("url");
+    let request = Request::from_browser(url, Destination::Other);
+    let file = Player::open(request, Arc::new(File(bytes)), true, None);
+    for mut player in [file, source] {
+        player.set_volume(0.0, true);
+        for _ in 0..2 {
+            player.play();
+            let start = Instant::now();
+            while !player.take_events().contains(&PlayerEvent::Ended) {
+                assert!(start.elapsed() < Duration::from_secs(30), "stuck");
+                if player.state().frames_presented > 0 {
+                    look(&player);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            look(&player);
+            player.seek(0.0);
+        }
+    }
 }

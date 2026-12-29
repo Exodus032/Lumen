@@ -85,6 +85,10 @@ pub const ID_SIMPLE_BLOCK: u32 = 0xA3;
 pub const ID_BLOCK_GROUP: u32 = 0xA0;
 pub const ID_BLOCK: u32 = 0xA1;
 pub const ID_BLOCK_DURATION: u32 = 0x9B;
+pub const ID_BLOCK_ADDITIONS: u32 = 0x75A1;
+pub const ID_BLOCK_MORE: u32 = 0xA6;
+pub const ID_BLOCK_ADD_ID: u32 = 0xEE;
+pub const ID_BLOCK_ADDITIONAL: u32 = 0xA5;
 pub const ID_REFERENCE_BLOCK: u32 = 0xFB;
 pub const ID_DISCARD_PADDING: u32 = 0x75A2;
 pub const ID_CUES: u32 = 0x1C53_BB6B;
@@ -279,6 +283,8 @@ pub struct BlockFrame {
     pub keyframe: bool,
     pub data: Vec<u8>,
     pub crypt: Option<Arc<Crypt>>,
+    /// See [`Sample::alpha`](crate::track_buffer::Sample::alpha).
+    pub alpha: Option<Vec<u8>>,
 }
 
 /// What a prefix of a WebM file revealed.
@@ -768,6 +774,7 @@ pub(crate) fn parse_blocks(
             let mut block: Option<&[u8]> = None;
             let mut duration: Option<f64> = None;
             let mut referenced = false;
+            let mut alpha = None;
             for field in children(payload) {
                 match field.id {
                     ID_BLOCK => block = Some(field.payload),
@@ -775,10 +782,12 @@ pub(crate) fn parse_blocks(
                         duration = Some(ebml::uint(field.payload) as f64 * header.scale())
                     }
                     ID_REFERENCE_BLOCK => referenced = true,
+                    ID_BLOCK_ADDITIONS => alpha = coded_alpha(field.payload),
                     _ => {}
                 }
             }
             if let Some(block) = block {
+                let before = out.len();
                 parse_block(
                     block,
                     cluster_time,
@@ -787,10 +796,34 @@ pub(crate) fn parse_blocks(
                     duration,
                     out,
                 );
+                if let (Some(alpha), [frame]) = (alpha, &mut out[before..])
+                    && let Some(track) = header.track(frame.track)
+                    && matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9")
+                {
+                    frame.alpha = Some(alpha.to_vec());
+                }
             }
         }
         _ => {}
     }
+}
+
+/// The addition 1 of a block: for VP8 and VP9 a picture whose brightness is
+/// how opaque the block's is.
+fn coded_alpha(additions: &[u8]) -> Option<&[u8]> {
+    children(additions)
+        .filter(|more| more.id == ID_BLOCK_MORE)
+        .find_map(|more| {
+            let (mut id, mut data) = (1, None);
+            for field in children(more.payload) {
+                match field.id {
+                    ID_BLOCK_ADD_ID => id = ebml::uint(field.payload),
+                    ID_BLOCK_ADDITIONAL => data = Some(field.payload),
+                    _ => {}
+                }
+            }
+            data.filter(|data| id == 1 && !data.is_empty())
+        })
 }
 
 /// Video SimpleBlocks carry no duration: use the next frame's time (or the
@@ -962,6 +995,7 @@ fn parse_block(
             keyframe,
             data: data.to_vec(),
             crypt,
+            alpha: None,
         });
         // Laced frames share a block timestamp; each advances by its duration.
         time += duration;
