@@ -58375,6 +58375,8 @@ static JSValue js_json_stringify(JSContext *ctx, JSValueConst this_val,
     return JS_JSONStringify(ctx, argv[0], argv[1], argv[2]);
 }
 
+#include "plain-clone.h" // Lumen patch
+
 static const JSCFunctionListEntry js_json_funcs[] = {
     JS_CFUNC_DEF("parse", 2, js_json_parse ),
     JS_CFUNC_DEF("stringify", 3, js_json_stringify ),

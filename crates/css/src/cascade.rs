@@ -9298,6 +9298,21 @@ mod tests {
         f.assert_fresh(&map);
     }
 
+    /// Widgets of web components change below their shadow root all the time:
+    /// the rest of the document has nothing to do with it.
+    #[test]
+    fn a_shadow_roots_children_restyle_alone() {
+        let mut f = Small::new(".row:last-child span { padding-left: 5px }", 50);
+        let host = f.id("r3");
+        let root = f.doc.attach_shadow(host, Default::default()).unwrap();
+        let mut map = f.compute();
+        let new = f.doc.create_element("p", vec![]);
+        f.doc.append_child(root, new);
+        assert!(f.restyle(&mut map) <= 3, "the host's own at most");
+        assert!(map.get(new).is_some());
+        f.assert_fresh(&map);
+    }
+
     #[test]
     fn nth_of_in_a_subject_restyles_siblings_not_their_subtrees() {
         let mut f = Small::new(".row:nth-child(1 of .on) { padding-left: 5px }", 50);

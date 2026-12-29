@@ -58,7 +58,7 @@ pub(crate) fn fill(to: &mut PixmapMut<'_>, area: &Area, shader: Shader<'_>, alon
     let (line, _) = line.data().as_chunks::<4>();
     let (data, _) = to.data_mut().as_chunks_mut::<4>();
     for (i, y) in area.y.clone().enumerate() {
-        let row = &mut data[(y - area.top) * area.width..][area.x.clone()];
+        let row = &mut data[y * area.width..][area.x.clone()];
         match along {
             Along::Down if line[i][3] == 255 => row.fill(line[i]),
             Along::Down => {
@@ -129,7 +129,6 @@ mod tests {
                     x: 7..58,
                     y: 5..49,
                     width: 70,
-                    top: 0,
                 };
                 fill(&mut banded.as_mut(), &area, shader, along, 7);
                 let off = whole.data().iter().zip(banded.data());

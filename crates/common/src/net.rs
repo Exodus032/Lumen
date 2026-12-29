@@ -103,6 +103,25 @@ fn is_extra_chrome_host(host: &str) -> bool {
     EXTRA.iter().any(|d| host_in_domain(host, d))
 }
 
+/// Chrome's `Accept` for navigations (documents and frames).
+const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,\
+     image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+
+/// `Accept` header value per destination: Chrome's values, except Lumen's
+/// own (shorter) document list for non-Chrome-UA hosts and no JPEG XL in
+/// image requests (Lumen cannot decode it, and CDNs negotiate on it).
+pub fn accept_for(destination: Destination, url: &Url) -> &'static str {
+    match destination {
+        Destination::Document | Destination::Frame if uses_chrome_ua(url) => CHROME_DOCUMENT_ACCEPT,
+        Destination::Document | Destination::Frame => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        }
+        Destination::Style => "text/css,*/*;q=0.1",
+        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        Destination::Script | Destination::Font | Destination::Track | Destination::Other => "*/*",
+    }
+}
+
 /// The `User-Agent` for a request to (or a document at) `url`: the single
 /// source of both the HTTP header and `navigator.userAgent`. Lumen's UA
 /// everywhere except site interventions: Google (`google.<tld>` and its

@@ -128,6 +128,10 @@ pub struct Page {
     id: u64,
     kit: Kit,
     images: HashMap<Id, Image>,
+    /// Images without memory until the page goes on ([`Page::rest`]).
+    resting: HashMap<Id, Picture>,
+    /// Bytes of images dropped by the batch that runs.
+    dropped: u64,
     buffers: HashMap<Id, Buffer>,
     shaders: HashMap<Id, Shader>,
     queries: HashMap<Id, Query>,
@@ -288,6 +292,8 @@ impl Page {
             id: COUNT.fetch_add(1, Ordering::Relaxed),
             kit,
             images: HashMap::new(),
+            resting: HashMap::new(),
+            dropped: 0,
             buffers: HashMap::new(),
             shaders: HashMap::new(),
             queries: HashMap::new(),
@@ -366,6 +372,7 @@ impl Page {
         self.interrupt(&context);
         // SAFETY: plain call.
         unsafe { context.Flush() };
+        shared.dropped(&mut held, std::mem::take(&mut self.dropped));
         result
     }
 
@@ -390,7 +397,8 @@ impl Page {
                 self.insert(&ids, memory);
             }
             Command::DropImage { id } => {
-                self.images.remove(&id);
+                self.resting.remove(&id);
+                self.drop_image(id);
             }
             Command::Write { id, at, size, data } => self.write(context, id, at, size, data)?,
             Command::Mips { ids, picture } => self.mips(context, &ids, picture)?,
@@ -575,6 +583,54 @@ impl Page {
             Command::DropQuery { id } => {
                 self.queries.remove(&id);
             }
+        }
+        Ok(())
+    }
+
+    fn drop_image(&mut self, id: Id) {
+        if let Some(image) = self.images.remove(&id)
+            && Rc::strong_count(&image.memory) == 1
+        {
+            self.dropped += image.memory.bytes();
+        }
+    }
+
+    /// Nothing will happen for a while: what is only needed for that, and the
+    /// contents of `spent`, need no memory. (`spent` images are whole ones;
+    /// they are blank when the page goes on.)
+    pub fn rest(&mut self, spent: &[Id]) {
+        for &id in spent {
+            if let Some(image) = self.images.get(&id)
+                && image.memory.levels == 1
+            {
+                self.resting.insert(id, image.memory.picture);
+                self.drop_image(id);
+            }
+        }
+        (self.shown, self.reading) = (None, None);
+        self.changed = part::ALL;
+        let shared = self.shared.clone();
+        let mut held = lock(&shared.context);
+        held.page = 0;
+        // SAFETY: plain calls; nobody else uses the context now.
+        unsafe {
+            held.context.ClearState();
+            held.context.Flush();
+        }
+        shared.trim(&mut held);
+    }
+
+    /// Give the images their memory back.
+    pub fn wake(&mut self) -> Result<()> {
+        if self.resting.is_empty() {
+            return Ok(());
+        }
+        let shared = self.shared.clone();
+        let held = lock(&shared.context);
+        for (id, picture) in std::mem::take(&mut self.resting) {
+            let memory = Memory::new(self.device(), picture, 1)?;
+            memory.clear(self.device(), &held.context)?;
+            self.insert(&[id], memory);
         }
         Ok(())
     }

@@ -227,6 +227,14 @@ impl Memory {
         })
     }
 
+    /// About how much memory it is.
+    pub fn bytes(&self) -> u64 {
+        let [w, h, d] = self.picture.size.map(u64::from);
+        let first = w * h * d * self.picture.format.bytes() as u64;
+        let levels = if self.levels > 1 { first / 3 } else { 0 };
+        (first + levels) * u64::from(self.picture.samples)
+    }
+
     /// What was in this memory before is nobody's business.
     pub fn clear(&self, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
         for level in 0..self.levels {

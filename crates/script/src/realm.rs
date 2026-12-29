@@ -14,6 +14,9 @@ unsafe extern "C" {
     ) -> i32;
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
     fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
+    fn JS_PlainWire(ctx: *mut qjs::JSContext, v: qjs::JSValueConst) -> qjs::JSValue;
+    fn JS_PlainClone(ctx: *mut qjs::JSContext, v: qjs::JSValueConst) -> qjs::JSValue;
+    fn JS_PlainRead(ctx: *mut qjs::JSContext, wire: qjs::JSValueConst) -> qjs::JSValue;
     fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
     fn JS_FixInterface(
         ctx: *mut qjs::JSContext,
@@ -155,6 +158,39 @@ pub(crate) fn illegal_constructor<'js>(ctx: &Ctx<'js>) -> Value<'js> {
 pub(crate) fn call_prefix<'js>(ctx: &Ctx<'js>) -> Value<'js> {
     // SAFETY: a live context; the result is an owned value.
     unsafe { Value::from_raw(ctx.clone(), JS_CallPrefix(ctx.as_raw().as_ptr())) }
+}
+
+/// Structured clones of plain data, made by the engine (`plain-clone.h`).
+/// Each gives `undefined` for a value holding anything else, which
+/// `messaging.js` then clones itself.
+#[derive(Clone, Copy)]
+pub(crate) enum Plain {
+    /// The wire form of a value.
+    Wire,
+    /// A copy of a value.
+    Clone,
+    /// The value of a parsed wire form.
+    Read,
+}
+
+impl Plain {
+    pub(crate) fn run<'js>(self, value: &Value<'js>) -> Result<Value<'js>> {
+        let run = match self {
+            Plain::Wire => JS_PlainWire,
+            Plain::Clone => JS_PlainClone,
+            Plain::Read => JS_PlainRead,
+        };
+        let ctx = value.ctx().clone();
+        // SAFETY: a live context and a value of its runtime, borrowed for the
+        // call, which runs no script; the result is an owned value of `ctx`.
+        unsafe {
+            let out = run(ctx.as_raw().as_ptr(), value.as_raw());
+            if qjs::JS_IsException(out) {
+                return Err(Error::Exception);
+            }
+            Ok(Value::from_raw(ctx, out))
+        }
+    }
 }
 
 /// Whether own properties of `object` are still to be defined.

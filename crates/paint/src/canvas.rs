@@ -100,7 +100,6 @@ fn parts_of(rect: Rect, ctm: Transform, width: u32, height: u32) -> Option<Parts
             x: x0 as usize..x1 as usize,
             y: y0 as usize..y1 as usize,
             width: width as usize,
-            top: 0,
         },
         edges: edges
             .into_iter()
@@ -1821,12 +1820,15 @@ impl<'a> OpCtx<'a> {
                     nearest: quality == FilterQuality::Nearest,
                     repeat: false,
                 };
-                let from = (&source.pixels[..], size);
-                let cover = mask.map(|mask| (mask.data(), 0));
-                crate::scale::draw_within(
+                let cover = mask.map(|mask| crate::scale::Cover {
+                    mask: mask.data(),
+                    top: 0,
+                });
+                crate::scale::draw(
                     pixmap.data_mut(),
                     &parts.inner,
-                    from,
+                    &source.pixels,
+                    size,
                     placed,
                     alpha,
                     cover,
@@ -2510,9 +2512,12 @@ mod tests {
                     repeat: false,
                 };
                 let from = (&pixels[..], (sw as usize, sh as usize));
-                let cover = mask.map(|mask| (mask.data(), 0));
+                let cover = mask.map(|mask| crate::scale::Cover {
+                    mask: mask.data(),
+                    top: 0,
+                });
                 let to = ours.data_mut();
-                crate::scale::draw_within(to, &parts.inner, from, placed, alpha, cover);
+                crate::scale::draw(to, &parts.inner, from.0, from.1, placed, alpha, cover);
                 fill_edges(&mut ours, &parts.edges, paint, ctm, mask);
                 let off = exact.data().iter().zip(ours.data());
                 let off = off.map(|(a, b)| a.abs_diff(*b)).max();

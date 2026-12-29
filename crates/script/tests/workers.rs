@@ -5,12 +5,13 @@ mod support;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::fakes::{DocBuilder, MapFetcher};
-use lumen_common::net::Response;
-use lumen_common::script::FrameInfo;
+use lumen_common::net::{Fetcher, Request, Response};
+use lumen_common::script::{FrameInfo, ScriptService as _};
 use lumen_script::ScriptEngine;
 use support::*;
 
@@ -721,6 +722,75 @@ fn worker_promise_rejection_events() {
     );
 }
 
+/// The imports of a worker's modules are fetched at the same time, as a
+/// page's are: each request here is only answered once all of its level are
+/// under way.
+#[test]
+fn worker_modules_are_fetched_in_parallel() {
+    struct Together {
+        inner: MapFetcher,
+        waiting: (Mutex<usize>, Condvar),
+    }
+    impl Fetcher for Together {
+        fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+            if request.url.path().starts_with("/dep") {
+                let (count, more) = &self.waiting;
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                more.notify_all();
+                let all = more.wait_timeout_while(count, Duration::from_secs(10), |n| *n < 4);
+                if all.unwrap().1.timed_out() {
+                    return Err(lumen_common::Error::Network("one at a time".into()));
+                }
+            }
+            self.inner.fetch(request)
+        }
+    }
+    let mut files = MapFetcher::new().with(
+        "https://example.com/w.js",
+        "text/javascript",
+        "import { a } from './dep0.js'; import { b } from './dep1.js'; import c from './dep2.js'; import d from './dep3.js'; postMessage([a, b, c, d]);",
+    );
+    for (i, text) in [
+        "export const a = 1",
+        "export const b = 2",
+        "export default 3",
+        "export default 4",
+    ]
+    .iter()
+    .enumerate()
+    {
+        files = files.with(
+            &format!("https://example.com/dep{i}.js"),
+            "text/javascript",
+            *text,
+        );
+    }
+    let fetcher = Arc::new(Together {
+        inner: files,
+        waiting: Default::default(),
+    });
+    let host = Rc::new(RefCell::new(TestHost::new(doc())));
+    let mut services = services(
+        Arc::new(TestStyle::default()),
+        Arc::new(Recorder::new(MapFetcher::new())),
+    );
+    services.fetcher = fetcher;
+    let mut ctx = ScriptEngine::new().create_context(host.clone(), &services);
+    ctx.run_classic(
+        "const w = new Worker('/w.js', { type: 'module' }); w.onmessage = e => console.log('done ' + e.data); w.onerror = e => console.log('done error');",
+        &Url::parse(DOC_URL).unwrap(),
+        None,
+    );
+    let start = Instant::now();
+    while host.borrow().logs().is_empty() && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(5));
+        ctx.run_pending(Instant::now());
+    }
+    let out = host.borrow().logs().join("|");
+    assert_eq!(out, "done 1,2,3,4");
+}
+
 // ---------------------------------------------------------------------------
 // Structured clone.
 // ---------------------------------------------------------------------------
@@ -765,6 +835,63 @@ fn structured_clone_kinds() {
             "[() => { }, Symbol('s'), document.body, window, new WeakMap(), Promise.resolve(), new Proxy({}, {})].map(v => { try { structuredClone({ v }); return 'cloned'; } catch (e) { return e.name + ' ' + e.message.slice(\"Failed to execute 'structuredClone' on 'Window': \".length); } }).slice(1).join('|')"
         ),
         "DataCloneError Symbol(s) could not be cloned.|DataCloneError HTMLBodyElement object could not be cloned.|DataCloneError #<Window> could not be cloned.|DataCloneError #<WeakMap> could not be cloned.|DataCloneError #<Promise> could not be cloned.|DataCloneError #<Object> could not be cloned."
+    );
+}
+
+/// The engine clones plain data itself, everything else is cloned by script:
+/// both ways give the same, and what only looks plain is not taken for it.
+#[test]
+fn plain_data_clones_like_everything_else() {
+    let mut f = fixture();
+    f.run(
+        r#"var show = (v, seen = []) => {
+             if (typeof v !== 'object' || v === null) return typeof v + ':' + (Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v));
+             if (seen.includes(v)) return '#' + seen.indexOf(v);
+             seen.push(v);
+             const kind = Object.prototype.toString.call(v) + (Object.getPrototypeOf(v) === (Array.isArray(v) ? Array : Object).prototype);
+             return kind + (v.length ?? '') + '{' + Reflect.ownKeys(v).map(k => {
+               const d = Object.getOwnPropertyDescriptor(v, k);
+               return String(k) + (d.writable + d.configurable + d.enumerable) + show(d.value, seen);
+             }) + '}';
+           };
+           class A { constructor() { this.x = 1; } }
+           var shared = { s: 1 }, loop = { a: [] }; loop.a.push(loop, shared, shared);
+           var deep = {}; for (let i = 0, o = deep; i < 300; i++) o = o.next = { i, list: [i] };
+           var hidden = Object.defineProperty({ a: 1, [Symbol('s')]: 2, c: 3 }, 'b', { value: 2 });
+           var removed = { a: 1, b: 2, c: 3 }; delete removed.b;
+           var longer = [1, 2]; longer.length = 4;
+           var named = [1, 2]; named.name = 'n';
+           var many = Array.from({ length: 500 }, (_, i) => ({ id: i, name: 'n' + i, twin: shared }));
+           var values = {
+             numbers: [0, -0, 1.5, -7, 1e300, 2 ** 40, NaN, Infinity, -Infinity, 10n, -(2n ** 80n)],
+             strings: ['', 'a"b\\c\n\u0001', 'é', '\u{1f600}', '\ud800', '\u2028', 'x'.repeat(9) + 'ü'],
+             others: [true, false, null, undefined, [], {}, [[]], { u: undefined }],
+             order: { b: 1, 10: 'ten', a: 2, 2: 'two', 4294967294: 1, 4294967295: 1, '-1': 0 },
+             proto: JSON.parse('{"__proto__":{"p":1},"q":2}'), bare: Object.assign(Object.create(null), { z: 1 }),
+             frozen: Object.freeze({ a: Object.freeze([1]) }), nested: new A(), under: Object.create({ inherited: 1 }, { own: { value: 1, enumerable: true } }),
+             getter: { get g() { return shared; }, after: 1 },
+             rope: 'left'.repeat(3000) + Math.random().toString().slice(0, 0) + 'right',
+             loop, deep, hidden, removed, longer, named, many, holes: [1, , 3],
+           };
+           var bad = [];
+           for (const k in values) {
+             const plain = show(structuredClone(values[k])), scripted = show(structuredClone([values[k], new Date(0)])[0]);
+             if (plain !== scripted) bad.push(k + '\n' + plain.slice(0, 600) + '\n' + scripted.slice(0, 600));
+           }
+           var sent, c = new MessageChannel();
+           c.port2.onmessage = e => { sent = e.data; };
+           c.port1.postMessage(values);"#,
+    );
+    assert_eq!(f.eval("bad.join('\\n\\n')"), "");
+    f.ctx.run_pending(std::time::Instant::now());
+    assert_eq!(
+        f.eval("show(sent) === show(structuredClone([values, new Date(0)])[0])"),
+        "true"
+    );
+    // Copies share nothing with what they were made of.
+    assert_eq!(
+        f.eval("(c => { c.a.push(1); c.a[1].s = 9; c.more = 1; return [loop.a.length, shared.s, 'more' in loop, c.a[0] === c, c.a[1] === c.a[2]].join(); })(structuredClone(loop))"),
+        "3,1,false,true,true"
     );
 }
 
