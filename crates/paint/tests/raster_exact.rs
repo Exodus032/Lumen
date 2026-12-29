@@ -517,15 +517,17 @@ fn scenes() -> Vec<(&'static str, u64)> {
 /// million channels moved, by at most 3, and one pixel of an unsmoothed image
 /// took its neighbour, both being equally near. And with the shades of
 /// Chromium 150 for 3D borders: with the ones before in their place the
-/// scenes had stayed the same.)
+/// scenes had stayed the same. And when images in rounded clips were scaled
+/// that way too, and gradients along an axis drawn from one line: 38 of the
+/// 3.4 million channels moved, by 1.)
 const EXPECTED: &[u64] = &[
-    0x6238_4105_3d77_89c9,
-    0x37f4_5daf_4e47_d2ad,
-    0xb4b2_fe6d_b0a3_a1c9,
-    0x2f65_b1cc_8bda_8c3d,
-    0xbf5a_b2cb_00f8_f218,
-    0xd283_9218_8f6f_cb1c,
-    0x5ad7_119e_fef1_0e91,
+    0x645d_95bb_f55f_527b,
+    0xd138_11fb_9ca1_b87a,
+    0x5092_03cb_d433_f5fb,
+    0xc001_7d81_9a33_34b5,
+    0xb889_068e_e759_0248,
+    0x8491_4387_5d74_1cab,
+    0x78be_6474_1ac7_85f1,
 ];
 
 #[test]
