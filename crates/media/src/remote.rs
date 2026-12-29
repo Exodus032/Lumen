@@ -692,6 +692,7 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         pts,
         dur,
         reduced,
+        alpha: None,
     })
 }
 

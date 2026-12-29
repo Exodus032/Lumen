@@ -532,3 +532,24 @@ fn an_empty_written_document_has_a_body() {
     );
     page.close();
 }
+
+/// A frame's document written by script waits for a script that a script it
+/// waited for wrote (Google's advertisements: `osdlfm` before its file).
+#[test]
+fn written_scripts_wait_for_those_their_scripts_write() {
+    let web = Web::new(
+        "<body><script>window.log = []; const f = document.createElement('iframe'); document.body.append(f); const d = f.contentDocument;
+         d.open(); d.write('<script src=\"https://a.test/outer.js\"><\\/script><p><script>parent.log.push(\"end \" + typeof own, [...document.scripts].map(s => s.async).join())<\\/script>'); d.close();</script>",
+    )
+    .file(
+        "https://a.test/outer.js",
+        "document.write('<script src=\"https://a.test/inner.js\"><\\/script><script>parent.log.push(typeof own)<\\/script>'); parent.log.push('outer')",
+    )
+    .file("https://a.test/inner.js", "var own = () => {}");
+    let page = Page::visit(Arc::new(web), PAGE);
+    let log = page.run(
+        "while (log.length < 4) await new Promise(r => setTimeout(r, 10)); return log.join();",
+    );
+    assert_eq!(log, "outer,function,end function,false,false,false,false");
+    page.close();
+}

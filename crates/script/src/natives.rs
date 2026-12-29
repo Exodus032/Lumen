@@ -4232,9 +4232,17 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         }
         result
     });
-    def!("docUnblock", |sh| {
-        if let Some(parser) = sh.script_parser.borrow_mut().as_mut() {
-            parser.blocker = None;
+    // The parser no longer waits for the script `id`. (What that one wrote
+    // may have made it wait for another meanwhile: false then.)
+    def!("docUnblock", |sh, id: u32| -> bool {
+        let id = Some(NodeId::from_index(id as usize));
+        let mut parser = sh.script_parser.borrow_mut();
+        match parser.as_mut() {
+            Some(parser) if parser.blocker.is_none() || parser.blocker == id => {
+                parser.blocker = None;
+                true
+            }
+            _ => false,
         }
     });
     def!("docClose", |sh| {
