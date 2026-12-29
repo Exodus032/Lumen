@@ -10,7 +10,7 @@ use lumen_gpu::command::Keep;
 use super::card::{self, Gpu, Place};
 use super::raster::{self, ColorTarget, DrawCall, TargetData, Targets, TfSpec};
 use super::state::{
-    ATTRIB_SLOTS, Attachment, AttribPointer, Buffer, ContextOptions, DRAW_BUFFERS, Framebuffer,
+    ATTRIB_SLOTS, Attachment, AttribPointer, Berth, Buffer, ContextOptions, DRAW_BUFFERS, Framebuffer,
     GlContext, IndexedBinding, Program, Query, Renderbuffer, SamplerObject, SamplerSpec,
     TEXTURE_UNITS, Texture, TransformFeedback, UNIFORM_BINDINGS, dim_of_target, g, gl_type_of,
 };
@@ -260,16 +260,45 @@ pub fn create(sh: &Realm, surface: u32, width: u32, height: u32, flags: u32) -> 
     }
     let surface = usable(sh, surface);
     let wanted = lumen_gpu::allowed() && tab.may_use_card();
-    let gpu = wanted
-        .then(|| Gpu::open(false, sh.host.eviction_notice()))
-        .flatten();
+    let berth = wanted.then(|| {
+        let (tab, lost) = (tab.clone(), sh.host.eviction_notice());
+        Box::new(move || {
+            let still = lumen_gpu::allowed() && tab.may_use_card();
+            still.then(|| Gpu::open(false, lost)).flatten()
+        }) as Berth
+    });
     let canvas = sh.canvas.clone();
-    let mut context = GlContext::new(share, canvas, surface, width, height, &opts, gpu);
-    if context.gpu.is_some() {
-        sh.pace.borrow_mut().on_card();
+    let mut context = GlContext::new(share, canvas, surface, width, height, &opts, berth);
+    if wanted {
         context.arrival = Some(sh.host.arrival_notice());
     }
     store.insert(context)
+}
+
+/// See [`GlContext::board`].
+fn board(sh: &Realm, ctx: &mut GlContext) {
+    if ctx.board() {
+        sh.pace.borrow_mut().on_card();
+    }
+}
+
+/// Calls that make, change or draw texels, or keep something on the card.
+fn needs_card(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        op::DRAW
+            | op::CLEAR
+            | op::CLEAR_BUFFER
+            | op::BLIT_FRAMEBUFFER
+            | op::LINK_PROGRAM
+            | op::GENERATE_MIPMAP
+            | op::RENDERBUFFER_STORAGE
+            | op::DRAWING_BUFFER_STORAGE
+            | op::TEX_STORAGE
+            | op::COPY_TEX_IMAGE
+            | op::BEGIN_QUERY
+            | op::BEGIN_TRANSFORM_FEEDBACK
+    )
 }
 
 pub fn resize(sh: &Realm, handle: u32, surface: u32, width: u32, height: u32) {
@@ -444,6 +473,7 @@ pub fn tex_data(
     let Some(mut ctx) = context(sh, handle) else {
         return false;
     };
+    board(sh, &mut ctx);
     let n = |i: usize| nums.get(i).copied().unwrap_or(0.0);
     let u = |i: usize| n(i).max(0.0) as u32;
     let sub = n(0) != 0.0;
@@ -717,9 +747,11 @@ fn compressed_format(ctx: &GlContext, internal: u32) -> Option<tex::Format> {
 /// `data` is a `Uint8Array` or a PIXEL_UNPACK_BUFFER offset, from which
 /// `size` bytes are read.
 pub fn compressed_tex_data(sh: &Realm, handle: u32, nums: &[f64], data: Value<'_>) {
-    if let Some(mut ctx) = context(sh, handle)
-        && let Err(error) = upload_compressed(&mut ctx, nums, data)
-    {
+    let Some(mut ctx) = context(sh, handle) else {
+        return;
+    };
+    board(sh, &mut ctx);
+    if let Err(error) = upload_compressed(&mut ctx, nums, data) {
         ctx.set_error(error);
     }
 }
@@ -1151,6 +1183,9 @@ pub fn call<'js>(
     let webgl2 = ctx.webgl2;
     if let op::DRAW | op::CLEAR | op::CLEAR_BUFFER | op::BLIT_FRAMEBUFFER = opcode {
         sh.pace.borrow_mut().draw(ctx.surface);
+    }
+    if needs_card(opcode) {
+        board(sh, ctx);
     }
     Ok(match opcode {
         op::CREATE => {

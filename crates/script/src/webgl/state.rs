@@ -835,10 +835,15 @@ impl TransformFeedback {
     }
 }
 
+pub type Berth = Box<dyn FnOnce() -> Option<Gpu>>;
+
 pub struct GlContext {
     pub canvas: Arc<dyn CanvasService>,
     /// The graphics card, if the context is there.
     pub gpu: Option<Gpu>,
+    /// Opens the card, for a context that may have it but did not need it yet
+    /// ([`GlContext::board`]).
+    pub berth: Option<Berth>,
     /// Makes what tells the page (from any thread) that a picture of the card
     /// arrived on the canvas.
     pub arrival: Option<super::Notices>,
@@ -947,7 +952,7 @@ impl GlContext {
         width: u32,
         height: u32,
         opts: &ContextOptions,
-        gpu: Option<Gpu>,
+        berth: Option<Berth>,
     ) -> GlContext {
         let mut vaos = IdMap::default();
         vaos.insert(0, VertexArray::default());
@@ -957,7 +962,8 @@ impl GlContext {
             share: Arc::new(share),
             metered: false,
             canvas,
-            gpu,
+            gpu: None,
+            berth,
             arrival: None,
             left: None,
             surface,
@@ -1006,6 +1012,20 @@ impl GlContext {
         ctx.state.viewport = [0, 0, ctx.width as i32, ctx.height as i32];
         ctx.state.scissor = ctx.state.viewport;
         ctx
+    }
+
+    /// Something is about to be made or drawn: from here on on the card, if
+    /// the context may have it. Whether it went there now. (Until then there
+    /// is only state, which stays here, and a blank drawing buffer. Scripts
+    /// that only ask what a context can do would start the driver, 50 MB, for
+    /// nothing.)
+    pub fn board(&mut self) -> bool {
+        let Some(gpu) = self.berth.take().and_then(|open| open()) else {
+            return false;
+        };
+        self.gpu = Some(gpu);
+        self.allocate(self.color.format, self.width, self.height);
+        true
     }
 
     /// The canvas has a new size: so has the drawing buffer, which has at
