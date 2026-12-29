@@ -1768,6 +1768,60 @@ fn navigator_privacy_signals_follow_prefs() {
     );
 }
 
+/// Who hears of a change: by target, `subtree`, kind and filter, also after
+/// options changed, observers went and nodes left (which stay observed until
+/// the callbacks ran).
+#[test]
+fn mutation_observers_hear_what_they_asked_for() {
+    let mut f = fixture();
+    f.run(
+        r#"
+        document.body.innerHTML = '<div id=p><p id=q><b id=r></b></p></div>';
+        const $ = id => document.getElementById(id), p = $('p'), q = $('q'), r = $('r');
+        window.heard = [];
+        const watch = (name, target, opts) => {
+          const mo = new MutationObserver(l => heard.push(name + ' ' + l.map(x => x.type.slice(0, 5) + (x.attributeName || '') + '@' + (x.target.id || x.target.nodeName) + (x.oldValue ?? '')).join()));
+          mo.observe(target, opts);
+          return mo;
+        };
+        window.a = watch('all', p, { childList: true, attributes: true, characterData: true, subtree: true, attributeOldValue: true });
+        window.b = watch('own', p, { attributes: true });
+        window.c = watch('filter', p, { attributes: true, attributeFilter: ['title', 'lang'], subtree: true });
+        window.d = watch('deep', q, { childList: true, subtree: true });
+        window.step = f => { heard.length = 0; f(); return Promise.resolve().then(() => heard.join(' | ')).then(t => console.log(t)); };
+        "#,
+    );
+    let mut last = |js: &str| {
+        f.run(&format!("step(() => {{ {js} }})"));
+        f.host.borrow().logs().last().cloned().unwrap_or_default()
+    };
+    let r = "const r = document.getElementById('r') || window.kept, q = document.getElementById('q'), p = document.getElementById('p');";
+    let mut step = |js: &str| last(&format!("{r} {js}"));
+    assert_eq!(step("r.title = 'x'"), "all attrititle@r | filter attrititle@r");
+    assert_eq!(
+        step("p.className = 'x'"),
+        "all attriclass@p | own attriclass@p"
+    );
+    assert_eq!(step("r.className = 'x'"), "all attriclass@r");
+    assert_eq!(
+        step("r.append('t'); r.firstChild.data = 'u'"),
+        "all child@r,chara@#text | deep child@r"
+    );
+    // Once in the tree and once away from it.
+    assert_eq!(
+        step("window.kept = r; r.remove(); r.lang = 'de'; r.id = 's'; r.append('v')"),
+        "all child@q,attrilang@s,attriid@sr,child@s | filter attrilang@s | deep child@q,child@s"
+    );
+    assert_eq!(step("r.lang = 'en'"), "");
+    // Other options replace the old ones; what disconnects hears no more.
+    assert_eq!(
+        step(
+            "c.observe(p, { attributes: true, attributeFilter: ['class'] }); a.disconnect(); p.title = 'y'; p.className = 'z'; q.className = 'z'"
+        ),
+        "own attrititle@p,attriclass@p | filter attriclass@p"
+    );
+}
+
 #[test]
 fn mutation_observer_sees_script_mutations() {
     let mut f = fixture();

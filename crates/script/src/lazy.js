@@ -1518,18 +1518,10 @@ function tellSoon() {
 I.keepWatching = (parent, ids) => {
   let above = null;
   const regs = I.observers.filter(r => r.opts.subtree && (r.target === parent || (above ||= N.ancestors(parent)).includes(r.target)));
-  for (const [id, more] of I.left) if (id === parent || (above ||= N.ancestors(parent)).includes(id)) regs.push(...more);
+  if (I.left.size) for (const id of [parent, ...above || N.ancestors(parent)]) regs.push(...I.left.get(id) || []);
   if (!regs.length) return;
   for (const id of ids) I.left.set(id, [...I.left.get(id) || [], ...regs]);
   tellSoon();
-};
-I.interestedStill = (type, id, attr, out) => {
-  const above = N.ancestors(id);
-  for (const [root, regs] of I.left) {
-    if (root !== id && !above.includes(root)) continue;
-    for (const r of regs) if (r.opts[type] && (type !== 'attributes' || !r.opts.attributeFilter || r.opts.attributeFilter.includes(attr))) (out ||= []).push(r);
-  }
-  return out;
 };
 I.attributeRecord = (id, name, ns) => {
   if (!N.ns(id)) name = name.toLowerCase();
@@ -1541,12 +1533,13 @@ I.attributeRecord = (id, name, ns) => {
 };
 I.observe = (mo, target, opts) => {
   const existing = I.observers.find(r => r.mo === mo && r.target === target);
-  if (existing) { existing.opts = opts; stopWatching(r => r === existing); } else I.observers.push({ mo, target, opts });
+  if (existing) { stopWatching(r => r === existing); I.dropObservers(r => r === existing); }
+  I.addObserver({ mo, target, opts });
 };
 const stopWatching = f => { for (const [id, regs] of I.left) { const rest = regs.filter(r => !f(r)); if (rest.length) I.left.set(id, rest); else I.left.delete(id); } };
 I.disconnect = mo => {
   stopWatching(r => r.mo === mo);
-  for (let i = I.observers.length - 1; i >= 0; i--) if (I.observers[i].mo === mo) I.observers.splice(i, 1);
+  I.dropObservers(r => r.mo === mo);
 };
 
 
@@ -2124,7 +2117,7 @@ function cssNamesOf(name) {
   return n;
 }
 // Chrome drops properties it does not know (`foo: 1`, `-moz-…`).
-const knownCss = n => n.startsWith('--') || n.startsWith('-webkit-') || CSS_PROPERTIES.includes(' ' + n + ' ');
+const knownCss = n => n.startsWith('--') || n.startsWith('-webkit-') || isProperty(n);
 const cssBlock = {
   // `desc`: an at-rule's descriptor block (`@font-face`), kept as written.
   parse(text, desc) {
@@ -2242,11 +2235,13 @@ defineProps(CSSStyleDeclaration.prototype, {
     if (value === '') { if (cssBlock.remove(list, name)[1]) declOps.write(this, list); return; }
     priority = String(priority ?? '').toLowerCase();
     if (priority !== '' && priority !== 'important') return;
-    value = closeCss(value);
-    // `;` inside strings and `url()` is data (`url(data:image/png;base64,…)`);
-    // custom properties may hold `{}` blocks.
-    const bare = value.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '').replace(/url\((?:[^)\\]|\\.)*\)/gi, '');
-    if ((name.startsWith('--') ? /;/ : /[;{}]/).test(bare)) return;
+    if (/[^\w\s#%.,-]/.test(value)) {
+      value = closeCss(value);
+      // `;` inside strings and `url()` is data (`url(data:image/png;base64,…)`);
+      // custom properties may hold `{}` blocks.
+      const bare = value.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '').replace(/url\((?:[^)\\]|\\.)*\)/gi, '');
+      if ((name.startsWith('--') ? /;/ : /[;{}]/).test(bare)) return;
+    }
     if (cssBlock.set(list, name, value, priority === 'important', this[KEY].desc)) declOps.write(this, list);
   },
   removeProperty(name) {
@@ -2350,7 +2345,16 @@ const WEBKIT_PROPERTIES = ' ' +
   'text-emphasis-position text-emphasis-style text-fill-color text-orientation text-security text-size-adjust text-stroke text-stroke-color ' +
   'text-stroke-width transform transform-origin transform-origin-x transform-origin-y transform-origin-z transform-style transition ' +
   'transition-delay transition-duration transition-property transition-timing-function user-drag user-modify user-select writing-mode ';
-const isProperty = name => name.startsWith('-webkit-') ? WEBKIT_PROPERTIES.includes(` ${name.slice(8)} `) : CSS_PROPERTIES.includes(` ${name} `);
+// (Asked for every declaration that is read or written: the lists are long.)
+const asked = new Map();
+function isProperty(name) {
+  let is = asked.get(name);
+  if (is === undefined) {
+    is = name.startsWith('-webkit-') ? WEBKIT_PROPERTIES.includes(` ${name.slice(8)} `) : CSS_PROPERTIES.includes(` ${name} `);
+    if (asked.size < 1000) asked.set(name, is);
+  }
+  return is;
+}
 // The properties are members of every declaration block of an element, by
 // their IDL names in order.
 let styleNames = null;
