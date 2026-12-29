@@ -6399,11 +6399,11 @@ mod tests {
         let texel = |x: i64, y: i64, k: usize| {
             let inside = x >= 0 && y >= 0 && x < w as i64 && y < h as i64;
             let at = |i: i64| i as usize;
-            u32::from(
-                inside
-                    .then(|| buf[(at(y) * w + at(x)) * 4 + k])
-                    .unwrap_or(0),
-            )
+            if inside {
+                u32::from(buf[(at(y) * w + at(x)) * 4 + k])
+            } else {
+                0
+            }
         };
         for i in 0..160 {
             for j in 0..130 {
