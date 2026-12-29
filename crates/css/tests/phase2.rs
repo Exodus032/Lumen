@@ -294,6 +294,12 @@ fn visited_only_changes_colors() {
         Color::rgb(0, 128, 0),
         "inherits the visited color"
     );
+    // Scripts are told the colors of any other link.
+    let link = s.get("link").color;
+    assert_eq!(seen.told().color, link);
+    assert_eq!(seen.told().background_color, Color::TRANSPARENT);
+    assert_eq!(s.get("inseen").told().color, link);
+    assert!(s.get("link").unvisited.is_none());
     let link = s.get("link");
     assert_eq!(link.color, Color::rgb(0, 0, 0xEE), "UA LinkText");
     let ua = style(state_doc(), &[]);

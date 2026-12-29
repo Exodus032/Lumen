@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
 use lumen_common::{EngineServices, Size, Url};
 
-struct Never;
+/// Only `seen.example` was visited.
+struct Seen;
 
-impl lumen_common::dom::VisitedLinks for Never {
-    fn is_visited(&self, _: &Url) -> bool {
-        false
+impl lumen_common::dom::VisitedLinks for Seen {
+    fn is_visited(&self, url: &Url) -> bool {
+        url.as_str().contains("seen.example/")
     }
 }
 
@@ -287,7 +288,7 @@ fn run_page(page: &str) -> Option<String> {
         script: Some(Arc::new(lumen_script::ScriptEngine::new())),
         media: Arc::new(lumen_common::fakes::NoMedia),
         canvas: Arc::new(lumen_common::fakes::NoCanvas),
-        visited: Arc::new(Never),
+        visited: Arc::new(Seen),
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
@@ -357,4 +358,38 @@ fn rules_of_script_keep_shorthands_with_variables() {
     let (before, after) = title.split_once('#').unwrap();
     assert_eq!(before, "12px 600 20px|12px 600 20px|12px 600 22px");
     assert!(after.starts_with("9px "), "{after}");
+}
+
+/// Scripts cannot find out which links were visited: a visited one, what is
+/// in it, its pseudo-elements and its transitions answer like any other.
+const HISTORY: &str = r#"<!doctype html><style>
+a{color:rgb(1,1,1);transition:color .02s,border-color .02s;border:1px solid}
+a:visited{color:rgb(9,9,9);background-color:rgb(8,8,8)} a::before{content:'x'}
+a:visited b{color:rgb(7,7,7)} i{outline:1px solid;fill:currentColor}
+</style>
+<a href="https://seen.example/"><b>b</b><i>i</i><u>u</u></a>
+<a href="https://other.example/"><b>b</b><i>i</i><u>u</u></a>
+<a href="https://other.example/2" id="late"><b>b</b><i>i</i><u>u</u></a>
+<script>
+let events = 0;
+for (const type of ['transitionrun', 'transitionstart', 'transitionend']) addEventListener(type, () => events++, true);
+const every = s => [...s].map(name => `${name}:${s.getPropertyValue(name)}`).join(';');
+const told = a => [getComputedStyle(a), getComputedStyle(a, '::before'), ...[...a.children].map(c => getComputedStyle(c))].map(every).join();
+const [seen, other, late] = document.links;
+const same = told(seen) === told(other);
+const color = getComputedStyle(seen).color + getComputedStyle(seen.children[2]).color;
+document.body.offsetWidth;
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  late.href = 'https://seen.example/2';
+  const now = told(late) === told(other) && !late.matches(':visited') && !document.querySelector(':visited');
+  setTimeout(() => { document.title = [same, color, now, events, document.getAnimations().length].join('|'); }, 150);
+}));
+</script>"#;
+
+#[test]
+fn scripts_do_not_learn_which_links_were_visited() {
+    assert_eq!(
+        run_page(HISTORY).as_deref(),
+        Some("true|rgb(1, 1, 1)rgb(1, 1, 1)|true|0|0")
+    );
 }
