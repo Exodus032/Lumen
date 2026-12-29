@@ -116,16 +116,18 @@ fn positioned_insets_are_used_values() {
 /// wide as its container), not its empty line fragments; `flex` serializes.
 const BLOCK_IN_INLINE: &str = r#"<!doctype html><body style="margin:0">
 <x-wrap id="w"><nav style="display:flex;width:300px;height:40px"></nav></x-wrap>
+<x-far id="f"><x-near><i style="display:contents"><nav style="height:30px"></nav></i></x-near></x-far>
 <script>
 const w = document.getElementById('w'), r = w.getBoundingClientRect();
-document.title = [r.width, r.height, w.offsetWidth, getComputedStyle(w).flex].join('|');
+const f = document.getElementById('f').getBoundingClientRect();
+document.title = [r.width, r.height, w.offsetWidth, getComputedStyle(w).flex, f.width, f.height].join('|');
 </script>"#;
 
 #[test]
 fn inline_elements_measure_their_block_children() {
     assert_eq!(
         run_page(BLOCK_IN_INLINE).as_deref(),
-        Some("800|40|800|0 1 auto")
+        Some("800|40|800|0 1 auto|800|30")
     );
 }
 

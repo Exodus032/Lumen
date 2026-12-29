@@ -1179,6 +1179,17 @@ fn has_link_deps(sheets: &[&Sheet]) -> bool {
         .any(|s| !s.deps.states[visited_bit].is_empty())
 }
 
+/// What the parts `names` are called outside a host with `exportparts`
+/// `list` (`inner, inner: outer`).
+fn exported<'d>(list: &'d str, names: &[&str]) -> Vec<&'d str> {
+    list.split(',')
+        .filter_map(|entry| {
+            let (inner, outer) = entry.split_once(':').unwrap_or((entry, entry));
+            names.contains(&inner.trim()).then_some(outer.trim())
+        })
+        .collect()
+}
+
 /// Mark what shadow DOM changes affect beyond the sheets' invalidation maps
 /// (which match within one tree): a shadow root whose sheets changed → its
 /// host's subtree; a host's attributes/state → its subtree if some rule
@@ -1227,7 +1238,7 @@ fn mark_shadow(
     // (`dir` and `lang` go down the flat tree.)
     let reaches_in = |change: &DomChange| {
         matches!(change, DomChange::Attribute { name, .. }
-            if ["dir", "lang", "slot"].iter().any(|n| name.eq_ignore_ascii_case(n)))
+            if ["dir", "lang", "slot", "exportparts"].iter().any(|n| name.eq_ignore_ascii_case(n)))
             || sheets.iter().any(|s| s.deps.reaches_into_shadow(change))
             || groups.iter().any(|g| {
                 (0..g.keep.len() as u32).any(|i| g.sheet(i).deps.reaches_into_shadow(change))
@@ -3266,33 +3277,55 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        // `::part()` rules of the tree around its host.
-        if let Some(root) = tree
-            && let Some(names) = el.attr("part")
-            && let Some(host) = doc.shadow_host(root)
-        {
-            let target = match doc.containing_shadow_root(host) {
-                Some(o) => group(o)
-                    .zip(doc.shadow_host(o))
-                    .map(|((ix, off), h)| (ix, off, Some((o, h)))),
-                None => Some((self.index, 0, None)),
+        // `::part()` rules: of its own tree (`:host::part()`), of the tree
+        // around its host, and of those further out while the hosts between
+        // hand the part on (`exportparts`).
+        if let (Some(mut root), Some(part)) = (tree, el.attr("part")) {
+            let mut names: Vec<&str> = part.split_ascii_whitespace().collect();
+            // How many trees out `root` is.
+            let mut depth = 0u32;
+            // (Trees further out win, whatever the ids.)
+            let rank = |depth: u32, specificity: u32| match depth {
+                0 => specificity | OWN,
+                n => inner((n - 1).min(15), specificity) | OUTER,
             };
-            if let Some((ix, off, scope)) = target {
-                mctx.shadow.set(scope);
-                for e in &ix.parts {
-                    let sel = sel_of(off + e.rule, e.sel);
-                    if let Some(ShadowPseudo::Part(want, own)) = sel.shadow.as_deref()
-                        && kind(sel)
-                        && want
-                            .iter()
-                            .all(|w| names.split_ascii_whitespace().any(|n| n == &**w))
-                        && mctx.matches(sel, host)
-                        && (own.is_empty() || mctx.unscoped(|| mctx.match_compound(own, id)))
-                        && self.container_ok(styles, id, rules.get(off + e.rule).rule)
-                    {
-                        f(off + e.rule, sel, sel.specificity | OUTER);
+            while let Some(host) = doc.shadow_host(root) {
+                let outer = doc.containing_shadow_root(host);
+                let around = match outer {
+                    Some(o) => group(o)
+                        .zip(doc.shadow_host(o))
+                        .map(|((ix, off), h)| (ix, off, Some((o, h)))),
+                    None => Some((self.index, 0, None)),
+                };
+                let own = group(root).map(|(ix, off)| (ix, off, Some((root, host))));
+                for (depth, (ix, off, scope)) in [(depth, own), (depth + 1, around)]
+                    .into_iter()
+                    .filter_map(|(depth, rules)| Some((depth, rules?)))
+                {
+                    mctx.shadow.set(scope);
+                    for e in &ix.parts {
+                        let sel = sel_of(off + e.rule, e.sel);
+                        if let Some(ShadowPseudo::Part(want, own)) = sel.shadow.as_deref()
+                            && kind(sel)
+                            && want.iter().all(|w| names.contains(&&**w))
+                            && mctx.matches(sel, host)
+                            && (own.is_empty() || mctx.unscoped(|| mctx.match_compound(own, id)))
+                            && self.container_ok(styles, id, rules.get(off + e.rule).rule)
+                        {
+                            f(off + e.rule, sel, rank(depth, sel.specificity));
+                        }
                     }
                 }
+                let (Some(o), Some(list)) =
+                    (outer, doc.element(host).and_then(|h| h.attr("exportparts")))
+                else {
+                    break;
+                };
+                names = exported(list, &names);
+                if names.is_empty() {
+                    break;
+                }
+                (root, depth) = (o, depth + 1);
             }
         }
         mctx.shadow.set(prev);
