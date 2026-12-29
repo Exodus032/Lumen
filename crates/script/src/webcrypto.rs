@@ -1164,7 +1164,7 @@ mod asym {
                 return Err("not a PKCS#8 EC private key".into());
             }
             let alg = items(&outer[1].1)?;
-            let curve = curve_from_oid(&alg[1].1)?;
+            let curve = curve_from_oid(&alg.get(1).ok_or("no EC curve")?.1)?;
             let inner = parse_der(&outer[2].1)?;
             let mut d = Vec::new();
             let mut point_src: Option<Vec<u8>> = None;
@@ -1196,7 +1196,7 @@ mod asym {
                 return Err("not an SPKI EC public key".into());
             }
             let alg = items(&outer[0].1)?;
-            let curve = curve_from_oid(&alg[1].1)?;
+            let curve = curve_from_oid(&alg.get(1).ok_or("no EC curve")?.1)?;
             let cb = curve_info(curve)?.3;
             let payload = &outer[1].1;
             let point = payload.get(1..).unwrap_or(&[]);

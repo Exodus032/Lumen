@@ -3372,6 +3372,9 @@ mod backend {
                         let n = unsafe {
                             uloc_getLanguage(c.as_ptr(), b.as_mut_ptr().cast(), 64, &mut e)
                         };
+                        if e > 0 {
+                            return Err(err_name(e));
+                        }
                         String::from_utf8_lossy(&b[..n.max(0) as usize]).into_owned()
                     };
                     let script = {
