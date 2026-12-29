@@ -891,3 +891,69 @@ fn a_parsed_document_waits_for_deferred_scripts_only() {
     let states = |what: &str| tab.log.iter().filter(|l| *l == what).count();
     assert_eq!(states("state interactive"), 1);
 }
+
+/// Module scripts wait for what they import without holding the page up, in
+/// their order; `async` ones do not wait for each other.
+#[test]
+fn modules_wait_for_their_imports() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script type=module>import './slow.js'; console.log('first')</script>
+                 <script type=module async>import './slower.js'; console.log('async')</script>
+                 <script type=module>console.log('second')</script>
+                 <script>addEventListener('DOMContentLoaded', () => console.log('content'));
+                 setTimeout(() => console.log('timer'), 30)</script>",
+            ),
+            ("slow.js", "text/javascript", "import './deep.js'"),
+            ("deep.js", "text/javascript", "console.log('deep')"),
+            ("slower.js", "text/javascript", "console.log('slower')"),
+        ],
+        &["deep.js", "slower.js"],
+    );
+    tab.until("timer");
+    assert!(!tab.saw("second") && !tab.saw("content"), "{:?}", tab.log);
+    tab.answer("deep.js");
+    tab.until("content");
+    assert!(!tab.saw("loaded"), "{:?}", tab.log);
+    tab.answer("slower.js");
+    tab.until("loaded");
+    let ran: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| {
+            [
+                "deep", "first", "second", "content", "slower", "async", "loaded",
+            ]
+            .contains(l)
+        })
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            "deep", "first", "second", "content", "slower", "async", "loaded"
+        ]
+    );
+}
+
+/// An address script makes while the page loads is no place to scroll to
+/// (PyPI's tabs).
+#[test]
+fn fragments_made_while_loading_do_not_scroll() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><div style=height:3000px></div><p id=there>x</p><img src=slow.png>
+                 <script>addEventListener('load', () => setTimeout(() => console.log('at ' + scrollY), 100));
+                 addEventListener('DOMContentLoaded', () => setTimeout(() => { history.replaceState(0, '', '#there'); console.log('moved'); }))</script>",
+            ),
+            ("slow.png", "image/png", ""),
+        ],
+        &["slow.png"],
+    );
+    tab.until("moved");
+    tab.answer("slow.png");
+    tab.until("at 0");
+}

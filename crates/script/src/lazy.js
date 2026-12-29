@@ -2900,13 +2900,14 @@ function moveFocus(to, reveal, entered = false) {
   if (to && !entered) { fire(to, 'focus', false, prev); fire(to, 'focusin', true, prev); }
 }
 
-// `el.click()` (synthetic clicks; the page handles trusted ones): the
-// activation target is `el` or its nearest ancestor with an activation
-// behaviour. Checkboxes/radios toggle before the click is dispatched and
-// revert when it is canceled (legacy pre-activation).
+// `el.click()` and clicks script dispatches (the page handles trusted ones):
+// the activation target is `el` or the nearest ancestor the event reaches
+// with an activation behaviour. Checkboxes/radios toggle before the click is
+// dispatched and revert when it is canceled (legacy pre-activation).
 const clicking = new Set();
-function activationTarget(id) {
-  for (let n = id; n != null && N.kind(n) === 1; n = N.parent(n)) {
+function activationTarget(id, ev) {
+  for (const n of ev.bubbles ? N.path(id, ev.composed) : [id]) {
+    if (N.kind(n) !== 1) continue;
     const name = N.name(n);
     if ((name === 'a' || name === 'area') && N.getAttr(n, 'href') !== null) return n;
     if (name === 'input' || name === 'button' || name === 'label') return n;
@@ -2924,6 +2925,15 @@ function activate(t, pre, origin) {
   else if (name === 'summary') { const p = N.parent(t); if (N.getAttr(p, 'open') === null) setAttr(p, 'open', ''); else removeAttr(p, 'open'); }
   else I.formActivate(t, pre, origin);
 }
+I.dispatchClick = (el, ev) => {
+  const id = el[ID], target = activationTarget(id, ev);
+  if (target === null) return dispatch(el, ev);
+  const pre = FORM_TARGET.test(N.name(target)) ? (I.loadChunk('forms'), I.preActivate(target)) : null;
+  const ok = dispatch(el, ev);
+  if (ok) activate(target, pre, id);
+  else if (pre) I.revertActivation(pre);
+  return ok;
+};
 function followLink(a) {
   const href = a.href;
   if (!href) return;
@@ -3350,8 +3360,13 @@ I.listen.call(document, 'click', e => {
     setPopover(autoStack[i], false, false);
   }
 });
+// Escape in a search field with something in it empties that first.
+function emptiesSearch() {
+  const el = wrap(N.focused());
+  return !!el && el.localName === 'input' && el.type === 'search' && el.value !== '' && !el.readOnly;
+}
 I.listen.call(document, 'keydown', e => {
-  if (e.key === 'Escape' && !(I.closeTopWatcher && I.closeTopWatcher(e)) && autoStack.length) setPopover(autoStack[autoStack.length - 1], false, false);
+  if (e.key === 'Escape' && !emptiesSearch() && !(I.closeTopWatcher && I.closeTopWatcher(e)) && autoStack.length) setPopover(autoStack[autoStack.length - 1], false, false);
 });
 defineProps(HTMLElement.prototype, {
   focus(options = undefined) { focusElement(this, !(options && options.preventScroll)); },
@@ -3359,15 +3374,10 @@ defineProps(HTMLElement.prototype, {
   click() {
     const id = this[ID];
     if (clicking.has(id)) return;
-    const target = activationTarget(id);
-    const form = DISABLEABLE.test(N.name(id)) || (target !== null && FORM_TARGET.test(N.name(target)));
-    if (form && formDisabled(id)) return;
+    if (DISABLEABLE.test(N.name(id)) && formDisabled(id)) return;
     clicking.add(id);
     try {
-      const pre = form && target !== null ? I.preActivate(target) : null;
-      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 });
-      if (dispatch(this, ev)) { if (target !== null) activate(target, pre, id); }
-      else if (pre) I.revertActivation(pre);
+      I.dispatchClick(this, new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 }));
     } finally {
       clicking.delete(id);
     }
@@ -3542,7 +3552,7 @@ function openDialog(dlg, modal) {
       I.dialogKeys = true;
       I.listen.call(document, 'keydown', e => {
         const top = modalStack[modalStack.length - 1];
-        if (e.key !== 'Escape' || !top || e.defaultPrevented || (I.closeTopWatcher && I.closeTopWatcher(e))) return;
+        if (e.key !== 'Escape' || !top || e.defaultPrevented || emptiesSearch() || (I.closeTopWatcher && I.closeTopWatcher(e))) return;
         e.preventDefault();
         requestDialogClose(top, undefined);
       });
@@ -6374,8 +6384,8 @@ I.preActivate = id => {
   if (N.name(id) !== 'input') return null;
   const t = inputType(id);
   if (t !== 'checkbox' && t !== 'radio') return null;
+  // (Disabled or not: `click()` does not come here then, `dispatchEvent` does.)
   const f = F.flags(id);
-  if (f & DISABLED) return null;
   const pre = { id, t, checked: (f & CHECKED) !== 0, ind: (f & INDETERMINATE) !== 0, prev: null };
   if (t === 'checkbox') { F.setChecked(id, !pre.checked); F.setIndeterminate(id, false); }
   else if (!pre.checked) { pre.prev = F.checkedRadio(id); F.setChecked(id, true); }

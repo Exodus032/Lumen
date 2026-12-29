@@ -622,6 +622,8 @@ pub(crate) struct Engine {
     /// The load in flight goes to its URL's fragment (it does not restore a
     /// session-history entry).
     pub(crate) load_fragment: bool,
+    /// That fragment. (Script may give the page another address meanwhile.)
+    pub(crate) loaded_fragment: Option<String>,
     /// The session-history entry of the next `Navigate`.
     pub(crate) next_entry: Option<SessionEntry>,
     /// A frame's next `Navigate` makes no entry of the tab's history.
@@ -864,6 +866,7 @@ impl Engine {
             frames_deadline: None,
             load_scrolled: None,
             load_fragment: true,
+            loaded_fragment: None,
             next_entry: None,
             replaces: false,
             push_from: None,
@@ -1421,6 +1424,9 @@ impl Engine {
                 // later sends a fresh `Wake`.
                 self.script_wake_queued.store(false, Ordering::Release);
                 self.wake_pending = true;
+                if let Some(Load::Scripts(run)) = &mut self.load {
+                    run.woken = true;
+                }
             }
             EngineCommand::Paste(text) => self.paste(text),
             EngineCommand::FilesChosen(id, files) => self.files_chosen(id, files),
@@ -2107,6 +2113,28 @@ impl Engine {
         });
     }
 
+    /// Whether an inserted script can run: a module has what it imports, one
+    /// that keeps the order does not pass such a module.
+    fn module_ready(&mut self, script: &crate::state::ReadyScript) -> bool {
+        let Some(state) = self.state() else {
+            return true;
+        };
+        let passes = {
+            let st = state.borrow();
+            let in_order = |n| {
+                st.doc.script_in_order(n) && !st.doc.element(n).is_some_and(|e| e.has_attr("async"))
+            };
+            in_order(script.node) && st.waiting_modules.iter().any(|w| in_order(w.node))
+        };
+        if passes {
+            return false;
+        }
+        script.kind != crate::scripts::ScriptKind::Module
+            || self
+                .with_script(|ctx| ctx.module_ready(&script.source, &script.url, Some(script.node)))
+                .unwrap_or(true)
+    }
+
     /// Run queued tasks: inserted scripts and `load`/`error` events.
     pub fn run_tasks(&mut self) {
         let started = Instant::now();
@@ -2115,6 +2143,16 @@ impl Engine {
             let mut st = state.borrow_mut();
             for task in std::mem::take(&mut st.unreached_tasks).into_iter().rev() {
                 st.tasks.push_front(task);
+            }
+            let waiting = std::mem::take(&mut st.waiting_modules);
+            drop(st);
+            for script in waiting {
+                let ready = self.module_ready(&script);
+                let st = &mut *state.borrow_mut();
+                match ready {
+                    true => st.tasks.push_back(Task::Script(script)),
+                    false => st.waiting_modules.push(script),
+                }
             }
         }
         for _ in 0..TASKS_PER_TURN {
@@ -2134,6 +2172,9 @@ impl Engine {
                 None => return,
                 Some(Task::Event(target, event)) => {
                     self.dispatch(target, event);
+                }
+                Some(Task::Script(script)) if !self.module_ready(&script) => {
+                    state.borrow_mut().waiting_modules.push(script);
                 }
                 Some(Task::Script(script)) => {
                     let node = Some(script.node);

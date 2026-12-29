@@ -983,7 +983,7 @@ pub(crate) struct Shared {
     /// them too. Empty without a content security policy.
     pub module_nonces: RefCell<HashMap<String, String>>,
     /// The merged import map (`<script type="importmap">`).
-    pub import_map: RefCell<crate::importmap::ImportMap>,
+    pub import_map: RefCell<Arc<crate::importmap::ImportMap>>,
     /// One source copy per script compiled without function source.
     pub stripped: RefCell<StrippedSources>,
     /// URLs of classic scripts with muted errors (see `muted.rs`):

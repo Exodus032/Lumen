@@ -1753,6 +1753,26 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn module_ready(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
+        let s = &self.shared;
+        let external = element
+            .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
+        // (Inline scripts share the document's URL.)
+        let mut name = url.clone();
+        if !external {
+            let element = element.map_or(0, NodeId::index);
+            name.set_fragment(Some(&format!("lumen-script-{element}")));
+        }
+        let Some(wake) = s.waker.borrow().clone() else {
+            return true;
+        };
+        remember_nonce(s, element, name.as_str());
+        let (cx, nonce) = (module_fetch_context(s), nonce_of(s, name.as_str()));
+        let modules = &s.module_prefetch;
+        modules.prefetch_imports(&cx, name.as_str(), source, &nonce);
+        modules.await_module(name.as_str(), wake)
+    }
+
     fn import_fetcher(&self) -> Option<lumen_common::script::ImportFetcher> {
         let cx = module_fetch_context(&self.shared);
         let modules = self.shared.module_prefetch.clone();
@@ -2456,7 +2476,7 @@ impl ScriptContext for JsContext {
     }
 
     fn register_import_map(&mut self, json: &str, base: &Url) {
-        let errors = self.shared.import_map.borrow_mut().register(json, base);
+        let errors = Arc::make_mut(&mut self.shared.import_map.borrow_mut()).register(json, base);
         for e in errors {
             self.shared.console(ConsoleLevel::Error, &e, None);
         }
@@ -2644,7 +2664,7 @@ pub(crate) fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchConte
         client,
         base,
         fetcher: s.services.fetcher.clone(),
-        integrity: s.import_map.borrow().integrity.clone(),
+        map: s.import_map.borrow().clone(),
     }
 }
 

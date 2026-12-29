@@ -130,7 +130,8 @@ pub fn user_agent_for(url: &Url) -> &'static str {
 /// US page with its economy charts: two 11 MB gas-price JSON files
 /// processed in script, ~2.3 s each), ebay, hm.com (and its consent banner
 /// host hmgroup.com) and tesco.com (Akamai "Access Denied"), itv.com, asos.com and its asos-media.com images (the connection stalls),
-/// expedia.co.uk (bot check), bing.com (no feed) and bilibili.com (whoever
+/// expedia.co.uk (bot check), instagram.com, facebook.com and netflix.com (a
+/// plainer page), bing.com (no feed) and bilibili.com (whoever
 /// names WebKit but none of its browsers is told to get a newer one). Not
 /// duckduckgo.com: html.duckduckgo.com, the default search, answers the Chrome
 /// name without results. Not a default: Cloudflare challenges a
@@ -158,6 +159,9 @@ const BOT_WALLED_DOMAINS: &[&str] = &[
     "expedia.co.uk",
     "bing.com",
     "bilibili.com",
+    "instagram.com",
+    "facebook.com",
+    "netflix.com",
 ];
 
 fn is_bot_walled_host(host: &str) -> bool {
@@ -1368,6 +1372,9 @@ mod tests {
             "https://www.cnn.com/",
             "https://edition.cnn.com/",
             "https://www.bing.com/",
+            "https://www.instagram.com/",
+            "https://www.facebook.com/",
+            "https://www.netflix.com/",
             "https://www.bilibili.com/",
         ] {
             assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");
