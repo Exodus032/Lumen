@@ -1933,13 +1933,10 @@ pub(crate) fn invalidate(
                     Some(DomChange::Removed { names, .. }) if steady => Some(names.clone()),
                     _ => None,
                 };
-                // The document's own children (comments, the doctype, the
-                // root element) restyle like any parent's; a shadow root's
-                // restyle everything.
+                // The children of the document (comments, the doctype, the
+                // root element) and of a shadow root restyle like any
+                // parent's (`mark_shadow` sees to the slots).
                 let pe = doc.element(p);
-                if pe.is_none() && p != doc.root() {
-                    return full(head);
-                }
                 // `<meta name=color-scheme>`, `<base href>` live in the head.
                 head |= pe.is_some_and(|e| e.is("head"));
                 if empty && emptied.insert(p) {

@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementState, NodeId};
+use lumen_common::dom::{Document, ElementState, NodeId, ShadowRootData};
 use lumen_common::fakes::{DocBuilder, FixedWidthText};
 use lumen_common::geom::Size;
-use lumen_common::style::{ColorScheme, MediaContext, StyleEngine, StyleInput, StyleMap};
+use lumen_common::style::{
+    ColorScheme, MediaContext, ScopedSheets, StyleEngine, StyleInput, StyleMap,
+};
 use lumen_css::CssEngine;
 
 struct Rng(u64);
@@ -75,11 +77,31 @@ fn complex(r: &mut Rng, depth: usize) -> String {
     s
 }
 
-fn change(r: &mut Rng, doc: &mut Document, body: NodeId) {
+fn change(r: &mut Rng, doc: &mut Document, body: NodeId, shadow: Option<NodeId>) {
+    if let Some(root) = shadow.filter(|_| r.below(4) == 0) {
+        // The children of the shadow root itself.
+        let first = doc.children(root).next();
+        match r.below(3) {
+            0 if doc.children(root).count() > 1 => doc.detach(first.unwrap()),
+            n => {
+                let new = doc.create_element(r.pick(&TAGS), Vec::new());
+                doc.set_attribute(new, "class", r.pick(&CLASSES));
+                match first {
+                    Some(first) if n == 1 => doc.insert_before(root, new, first),
+                    _ => doc.append_child(root, new),
+                }
+            }
+        }
+        return;
+    }
+    let within = shadow.filter(|_| r.below(2) == 0).unwrap_or(body);
     let all: Vec<NodeId> = doc
-        .descendants(body)
+        .descendants(within)
         .filter(|&n| doc.element(n).is_some())
         .collect();
+    if all.is_empty() {
+        return;
+    }
     let el = all[r.below(all.len())];
     match r.below(15) {
         0..=3 => {
@@ -161,7 +183,7 @@ fn document(r: &mut Rng) -> Document {
     b.close().close().finish()
 }
 
-fn run(seed: u64) {
+fn run(seed: u64, with_shadow: bool) {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut doc = document(&mut r);
     doc.set_change_tracking(true);
@@ -183,18 +205,36 @@ fn run(seed: u64) {
         print: false,
     };
     let body = doc.elements_by_tag("body").next().unwrap();
+    let shadow = with_shadow.then(|| {
+        let host = doc.elements_by_tag("div").next().unwrap_or(body);
+        let root = doc.attach_shadow(host, ShadowRootData::default()).unwrap();
+        let mut at = root;
+        for _ in 0..8 {
+            let new = doc.create_element(r.pick(&TAGS), Vec::new());
+            doc.set_attribute(new, "class", r.pick(&CLASSES));
+            doc.append_child(at, new);
+            at = if r.below(2) == 0 { new } else { root };
+        }
+        root
+    });
+    let scoped: Vec<ScopedSheets> = (shadow.iter())
+        .map(|&scope| ScopedSheets {
+            scope,
+            sheets: sheets.to_vec(),
+        })
+        .collect();
     let mut styles: Option<StyleMap> = None;
     for step in 0..12 {
         if step > 0 {
             for _ in 0..1 + r.below(4) {
-                change(&mut r, &mut doc, body);
+                change(&mut r, &mut doc, body, shadow);
             }
         }
         let changes = doc.take_changes();
         let input = StyleInput {
             document: &doc,
             author_sheets: &sheets,
-            scoped_sheets: &[],
+            scoped_sheets: &scoped,
             container_sizes: &sizes,
             media: &media,
             text: &FixedWidthText,
@@ -211,7 +251,7 @@ fn run(seed: u64) {
             assert_eq!(
                 styles.get(id).map(|s| s.outline_width),
                 full.get(id).map(|s| s.outline_width),
-                "seed {seed} step {step} {id:?} {:?}\nchanges {:?}\n{}",
+                "seed {seed} shadow {with_shadow} step {step} {id:?} {:?}\nchanges {:?}\n{}",
                 doc.element(id),
                 changes.changes,
                 rules.join("\n")
@@ -228,6 +268,7 @@ fn incremental_restyles_equal_full_ones() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(150);
     for seed in std::env::var("LUMEN_RESTYLE_FROM").map_or(1, |v| v.parse().unwrap())..=seeds {
-        run(seed);
+        run(seed, false);
+        run(seed, true);
     }
 }
