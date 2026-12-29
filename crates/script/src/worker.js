@@ -466,14 +466,14 @@ function queueMicrotask(cb) {
 // Lazily shared APIs: URL/URLSearchParams/TextEncoder/TextDecoder and the
 // fetch/XHR/Blob chunk (same source as the document realm).
 // ---------------------------------------------------------------------------
-for (const name of ['url', 'net', 'streams', 'worker']) {
+for (const name of ['url', 'net', 'xhr', 'cache', 'sched', 'streams', 'worker']) {
   try {
-    const exports = W.chunk(name, I, W);
     // Shared and service workers cannot start workers, and a service worker
     // has no `XMLHttpRequest`.
     const kind = W.meta()[6];
+    if (name === 'xhr' && kind === 'service') continue;
+    const exports = W.chunk(name, I, W);
     if (name === 'worker' && kind !== 'dedicated') delete exports.Worker;
-    if (name === 'net' && kind === 'service') for (const k of ['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload']) delete exports[k];
     shape(exports, name);
     expose(exports);
   } catch (e) {

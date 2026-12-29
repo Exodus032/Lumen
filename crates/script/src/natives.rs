@@ -237,24 +237,25 @@ pub(crate) fn chunk_names() -> Vec<&'static str> {
 
 /// Part `name` with the code around it (`worker.js`), as a worker runs it.
 pub(crate) fn part_text(name: &str, before: &str, after: &str) -> Option<String> {
-    let part = minify(part_source(name)?);
+    let part = minify(&part_source(name)?);
     Some(format!(
         "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{part}\n{after}\n}}"
     ))
 }
 
 /// The source of a part of a page chunk that worker realms evaluate on its
-/// own: the lines between `//# part <name>` and the next `//# end part`.
-pub(crate) fn part_source(name: &str) -> Option<&'static str> {
+/// own: the lines between each `//# part <name>` and the next `//# end part`.
+pub(crate) fn part_source(name: &str) -> Option<String> {
     let marker = format!("//# part {name}");
-    [LAZY, INTERFACES].into_iter().find_map(|file| {
-        let at = file
-            .match_indices(&marker)
-            .map(|(i, _)| i + marker.len())
-            .find(|&i| file[i..].starts_with(['\r', '\n']))?;
-        let rest = &file[at..];
-        Some(&rest[..rest.find("//# end part")?])
-    })
+    let pieces = [LAZY, INTERFACES].into_iter().flat_map(|file| {
+        file.match_indices(&marker).filter_map(|(at, _)| {
+            let rest = &file[at + marker.len()..];
+            let piece = &rest[..rest.find("//# end part")?];
+            piece.starts_with(['\r', '\n']).then_some(piece)
+        })
+    });
+    let source: String = pieces.collect();
+    (!source.is_empty()).then_some(source)
 }
 
 /// The prelude statement listing the lazy globals: `'chunk Name …;'` strings.

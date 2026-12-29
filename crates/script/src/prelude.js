@@ -983,7 +983,7 @@ function errorInfo(e) {
   let text = i[0], file = i[1], shown = text;
   if (text === undefined) {
     try { text = `${e}`; } catch (_) { text = 'exception'; }
-    try { shown = (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
+    try { shown = (loadChunk('console'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
   }
   if (i[2] && /<anonymous>$/.test(file)) file = N.docUrl(); // code without a name
   return { text, shown, file, line: i[2], col: i[3], stack: stackTail(i[4]) };
@@ -1522,7 +1522,7 @@ Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {
   has(t, k) { return hasMember(t, k) || (namedLookup(k) && !!docNamed(k)); },
 }), 2));
 
-// console, navigator and performance are built by the `win` chunk on first
+// console, navigator and performance are built by chunks on first
 // use (their implementations are large and an empty context never touches
 // them); these Proxies forward to the real objects.
 const lazyWin = () => { loadChunk('win'); return I; };
@@ -1541,7 +1541,7 @@ const lazyObject = make => {
   });
   return p;
 };
-const console = lazyObject(() => lazyWin().console);
+const console = lazyObject(() => { loadChunk('console'); return I.console; });
 // timers
 const timerCbs = new Map();
 function addTimer(cb, ms, args, repeat) {
@@ -1656,7 +1656,7 @@ getters(G, {
   event: [function () { return winEvent; }, function (v) { winEvent = v; }],
 });
 const navigator = lazyObject(() => lazyWin().navigator);
-const performance = lazyObject(() => lazyWin().performance);
+const performance = lazyObject(() => { loadChunk('perf'); return I.performance; });
 I.navigatorProxy = navigator;
 
 const argsErr = n => new TypeError(`Failed to execute '${n}' on 'Window': 1 argument required, but only 0 present.`);
@@ -1772,8 +1772,19 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // Names by chunk. (`natives::lazy_globals` cuts this statement out of the
 // script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
+  + 'drag DataTransfer;'
+  + 'css CSS;'
+  + 'crypto crypto Crypto CryptoKey SubtleCrypto;'
+  + 'perf Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceServerTiming PerformanceElementTiming PerformanceTiming PerformanceNavigation;'
+  + 'device DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SpeechSynthesisEvent SpeechSynthesisErrorEvent SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling CookieStore CookieChangeEvent cookieStore;'
+  + 'geometry DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix;'
+  + 'fonts FontFace FontFaceSet FontFaceSetLoadEvent;'
+  + 'walker TreeWalker NodeIterator NodeFilter;'
+  + 'xhr XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload;'
+  + 'sched TaskSignal TaskController Scheduler scheduler;'
+  + 'cache Cache CacheStorage caches;'
   + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext AudioSinkInfo OfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
-  + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
+  + 'net fetch Headers Request Response FormData Blob File FileReader AbortController AbortSignal;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
   + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline ScrollTimeline ViewTimeline;'
@@ -1782,8 +1793,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'urlpattern URLPattern;'
   + 'transition FragmentDirective ViewTransition ViewTransitionTypeSet PageSwapEvent PageRevealEvent;'
   + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher FeaturePolicy QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
-  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
-  + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
+  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent IdleDeadline DOMStringList webkitRequestAnimationFrame webkitCancelAnimationFrame;'
+  + 'dom DOMRectList;'
   + 'named Image Audio Option;'
   + 'net FileList;'
   + 'url webkitURL;'
@@ -1798,12 +1809,12 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
-  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
+  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
   + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Storage MediaQueryList matchMedia localStorage sessionStorage screen structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent AnimationEvent TransitionEvent ScreenOrientation StorageManager;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
@@ -1812,7 +1823,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'typed CSSStyleValue CSSNumericValue CSSUnitValue CSSNumericArray CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSKeywordValue CSSVariableReferenceValue CSSUnparsedValue CSSImageValue CSSTransformComponent CSSTranslate CSSScale CSSRotate CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent CSSTransformValue StylePropertyMapReadOnly StylePropertyMap;'
   + 'observable Observable Subscriber;'
   + 'reporting ReportingObserver ReportBody CSPViolationReportBody;'
-  + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
+  + 'win EventCounts InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'

@@ -297,7 +297,7 @@ function clone(value, transfer, where, source, many) {
 const own = (o, k, value) => { if (k === '__proto__') define(o, k, { __proto__: null, value, writable: true, enumerable: true, configurable: true }); else o[k] = value; };
 const hidden = (o, k, value) => define(o, k, { __proto__: null, value, writable: true, configurable: true });
 const bytesOf = s => new U8(W.fromBase64(s));
-const cryptoKey = () => { if (!I.CryptoKey) I.loadChunk('win'); return I.CryptoKey; };
+const cryptoKey = () => { if (!I.CryptoKey) I.loadChunk('crypto'); return I.CryptoKey; };
 // `ports`: the message's transferred ports by ticket.
 function deserialize(text, ports) {
   const objs = [];
@@ -338,7 +338,7 @@ function deserialize(text, ports) {
       case 'ID': return late(() => { if (!I.ImageData) I.loadChunk('canvas'); return new I.ImageData(de(w[3]), w[1], w[2], { __proto__: null, colorSpace: w[4], pixelFormat: w[5] }); });
       case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3], w[4] !== 0));
       case 'G': {
-        if (!I.geometry) I.loadChunk('dom');
+        if (!I.geometry?.[w[1]]) I.loadChunk('geometry');
         const o = put(create(I.geometry[w[1]].prototype));
         const numbers = l => list(l, de);
         o[KEY] = w[1] === 'DOMQuad' ? list(w[2], p => { const n = numbers(p); return new I.geometry.DOMPoint(n[0], n[1], n[2], n[3]); }) : numbers(w[2]);
