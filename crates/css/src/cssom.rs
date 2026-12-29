@@ -2086,6 +2086,9 @@ fn animation(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
             };
             let ok = if is_time(g) {
                 set(&mut v, 0) || set(&mut v, 2)
+            } else if g == "auto" && v[0].is_none() {
+                // (A duration, as this shorthand is serialized.)
+                set(&mut v, 0)
             } else if is_timing(g) && v[1].is_none() {
                 set(&mut v, 1)
             } else if (g == "infinite" || is_number(g)) && v[3].is_none() {
