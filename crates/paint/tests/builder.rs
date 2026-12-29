@@ -634,6 +634,26 @@ fn hidden_fragments_are_skipped_but_visible_children_paint() {
     assert_eq!(ops(&list), [Op::Fill(GREEN)]);
 }
 
+/// A dot drawn as the spread shadow of a box without a size.
+#[test]
+fn boxes_without_a_size_have_shadows() {
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let dot = ComputedStyle {
+        box_shadow: Arc::from([BoxShadow {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            spread: 5.0,
+            color: RED,
+            inset: false,
+        }]),
+        ..bg(GREEN)
+    };
+    tb.block(Some(html), dot, r(20.0, 20.0, 0.0, 0.0));
+    assert_eq!(ops(&tb.build()), [Op::Shadow(false)]);
+}
+
 /// Parts of a translucent element that lie over each other do not show
 /// through (a disabled button's label on its background): the element is a
 /// layer. Apart from each other they take the opacity into their colors.

@@ -972,9 +972,11 @@ impl<'a> Builder<'a> {
             LengthPercentageAuto::Percent(p) => (0.0, p),
             _ => (0.0, 1.0),
         };
-        thumb.margin.left =
-            LengthPercentageAuto::Calc(CalcLength::linear(-along * px, along * (1.0 - percent)));
-        thumb.margin.right = LengthPercentageAuto::Px(0.0);
+        let gone = |part: f32| {
+            LengthPercentageAuto::Calc(CalcLength::linear(-part * px, part * (1.0 - percent)))
+        };
+        thumb.margin.left = gone(along);
+        thumb.margin.right = gone(1.0 - along);
         let track = part(self, PseudoElement::SliderTrack);
         let role = Role {
             in_flow_parent: true,

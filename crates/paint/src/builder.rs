@@ -1433,10 +1433,11 @@ impl<'a> Builder<'a> {
             }
             None => self.frag(i),
         };
-        if f.rect.is_empty() {
+        let style: &ComputedStyle = &f.style;
+        // (A box without a size still has its shadow.)
+        if f.rect.is_empty() && style.box_shadow.is_empty() {
             return;
         }
-        let style: &ComputedStyle = &f.style;
         if style.mask_image == MaskImage::Unsupported
             // (Chrome: a native slider covers its box's background and border.)
             || matches!(f.kind, FragmentKind::Control(Widget::Range { .. }, _))
@@ -1468,6 +1469,9 @@ impl<'a> Builder<'a> {
                 }
                 None => self.emit_shadow(clip, f.rect, radii, shadow, op),
             }
+        }
+        if f.rect.is_empty() {
+            return;
         }
         if !style.backdrop_filter.is_empty() {
             self.emit(
@@ -1542,7 +1546,13 @@ impl<'a> Builder<'a> {
         if native {
             // Chrome's native control frame: a 1 px ring in the (UA) border
             // color; the CSS widths only reserve space.
-            let color = style.border_color.top.with_opacity(op);
+            let color = match style.border_color.top {
+                // (`ButtonBorder`, which only styled buttons show.)
+                Color::BLACK => Color::rgb(0x76, 0x76, 0x76),
+                Color::WHITE => Color::rgb(0x6B, 0x6B, 0x6B),
+                color => color,
+            }
+            .with_opacity(op);
             if !color.is_transparent() {
                 self.emit(
                     clip,
