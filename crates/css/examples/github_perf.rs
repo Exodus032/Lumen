@@ -40,7 +40,9 @@ fn find(doc: &Document, pred: impl Fn(&lumen_common::dom::ElementData) -> bool) 
         .find(|&n| doc.element(n).is_some_and(&pred))
 }
 
-static NO_SIZES: std::sync::LazyLock<std::collections::HashMap<lumen_common::dom::NodeId, lumen_common::style::ContainerSize>> = std::sync::LazyLock::new(std::collections::HashMap::new);
+static NO_SIZES: std::sync::LazyLock<
+    std::collections::HashMap<lumen_common::dom::NodeId, lumen_common::style::ContainerSize>,
+> = std::sync::LazyLock::new(std::collections::HashMap::new);
 fn main() {
     let root = Path::new("target/sites/perf");
     let html = fs::read(root.join("github.html")).expect("target/sites/perf/github.html");
@@ -114,7 +116,11 @@ fn main() {
         (
             "body custom property",
             Box::new(move |d: &mut Document| {
-                d.set_attribute(body, "style", "--color-accent-fg:#f00;--color-fg-default:#123")
+                d.set_attribute(
+                    body,
+                    "style",
+                    "--color-accent-fg:#f00;--color-fg-default:#123",
+                )
             }),
         ),
         (
@@ -150,10 +156,7 @@ fn main() {
         };
         let t = Instant::now();
         let _ = engine.compute_styles(&si);
-        println!(
-            "full compute: {:.1} ms",
-            t.elapsed().as_secs_f64() * 1000.0
-        );
+        println!("full compute: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
         doc.take_changes();
     }
 
