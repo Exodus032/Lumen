@@ -874,8 +874,16 @@ fn a_parsed_document_waits_for_deferred_scripts_only() {
          <script defer src=slow.js></script><script type=module src=main.js></script>";
     let pages = [
         ("", "text/html", page),
-        ("slow.js", "text/javascript", "console.log('slow ' + document.readyState)"),
-        ("main.js", "text/javascript", "setTimeout(() => import('./part.js'))"),
+        (
+            "slow.js",
+            "text/javascript",
+            "console.log('slow ' + document.readyState)",
+        ),
+        (
+            "main.js",
+            "text/javascript",
+            "setTimeout(() => import('./part.js'))",
+        ),
         ("part.js", "text/javascript", "console.log('part')"),
     ];
     let mut tab = Tab::open(&pages, &["slow.js"]);
