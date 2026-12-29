@@ -32,12 +32,15 @@ pub(crate) struct StrippedSources {
     known: Known,
 }
 
+/// By line and column.
+type ByPlace = HashMap<(u32, u32), Box<str>>;
+
 /// Texts asked for lately, by script and start: libraries ask for the same
 /// ones in every frame (three.js tells programs apart by them), and finding
 /// one takes a walk through the script.
 #[derive(Debug, Default)]
 struct Known {
-    texts: HashMap<Box<str>, HashMap<(u32, u32), Box<str>>>,
+    texts: HashMap<Box<str>, ByPlace>,
     bytes: usize,
 }
 

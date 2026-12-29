@@ -5,7 +5,6 @@
 //!
 //! `cargo test -p lumen-script --release --lib webgl::difftests::bench -- --ignored --nocapture`
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 

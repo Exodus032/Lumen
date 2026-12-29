@@ -1269,8 +1269,8 @@ fn stripped_function_source_is_fetched_again_and_verified() {
             "function named(a) { return a + 1; }",
             2,
         ),
-        // Failed fetch: retried in the next entry.
-        (None, native, 2),
+        // Failed fetch: retried in every entry.
+        (None, native, 3),
     ];
     for (body, expected, fetches) in cases {
         let mut doc = doc();
