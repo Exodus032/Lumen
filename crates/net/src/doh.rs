@@ -100,6 +100,7 @@ impl Inner {
                 headers,
                 destination: Destination::Other,
                 anonymous: true,
+                unbounded: false,
                 partition: "",
             },
             false,
