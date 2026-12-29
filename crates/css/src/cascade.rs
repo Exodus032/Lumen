@@ -3846,7 +3846,6 @@ impl<'a> Ctx<'a> {
             );
             b.build(&matched).0
         });
-        let mut customs = customs;
         if !self.typed_customs.is_empty() {
             self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq, id);
         }
