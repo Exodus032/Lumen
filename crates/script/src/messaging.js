@@ -34,7 +34,7 @@ const ignore = promise => { then(promise, undefined, () => {}); };
 // ---------------------------------------------------------------------------
 const TICKET = 32;
 const U8 = P.U8;
-const DOMEx = G.DOMException;
+const DOMEx = I.ours.DOMException;
 const brand = (f, v) => { try { apply(f, v, []); return true; } catch (_) { return false; } };
 const isBuffer = v => brand(brands.ArrayBuffer, v);
 const UNCLONEABLE = { __proto__: null, Promise: 1, WeakMap: 1, WeakSet: 1, WeakRef: 1, FinalizationRegistry: 1, Generator: 1, AsyncGenerator: 1, GeneratorFunction: 1, Window: 1 };

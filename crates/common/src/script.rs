@@ -1798,6 +1798,10 @@ impl DomEvent {
     }
 }
 
+/// Starts fetching what the module script with this source, URL and nonce
+/// imports (once, however often it is asked), from any thread.
+pub type ImportFetcher = Arc<dyn Fn(&str, &Url, &str) + Send + Sync>;
+
 /// One JS realm bound to one document. Implemented by `lumen-script`.
 ///
 /// Script errors never surface as Rust errors: uncaught exceptions are
@@ -1819,6 +1823,12 @@ pub trait ScriptContext {
     /// nothing (HTML "muted errors": the response was opaque).
     fn mute_script(&mut self, url: &Url);
 
+    /// The parser got further, and `nodes` (by number) came into view
+    /// ([`Document::parser_moves`](crate::dom::Document::parser_moves)).
+    fn parser_moved(&mut self, nodes: std::ops::Range<usize>) {
+        let _ = nodes;
+    }
+
     /// Evaluate `source` in the main realm and return the JSON string of its
     /// completion value (test automation, `LUMEN_AUTOMATION=1`). Errors are
     /// the exception message. The default: scripting is unavailable.
@@ -1832,6 +1842,12 @@ pub trait ScriptContext {
     /// dynamic `import()` asynchronously. `false`: one of the former could
     /// not be loaded, so nothing ran.
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool;
+
+    /// What fetches ahead the imports of module scripts that are going to
+    /// run, by the import maps there are now.
+    fn import_fetcher(&self) -> Option<ImportFetcher> {
+        None
+    }
 
     /// Evaluate a `javascript:` URL activated by the user (link click).
     fn run_javascript_url(&mut self, url: &Url);

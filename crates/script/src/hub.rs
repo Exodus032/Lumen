@@ -106,6 +106,8 @@ pub(crate) enum HubEvent {
     Permission { dismissed: Option<u64> },
     /// A WebGL context of the realm was lost to a newer one of its tab.
     WebGlEvicted,
+    /// A picture of the graphics card reached a canvas of the realm.
+    WebGlShown,
     /// Loops that draw WebGL may run sooner than they were told.
     WebGlPace,
     /// Media track `id` was muted, unmuted or ended by its source.
@@ -322,6 +324,11 @@ impl Hub {
     pub fn eviction_notice(self: &Arc<Hub>, realm: u64) -> Box<dyn Fn() + Send> {
         let hub = self.clone();
         Box::new(move || hub.send_to(realm, HubEvent::WebGlEvicted))
+    }
+
+    pub fn arrival_notice(self: &Arc<Hub>, realm: u64) -> Box<dyn Fn() + Send> {
+        let hub = self.clone();
+        Box::new(move || hub.send_to(realm, HubEvent::WebGlShown))
     }
 
     pub fn pace_notice(self: &Arc<Hub>, realm: u64) -> Box<dyn Fn() + Send> {

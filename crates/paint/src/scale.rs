@@ -210,7 +210,7 @@ fn high(a: i16, b: i16) -> i16 {
 /// `src` over `dst`, both premultiplied.
 pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     let (src, _) = src.as_chunks::<4>();
-    if src.iter().all(|p| p[3] == 255) {
+    if src.iter().fold(255, |all, p| all & p[3]) == 255 {
         dst.copy_from_slice(src.as_flattened());
         return;
     }
@@ -273,6 +273,9 @@ mod tests {
             (false, 1.0, 1.0, 1.0, 40.0, -9.0, true),
             (true, 0.5, 1.0, 1.0, 40.3, 60.0, true),
             (false, 1.0, 0.53, 0.77, 40.4, 30.1, true),
+            (false, 1.0, 1.0, 1.0, 11.0, -3.0, false),
+            (true, 1.0, 1.0, 1.0, -15.0, 2.0, false),
+            (true, 1.0, 1.0, 1.0, 30.0, 40.0, false),
         ] {
             let src = noise(w * h, opaque);
             let (dw, dh) = (120usize, 90usize);

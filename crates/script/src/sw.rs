@@ -1270,6 +1270,9 @@ impl ServiceWorkers {
             },
             cache: match request.cache {
                 CacheMode::Default => "default",
+                CacheMode::Stored => "force-cache",
+                CacheMode::OnlyStored => "only-if-cached",
+                CacheMode::Validate => "no-cache",
                 CacheMode::Reload => "reload",
                 CacheMode::NoStore => "no-store",
             },
@@ -1409,7 +1412,8 @@ impl Drop for ServiceWorkers {
 
 impl Registration {
     fn active_or_installed(&self) -> bool {
-        self.state().active
+        let state = self.state();
+        state.active || state.phase == Phase::Activating
     }
 }
 

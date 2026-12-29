@@ -406,7 +406,11 @@ impl RangeLoader {
         let stream = &self.streams[index];
         let mut state = self.wait(stream, |s| !s.parts.is_empty() || s.end.is_some())?;
         let part = state.parts.pop_front();
-        let end = if part.is_none() { state.end.take() } else { None };
+        let end = if part.is_none() {
+            state.end.take()
+        } else {
+            None
+        };
         state.queued -= part.as_ref().map_or(0, Vec::len);
         drop(state);
         stream.flow.changed.notify_all();
@@ -801,6 +805,9 @@ mod tests {
         server.gate.1.notify_all();
         assert_eq!(loader.read(500, 99_500).unwrap(), data[500..]);
         let asked = server.asked.lock().unwrap().clone();
-        assert_eq!(asked, ["/out/progressive.mp4 0", "/out/progressive.mp4 1000"]);
+        assert_eq!(
+            asked,
+            ["/out/progressive.mp4 0", "/out/progressive.mp4 1000"]
+        );
     }
 }

@@ -184,15 +184,39 @@ impl Asker {
     /// held is gone). `give` lets the helper use a block of memory.
     pub(crate) fn pixels(
         &mut self,
-        mut len: usize,
+        len: usize,
         out: &mut Vec<u8>,
         give: impl Fn(&Section) -> io::Result<u64>,
+    ) -> io::Result<()> {
+        out.clear();
+        out.reserve_exact(len);
+        self.parts(len, give, |window, part| window.append_to(part, out))
+    }
+
+    /// The next pixels of the last answer: as many as `out` has room for.
+    pub(crate) fn pixels_to(
+        &mut self,
+        out: &mut [u8],
+        give: impl Fn(&Section) -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let mut at = 0;
+        self.parts(out.len(), give, |window, part| {
+            let to = at..at + part.len();
+            at = to.end;
+            window.copy_to(part, &mut out[to]);
+        })
+    }
+
+    /// `take` the next `len` bytes, a part of a window at a time.
+    fn parts(
+        &mut self,
+        mut len: usize,
+        give: impl Fn(&Section) -> io::Result<u64>,
+        mut take: impl FnMut(&Section, Range<usize>),
     ) -> io::Result<()> {
         if len > self.waiting.saturating_add(self.ready.len()) {
             return Err(broken("fewer pixels than expected"));
         }
-        out.clear();
-        out.reserve_exact(len);
         while len > 0 {
             if self.ready.is_empty() {
                 self.next_part(&give)?;
@@ -200,7 +224,7 @@ impl Asker {
             let start = self.ready.start;
             let part = start..start + len.min(self.ready.len());
             if let Some(window) = &self.window {
-                window.append_to(part.clone(), out);
+                take(window, part.clone());
             }
             self.ready.start = part.end;
             len -= part.len();
@@ -246,6 +270,18 @@ impl Answerer {
     /// Zeroed memory for `len` bytes of pixels that needs no copy
     /// ([`Answerer::answer_from_room`]).
     pub fn room(&mut self, len: usize) -> io::Result<&mut [u8]> {
+        let room = self.window(len)?;
+        // (What the last picture left there is nobody's business.)
+        room.fill(0);
+        Ok(room)
+    }
+
+    /// The same as it is, for who writes all of it; `None`: too many bytes.
+    pub fn scratch(&mut self, len: usize) -> io::Result<Option<&mut [u8]>> {
+        (len <= MAX_ROOM).then(|| self.window(len)).transpose()
+    }
+
+    fn window(&mut self, len: usize) -> io::Result<&mut [u8]> {
         if self.window.as_ref().is_none_or(|w| w.len() < len) {
             self.pipes.send(ROOM, &(len as u64).to_le_bytes(), &[])?;
             match self.pipes.receive(16)? {
@@ -254,10 +290,7 @@ impl Answerer {
             }
         }
         let window = self.window.as_mut().filter(|w| w.len() >= len);
-        let room = &mut window.ok_or(broken("no window"))?.bytes_mut()[..len];
-        // (What the last picture left there is nobody's business.)
-        room.fill(0);
-        Ok(room)
+        Ok(&mut window.ok_or(broken("no window"))?.bytes_mut()[..len])
     }
 
     fn take_window(&mut self, body: &[u8]) -> io::Result<()> {
@@ -374,7 +407,9 @@ mod tests {
                 .unwrap();
             assert_eq!((answer.tag, answer.pixels), (5, len + 4));
             assert_eq!(answer.body, b"head");
-            asker.pixels(len, &mut out, give).unwrap();
+            asker.pixels(len / 2, &mut out, give).unwrap();
+            out.resize(len, 0);
+            asker.pixels_to(&mut out[len / 2..], give).unwrap();
             assert!(out == pattern(len), "{len} bytes");
             asker.pixels(4, &mut tail, give).unwrap();
             assert_eq!(tail, b"tail");

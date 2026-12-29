@@ -157,7 +157,7 @@ impl H264Decoder {
         self.begin_streaming()?;
         self.drained = false;
         let headers = if keyframe { &self.headers[..] } else { &[] };
-        let annexb = to_annexb(headers, data, self.nal_len);
+        let annexb = to_annexb(headers, data, self.nal_len, |b| b & 31 == 7);
         let sample = make_sample(&annexb, seconds_to_100ns(pts), seconds_to_100ns(dur))?;
         if let Some(previous) = self.pending.take() {
             self.submit(previous)?;

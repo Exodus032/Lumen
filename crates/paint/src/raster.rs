@@ -65,9 +65,13 @@ const MASK_KEEP_BYTES: usize = 256 * 1024;
 /// device size they are drawn) of what the running frame does not draw.
 const VECTOR_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Budget with the renders the running frame does draw: evicting those
-/// means rendering them again for the next one.
+/// Budget with the renders the running frame does draw (while something
+/// moves, one of the last [`RECENT`]): evicting those means rendering them
+/// again for the next one.
 const VECTOR_FRAME_BYTES: usize = 24 * 1024 * 1024;
+
+/// See [`VECTOR_FRAME_BYTES`].
+const RECENT: u32 = 4;
 
 /// Vector images drawn over more pixels than this are only rendered around
 /// the part that shows, in steps of [`PART_STEP`] pixels (cloudflare.com
@@ -125,6 +129,8 @@ struct VectorEntry {
     part: [u32; 4],
     pixels: Arc<[u8]>,
     used: u64,
+    /// Frames since then.
+    age: u32,
 }
 
 impl VectorCache {
@@ -145,15 +151,14 @@ impl VectorCache {
                 && e.part == part
         };
         if let Some(e) = self.entries.iter_mut().find(|e| same(e)) {
-            e.used = self.tick;
+            (e.used, e.age) = (self.tick, 0);
             return Some(e.pixels.clone());
         }
-        let pixels: Arc<[u8]> = if part == [0, 0, width, height] {
-            source.render(width, height)?
-        } else {
-            source.render_part(width, height, part)?
-        }
-        .into();
+        let pixels: Arc<[u8]> = match self.carried_on(source, (width, height), part) {
+            Some(pixels) => pixels,
+            None if part == [0, 0, width, height] => source.render(width, height)?.into(),
+            None => source.render_part(width, height, part)?.into(),
+        };
         if pixels.len() != part[2] as usize * part[3] as usize * 4 {
             return None;
         }
@@ -165,16 +170,89 @@ impl VectorCache {
             part,
             pixels: pixels.clone(),
             used: self.tick,
+            age: 0,
         });
         while self.bytes > VECTOR_CACHE_BYTES && self.entries.len() > 1 {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].used)
                 .expect("non-empty");
-            if self.entries[oldest].used > self.frame && self.bytes <= VECTOR_FRAME_BYTES {
+            let e = &self.entries[oldest];
+            let wanted = e.used > self.frame || self.moving && e.age <= RECENT;
+            if wanted && self.bytes <= VECTOR_FRAME_BYTES {
                 break;
             }
             let e = self.entries.swap_remove(oldest);
             self.bytes -= e.pixels.len();
+        }
+        Some(pixels)
+    }
+
+    /// The pixels of `part` of `source` made of those of the version of it
+    /// shown before, if little has changed since.
+    fn carried_on(
+        &mut self,
+        source: &Arc<dyn VectorImage>,
+        (width, height): (u32, u32),
+        part: [u32; 4],
+    ) -> Option<Arc<[u8]>> {
+        let [left, top, columns, rows] = part;
+        let size = |w: u32, h: u32| u64::from(w) * u64::from(h);
+        // (Icons are drawn as quickly as compared.)
+        if !self.moving || size(columns, rows) < 4096 {
+            return None;
+        }
+        let side = |lo: f32, hi: f32, start: u32, len: u32| {
+            let at = |v: f32| (v - start as f32).clamp(0.0, len as f32) as u32;
+            (at(lo.floor() - 2.0), at(hi.ceil() + 2.0))
+        };
+        let areas = |older: &VectorEntry| -> Option<Vec<[u32; 4]>> {
+            let changed = source.changed_since(&*older.source, width as f32, height as f32)?;
+            let places = changed.iter().map(|r| {
+                let (x0, x1) = side(r.x, r.max_x(), left, columns);
+                let (y0, y1) = side(r.y, r.max_y(), top, rows);
+                [x0, y0, x1 - x0, y1 - y0]
+            });
+            Some(places.filter(|[_, _, w, h]| *w > 0 && *h > 0).collect())
+        };
+        // The version closest to it, of the latest few.
+        let alike = |e: &VectorEntry| (e.width, e.height, e.part) == (width, height, part);
+        let olds = self.entries.iter().enumerate().rev();
+        let (drawn, n, areas) = olds
+            .filter(|(_, e)| alike(e))
+            .take(4)
+            .filter_map(|(n, e)| {
+                let areas = areas(e)?;
+                Some((
+                    areas.iter().map(|a| size(a[2], a[3])).sum::<u64>(),
+                    n,
+                    areas,
+                ))
+            })
+            .min_by_key(|(drawn, ..)| *drawn)?;
+        if drawn * 2 > size(columns, rows) {
+            return None;
+        }
+        let fresh: Vec<Vec<u8>> = areas
+            .iter()
+            .map(|&[x, y, w, h]| source.render_part(width, height, [left + x, top + y, w, h]))
+            .collect::<Option<_>>()?;
+        // The older one is done with if nobody else shows it.
+        let mut pixels = match Arc::strong_count(&self.entries[n].source) {
+            1 => {
+                let e = self.entries.swap_remove(n);
+                self.bytes -= e.pixels.len();
+                e.pixels
+            }
+            _ => Arc::clone(&self.entries[n].pixels),
+        };
+        let stride = columns as usize * 4;
+        let to = Arc::make_mut(&mut pixels);
+        for (&[x, y, w, _], from) in areas.iter().zip(&fresh) {
+            let (x, w) = (x as usize * 4, w as usize * 4);
+            let rows = to.chunks_exact_mut(stride).skip(y as usize);
+            for (row, from) in rows.zip(from.chunks_exact(w)) {
+                row[x..x + w].copy_from_slice(from);
+            }
         }
         Some(pixels)
     }
@@ -218,12 +296,15 @@ impl VectorCache {
         self.release_unused();
     }
 
-    /// Forget the images nobody else has.
+    /// Forget the images nobody else has. (While something moves, the next
+    /// version of one is made of it: a few frames later at most.)
     fn release_unused(&mut self) {
+        let moving = self.moving;
         self.frame = self.tick;
         let bytes = &mut self.bytes;
-        self.entries.retain(|e| {
-            let keep = Arc::strong_count(&e.source) > 1;
+        self.entries.retain_mut(|e| {
+            e.age += 1;
+            let keep = Arc::strong_count(&e.source) > 1 || moving && e.age <= RECENT;
             if !keep {
                 *bytes -= e.pixels.len();
             }
@@ -1003,6 +1084,8 @@ impl Scratch {
     pub(crate) fn rest(&mut self) {
         self.kept.clear();
         self.vectors.gradients = Vec::new();
+        self.vectors.moving = false;
+        self.vectors.release_unused();
     }
 }
 
@@ -1904,15 +1987,7 @@ impl Ctx<'_> {
                 }
             }
             // Source-over onto the backdrop (premultiplied).
-            _ => {
-                for (px, back) in buf.chunks_exact(4).zip(saved.chunks_exact_mut(4)) {
-                    let inv = 255 - u32::from(px[3]);
-                    for k in 0..4 {
-                        back[k] =
-                            (u32::from(px[k]) + div255(u32::from(back[k]) * inv)).min(255) as u8;
-                    }
-                }
-            }
+            _ => crate::scale::over(&mut saved, &buf),
         }
         for (row, y) in saved.chunks_exact(w * 4).zip(region.y0 as usize..) {
             data[y * stride + x0..y * stride + x0 + w * 4].copy_from_slice(row);
@@ -2058,18 +2133,6 @@ impl Ctx<'_> {
         region: IRect,
         mode: Option<BlendMode>,
     ) {
-        let texel = |x: i64, y: i64| -> [u32; 4] {
-            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                return [0; 4];
-            }
-            let i = (y as usize * w + x as usize) * 4;
-            [
-                u32::from(buf[i]),
-                u32::from(buf[i + 1]),
-                u32::from(buf[i + 2]),
-                u32::from(buf[i + 3]),
-            ]
-        };
         let clip = self.clip();
         let rounded = clip.shapes > 0;
         let mut coverage = vec![255u8; if rounded { region.x1 as usize } else { 0 }];
@@ -2102,21 +2165,7 @@ impl Ctx<'_> {
                 if !(sx > -1.0 && sy > -1.0 && sx < w as f32 && sy < h as f32) {
                     continue;
                 }
-                let (fx, fy) = (sx.floor(), sy.floor());
-                let (tx, ty) = (((sx - fx) * 256.0) as u32, ((sy - fy) * 256.0) as u32);
-                let (ix, iy) = (fx as i64, fy as i64);
-                let (p00, p10, p01, p11) = (
-                    texel(ix, iy),
-                    texel(ix + 1, iy),
-                    texel(ix, iy + 1),
-                    texel(ix + 1, iy + 1),
-                );
-                let mut px = [0u8; 4];
-                for k in 0..4 {
-                    let top = p00[k] * (256 - tx) + p10[k] * tx;
-                    let bottom = p01[k] * (256 - tx) + p11[k] * tx;
-                    px[k] = ((top * (256 - ty) + bottom * ty + (1 << 15)) >> 16) as u8;
-                }
+                let mut px = sample(buf, (w, h), sx, sy);
                 if rounded {
                     let c = u32::from(coverage[x as usize]);
                     px = px.map(|v| div255(u32::from(v) * c) as u8);
@@ -2127,6 +2176,7 @@ impl Ctx<'_> {
                 let at = y as usize * stride + x as usize * 4;
                 let under = &mut data[at..at + 4];
                 match mode {
+                    None if px[3] == 255 => under.copy_from_slice(&px),
                     Some(BlendMode::PlusLighter) => {
                         for k in 0..4 {
                             under[k] = under[k].saturating_add(px[k]);
@@ -2813,7 +2863,10 @@ impl Ctx<'_> {
         spread: f32,
         inset: bool,
     ) {
-        if color.is_transparent() || rect.is_empty() || !blur.is_finite() || !spread.is_finite() {
+        // (The outer shadow of a box without a size is its spread alone.)
+        let least = if inset { 0.0 } else { spread * 2.0 };
+        let nothing = rect.width + least <= 0.0 || rect.height + least <= 0.0;
+        if color.is_transparent() || nothing || !blur.is_finite() || !spread.is_finite() {
             return;
         }
         let m = self.map(rect);
@@ -5455,6 +5508,18 @@ fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
         }
         return;
     }
+    if mode == BlendMode::Normal {
+        let pixels = row.as_chunks_mut::<4>().0.iter_mut();
+        for (px, back) in pixels.zip(back.as_chunks::<4>().0) {
+            // (In 16 bits: 255² and what rounds it fit.)
+            let of = |v: u16| (v + 128 + ((v + 128) >> 8)) >> 8;
+            let faded = px.map(|v| of(u16::from(v) * opacity as u16));
+            let rest = 255 - faded[3];
+            *px =
+                std::array::from_fn(|k| (faded[k] + of(u16::from(back[k]) * rest)).min(255) as u8);
+        }
+        return;
+    }
     for (px, back) in row.chunks_exact_mut(4).zip(back.chunks_exact(4)) {
         let px: &mut [u8; 4] = px.try_into().expect("four");
         let back: [u8; 4] = back.try_into().expect("four");
@@ -5469,14 +5534,6 @@ fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
             BlendMode::PlusLighter => {
                 for (v, b) in px.iter_mut().zip(back) {
                     *v = v.saturating_add(b);
-                }
-            }
-            BlendMode::Normal => {
-                if px[3] < 255 {
-                    let inv = 255 - u32::from(px[3]);
-                    for (v, b) in px.iter_mut().zip(back) {
-                        *v = (u32::from(*v) + div255(u32::from(b) * inv)).min(255) as u8;
-                    }
                 }
             }
             _ if back[3] == 0 => {}
@@ -5773,19 +5830,37 @@ fn blur_reduced(buf: &mut [u8], w: usize, h: usize, sigma: f32, step: usize) {
     };
     let mix = |a: u32, b: u32, t: u32| (a * (256 - t) + b * t) >> 8;
     let columns: Vec<_> = (0..w).map(|x| around(x, sw)).collect();
+    let mut line = vec![[0u64; 2]; sw];
     for (y, row) in buf.chunks_exact_mut(w * 4).enumerate() {
         let (y0, y1, t) = around(y, sh);
-        for (x, sum) in sums.iter_mut().enumerate() {
+        for (x, out) in line.iter_mut().enumerate() {
             let (a, b) = (small[y0 * sw + x], small[y1 * sw + x]);
-            *sum = std::array::from_fn(|k| mix(u32::from(a[k]), u32::from(b[k]), t));
+            *out = paired(std::array::from_fn(|k| {
+                mix(u32::from(a[k]), u32::from(b[k]), t)
+            }));
         }
-        for (p, &(x0, x1, t)) in row.chunks_exact_mut(4).zip(&columns) {
-            let (a, b) = (&sums[x0], &sums[x1]);
-            for k in 0..4 {
-                p[k] = ((mix(a[k], b[k], t) + 128) >> 8) as u8;
-            }
+        for (p, &(x0, x1, t)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            *p = between(line[x0], line[x1], t);
         }
     }
+}
+
+/// Four channels of 16 bits as the first and third, the second and fourth.
+fn paired(v: [u32; 4]) -> [u64; 2] {
+    let two = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+    [two(v[0], v[2]), two(v[1], v[3])]
+}
+
+/// Between `a` and `b` ([`paired`], in 1/256) with the weight `t` (of 256) of
+/// the latter, rounded.
+fn between(a: [u64; 2], b: [u64; 2], t: u32) -> [u8; 4] {
+    // (At most 2¹⁶ · 256 each: they do not reach each other.)
+    let mix = |k: usize| {
+        let sum = a[k] * u64::from(256 - t) + b[k] * u64::from(t);
+        (sum + 0x0000_8000_0000_8000) >> 16
+    };
+    let (even, odd) = (mix(0), mix(1));
+    [even as u8, odd as u8, (even >> 32) as u8, (odd >> 32) as u8]
 }
 
 /// One box blur of radius `r` over the `len` samples from `start`, `stride`
@@ -5856,41 +5931,98 @@ pub(crate) fn blur_coverage(data: &mut [u8], w: usize, h: usize, sigma: f32) {
     }
 }
 
+/// Division by the odd `win` ≥ 3 of what [`box_blur_h`] adds up: exact for
+/// sums up to `255 * win` (`win` < 2^14) with `(sum * factor) >> shift`.
+fn mean_of(win: u32) -> (u64, u32) {
+    let shift = 32 + win.ilog2();
+    ((1u64 << shift).div_ceil(u64::from(win)), shift)
+}
+
 fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
-    let ri = r as isize;
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let mut acc = 0u32;
-        for i in -ri..=ri {
-            acc += u32::from(row[i.clamp(0, w as isize - 1) as usize]);
-        }
-        for x in 0..w {
-            dst[y * w + x] = (acc / win) as u8;
-            let add = row[(x as isize + ri + 1).clamp(0, w as isize - 1) as usize];
-            let sub = row[(x as isize - ri).clamp(0, w as isize - 1) as usize];
-            acc += u32::from(add);
-            acc -= u32::from(sub);
+    let (factor, shift) = mean_of((2 * r + 1) as u32);
+    // The row with its ends repeated.
+    let mut wide = vec![0u8; w + 2 * r + 1];
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)).take(h) {
+        wide[..r].fill(row[0]);
+        wide[r..r + w].copy_from_slice(row);
+        wide[r + w..].fill(row[w - 1]);
+        let mut sum: u32 = wide[..2 * r + 1].iter().map(|&v| u32::from(v)).sum();
+        let ends = wide[2 * r + 1..].iter().zip(&wide);
+        for (out, (&add, &sub)) in out.iter_mut().zip(ends) {
+            *out = ((u64::from(sum) * factor) >> shift) as u8;
+            sum = sum + u32::from(add) - u32::from(sub);
         }
     }
 }
 
 fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
-    let ri = r as isize;
-    for x in 0..w {
-        let mut acc = 0u32;
-        for i in -ri..=ri {
-            acc += u32::from(src[i.clamp(0, h as isize - 1) as usize * w + x]);
-        }
-        for y in 0..h {
-            dst[y * w + x] = (acc / win) as u8;
-            let add = src[(y as isize + ri + 1).clamp(0, h as isize - 1) as usize * w + x];
-            let sub = src[(y as isize - ri).clamp(0, h as isize - 1) as usize * w + x];
-            acc += u32::from(add);
-            acc -= u32::from(sub);
+    let (factor, shift) = mean_of((2 * r + 1) as u32);
+    let row = |y: usize| &src[y.min(h - 1) * w..][..w];
+    // All columns at once, row by row.
+    let mut sums = vec![0u32; w];
+    for y in 0..=2 * r {
+        for (sum, &v) in sums.iter_mut().zip(row(y.saturating_sub(r))) {
+            *sum += u32::from(v);
         }
     }
+    for (y, out) in dst.chunks_exact_mut(w).take(h).enumerate() {
+        let ends = row(y + r + 1).iter().zip(row(y.saturating_sub(r)));
+        for ((out, sum), (&add, &sub)) in out.iter_mut().zip(&mut sums).zip(ends) {
+            *out = ((u64::from(*sum) * factor) >> shift) as u8;
+            *sum = *sum + u32::from(add) - u32::from(sub);
+        }
+    }
+}
+
+/// The premultiplied `buf` (`w`×`h`, nothing around it) at `(x, y)`, more
+/// than −1 each and below its size, between the four pixels there.
+fn sample(buf: &[u8], (w, h): (usize, usize), x: f32, y: f32) -> [u8; 4] {
+    // (Rounded down, without a call.)
+    let low = |v: f32| v as i32 - i32::from(v < 0.0);
+    let (ix, iy) = (low(x), low(y));
+    let tx = ((x - ix as f32) * 256.0) as u64;
+    let ty = ((y - iy as f32) * 256.0) as u64;
+    let pixel = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let [p00, p10, p01, p11] =
+        if ix >= 0 && iy >= 0 && (ix as usize) + 1 < w && (iy as usize) + 1 < h {
+            let at = (iy as usize * w + ix as usize) * 4;
+            let (top, bottom) = (&buf[at..at + 8], &buf[at + w * 4..at + w * 4 + 8]);
+            let four = [
+                pixel(top),
+                pixel(&top[4..]),
+                pixel(bottom),
+                pixel(&bottom[4..]),
+            ];
+            // Most of a layer is one color.
+            if four.iter().all(|p| *p == four[0]) {
+                return four[0].to_le_bytes();
+            }
+            four
+        } else {
+            [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| {
+                let (x, y) = (ix + dx, iy + dy);
+                let inside = x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h;
+                if inside {
+                    pixel(&buf[(y as usize * w + x as usize) * 4..])
+                } else {
+                    0
+                }
+            })
+        };
+    // Two channels at a time, 32 bits each: at most 255 << 16 and a half.
+    const TWO: u64 = 0x0000_00FF_0000_00FF;
+    let pair = |p: u32, shift: u32| {
+        let p = u64::from(p >> shift);
+        (p | p << 16) & TWO
+    };
+    let mix = |shift: u32| {
+        let top = pair(p00, shift) * (256 - tx) + pair(p10, shift) * tx;
+        let bottom = pair(p01, shift) * (256 - tx) + pair(p11, shift) * tx;
+        ((top * (256 - ty) + bottom * ty + 0x0000_8000_0000_8000) >> 16) & TWO
+    };
+    // Channels 0 and 2, 1 and 3.
+    let (even, odd) = (mix(0), mix(8));
+    [even as u8, odd as u8, (even >> 32) as u8, (odd >> 32) as u8]
 }
 
 /// Outline of `icon` in the `side`-px square at `(x0, y0)` (device px), as a
@@ -6209,6 +6341,123 @@ mod tests {
         }
     }
 
+    /// [`blur_coverage`] is three times the mean of the pixels around, ends
+    /// repeated, rounded down.
+    #[test]
+    fn blurs_are_means() {
+        let naive = |src: &[u8], w: usize, h: usize, r: isize, (dx, dy): (isize, isize)| {
+            let at = |x: isize, y: isize| {
+                let (x, y) = (x.clamp(0, w as isize - 1), y.clamp(0, h as isize - 1));
+                u32::from(src[y as usize * w + x as usize])
+            };
+            let mut out = Vec::new();
+            for y in 0..h as isize {
+                for x in 0..w as isize {
+                    let sum: u32 = (-r..=r).map(|d| at(x + d * dx, y + d * dy)).sum();
+                    out.push((sum / (2 * r as u32 + 1)) as u8);
+                }
+            }
+            out
+        };
+        let mut seed = 7u32;
+        for (w, h, r) in [(1, 1, 1), (5, 3, 4), (40, 33, 1), (33, 40, 9), (64, 7, 31)] {
+            let src: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // (Often full.)
+                    (seed >> 23).min(255) as u8
+                })
+                .collect();
+            let mut out = vec![0; w * h];
+            box_blur_h(&src, &mut out, w, h, r);
+            assert_eq!(out, naive(&src, w, h, r as isize, (1, 0)), "{w}x{h} {r}");
+            box_blur_v(&src, &mut out, w, h, r);
+            assert_eq!(out, naive(&src, w, h, r as isize, (0, 1)), "{w}x{h} {r}");
+        }
+        for win in (3..16384u32).step_by(2) {
+            let (factor, shift) = mean_of(win);
+            for sum in [
+                0,
+                1,
+                win - 1,
+                win,
+                128 * win - 1,
+                128 * win,
+                255 * win - 1,
+                255 * win,
+            ] {
+                assert_eq!((u64::from(sum) * factor) >> shift, u64::from(sum / win));
+            }
+        }
+    }
+
+    /// [`sample`] weighs the four pixels around, those outside being nothing.
+    #[test]
+    fn samples_lie_between_four_pixels() {
+        let (w, h) = (4usize, 3usize);
+        let buf: Vec<u8> = (0..w * h * 4)
+            .map(|i| if i < 24 { 200 } else { (i * 37 % 256) as u8 })
+            .collect();
+        let texel = |x: i64, y: i64, k: usize| {
+            let inside = x >= 0 && y >= 0 && x < w as i64 && y < h as i64;
+            let at = |i: i64| i as usize;
+            if inside {
+                u32::from(buf[(at(y) * w + at(x)) * 4 + k])
+            } else {
+                0
+            }
+        };
+        for i in 0..160 {
+            for j in 0..130 {
+                let (x, y) = (i as f32 * 0.031 - 0.999, j as f32 * 0.03 - 0.98);
+                if x >= w as f32 || y >= h as f32 {
+                    continue;
+                }
+                let (fx, fy) = (x.floor(), y.floor());
+                let (tx, ty) = (((x - fx) * 256.0) as u32, ((y - fy) * 256.0) as u32);
+                let (ix, iy) = (fx as i64, fy as i64);
+                let expected: [u8; 4] = std::array::from_fn(|k| {
+                    let top = texel(ix, iy, k) * (256 - tx) + texel(ix + 1, iy, k) * tx;
+                    let bottom = texel(ix, iy + 1, k) * (256 - tx) + texel(ix + 1, iy + 1, k) * tx;
+                    ((top * (256 - ty) + bottom * ty + (1 << 15)) >> 16) as u8
+                });
+                assert_eq!(sample(&buf, (w, h), x, y), expected, "{x} {y}");
+            }
+        }
+    }
+
+    /// A vector image of which a dot moves is only drawn anew around it.
+    #[test]
+    fn the_next_version_of_a_vector_image_is_made_of_the_last() {
+        let at = |x: u32| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="120" height="80" rx="9" fill="url(#g)"/><circle cx="{x}" cy="30" r="5" fill="lime"/></svg>"##
+            );
+            let image = crate::codec::decode(svg.as_bytes(), None).unwrap();
+            image.vector.clone().unwrap()
+        };
+        let whole = [0, 0, 240, 160];
+        let mut cache = VectorCache::default();
+        // Another, larger one than the budget, is drawn before it.
+        let large = at(60);
+        for part in [whole, [32, 0, 160, 96]] {
+            for x in [20, 24, 28] {
+                cache.start(true);
+                cache.get(&large, 960, 640, [0, 0, 960, 640]).unwrap();
+                let image = at(x);
+                let whole = image.render_part(240, 160, part).unwrap();
+                if x > 20 {
+                    let pixels = cache.carried_on(&image, (240, 160), part);
+                    assert!(*pixels.expect("made of the last") == *whole, "{x}");
+                }
+                assert!(*cache.get(&image, 240, 160, part).unwrap() == *whole);
+            }
+        }
+        drop(large);
+        cache.start(false);
+        assert!(cache.entries.is_empty() && cache.bytes == 0);
+    }
+
     fn frame(scratch: &mut Scratch, items: Vec<DisplayItem>, w: u32, h: u32, scale: f32) {
         paint(scratch, items, w, h, scale);
     }
@@ -6522,6 +6771,42 @@ mod tests {
         }
     }
 
+    /// Layers that are only made transparent are drawn over each pixel by
+    /// itself, rounded; blurs are interpolated in two channels at a time.
+    #[test]
+    fn many_channels_at_once_are_as_good_as_one() {
+        let backs: Vec<[u8; 4]> = (0..=255u8).map(|v| [v, 255 - v, 255, v]).collect();
+        for opacity in [0u32, 1, 77, 128, 254, 255] {
+            for a in [0u8, 1, 90, 200, 255] {
+                let px = [a, a / 2, 0, a];
+                let mut row = vec![px; backs.len()];
+                composite_row(
+                    row.as_flattened_mut(),
+                    backs.as_flattened(),
+                    opacity,
+                    BlendMode::Normal,
+                );
+                for (got, back) in row.iter().zip(&backs) {
+                    let faded = px.map(|v| div255(u32::from(v) * opacity));
+                    let one = |k: usize| faded[k] + div255(u32::from(back[k]) * (255 - faded[3]));
+                    assert_eq!(got.map(u32::from), std::array::from_fn(|k| one(k).min(255)));
+                }
+            }
+        }
+        for t in [0u32, 1, 127, 255] {
+            for (a, b) in [
+                ([0, 65280, 300, 9], [65280, 0, 65280, 77]),
+                ([65280; 4], [65280; 4]),
+            ] {
+                let one = |k: usize| {
+                    let (a, b): (u32, u32) = (a[k], b[k]);
+                    ((((a * (256 - t) + b * t) >> 8) + 128) >> 8) as u8
+                };
+                assert_eq!(between(paired(a), paired(b), t), std::array::from_fn(one));
+            }
+        }
+    }
+
     #[test]
     fn div255_is_rounded_division() {
         for v in (0..=255 * 255).step_by(7) {
@@ -6645,38 +6930,33 @@ fn dash_lengths(width: f32) -> (f32, f32) {
     }
 }
 
-/// The `dark` or light side of a 3D border in `color`, as Chrome (WebKit)
-/// shades them.
+/// The `dark` or light side of a 3D border in `color`, as Chromium shades
+/// them: one side is darker; the other one is the color itself, or lighter if
+/// that hardly differs from black.
 fn edge_color(color: Color, dark: bool) -> Color {
-    let scaled = |c: Color, by: f32| {
-        let part = |v: u8| (f32::from(v) / 255.0 * by * 255.999) as u8;
-        Color::rgba(part(c.r), part(c.g), part(c.b), c.a)
+    let top = f32::from(color.r.max(color.g).max(color.b)) / 255.0;
+    let to = |value: f32| {
+        let part = |v: u8| (f32::from(v) / 255.0 * (value / top) * 255.999) as u8;
+        Color::rgba(part(color.r), part(color.g), part(color.b), color.a)
     };
-    let top = |c: Color| f32::from(c.r.max(c.g).max(c.b)) / 255.0;
-    let light = |c: Color| match top(c) {
-        0.0 => Color::rgba(0x54, 0x54, 0x54, c.a),
-        v => scaled(c, (v + 0.33).min(1.0) / v),
-    };
-    let apart = |c: Color, from: u8| {
-        [c.r, c.g, c.b]
-            .map(|v| u32::from(v.abs_diff(from)).pow(2))
-            .iter()
-            .sum::<u32>()
-    };
-    // Close to black both sides are lighter.
-    let near_black = apart(color, 0) <= 3 * 0x20 * 0x20;
-    let base = if near_black { light(color) } else { color };
     if dark {
-        if near_black {
-            return base;
-        }
-        let v = top(color);
-        return scaled(color, (v - 0.33).max(0.0) / v);
+        return match top {
+            0.0 => color,
+            v => to((v - 0.33).max(0.0)),
+        };
     }
-    if apart(base, 255) >= 3 * 0x14 * 0x14 {
-        light(base)
+    let linear = |v: u8| match f32::from(v) / 255.0 {
+        v if v <= 0.04045 => v / 12.92,
+        v => ((v + 0.055) / 1.055).powf(2.4),
+    };
+    let luminance = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    // (A contrast of 1.75 with black.)
+    if luminance >= 0.0375 {
+        color
+    } else if top == 0.0 {
+        Color::rgba(0x54, 0x54, 0x54, color.a)
     } else {
-        base
+        to((top + 0.33).min(1.0))
     }
 }
 
@@ -6684,18 +6964,20 @@ fn edge_color(color: Color, dark: bool) -> Color {
 mod edge_tests {
     use super::*;
 
-    /// Dark and light sides measured in Chromium 149.
+    /// Dark and light sides measured in Chromium 150 (149 had others).
     #[test]
     fn border_shades_are_chromiums() {
         for (color, dark, light) in [
-            ([0, 0, 0], [0x54, 0x54, 0x54], [0xA8, 0xA8, 0xA8]),
-            ([0x11, 0x11, 0x11], [0x65, 0x65, 0x65], [0xB9, 0xB9, 0xB9]),
-            ([0x21, 0x21, 0x21], [0, 0, 0], [0x75, 0x75, 0x75]),
-            ([0x80, 0x80, 0x80], [0x2C, 0x2C, 0x2C], [0xD4, 0xD4, 0xD4]),
-            ([0xEE, 0xEE, 0xEE], [0x9A, 0x9A, 0x9A], [0xEE, 0xEE, 0xEE]),
-            ([0xEB, 0xEB, 0xEB], [0x97, 0x97, 0x97], [0xFF, 0xFF, 0xFF]),
-            ([0x12, 0x34, 0x56], [0, 1, 1], [0x23, 0x67, 0xAA]),
-            ([0xFF, 0x80, 0], [0xAB, 0x56, 0], [0xFF, 0x80, 0]),
+            ([0, 0, 0], [0, 0, 0], [0x54, 0x54, 0x54]),
+            ([0x10, 0x10, 0x10], [0, 0, 0], [0x64, 0x64, 0x64]),
+            ([0x36, 0x36, 0x36], [0, 0, 0], [0x8A, 0x8A, 0x8A]),
+            ([0x37, 0x37, 0x37], [0, 0, 0], [0x37, 0x37, 0x37]),
+            ([0, 0x40, 0], [0, 0, 0], [0, 0x94, 0]),
+            ([0, 0x41, 0], [0, 0, 0], [0, 0x41, 0]),
+            ([0x5F, 0, 0], [0x0B, 0, 0], [0xB3, 0, 0]),
+            ([0x38, 0x38, 0], [0, 0, 0], [0x8C, 0x8C, 0]),
+            ([0x76, 0x76, 0x76], [0x21, 0x21, 0x21], [0x76, 0x76, 0x76]),
+            ([0xAA, 0xAA, 0xAA], [0x56, 0x56, 0x56], [0xAA, 0xAA, 0xAA]),
             ([0xFF, 0xFF, 0xFF], [0xAB, 0xAB, 0xAB], [0xFF, 0xFF, 0xFF]),
         ] {
             let [r, g, b] = color;

@@ -255,7 +255,7 @@ class RTCDataChannel extends EventTarget {
     const what = "Failed to execute 'send' on 'RTCDataChannel': ";
     if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
     const k = this[KEY], p = k.pc[KEY];
-    const blob = G.Blob && data instanceof G.Blob;
+    const blob = I.ours.Blob && data instanceof I.ours.Blob;
     const bytes = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
     if (!blob && !bytes) data = wellFormed(data);
     if (k.state !== 'open') throw domErr('InvalidStateError', what + "RTCDataChannel.readyState is not 'open'");
@@ -1007,7 +1007,7 @@ const on = {
   message(pc, k, id, data) {
     const c = k.channels.get(id);
     if (!c || c[KEY].state !== 'open') return;
-    if (typeof data !== 'string' && c[KEY].binaryType === 'blob') data = new G.Blob([data]);
+    if (typeof data !== 'string' && c[KEY].binaryType === 'blob') data = new I.ours.Blob([data]);
     fire(c, new MessageEvent('message', { data, origin: '' }));
   },
   sent(pc, k, id, bytes) {

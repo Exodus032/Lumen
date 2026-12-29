@@ -61,6 +61,27 @@ struct Surface {
     tainted: bool,
 }
 
+/// The pixels of a canvas `rect` covers under `ctm`; `None`: it is turned or
+/// covers a part of some.
+fn whole_pixels(rect: Rect, ctm: Transform, width: u32, height: u32) -> Option<crate::scale::Area> {
+    if ctm.kx != 0.0 || ctm.ky != 0.0 || ctm.sx <= 0.0 || ctm.sy <= 0.0 {
+        return None;
+    }
+    let side = |start: f32, end: f32, limit: u32| {
+        let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+        (whole(start) && whole(end)).then(|| {
+            let pixel = |v: f32| (v.round().max(0.0) as usize).min(limit as usize);
+            pixel(start)..pixel(end)
+        })
+    };
+    let (x, y) = (|v: f32| v * ctm.sx + ctm.tx, |v: f32| v * ctm.sy + ctm.ty);
+    Some(crate::scale::Area {
+        x: side(x(rect.left()), x(rect.right()), width)?,
+        y: side(y(rect.top()), y(rect.bottom()), height)?,
+        width: width as usize,
+    })
+}
+
 struct Clip {
     path: Path,
     rule: FillRule,
@@ -1679,6 +1700,32 @@ impl<'a> OpCtx<'a> {
             }
         }
         if let (Some(pixmap), mask) = self.surf.parts() {
+            // Upright on whole pixels and unmixed, as WebGL frames mostly are.
+            let unmixed = quality == FilterQuality::Nearest;
+            let part = (unmixed && mask.is_none() && blend == BlendMode::SourceOver)
+                .then(|| whole_pixels(rect, ctm, pixmap.width(), pixmap.height()))
+                .flatten()
+                .filter(|_| whole.sx > 0.0 && whole.sy > 0.0);
+            if let Some(area) = part {
+                let size = (source.width as usize, source.height as usize);
+                let placed = crate::scale::Placed {
+                    x0: whole.tx,
+                    y0: whole.ty,
+                    sx: whole.sx,
+                    sy: whole.sy,
+                    nearest: true,
+                    repeat: false,
+                };
+                crate::scale::draw(
+                    pixmap.data_mut(),
+                    &area,
+                    &source.pixels,
+                    size,
+                    placed,
+                    alpha,
+                );
+                return;
+            }
             let paint = paint(alpha.clamp(0.0, 1.0), blend);
             pixmap.fill_path(&path, &paint, FillRule::Winding, ctm, mask);
         }

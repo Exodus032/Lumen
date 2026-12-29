@@ -522,6 +522,7 @@ impl Audio {
                 keyframe: true,
                 data: frame[header.skip..].to_vec(),
                 crypt: None,
+                alpha: None,
             });
         }
         self.data.drain(..at);
@@ -556,6 +557,7 @@ fn sample(picture: Picture, step: i64) -> ParsedSample {
         keyframe: picture.key,
         data: picture.data,
         crypt: None,
+        alpha: None,
     }
 }
 

@@ -75,7 +75,7 @@ I.createDoctype = (doc, name, publicId, systemId) => {
 I.createXmlDocument = (ns, qname, doctype) => {
   ns = ns == null ? '' : String(ns);
   qname = qname === null ? '' : String(qname);
-  if (doctype != null && !(doctype instanceof G.DocumentType)) throw new TypeError(fail('DOMImplementation', 'createDocument', "parameter 3 is not of type 'DocumentType'."));
+  if (doctype != null && !(doctype instanceof I.ours.DocumentType)) throw new TypeError(fail('DOMImplementation', 'createDocument', "parameter 3 is not of type 'DocumentType'."));
   if (qname !== '') {
     checkName(qname, 'createDocument');
     if (badNamespace(ns, qname)) throw domErr('NamespaceError', fail('DOMImplementation', 'createDocument', `The namespace URI provided ('${ns}') is not valid for the qualified name provided ('${qname}').`));
@@ -154,7 +154,7 @@ function compile(source, resolver, on, member, position) {
   return { run: parsed[1], uris };
 }
 function evaluate(expression, node, type, on, position) {
-  const attr = node instanceof G.Attr ? node : null;
+  const attr = node instanceof I.ours.Attr ? node : null;
   if (!attr && (node === null || typeof node !== 'object' || !(ID in node))) throw new TypeError(fail(on, 'evaluate', `parameter ${position} is not of type 'Node'.`));
   if (!attr && [2, 10, 11].includes(node.nodeType)) throw domErr('NotSupportedError', fail(on, 'evaluate', `The node provided is '${node.nodeName}', which is not a valid context node type.`));
   type = type & 0xffff;
@@ -179,7 +179,7 @@ I.xpathCompile = (on, args) => {
 I.xpathEvaluate = (self, on, args) => {
   need(args, 2, on, 'evaluate');
   const [source, node, resolver, type = 0] = args;
-  if (node === null || typeof node !== 'object' || !(ID in node || node instanceof G.Attr)) throw new TypeError(fail(on, 'evaluate', "parameter 2 is not of type 'Node'."));
+  if (node === null || typeof node !== 'object' || !(ID in node || node instanceof I.ours.Attr)) throw new TypeError(fail(on, 'evaluate', "parameter 2 is not of type 'Node'."));
   return evaluate(compile(source, resolver, on, 'evaluate', 3), node, type, on, 2);
 };
 class XPathEvaluator {
@@ -385,15 +385,15 @@ function enforce() {
     }] });
   };
   for (const key of HTML_SINKS) accessor(I.Element.prototype, key, HTML, 'Element');
-  const script = G.HTMLScriptElement.prototype;
+  const script = I.ours.HTMLScriptElement.prototype;
   accessor(script, 'src', URL, 'HTMLScriptElement');
   accessor(script, 'text', SCRIPT, 'HTMLScriptElement', I.Node.prototype, approve, 'textContent');
   accessor(script, 'textContent', SCRIPT, 'HTMLScriptElement', I.Node.prototype, approve);
   accessor(script, 'innerText', SCRIPT, 'HTMLScriptElement', I.Node.prototype, approve, 'textContent');
-  accessor(G.HTMLIFrameElement.prototype, 'srcdoc', HTML, 'HTMLIFrameElement');
-  accessor(G.HTMLEmbedElement.prototype, 'src', URL, 'HTMLEmbedElement');
+  accessor(I.ours.HTMLIFrameElement.prototype, 'srcdoc', HTML, 'HTMLIFrameElement');
+  accessor(I.ours.HTMLEmbedElement.prototype, 'src', URL, 'HTMLEmbedElement');
   I.loadChunk('forms');
-  for (const key of ['data', 'codeBase']) accessor(G.HTMLObjectElement.prototype, key, URL, 'HTMLObjectElement');
+  for (const key of ['data', 'codeBase']) accessor(I.ours.HTMLObjectElement.prototype, key, URL, 'HTMLObjectElement');
 
   // Attribute sinks.
   const IFACE = { script: 'HTMLScriptElement', iframe: 'HTMLIFrameElement', embed: 'HTMLEmbedElement', object: 'HTMLObjectElement' };
@@ -416,7 +416,7 @@ function enforce() {
   const P = I.Element.prototype;
   const { setAttribute, setAttributeNS, setAttributeNode, toggleAttribute, insertAdjacentHTML } = P;
   const attributeNode = member => ({ [member](attr) {
-    if (attr instanceof G.Attr && !attr.ownerElement) {
+    if (attr instanceof I.ours.Attr && !attr.ownerElement) {
       const v = attribute(this, attr.namespaceURI || '', attr.name, attr.value, member);
       if (v !== attr.value) attr.value = v;
     }
@@ -1070,7 +1070,7 @@ class DataTransferItemList {
     const on = "Failed to execute 'add' on 'DataTransferItemList': ";
     const dt = this[KEY], k = dt[KEY];
     if (arguments.length < 2) {
-      if (!G.File || !(data instanceof G.File)) throw new TypeError(`${on}parameter 1 is not of type 'File'.`);
+      if (!I.ours.File || !(data instanceof I.ours.File)) throw new TypeError(`${on}parameter 1 is not of type 'File'.`);
       if (!writable(k)) return null;
       (k.files || (k.files = [])).push(data);
     } else {
@@ -1190,6 +1190,22 @@ class CaretPosition {
 getters(CaretPosition.prototype, { offsetNode() { return this[KEY].offsetNode; }, offset() { return this[KEY].offset; } });
 I.caretPosition = (offsetNode, offset) => { const c = Object.create(CaretPosition.prototype); c[KEY] = { offsetNode, offset }; return c; };
 
+// --- `document.featurePolicy`, `iframe.featurePolicy` --------------------------
+class FeaturePolicy {
+  constructor() { illegal(); }
+  // (The state: the document, null, or the frame's number.)
+  allowedFeatures() { return N.featureLists(this[KEY].id).filter(l => l.length > 1).map(l => l[0]); }
+  allowsFeature(feature, origin = undefined) {
+    const list = this.getAllowlistForFeature(feature);
+    if (!list.length || origin === undefined) return list.length > 0;
+    const url = N.resolve(String(origin));
+    return list[0] === '*' || url != null && list.includes(new I.ours.URL(url).origin);
+  }
+  features() { return N.featureLists(null).map(l => l[0]); }
+  getAllowlistForFeature(feature) { feature = String(feature); return (N.featureLists(this[KEY].id).find(l => l[0] === feature) || []).slice(1); }
+}
+I.featurePolicyOf = id => { const p = Object.create(FeaturePolicy.prototype); p[KEY] = { id }; return p; };
+
 // --- invoker commands (`<button command commandfor>`) ------------------------
 const CommandEvent = evClass(Event, 'CommandEvent', { command: '', source: null });
 // Whether `button` has a target (its click is then used up).
@@ -1256,7 +1272,7 @@ I.closeTopWatcher = e => {
 };
 
 // --- errors and events ------------------------------------------------------
-class QuotaExceededError extends G.DOMException {
+class QuotaExceededError extends I.ours.DOMException {
   constructor(message = '', options = undefined) {
     super(message, 'QuotaExceededError');
     const number = k => (options && options[k] !== undefined ? Number(options[k]) : null);
@@ -1269,7 +1285,7 @@ const TaskPriorityChangeEvent = I.TaskPriorityChangeEvent = evClass(Event, 'Task
 const WebGLContextEvent = I.WebGLContextEvent = evClass(Event, 'WebGLContextEvent', { statusMessage: '' });
 
 tag(Touch, TouchList, TouchEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceMotionEvent, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, CloseWatcher, QuotaExceededError);
-({ Touch, TouchList, TouchEvent, DeviceMotionEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, CommandEvent, CloseWatcher, QuotaExceededError, TaskPriorityChangeEvent, WebGLContextEvent });
+({ Touch, TouchList, TouchEvent, DeviceMotionEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, FeaturePolicy, CommandEvent, CloseWatcher, QuotaExceededError, TaskPriorityChangeEvent, WebGLContextEvent });
 }
 //# chunk transition
 'use strict';
@@ -1508,7 +1524,7 @@ function listClass(name, kind) {
   return [C, of];
 }
 I.svgListClass = listClass;
-const [SVGPointList, points] = listClass('SVGPointList', itemKind(G.SVGPoint, ['x', 'y']));
+const [SVGPointList, points] = listClass('SVGPointList', itemKind(I.ours.SVGPoint, ['x', 'y']));
 const [SVGNumberList, numbers] = listClass('SVGNumberList', itemKind(SVGNumber, ['value']));
 const [SVGStringList, stringsOf] = listClass('SVGStringList', strings);
 I.svgPoints = el => points(el, 'points');
@@ -1593,7 +1609,7 @@ enumeration(SVGComponentTransferFunctionElement, 'SVG_FECOMPONENTTRANSFER_TYPE_'
 for (const c of ['R', 'G', 'B', 'A']) define(`Func${c}`, {}, SVGComponentTransferFunctionElement);
 defineProps(define('GaussianBlur', { ...box, in1, ...pair('stdDeviation'), edgeMode: keyword('edgeMode', EDGES, 3) }).prototype, deviation);
 enumeration(FILTERS.SVGFEGaussianBlurElement, 'SVG_EDGEMODE_', EDGES);
-define('Image', { ...box, href: string('href'), preserveAspectRatio() { return Object.getOwnPropertyDescriptor(G.SVGImageElement.prototype, 'preserveAspectRatio').get.call(this); }, crossOrigin() { return N.getAttr(this[ID], 'crossorigin'); } });
+define('Image', { ...box, href: string('href'), preserveAspectRatio() { return Object.getOwnPropertyDescriptor(I.ours.SVGImageElement.prototype, 'preserveAspectRatio').get.call(this); }, crossOrigin() { return N.getAttr(this[ID], 'crossorigin'); } });
 define('Merge', box);
 define('MergeNode', { in1 });
 enumeration(define('Morphology', { ...box, in1, operator: keyword('operator', ['erode', 'dilate']), ...pair('radius') }), 'SVG_MORPHOLOGY_OPERATOR_', ['erode', 'dilate']);

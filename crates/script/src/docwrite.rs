@@ -97,6 +97,9 @@ impl ScriptParser {
             &mut path,
             &mut created,
         );
+        for &id in &created {
+            doc.order_script(id);
+        }
         let script = ends_script
             .then(|| {
                 created.iter().rev().copied().find(|&id| {

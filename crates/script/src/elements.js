@@ -162,7 +162,7 @@ I.moreMembers = (name, proto) => {
 // --- tables -----------------------------------------------------------------
 const isHtml = (id, name) => N.kind(id) === 1 && N.ns(id) === 0 && N.name(id) === name;
 const childrenNamed = (id, ...names) => N.elementChildIds(id).filter(c => names.some(n => isHtml(c, n)));
-const create = name => document.createElement(name);
+const create = name => I.make(name);
 // The rows of a table in its order: those of `<thead>`, then its own and
 // `<tbody>`'s, then those of `<tfoot>`.
 const rowIds = table => {
@@ -338,8 +338,8 @@ EXTRA.HTMLScriptElement = p => {
 EXTRA.HTMLObjectElement = p => { I.frameMembers(p); defineProps(p, I.svgDocument); };
 EXTRA.HTMLDataListElement = p => getters(p, { options() { const id = nid(this); return memo(this, 'options', () => liveElements(() => N.byTag(id, 'option'))); } });
 EXTRA.HTMLMediaElement = p => {
-  constants(G.HTMLMediaElement, 'NETWORK_', 'EMPTY IDLE LOADING NO_SOURCE');
-  constants(G.HTMLMediaElement, 'HAVE_', 'NOTHING METADATA CURRENT_DATA FUTURE_DATA ENOUGH_DATA');
+  constants(I.ours.HTMLMediaElement, 'NETWORK_', 'EMPTY IDLE LOADING NO_SOURCE');
+  constants(I.ours.HTMLMediaElement, 'HAVE_', 'NOTHING METADATA CURRENT_DATA FUTURE_DATA ENOUGH_DATA');
   const { get, set } = Object.getOwnPropertyDescriptor(p, 'preload');
   getters(p, { preload: [function () { return attrOf(this, 'preload') === '' ? 'auto' : get.call(this); }, set] });
 };
@@ -453,7 +453,7 @@ getters(I.Element.prototype, { part: [function () { return memo(this, 'tl part',
 }
 // The members HTML shares with MathML elements (SVG has its own).
 {
-  const D = Object.getOwnPropertyDescriptors(HTMLElement.prototype), M = G.MathMLElement.prototype;
+  const D = Object.getOwnPropertyDescriptors(HTMLElement.prototype), M = I.ours.MathMLElement.prototype;
   for (const k of ['style', 'dataset', 'tabIndex', 'autofocus', 'nonce', 'attributeStyleMap']) Object.defineProperty(M, k, D[k]);
   for (const k of ['focus', 'blur']) Object.defineProperty(M, k, D[k]);
 }
@@ -473,10 +473,10 @@ for (const name of new Set([...Object.keys(MEMBERS), ...Object.keys(EXTRA)])) {
 const { I } = this;
 const { document, htmlClassOf } = I;
 const named = {
-  Image: function Image(w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
-  Audio: function Audio(src) { const a = document.createElement('audio'); a.setAttribute('preload', 'auto'); if (src !== undefined) a.src = src; return a; },
+  Image: function Image(w, h) { const i = I.make('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
+  Audio: function Audio(src) { const a = I.make('audio'); I.setAttr(I.nid(a), 'preload', 'auto'); if (src !== undefined) a.src = src; return a; },
   Option: function Option(text, value, defaultSelected, selected) {
-    const o = document.createElement('option');
+    const o = I.make('option');
     if (text !== undefined) o.text = text;
     if (value !== undefined) o.value = value;
     if (defaultSelected) o.defaultSelected = true;
@@ -554,7 +554,7 @@ const typed = (u, member) => {
 };
 const number = (k, v) => { v = +v; if (!Number.isFinite(v)) throw new TypeError(`Failed to set the '${k}' property on 'SVGLength': The provided float value is non-finite.`); return Math.fround(v); };
 const short = v => +Math.fround(v).toPrecision(6);
-for (const C of [SVGLength, SVGPreserveAspectRatio, G.SVGSVGElement, G.SVGTextPathElement, G.SVGTextContentElement]) I.touched(C);
+for (const C of [SVGLength, SVGPreserveAspectRatio, I.ours.SVGSVGElement, I.ours.SVGTextPathElement, I.ours.SVGTextContentElement]) I.touched(C);
 getters(SVGLength.prototype, {
   unitType() { return UNITS.indexOf(partsOf(this[KEY])[1]) + 1; },
   value: [function () { const k = this[KEY]; return k.el ? lengthOf(k.el, k.name, initial(k.el, k.name), k.live ? undefined : attr(k.el, k.name) ?? undefined) : partsOf(k)[0] * unitSize(k, partsOf(k)[1]); },
@@ -627,8 +627,8 @@ const enumeration = (name, list, initial) => function () { return I.svgEnum(this
 const string = (name, fallback = '') => [function () { return attr(this, name) ?? fallback; }, function (v) { I.setAttr(nid(this), name, v); }];
 const flag = name => [function () { return attr(this, name) !== null; }, function (v) { if (v) I.setAttr(nid(this), name, ''); else I.removeAttr(nid(this), name); }];
 const add = (name, members) => { I.touched(G[name]); getters(G[name].prototype, members); };
-const ANCHOR = Object.getOwnPropertyDescriptors(G.HTMLAnchorElement.prototype);
-for (const k of ['download', 'ping', 'rel', 'relList', 'hreflang', 'type', 'referrerPolicy']) Object.defineProperty(G.SVGAElement.prototype, k, ANCHOR[k]);
+const ANCHOR = Object.getOwnPropertyDescriptors(I.ours.HTMLAnchorElement.prototype);
+for (const k of ['download', 'ping', 'rel', 'relList', 'hreflang', 'type', 'referrerPolicy']) Object.defineProperty(I.ours.SVGAElement.prototype, k, ANCHOR[k]);
 add('SVGAElement', { target() { return I.svgString(this, 'target'); }, ...href });
 add('SVGFilterElement', { ...lengths('x y width height'), ...href });
 add('SVGForeignObjectElement', lengths('x y width height'));
@@ -649,19 +649,19 @@ add('SVGMarkerElement', {
     return object(SVGAnimatedAngle, () => a);
   },
 });
-defineProps(G.SVGMarkerElement.prototype, {
+defineProps(I.ours.SVGMarkerElement.prototype, {
   setOrientToAuto() { I.setAttr(nid(this), 'orient', 'auto'); },
-  setOrientToAngle(angle) { if (!(angle instanceof G.SVGAngle)) throw new TypeError("Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': parameter 1 is not of type 'SVGAngle'."); I.setAttr(nid(this), 'orient', angle.valueAsString); },
+  setOrientToAngle(angle) { if (!(angle instanceof I.ours.SVGAngle)) throw new TypeError("Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': parameter 1 is not of type 'SVGAngle'."); I.setAttr(nid(this), 'orient', angle.valueAsString); },
 });
-constants(G.SVGMarkerElement, 'SVG_MARKERUNITS_', 'UNKNOWN USERSPACEONUSE STROKEWIDTH');
-constants(G.SVGMarkerElement, 'SVG_MARKER_ORIENT_', 'UNKNOWN AUTO ANGLE');
+constants(I.ours.SVGMarkerElement, 'SVG_MARKERUNITS_', 'UNKNOWN USERSPACEONUSE STROKEWIDTH');
+constants(I.ours.SVGMarkerElement, 'SVG_MARKER_ORIENT_', 'UNKNOWN AUTO ANGLE');
 // A percentage or number.
 add('SVGGraphicsElement', tests);
 add('SVGMPathElement', href);
 const smil = () => { I.loadChunk('smil'); return I.smil; };
 const smilHandler = type => [function () { nid(this); return I.getHandler(this, type); }, function (v) { nid(this); I.setHandler(this, type, v); }];
 add('SVGAnimationElement', { targetElement() { return smil().target(this); }, onbegin: smilHandler('begin'), onend: smilHandler('end'), onrepeat: smilHandler('repeat'), ...tests });
-defineProps(G.SVGAnimationElement.prototype, {
+defineProps(I.ours.SVGAnimationElement.prototype, {
   beginElement() { smil().begin(this, 0); },
   beginElementAt(offset) { I.needArgs(arguments.length, 1, 'beginElementAt', 'SVGAnimationElement'); smil().begin(this, smil().finite(offset, 'beginElementAt')); },
   endElement() { smil().end(this, 0); },
@@ -695,16 +695,16 @@ add('SVGTextPathElement', {
   startOffset: length('startOffset'), ...href,
   method: enumeration('method', ['align', 'stretch']), spacing: enumeration('spacing', ['auto', 'exact'], 2), side: enumeration('side', ['left', 'right']),
 });
-constants(G.SVGTextPathElement, 'TEXTPATH_METHODTYPE_', 'UNKNOWN ALIGN STRETCH');
-constants(G.SVGTextPathElement, 'TEXTPATH_SPACINGTYPE_', 'UNKNOWN AUTO EXACT');
-constants(G.SVGTextPathElement, 'TEXTPATH_SIDETYPE_', 'UNKNOWN LEFT RIGHT');
-constants(G.SVGTextContentElement, 'LENGTHADJUST_', 'UNKNOWN SPACING SPACINGANDGLYPHS');
+constants(I.ours.SVGTextPathElement, 'TEXTPATH_METHODTYPE_', 'UNKNOWN ALIGN STRETCH');
+constants(I.ours.SVGTextPathElement, 'TEXTPATH_SPACINGTYPE_', 'UNKNOWN AUTO EXACT');
+constants(I.ours.SVGTextPathElement, 'TEXTPATH_SIDETYPE_', 'UNKNOWN LEFT RIGHT');
+constants(I.ours.SVGTextContentElement, 'LENGTHADJUST_', 'UNKNOWN SPACING SPACINGANDGLYPHS');
 const zoom = { zoomAndPan: [function () { return attr(this, 'zoomAndPan') === 'disable' ? 1 : 2; }, function (v) { v &= 0xffff; if (v === 1 || v === 2) I.setAttr(nid(this), 'zoomAndPan', v === 1 ? 'disable' : 'magnify'); }] };
 add('SVGViewElement', { ...box, ...fit, ...zoom });
 add('SVGSVGElement', zoom);
 for (const name of ['SVGViewElement', 'SVGSVGElement']) constants(G[name], 'SVG_ZOOMANDPAN_', 'UNKNOWN DISABLE MAGNIFY');
 for (const [name, attrs] of [['SVGRectElement', 'x y width height rx ry'], ['SVGCircleElement', 'cx cy r'], ['SVGEllipseElement', 'cx cy rx ry'], ['SVGLineElement', 'x1 y1 x2 y2'], ['SVGTextContentElement', 'textLength']]) add(name, lengths(attrs));
-defineProps(G.SVGSVGElement.prototype, {
+defineProps(I.ours.SVGSVGElement.prototype, {
   createSVGLength() { return object(SVGLength, { text: '0' }); },
   // Shapes whose boxes meet, or lie within, `rect` (this image's user space).
   getIntersectionList(rect, reference) { return hits(this, rect, reference, false); },
@@ -715,7 +715,7 @@ defineProps(G.SVGSVGElement.prototype, {
 });
 const SHAPES = 'circle, ellipse, image, line, path, polygon, polyline, rect, text, use';
 function meets(el, rect, whole) {
-  if (!(el instanceof G.SVGGraphicsElement)) return false;
+  if (!(el instanceof I.ours.SVGGraphicsElement)) return false;
   const svg = el.ownerSVGElement;
   if (!svg || !el.matches(SHAPES)) return false;
   const b = el.getBBox(), m = svg.getScreenCTM().inverse().multiply(el.getScreenCTM());
@@ -767,8 +767,8 @@ const associated = (internals, member, set) => {
 };
 const value = (v, where) => {
   if (v === null || v === undefined) return [];
-  if (v instanceof G.FormData) return I.formEntries(v);
-  if (v instanceof G.File) return [null, I.formValue(v)];
+  if (v instanceof I.ours.FormData) return I.formEntries(v);
+  if (v instanceof I.ours.File) return [null, I.formValue(v)];
   return [null, String(v)];
 };
 const fire = (el, type) => {
@@ -810,7 +810,7 @@ getters(ElementInternals.prototype, {
   form() { return wrap(F.owner(associated(this, 'form', true).id)); },
   labels() { return I.labelsOf(associated(this, 'labels', true).el); },
   willValidate() { return F.validity(associated(this, 'willValidate', true).id)[1]; },
-  validity() { const k = associated(this, 'validity', true); if (!k.validity) { k.validity = Object.create(G.ValidityState.prototype); k.validity[KEY] = k.id; } return k.validity; },
+  validity() { const k = associated(this, 'validity', true); if (!k.validity) { k.validity = Object.create(I.ours.ValidityState.prototype); k.validity[KEY] = k.id; } return k.validity; },
   validationMessage() { return F.validity(associated(this, 'validationMessage', true).id)[2]; },
   shadowRoot() { const r = I.wcN.shadowOf(this[KEY].id); return r == null ? null : wrap(r); },
   states() {

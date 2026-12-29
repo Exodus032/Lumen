@@ -533,6 +533,7 @@ impl Demuxer for MpegDemuxer {
                 codec: Some(self.codec.clone()),
                 // (The AAC decoder does not answer packet by packet.)
                 crypt: None,
+                alpha: None,
                 span: (header.format == Format::Mp3).then_some(Span {
                     frames,
                     skip: (kept - from) as u32,
@@ -710,6 +711,7 @@ impl StreamParser {
                         keyframe: true,
                         data: frame[header.skip..].to_vec(),
                         crypt: None,
+                        alpha: None,
                     });
                 }
                 Found::Frame(..) => return Err("another audio format".to_owned()),

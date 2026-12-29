@@ -216,7 +216,7 @@ legend { padding-inline: 2px; }
    leave border and background alone (`native_frame`), paint draws Chrome's native look over
    the reserved border: a 1 px ring with 2 px corners. */
 input, select, textarea, button {
-  display: inline-block; font-family: sans-serif; font-size: 13.333px; font-weight: normal; font-style: normal;
+  display: inline-block; font-family: Arial; font-size: 13.3333px; font-weight: normal; font-style: normal;
   letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0;
   text-align: start; color: FieldText; appearance: auto;
 }
@@ -235,9 +235,11 @@ select {
 button, input[type="button" i], input[type="submit" i], input[type="reset" i] {
   border: 2px outset ButtonBorder; padding: 1px 6px;
   background-color: ButtonFace; color: ButtonText; text-align: center; cursor: default;
-  box-sizing: border-box;
+  box-sizing: border-box; user-select: none;
 }
+button { user-select: auto; }
 input:is([type="submit" i], [type="reset" i], [type="button" i]) { white-space: pre; }
+input[type="search" i] { box-sizing: border-box; }
 /* Chrome's `:-internal-autofill-selected` look for browser-filled fields. */
 input:autofill, textarea:autofill, select:autofill {
   background-image: none !important;
@@ -260,7 +262,7 @@ input[type="file" i]:disabled::file-selector-button {
   background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(19, 1, 1, 0.3));
   border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(195, 195, 195, 0.3));
 }
-input[type="image" i] { border: none; padding: 0; background-color: transparent; cursor: default; }
+input[type="image" i] { border: none; padding: 0; background-color: transparent; cursor: pointer; }
 /* Date/time inputs: Chrome's monospace segmented editor (layout builds the fields and the
    picker indicator). The indicator's UA background marks Chrome's native icon: author rules
    replacing `background-image` hide it, as in Chrome. */
@@ -270,18 +272,20 @@ input:is([type="date" i], [type="datetime-local" i], [type="month" i], [type="we
 input::-webkit-calendar-picker-indicator { background-image: url("about:lumen-picker-indicator"); }
 /* Color inputs: Chrome's 50×27 swatch button. */
 input[type="color" i] {
-  width: 50px; height: 27px; border: 1px solid light-dark(#767676, #858585); padding: 1px 2px;
+  width: 50px; height: 27px; border: 1px solid ButtonBorder; padding: 1px 2px;
   box-sizing: border-box; background-color: ButtonFace; cursor: default;
 }
 /* Checkbox/radio/range: no CSS frame, paint draws the native parts (appearance: auto). */
 input[type="checkbox" i], input[type="radio" i] {
   margin: 3px 3px 3px 4px; padding: 0; border: none; background-color: transparent;
-  width: 13px; height: 13px; box-sizing: border-box; cursor: default;
+  box-sizing: border-box; cursor: default;
 }
 input[type="radio" i] { margin: 3px 3px 0 5px; }
 input[type="range" i] {
-  margin: 2px; padding: 0; border: none; background-color: transparent; cursor: default;
+  margin: 2px; padding: 0; border: none; color: light-dark(#101010, #FFFFFF); cursor: default;
 }
+input::-webkit-slider-runnable-track { display: block; box-sizing: border-box; }
+input::-webkit-slider-thumb { display: block; box-sizing: border-box; width: 16px; height: 16px; appearance: auto; }
 progress, meter {
   display: inline-block; box-sizing: border-box; height: 1em; vertical-align: -0.2em; appearance: auto;
 }
@@ -293,18 +297,27 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
   outline: 2px solid light-dark(#0075FF, #99C8FF); outline-offset: 0;
 }
 input:is([type="checkbox" i], [type="radio" i], [type="range" i]):focus-visible { outline: none; }
-input:disabled, textarea:disabled, select:disabled, button:disabled, optgroup:disabled, option:disabled {
-  color: GrayText;
+optgroup:disabled, option:disabled { color: light-dark(#767676, #AAAAAA); }
+input:disabled, textarea:disabled, select:disabled {
+  color: light-dark(#545454, #AAAAAA); border-color: rgba(118, 118, 118, 0.3); cursor: default;
 }
-input:disabled, textarea:disabled, select:disabled, button:disabled {
-  border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(133, 133, 133, 0.3)); cursor: default;
+input:disabled, textarea:disabled { background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(59, 59, 59, 0.3)); }
+select:disabled { color: light-dark(GrayText, #AAAAAA); opacity: 0.7; }
+input:is([type="checkbox" i], [type="radio" i]):disabled { border-color: currentcolor; background-color: transparent; }
+input[type="range" i]:disabled { color: #C5C5C5; }
+button:disabled, input:is([type="button" i], [type="submit" i], [type="reset" i], [type="color" i]):disabled {
+  color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3));
+  background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(19, 1, 1, 0.3));
+  border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(195, 195, 195, 0.3)); cursor: default;
 }
-input:disabled, textarea:disabled, select:disabled { background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(59, 59, 59, 0.3)); }
 input::placeholder, textarea::placeholder { color: light-dark(#757575, #A9A9A9); }
 /* Option rows: hidden in drop-down selects, block rows in list boxes. */
 select:is([multiple], [size]):not([size="0"], [size="1"]) :is(option, optgroup),
 select[multiple]:is([size="0"], [size="1"]) :is(option, optgroup) { display: block; }
 select :is(option, optgroup) { white-space: nowrap; }
+select:is([multiple], [size]):not([size="0"], [size="1"]), select[multiple] {
+  white-space: nowrap; vertical-align: text-bottom; border-radius: 2px;
+}
 select optgroup { font-weight: bold; }
 select optgroup option { padding-inline-start: 20px; font-weight: normal; }
 option { padding: 0 2px 1px; min-height: 1.2em; }

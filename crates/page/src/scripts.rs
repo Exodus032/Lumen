@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::iter;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use encoding_rs::Encoding;
@@ -17,7 +17,7 @@ use lumen_common::Url;
 use lumen_common::csp::Inline;
 use lumen_common::dom::{Document, ElementData, HtmlParser, NodeId};
 use lumen_common::net::{Credentials, Destination, Mode};
-use lumen_common::script::{DomEvent, EventTarget, ScriptContext};
+use lumen_common::script::{DomEvent, EventTarget, ImportFetcher, ScriptContext};
 
 use crate::engine::Engine;
 use crate::load::{FIRST_FRAME_DELAY, Jobs, Load, SCRIPT_BUDGET};
@@ -376,6 +376,8 @@ pub(crate) struct ParserScript {
     depth: usize,
     /// File line of an inline script's first line (1 when unknown).
     line: u32,
+    /// [`ParserRun::prepare`] was there.
+    prepared: bool,
 }
 
 impl ParserScript {
@@ -413,6 +415,7 @@ impl ParserScript {
             fetch: ScriptFetch::of(doc, node, kind, by)?,
             depth: 0,
             line: 1,
+            prepared: false,
         })
     }
 
@@ -466,22 +469,42 @@ pub(crate) struct ParserRun {
     /// The blocking script of the document that ran last.
     reached: Option<NodeId>,
     jobs: Jobs<ScriptJob, Option<ScriptSource>>,
+    /// Fetches the imports of the module scripts that arrive, also while the
+    /// tab thread waits for those of another. Import maps say where imports
+    /// are and what they have to be, so it is there only after them.
+    imports: Arc<OnceLock<ImportFetcher>>,
     /// The document has a script context for them.
     runs: bool,
     /// The document's resource hints got their `load` events.
     hinted: bool,
     /// A sheet of the document's own links has to come in first.
     awaits_sheet: bool,
+    /// The page had its chance to show before the scripts that do not keep it
+    /// from that.
+    pub(crate) shown: bool,
     /// `DOMContentLoaded` was dispatched (or there was nothing to run).
     pub(crate) content_loaded: bool,
     pub(crate) started: Instant,
 }
 
 impl ParserRun {
+    /// The document's scripts: the blocking ones, the deferred, the `async`.
+    fn in_order(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = (0..self.scripts.len()).collect();
+        all.sort_by_key(|&i| {
+            let script = &self.scripts[i];
+            (script.runs_async(), !script.blocking())
+        });
+        all
+    }
+
     /// Queue what `scripts[index]` needs before it can run. Classic scripts
     /// are compiled off the tab thread as soon as their text is known.
-    fn prepare(&self, index: usize) {
-        let script = &self.scripts[index];
+    fn prepare(&mut self, index: usize) {
+        let script = &mut self.scripts[index];
+        if std::mem::replace(&mut script.prepared, true) {
+            return;
+        }
         let classic = script.kind == ScriptKind::Classic;
         let job = match (&script.src, &script.source) {
             (Some(Some(url)), _) => ScriptJob::Fetch {
@@ -500,17 +523,33 @@ impl ParserRun {
     /// Take over the fetches that ended.
     fn collect(&mut self) {
         while let Some((index, source)) = self.jobs.take() {
-            let script = &mut self.scripts[index];
+            // (There are none if the document got no context.)
+            let Some(script) = self.scripts.get_mut(index) else {
+                continue;
+            };
             if script.fetched {
                 continue; // an inline script was compiled
             }
             script.source = source;
             script.fetched = true;
+            // (The helper may have been done before `imports` was there;
+            // asking twice does nothing.)
+            if script.kind == ScriptKind::Module
+                && let (Some(imports), Some(source), Some(Some(url))) =
+                    (self.imports.get(), &script.source, &script.src)
+            {
+                imports(&source.text, url, script.fetch.asker.nonce());
+            }
             if script.runs_async() {
                 self.awaited -= 1;
                 self.arrived.push_back(index);
             }
         }
+    }
+
+    /// Whether an import map has to run yet.
+    fn awaits_map(&self) -> bool {
+        (self.order.iter()).any(|&i| self.scripts[i].kind == ScriptKind::ImportMap)
     }
 
     /// The place in `arrived` of the `async` script to run now, before the
@@ -523,6 +562,25 @@ impl ParserRun {
             Some(_) => (self.arrived.iter()).position(|&i| !self.before(self.scripts[i].node)),
             None => (!self.arrived.is_empty()).then_some(0),
         }
+    }
+
+    /// The page may show, and what runs next is more than a few lines in the
+    /// document. (Those run on the way, as in every browser: they often choose
+    /// the page's colours.)
+    fn takes_time(&self) -> bool {
+        const FEW: usize = 4 << 10;
+        let next = match self.next_async() {
+            Some(at) => self.arrived.get(at),
+            None => self.order.front(),
+        };
+        next.is_some_and(|&next| {
+            let script = &self.scripts[next];
+            let long = |s: &ScriptSource| s.text.len() > FEW;
+            !self.blocks_rendering()
+                && (script.external()
+                    || script.kind == ScriptKind::Module
+                    || script.source.as_ref().is_some_and(long))
+        })
     }
 
     /// Something can be done without waiting.
@@ -567,27 +625,27 @@ impl ParserRun {
 }
 
 impl Engine {
-    /// Steps 3–4 for a freshly installed document: collect its parser
-    /// scripts and start fetching them (≤ 6 in parallel; the `async` ones,
-    /// which nothing waits for, last).
-    pub(crate) fn parser_scripts(
-        &mut self,
+    /// Step 3 for a freshly parsed document: collect its parser scripts and
+    /// start fetching them, beside the style sheets (the `async` ones, which
+    /// nothing waits for, last).
+    pub(crate) fn collect_scripts(
+        &self,
+        doc: &Document,
         cx: FetchCx,
         encoding: &'static Encoding,
         lines: &HashMap<NodeId, u32>,
         scripting: bool,
     ) -> ParserRun {
         let service = cx.script.clone();
-        let state = self.state();
-        let doc_url = state
-            .as_ref()
-            .map_or_else(|| cx.client.url.clone(), |s| s.borrow().doc.url.clone());
+        let doc_url = doc.url.clone();
+        let imports: Arc<OnceLock<ImportFetcher>> = Arc::default();
+        let fetcher = imports.clone();
         let mut run = ParserRun {
             scripts: Vec::new(),
             order: VecDeque::new(),
             arrived: VecDeque::new(),
             awaited: 0,
-            parsed: state.as_ref().map_or(0, |s| s.borrow().doc.len()),
+            parsed: 0,
             reached: None,
             jobs: Jobs::new(self.wake.clone(), move |job| match job {
                 ScriptJob::Fetch {
@@ -599,6 +657,9 @@ impl Engine {
                     if classic && let (Some(source), Some(service)) = (&source, &service) {
                         service.precompile_classic(&source.text, &url, true, false);
                     }
+                    if !classic && let (Some(source), Some(imports)) = (&source, fetcher.get()) {
+                        imports(&source.text, &url, fetch.asker.nonce());
+                    }
                     source
                 }
                 ScriptJob::Compile(text) => {
@@ -608,47 +669,71 @@ impl Engine {
                     None
                 }
             }),
+            imports,
             runs: false,
             hinted: false,
             awaits_sheet: false,
+            shown: false,
             content_loaded: false,
             started: Instant::now(),
         };
-        let Some(state) = state.filter(|_| scripting) else {
+        if !scripting {
+            return run;
+        }
+        run.scripts = script_elements(doc)
+            .filter_map(|n| ParserScript::new(doc, n, InsertedBy::Parser))
+            .map(|mut s| {
+                if s.src.is_none() {
+                    s.line = lines.get(&s.node).copied().unwrap_or(1);
+                }
+                s
+            })
+            .collect();
+        // (A service worker wants to know the document first, and import maps
+        // may say what modules have to be.)
+        let service = self.services.script.as_ref();
+        if !service.is_some_and(|s| s.serves(&doc.origin())) {
+            let mapped = run.scripts.iter().any(|s| s.kind == ScriptKind::ImportMap);
+            for i in run.in_order() {
+                if !mapped || run.scripts[i].kind != ScriptKind::Module {
+                    run.prepare(i);
+                }
+            }
+        }
+        run
+    }
+
+    /// Step 4 once the document is installed: a context for the scripts of
+    /// `run`, and their order.
+    pub(crate) fn parser_scripts(&mut self, mut run: ParserRun) -> ParserRun {
+        run.started = Instant::now();
+        let Some(state) = self.state() else {
             return run;
         };
-        let mut scripts = {
+        let origin = {
             let mut st = state.borrow_mut();
-            let doc = &st.doc;
-            let nodes: Vec<NodeId> = script_elements(doc).collect();
-            st.started.extend(nodes.iter().copied());
-            let doc = &st.doc;
-            nodes
-                .into_iter()
-                .filter_map(|n| ParserScript::new(doc, n, InsertedBy::Parser))
-                .map(|mut s| {
-                    if s.src.is_none() {
-                        s.line = lines.get(&s.node).copied().unwrap_or(1);
-                    }
-                    s
-                })
-                .collect::<Vec<_>>()
+            run.parsed = st.doc.len();
+            if !run.scripts.is_empty() {
+                let nodes: Vec<NodeId> = script_elements(&st.doc).collect();
+                st.started.extend(nodes);
+            }
+            st.doc.origin()
         };
         // (A service worker knows the documents of its origin, also those
         // without a script.)
-        let origin = state.borrow().doc.origin();
         let service = self.services.script.as_ref();
         if service.is_some_and(|s| s.serves(&origin)) && self.ensure_context() {
             self.with_script(|ctx| ctx.run_pending(Instant::now()));
         }
-        if scripts.is_empty() || !self.ensure_context() {
+        if run.scripts.is_empty() || !self.ensure_context() {
+            run.scripts.clear();
             return run;
         }
         // Module scripts are fetched before the import maps run.
-        if scripts.iter().any(|s| s.kind == ScriptKind::ImportMap) {
+        if run.scripts.iter().any(|s| s.kind == ScriptKind::ImportMap) {
             let base = state.borrow().doc.base_url();
             let mut map = HashMap::new();
-            for script in &mut scripts {
+            for script in &mut run.scripts {
                 if script.kind != ScriptKind::ImportMap {
                     if let Some(Some(url)) = &script.src {
                         script.fetch.map_integrity(script.kind, url, &map);
@@ -666,18 +751,16 @@ impl Engine {
         }
 
         run.runs = true;
-        run.scripts = scripts;
-        let all = 0..run.scripts.len();
-        let blocking = |&i: &usize| run.scripts[i].blocking();
-        let asynchronous = |&i: &usize| run.scripts[i].runs_async();
-        let mut order: Vec<usize> = all.clone().filter(blocking).collect();
-        order.extend(all.clone().filter(|i| !blocking(i) && !asynchronous(i)));
-        let last: Vec<usize> = all.filter(asynchronous).collect();
-        for &i in order.iter().chain(&last) {
+        let mut last = run.in_order();
+        for &i in &last {
             run.prepare(i);
         }
+        let order: Vec<usize> = (last.iter().copied())
+            .filter(|&i| !run.scripts[i].runs_async())
+            .collect();
         run.order = order.into();
-        self.parser_moves(run.parser_at());
+        self.parser_moves(run.parser_at(), run.parsed);
+        last.retain(|&i| run.scripts[i].runs_async());
         for i in last {
             if run.scripts[i].fetched {
                 run.arrived.push_back(i);
@@ -697,9 +780,22 @@ impl Engine {
         let turn = Instant::now();
         loop {
             run.collect();
+            if run.runs && run.imports.get().is_none() && !run.awaits_map() {
+                self.fetch_imports(&run);
+            }
             self.new_task();
             if run.runs && !run.content_loaded && !run.blocked() {
                 run.awaits_sheet = self.hinted_sheets_load(&mut run);
+            }
+            // What is there shows before the first script in the body that takes
+            // time, also when they are all here already.
+            if run.runs
+                && !self.painted
+                && self.renders()
+                && run.takes_time()
+                && !std::mem::replace(&mut run.shown, true)
+            {
+                break;
             }
             let next = match (run.next_async(), run.order.front().copied()) {
                 (Some(at), _) => run.arrived.remove(at),
@@ -726,13 +822,13 @@ impl Engine {
                 let script = &run.scripts[next];
                 if script.depth == 0 && script.blocking() {
                     run.reached = Some(script.node);
-                    self.parser_moves(run.reached);
+                    self.parser_moves(run.reached, run.parsed);
                 }
                 let written = self.run_parser_script(&run.scripts[next]);
                 run.scripts[next].source = None;
                 self.report_violations();
                 self.queue_written(&mut run, next, written);
-                self.parser_moves(run.parser_at());
+                self.parser_moves(run.parser_at(), run.parsed);
             }
             // Input, timers and frames in between.
             if turn.elapsed() >= SCRIPT_BUDGET
@@ -746,6 +842,26 @@ impl Engine {
         }
         self.load = Some(Load::Scripts(run));
         false
+    }
+
+    /// Fetch what the module scripts of `run` import while others run: one
+    /// after the other, each would wait for its own.
+    fn fetch_imports(&mut self, run: &ParserRun) {
+        let Some(state) = self.state() else { return };
+        let Some(imports) = self.with_script(|ctx| ctx.import_fetcher()).flatten() else {
+            return;
+        };
+        let imports = run.imports.get_or_init(|| imports);
+        let document = state.borrow().doc.url.clone();
+        for script in &run.scripts {
+            if script.kind == ScriptKind::Module
+                && let Some(source) = &script.source
+            {
+                let url = script.src.as_ref().and_then(Option::as_ref);
+                let nonce = script.fetch.asker.nonce();
+                imports(&source.text, url.unwrap_or(&document), nonce);
+            }
+        }
     }
 
     /// The blocking scripts ran. Resource hints are loaded by now: those
@@ -772,7 +888,8 @@ impl Engine {
 
     /// The parser is at the script `at` now, which may start `<meta>`
     /// policies. What scripts asked for before that is not for them.
-    fn parser_moves(&self, at: Option<NodeId>) {
+    fn parser_moves(&mut self, at: Option<NodeId>, parsed: usize) {
+        self.show_parsed(at, parsed);
         let Some(state) = self.state() else { return };
         let Some(csp) = state.borrow().doc.csp.clone() else {
             return;
@@ -781,6 +898,22 @@ impl Engine {
             state.borrow_mut().update_style();
         }
         csp.parser_at(at);
+    }
+
+    /// Script sees the document up to `at` (`None`: all of it).
+    fn show_parsed(&mut self, at: Option<NodeId>, parsed: usize) {
+        let Some(state) = self.state() else { return };
+        let nodes = state.borrow_mut().doc.parser_moves(at, parsed);
+        if !nodes.is_empty() {
+            self.with_script(|ctx| ctx.parser_moved(nodes));
+        }
+    }
+
+    /// The load ends here: script sees what was parsed.
+    pub(crate) fn parser_stops(&mut self) {
+        if let Some(Load::Scripts(run)) = &self.load {
+            self.show_parsed(None, run.parsed);
+        }
     }
 
     /// The scripts in the `document.write` output of script `writer` run

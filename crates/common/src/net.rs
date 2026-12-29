@@ -130,9 +130,10 @@ pub fn user_agent_for(url: &Url) -> &'static str {
 /// US page with its economy charts: two 11 MB gas-price JSON files
 /// processed in script, ~2.3 s each), ebay, hm.com (and its consent banner
 /// host hmgroup.com) and tesco.com (Akamai "Access Denied"), itv.com, asos.com and its asos-media.com images (the connection stalls),
-/// expedia.co.uk (bot check),
-/// bing.com (no feed). Not duckduckgo.com: html.duckduckgo.com, the default
-/// search, answers the Chrome name without results. Not a default: Cloudflare challenges a
+/// expedia.co.uk (bot check), bing.com (no feed) and bilibili.com (whoever
+/// names WebKit but none of its browsers is told to get a newer one). Not
+/// duckduckgo.com: html.duckduckgo.com, the default search, answers the Chrome
+/// name without results. Not a default: Cloudflare challenges a
 /// Chrome UA whose fingerprint is not quite Chrome's (chess.com, lichess.org
 /// and medium.com pass the Lumen UA but challenge the Chrome one, medium
 /// with the interactive checkbox).
@@ -156,6 +157,7 @@ const BOT_WALLED_DOMAINS: &[&str] = &[
     "tesco.com",
     "expedia.co.uk",
     "bing.com",
+    "bilibili.com",
 ];
 
 fn is_bot_walled_host(host: &str) -> bool {
@@ -296,10 +298,17 @@ impl Destination {
 /// Cache behaviour for one request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CacheMode {
-    /// Use the in-memory cache when the entry is fresh.
+    /// Use the cached response while it is fresh, then ask the server whether
+    /// it changed.
     #[default]
     Default,
-    /// Bypass the cache for the lookup but store the fresh response (user reload).
+    /// Use the cached response however old it is (going back in history).
+    Stored,
+    /// The same, and fail without one.
+    OnlyStored,
+    /// Ask the server whether the cached response changed (a reload).
+    Validate,
+    /// Bypass the cache for the lookup but store the fresh response.
     Reload,
     /// Neither read nor write the cache.
     NoStore,
@@ -1359,6 +1368,7 @@ mod tests {
             "https://www.cnn.com/",
             "https://edition.cnn.com/",
             "https://www.bing.com/",
+            "https://www.bilibili.com/",
         ] {
             assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");
         }

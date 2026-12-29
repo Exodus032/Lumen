@@ -71,7 +71,7 @@
 //!   beyond) through the shared `Fetcher`, with CORS (preflight, credentials,
 //!   response tainting/filtering), `no-cors` opaque responses and mixed-content
 //!   blocking; results are delivered by `run_pending`. Synchronous XHR and
-//!   module loading (static imports and dynamic `import()`) fetch on the tab
+//!   static imports not there yet fetch on the tab
 //!   thread; the entry deadline is paused while blocked.
 //!
 //! RAM (measured; `empty_context_heap`, `library_script_heap`,
@@ -102,8 +102,8 @@
 //! is matched by [`ScriptContext::pattern_matches`] with QuickJS `RegExp`
 //! (`v` flag; ≤ 16 compiled patterns cached per context).
 //!
-//! Known limitations: dynamic `import()` fetches synchronously (like static
-//! imports); no CSSOM, Range/Selection, Shadow DOM or custom elements; CORS
+//! Known limitations: static imports are fetched synchronously (mostly ahead of
+//! time, `modprefetch.rs`; dynamic `import()` waits for nothing); no CSSOM, Range/Selection, Shadow DOM or custom elements; CORS
 //! checks apply to the final response of a redirect chain only;
 //! `RadioNodeList`s are static snapshots; `valueAsNumber` covers
 //! `number range date month time datetime-local`.
@@ -137,6 +137,7 @@ mod idb_store;
 mod importmap;
 mod inline_style;
 mod inner_text;
+mod imports;
 mod intl;
 mod leave;
 mod media;
@@ -218,10 +219,11 @@ pub struct ScriptLimits {
 impl Default for ScriptLimits {
     fn default() -> Self {
         ScriptLimits {
-            // App-scale pages (YouTube's watch page, LinkedIn) need well
-            // over 128 MiB of QuickJS heap (its objects are larger than
-            // V8's compressed ones); this is a runaway cap, not a budget.
-            memory_limit: 512 << 20,
+            // A runaway cap, not a budget: pages expect the 4 GiB of
+            // Chrome. (Duolingo's start page parses 14 MB of JSON for one
+            // animation, 1.3 MB many times for others, and stayed blank
+            // with 512 MiB.)
+            memory_limit: 2 << 30,
             gc_threshold: 2 << 20,
             // QuickJS measures the native stack between its stack top and
             // the current frame (≈0.9 KiB per JS call); Chrome allows

@@ -98,7 +98,7 @@ fn origin_level(o: StyleOrigin) -> u8 {
 
 const AUTHOR: u8 = 2;
 
-const PSEUDOS: [PseudoElement; 18] = [
+const PSEUDOS: [PseudoElement; 20] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -115,6 +115,8 @@ const PSEUDOS: [PseudoElement; 18] = [
     PseudoElement::BarValue,
     PseudoElement::BarFair,
     PseudoElement::BarPoor,
+    PseudoElement::SliderTrack,
+    PseudoElement::SliderThumb,
     PseudoElement::FileButton,
     PseudoElement::TargetText,
 ];
@@ -415,6 +417,8 @@ struct DocCache {
     has_answers: HasAnswers,
     known: KnownStyles,
     facts: RuleFacts,
+    /// Of the elements that animations style with every frame.
+    matches: QuickMap<NodeId, Matches>,
     /// Styles found for elements that are not displayed ([`Mode::Probe`])
     /// since the last change of anything.
     probed: HashMap<NodeId, Arc<ComputedStyle>>,
@@ -444,6 +448,7 @@ impl DocCache {
             has_answers: HasAnswers::default(),
             known: KnownStyles::default(),
             facts: RuleFacts::default(),
+            matches: QuickMap::default(),
             probed: HashMap::default(),
         }
     }
@@ -473,6 +478,23 @@ impl DocCache {
             .collect();
         Some((added, removed))
     }
+}
+
+/// What an element matched when an animation styled it, for the next frame:
+/// that moves on the values of an animation, not what selectors ask for. An
+/// element that is styled for another reason loses it.
+#[derive(Clone)]
+struct Matches {
+    /// [`Ctx::match_rules`], also as a visited link.
+    rules: Vec<(u32, u32)>,
+    visited: Option<Vec<(u32, u32)>>,
+    /// The rules of its pseudo-elements, once asked for.
+    pseudos: Option<Vec<(PseudoElement, u32, u32)>>,
+    /// [`Ctx::has_starting`].
+    starting: bool,
+    /// The parent's custom properties and what the rules make of them,
+    /// unless they read attributes or siblings.
+    customs: Option<(Arc<CustomMap>, Arc<CustomMap>)>,
 }
 
 fn sheet_key(sheets: &[&Sheet]) -> Vec<usize> {
@@ -768,9 +790,11 @@ pub(crate) fn run(
         mut has_answers,
         known,
         mut facts,
+        mut matches,
         mut probed,
     } = cache;
     if force_all {
+        matches.clear();
         store.clear();
         aux_deps.clear();
         tree_deps.clear();
@@ -798,6 +822,7 @@ pub(crate) fn run(
     key.push(groups.len());
     key.extend(groups.iter().flat_map(|g| g.key.iter().copied()));
     if facts.key != key {
+        matches.clear();
         facts = RuleFacts::new(key, sheets, &index, &groups);
     }
     let rules = Rules {
@@ -931,6 +956,10 @@ pub(crate) fn run(
         tree_dep: Cell::new(false),
         siblings: RefCell::default(),
         known: RefCell::new(known),
+        matches: RefCell::new(matches),
+        reuse: Cell::new(false),
+        keep: Cell::new(false),
+        conditional: Cell::new(false),
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -946,6 +975,7 @@ pub(crate) fn run(
         ctx,
         marks,
         incremental,
+        tick,
         aux: Auxes::new(doc.len(), incremental),
         store,
         aux_deps,
@@ -1020,6 +1050,12 @@ pub(crate) fn run(
         });
     }
     let known = t.ctx.known.take();
+    let mut matches = t.ctx.matches.take();
+    if motion.borrow().is_empty() {
+        matches = QuickMap::default();
+    } else if tree_changed || t.hidden {
+        matches.retain(|&n, _| styles.get(n).is_some());
+    }
     drop(t);
     *styles.engine_data() = Some(Box::new(DocCache {
         sheets: sheet_ids,
@@ -1047,6 +1083,7 @@ pub(crate) fn run(
         has_answers,
         known,
         facts,
+        matches,
         probed,
     }));
     damage
@@ -1462,6 +1499,8 @@ struct Traversal<'a> {
     ctx: Ctx<'a>,
     marks: Option<Vec<u8>>,
     incremental: bool,
+    /// [`Mode::Tick`].
+    tick: bool,
     aux: Auxes,
     /// [`DocCache::aux`], updated for every recomputed element.
     store: QuickMap<NodeId, (u64, Aux)>,
@@ -1651,6 +1690,14 @@ impl<'a> Traversal<'a> {
                 let parent_style = parent.and_then(|p| styles.get(p).cloned());
                 self.ctx.reads.set(NameSet::NONE);
                 self.ctx.size_dep.set(false);
+                // (A mark of the clock says nothing about the rules.)
+                let shown = old.as_ref().is_some_and(|o| o.display != Display::None);
+                let same_rules = shown && !f.force && (mark == 0 || self.tick);
+                if !same_rules {
+                    self.ctx.matches.get_mut().remove(&id);
+                }
+                self.ctx.reuse.set(same_rules);
+                self.ctx.keep.set(same_rules && self.tick);
                 let (mut new, mut aux) = self.ctx.style_element(
                     id,
                     styles,
@@ -1833,6 +1880,13 @@ impl<'a> Traversal<'a> {
         forced: bool,
     ) -> NameSet {
         let own = !Arc::ptr_eq(&aux.customs, &paux.customs) || aux.grid.is_some();
+        if own
+            && let Some((_, old)) = self.store.get_mut(&id)
+            && Arc::ptr_eq(&old.customs, &aux.customs)
+            && old.grid == aux.grid
+        {
+            return NameSet::NONE;
+        }
         let new = own.then(|| aux_fingerprint(aux.customs.fingerprint(), aux.grid.as_deref()));
         let old = match new {
             Some(fp) => self.store.insert(id, (fp, aux.clone())),
@@ -3069,6 +3123,15 @@ struct Ctx<'a> {
     tree_dep: Cell<bool>,
     /// The parent asked last and the places of its children.
     known: RefCell<KnownStyles>,
+    matches: RefCell<QuickMap<NodeId, Matches>>,
+    /// The element at hand matches what it did, if [`Self::matches`] has it;
+    /// it is to be kept there.
+    reuse: Cell<bool>,
+    keep: Cell<bool>,
+    /// Whether a rule matches that was looked at depends on more than what
+    /// marks an element when it changes: on custom properties around it, on
+    /// what is in the top layer.
+    conditional: Cell<bool>,
     siblings: RefCell<(Option<NodeId>, HashMap<NodeId, u32>)>,
 }
 
@@ -3076,8 +3139,8 @@ impl<'a> Ctx<'a> {
     /// Every selector of an applicable rule that matches `id` (`pseudos`:
     /// those styling a pseudo-element, else those without), as `f(rule,
     /// selector, key)`. `key` is the specificity with the tree context in
-    /// its top bits, so contexts sort first: 0 = rules of the inner tree
-    /// (`:host`, `::slotted()`), 1 = the element's own tree, 2 = an outer
+    /// its top bits, so contexts sort first: 0 = rules of the inner trees
+    /// (`:host`, `::slotted()`; further in is lower), 1 = the element's own tree, 2 = an outer
     /// tree's `::part()` (normal declarations of outer contexts win).
     /// Author rules of the document reach shadow trees only via
     /// `::part()`; UA rules apply everywhere.
@@ -3118,6 +3181,7 @@ impl<'a> Ctx<'a> {
             if q.needs_style() {
                 // Whether it matches depends on what the parent passes on.
                 self.reads.set(NameSet::ALL);
+                self.conditional.set(true);
             }
             let customs = self.query_customs.borrow();
             let custom = |name: &str| customs.get(name).cloned();
@@ -3198,7 +3262,14 @@ impl<'a> Ctx<'a> {
         pseudos: bool,
         mut f: impl FnMut(u32, &'a Selector, u32),
     ) {
-        const INNER: u32 = 0;
+        // (The inner trees among each other, the element's own shadow tree
+        // lowest: four bits, taken from the count of ids.)
+        const HOST: u32 = 0;
+        const SLOTTED: u32 = 15;
+        let inner = |level: u32, specificity: u32| {
+            let ids = (specificity >> 20).min(63);
+            level << 26 | ids << 20 | specificity & 0xF_FFFF
+        };
         const OWN: u32 = 1 << 30;
         const OUTER: u32 = 2 << 30;
         let rules = self.rules;
@@ -3263,19 +3334,25 @@ impl<'a> Ctx<'a> {
                     && mctx.matches(sel, id)
                     && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
-                    f(off + e.rule, sel, sel.specificity | INNER);
+                    f(off + e.rule, sel, inner(HOST, sel.specificity));
                 }
             }
         }
-        // `::slotted()` rules of the shadow tree it is assigned into: the
-        // root containing the assigned slot (its nearest slot, so
-        // re-projected content uses the tree that slots it directly).
-        if let Some(slot) = doc.assigned_slot(id)
-            && let Some(root) = doc.containing_shadow_root(slot)
-            && let Some(host) = doc.shadow_host(root)
-            && let Some((ix, off)) = group(root)
-            && !ix.slotted.is_empty()
-        {
+        // `::slotted()` rules of the shadow trees it is assigned into: that
+        // of its slot, and further in those the slot itself is handed on to
+        // (a component that puts its slot into another component).
+        let slots = std::iter::successors(doc.assigned_slot(id), |&slot| doc.assigned_slot(slot));
+        for (depth, slot) in slots.enumerate() {
+            let Some(root) = doc.containing_shadow_root(slot) else {
+                break;
+            };
+            let Some(host) = doc.shadow_host(root) else {
+                break;
+            };
+            let Some((ix, off)) = group(root).filter(|(ix, _)| !ix.slotted.is_empty()) else {
+                continue;
+            };
+            let level = SLOTTED.saturating_sub(depth as u32).max(HOST + 1);
             mctx.shadow.set(Some((root, host)));
             for e in &ix.slotted {
                 let sel = sel_of(off + e.rule, e.sel);
@@ -3285,7 +3362,7 @@ impl<'a> Ctx<'a> {
                     && mctx.unscoped(|| arg.iter().any(|a| mctx.matches(a, id)))
                     && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
-                    f(off + e.rule, sel, sel.specificity | INNER);
+                    f(off + e.rule, sel, inner(level, sel.specificity));
                 }
             }
         }
@@ -3607,10 +3684,37 @@ impl<'a> Ctx<'a> {
         if !Arc::ptr_eq(&self.query_customs.borrow(), &paux.customs) {
             *self.query_customs.borrow_mut() = paux.customs.clone();
         }
-        let buf = self.match_rules(self.mctx, styles, id, el, tree);
-        let visited_buf = (visited && self.has_link_deps)
-            .then(|| self.match_rules(self.vctx, styles, id, el, tree))
-            .filter(|v| *v != buf);
+        let (reuse, keep) = match self.starting.get() {
+            true => (false, false),
+            false => (self.reuse.get(), self.keep.get()),
+        };
+        let kept = reuse.then(|| self.matches.borrow().get(&id).cloned());
+        let (buf, visited_buf, kept_customs) = match kept.flatten() {
+            Some(m) => {
+                self.has_starting.set(m.starting);
+                (m.rules, m.visited, m.customs)
+            }
+            None => {
+                #[cfg(test)]
+                MATCHED.with(|c| c.set(c.get() + 1));
+                self.conditional.set(false);
+                let buf = self.match_rules(self.mctx, styles, id, el, tree);
+                let visited_buf = (visited && self.has_link_deps)
+                    .then(|| self.match_rules(self.vctx, styles, id, el, tree))
+                    .filter(|v| *v != buf);
+                if keep && !self.conditional.get() {
+                    let matches = Matches {
+                        rules: buf.clone(),
+                        visited: visited_buf.clone(),
+                        pseudos: None,
+                        starting: self.has_starting.get(),
+                        customs: None,
+                    };
+                    self.matches.borrow_mut().insert(id, matches);
+                }
+                (buf, visited_buf, None)
+            }
+        };
 
         let inline = el.inline_style().filter(|s| !s.trim().is_empty());
         let mut reads = self.reads.get();
@@ -3655,8 +3759,21 @@ impl<'a> Ctx<'a> {
 
         let inline_block = inline.map(|s| parse_declaration_list(s, Some(self.base), self.quirks));
         let matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
-        let mut customs =
-            compute_customs(&paux.customs, &matched, self.reset_customs, &self.host(id));
+        let kept_customs = kept_customs.filter(|(of, _)| Arc::ptr_eq(of, &paux.customs));
+        let mut customs = match kept_customs {
+            Some((_, customs)) => customs,
+            None => {
+                let customs =
+                    compute_customs(&paux.customs, &matched, self.reset_customs, &self.host(id));
+                if keep
+                    && !self.tree_dep.get()
+                    && let Some(m) = self.matches.borrow_mut().get_mut(&id)
+                {
+                    m.customs = Some((paux.customs.clone(), customs.clone()));
+                }
+                customs
+            }
+        };
         if animated {
             let before = styles.get(id).map(|s| &**s);
             self.motion_customs(id.into(), &mut customs, before, cq);
@@ -3782,20 +3899,46 @@ impl<'a> Ctx<'a> {
     ) -> Vec<(PseudoElement, Arc<ComputedStyle>)> {
         *self.query_customs.borrow_mut() = aux.customs.clone();
         let rules = self.rules;
-        let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
-        self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
-            if let Some(p) = sel.pseudo {
-                // (The UA sheet has a rule for that of any element.)
-                if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
-                    return;
-                }
-                let starting = rules.get(r).rule.starting;
+        let (reuse, keep) = match self.starting.get() {
+            true => (false, false),
+            false => (self.reuse.get(), self.keep.get()),
+        };
+        let kept = |matches: &QuickMap<NodeId, Matches>| {
+            let m = matches.get(&id)?;
+            Some((m.pseudos.clone()?, m.starting))
+        };
+        let kept = reuse.then(|| kept(&self.matches.borrow())).flatten();
+        let found = match kept {
+            Some((found, starting)) => {
                 self.has_starting.set(self.has_starting.get() || starting);
-                if !starting || self.starting.get() {
-                    found.push((p, r, s));
-                }
+                found
             }
-        });
+            None => {
+                let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
+                self.conditional.set(false);
+                self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
+                    if let Some(p) = sel.pseudo {
+                        // (The UA sheet has a rule for that of any element.)
+                        if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
+                            return;
+                        }
+                        let starting = rules.get(r).rule.starting;
+                        self.has_starting.set(self.has_starting.get() || starting);
+                        if !starting || self.starting.get() {
+                            found.push((p, r, s));
+                        }
+                    }
+                });
+                if keep
+                    && !self.conditional.get()
+                    && let Some(m) = self.matches.borrow_mut().get_mut(&id)
+                {
+                    m.pseudos = Some(found.clone());
+                    m.starting |= self.has_starting.get();
+                }
+                found
+            }
+        };
         if found.is_empty() {
             return Vec::new();
         }
@@ -3864,7 +4007,9 @@ impl<'a> Ctx<'a> {
                 PseudoElement::CalendarPickerIndicator
                 | PseudoElement::DateTimeEdit
                 | PseudoElement::ColorSwatchWrapper
-                | PseudoElement::ColorSwatch => {
+                | PseudoElement::ColorSwatch
+                | PseudoElement::SliderTrack
+                | PseudoElement::SliderThumb => {
                     el.namespace == Namespace::Html
                         && el.is("input")
                         && buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
@@ -8342,6 +8487,8 @@ fn motion_now() -> std::time::Instant {
 thread_local! {
     /// Elements styled (including aux recomputations) on this thread.
     static STYLED: Cell<usize> = const { Cell::new(0) };
+    /// Those of them that rules were matched for.
+    static MATCHED: Cell<usize> = const { Cell::new(0) };
     static MOTION_NOW: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -9425,6 +9572,58 @@ mod tests {
             engine.motion_targets(&map).is_empty(),
             "finished: idle again"
         );
+    }
+
+    /// The frames of an animation use the rules matched for the first one,
+    /// until something else changes what matches; and always compute what a
+    /// style from scratch is.
+    #[test]
+    fn frames_match_rules_once() {
+        advance(0);
+        let (engine, mut doc, sheets, x) = motion_fixture(
+            "@property --n { syntax: '<number>'; inherits: true; initial-value: 0 } \
+             @keyframes go { from { --n: 0; opacity: 0 } to { --n: 100; opacity: 1 } } \
+             :root { --c: red } \
+             #x { --k: 1; animation: go 1s linear both; color: var(--c); order: 1 } \
+             #x.on { --c: lime; order: 2 } \
+             #x::before { content: 'a'; order: 3 } #x.on::before { order: 4 }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let matched = || MATCHED.with(|c| c.replace(0));
+        let input = motion_input(&doc, &sheets, &media);
+        let mut map = engine.compute_styles(&input);
+        engine.tick_motion(&input, &mut map, None);
+        matched();
+        let look = |map: &StyleMap| {
+            let (s, b) = (map.get(x).unwrap(), map.pseudo(x, PseudoElement::Before));
+            (s.color, s.order, b.unwrap().order)
+        };
+        for _ in 0..5 {
+            advance(100);
+            engine.tick_motion(&input, &mut map, None);
+        }
+        assert_eq!(matched(), 0);
+        assert_eq!(look(&map), (Color::rgb(255, 0, 0), 1, 3));
+        assert!((map.get(x).unwrap().opacity - 0.5).abs() < 1e-5);
+        assert_eq!(engine.custom_property(&doc, &map, x, "--n").unwrap(), "50");
+        // Another class: from the next style on, and in the frames after it.
+        doc.set_attribute(x, "class", "on");
+        let changes = doc.take_changes();
+        let input = motion_input(&doc, &sheets, &media);
+        engine.restyle(&input, &mut map, &changes);
+        assert_eq!(look(&map), (Color::rgb(0, 255, 0), 2, 4));
+        for _ in 0..2 {
+            advance(100);
+            engine.tick_motion(&input, &mut map, None);
+            assert_eq!(look(&map), (Color::rgb(0, 255, 0), 2, 4));
+        }
+        assert_eq!(engine.custom_property(&doc, &map, x, "--n").unwrap(), "70");
     }
 
     /// `var()` in `animation` and `transition`, whole or in part.

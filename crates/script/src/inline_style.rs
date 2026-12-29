@@ -859,10 +859,7 @@ impl InlineStyles {
         text: &str,
         (name, value, important): (&str, &str, bool),
     ) -> Option<String> {
-        let value = closed(value);
-        if ends_declaration(&value, name.starts_with("--")) {
-            return None;
-        }
+        let value = whole(value, name.starts_with("--"))?;
         let set = style.cssom_expand(name, &value, quirks, false)?;
         let mut list = self.parsed(style, quirks, text).as_ref().clone();
         for (name, value) in set {
@@ -896,6 +893,13 @@ fn shown(value: &str) -> String {
         out.push_str(part.find(',').map_or("", |i| &part[i..]));
     }
     out
+}
+
+/// `value` as a declaration may hold it; `None`: it holds what would end the
+/// declaration.
+pub(crate) fn whole(value: &str, custom: bool) -> Option<String> {
+    let value = closed(value);
+    (!ends_declaration(&value, custom)).then_some(value)
 }
 
 /// A value's unclosed strings, `(` and `[` close at its end (CSS syntax EOF

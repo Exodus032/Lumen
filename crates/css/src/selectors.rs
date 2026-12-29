@@ -903,6 +903,8 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         "-webkit-progress-value" | "-webkit-meter-optimum-value" => PseudoElement::BarValue,
         "-webkit-meter-suboptimum-value" => PseudoElement::BarFair,
         "-webkit-meter-even-less-good-value" => PseudoElement::BarPoor,
+        "-webkit-slider-runnable-track" => PseudoElement::SliderTrack,
+        "-webkit-slider-thumb" => PseudoElement::SliderThumb,
         n if n.starts_with("-webkit-datetime-edit") => PseudoElement::DateTimeEdit,
         _ => return None,
     })

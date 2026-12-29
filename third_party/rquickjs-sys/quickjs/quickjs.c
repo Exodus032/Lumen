@@ -70386,6 +70386,9 @@ static const JSClassShortDef js_domexception_class_def[] = {
     { JS_ATOM_DOMException, js_domexception_finalizer, js_domexception_mark }, /* JS_CLASS_DOM_EXCEPTION */
 };
 
+static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_val,
+                                            int argc, JSValueConst *argv);
+
 JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const char *name, JS_PRINTF_FORMAT const char *fmt, ...)
 {
     JSValue obj, js_name, js_message;
@@ -70412,6 +70415,12 @@ JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const c
     JS_FreeValue(ctx, js_name);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
+    /* Lumen patch: those the browser throws say where script was, as in V8
+       (those that script constructs do not) */
+    argv[0] = obj;
+    argv[1] = JS_UNDEFINED;
+    if (JS_IsException(js_error_capture_stack_trace(ctx, JS_UNDEFINED, 2, argv)))
+        JS_FreeValue(ctx, JS_GetException(ctx));
     return JS_Throw(ctx, obj);
 }
 

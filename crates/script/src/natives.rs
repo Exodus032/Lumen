@@ -33,8 +33,8 @@ use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::{
-    Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Persistent, Result, TypedArray,
-    Value,
+    Array, ArrayBuffer, Ctx, Exception, FromJs, Function, IntoJs, Object, Persistent, Result,
+    TypedArray, Value,
 };
 
 use crate::code::OwnFile;
@@ -758,6 +758,7 @@ fn insert(
     } else {
         vec![child]
     };
+    let reference = reference.or_else(|| doc.first_unseen_child(parent));
     for &n in &nodes {
         match reference {
             Some(r) => doc.insert_before(parent, n, r),
@@ -1311,6 +1312,70 @@ pub(crate) fn font_face_urls(
         .collect()
 }
 
+/// A list of numbers from script, an array or a typed one of 32-bit elements;
+/// short ones without an allocation.
+pub(crate) struct Numbers {
+    few: [f64; 16],
+    len: usize,
+    many: Vec<f64>,
+}
+
+impl Numbers {
+    fn collect(len: usize, mut at: impl FnMut(usize) -> Result<f64>) -> Result<Numbers> {
+        let mut out = Numbers {
+            few: [0.0; 16],
+            len,
+            many: Vec::new(),
+        };
+        if len <= out.few.len() {
+            for (i, to) in out.few[..len].iter_mut().enumerate() {
+                *to = at(i)?;
+            }
+        } else {
+            out.many = (0..len).map(at).collect::<Result<_>>()?;
+        }
+        Ok(out)
+    }
+}
+
+impl std::ops::Deref for Numbers {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        if self.len <= self.few.len() {
+            &self.few[..self.len]
+        } else {
+            &self.many
+        }
+    }
+}
+
+impl<'js> FromJs<'js> for Numbers {
+    #[allow(unsafe_code)]
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Numbers> {
+        macro_rules! typed {
+            ($($element:ty),*) => {$(
+                if let Ok(list) = TypedArray::<$element>::from_value(value.clone()) {
+                    // SAFETY: no JavaScript runs while the numbers are copied.
+                    let bytes = unsafe { list.as_bytes() };
+                    if bytes.is_none() && ctx.has_exception() {
+                        // (Detached: it has no elements.)
+                        let _ = ctx.catch();
+                    }
+                    let (list, _) = bytes.unwrap_or_default().as_chunks();
+                    let at = |i: usize| Ok(<$element>::from_ne_bytes(list[i]).into());
+                    return Numbers::collect(list.len(), at);
+                }
+            )*};
+        }
+        if !value.is_array() {
+            typed!(f32, i32, u32);
+        }
+        let array = Array::from_js(ctx, value)?;
+        Numbers::collect(array.len(), |i| array.get(i))
+    }
+}
+
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
 #[allow(unsafe_code)]
 pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
@@ -1390,7 +1455,10 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
         destination,
         cache: match cache.as_deref() {
             Some("no-store") => CacheMode::NoStore,
-            Some("reload" | "no-cache") => CacheMode::Reload,
+            Some("reload") => CacheMode::Reload,
+            Some("no-cache") => CacheMode::Validate,
+            Some("force-cache") => CacheMode::Stored,
+            Some("only-if-cached") => CacheMode::OnlyStored,
             _ => CacheMode::Default,
         },
         redirect: match redirect.as_deref() {
@@ -1903,8 +1971,11 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
         .collect();
     doc.vet_written(&written);
     s.written.set(Some(last));
-    if body.is_some() {
+    if let Some(body) = body {
         s.written_to_body.set(in_body);
+        if in_body.is_some() {
+            doc.open_body(body);
+        }
     }
 }
 
@@ -2215,6 +2286,54 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         });
         policy.unwrap_or(true)
     });
+    // `location.ancestorOrigins`.
+    def!("ancestorOrigins", |sh| -> Vec<String> {
+        sh.with_doc(|d| {
+            let all = d.security.as_ref().map_or(&[][..], |s| &s.ancestors);
+            all.iter().map(|o| o.ascii_serialization()).collect()
+        })
+    });
+    // `[feature, origin…]` for each feature of the permissions policy: of the
+    // document, or as its frame `raw` has it.
+    def!("featureLists", |sh,
+                          ctx: Ctx<'js>,
+                          raw: Option<u32>|
+     -> Result<Vec<Vec<String>>> {
+        sh.with_doc(|d| {
+            let security = match &d.security {
+                Some(security) => (**security).clone(),
+                None => lumen_common::security::DocSecurity::of_url(&d.url),
+            };
+            let lists = if let Some(raw) = raw {
+                let id = node(&ctx, d, raw)?;
+                let attr = |name| d.element(id).and_then(|e| e.attr(name));
+                let src = attr("src").filter(|_| attr("srcdoc").is_none());
+                let src = src.and_then(|src| d.resolve_url(src));
+                let url = src.filter(|u| !matches!(u.scheme(), "about" | "javascript"));
+                let mut allow = attr("allow").unwrap_or("").to_owned();
+                if attr("allowfullscreen").is_some() {
+                    allow += "; fullscreen *";
+                }
+                let container = lumen_common::security::FrameContainer {
+                    sandbox: security.sandbox,
+                    allow: Some(allow),
+                    csp: None,
+                    directive: lumen_common::csp::Directive::FrameSrc,
+                    src: url
+                        .as_ref()
+                        .map_or_else(|| security.origin.clone(), Url::origin),
+                    parent: security,
+                };
+                container.allowlists(&url.unwrap_or_else(|| d.url.clone()))
+            } else {
+                security.policy.allowlists(&security.origin)
+            };
+            Ok(lists
+                .into_iter()
+                .map(|(name, list)| std::iter::once(name.to_owned()).chain(list).collect())
+                .collect())
+        })
+    });
     // `requestPointerLock()` of a node, or its end; `false` in a sandbox
     // that forbids it.
     def!("lockPointer", |sh,
@@ -2353,25 +2472,67 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .node(id)
         .parent()
         .filter(|_| !d.is_shadow_root(id))));
-    doc_fn!("first", |ctx, d, id| opt(d.node(id).first_child()));
-    doc_fn!("last", |ctx, d, id| opt(d.node(id).last_child()));
-    doc_fn!("next", |ctx, d, id| opt(d.node(id).next_sibling()));
+    // (Of what the parser has got to: `Document::unseen`.)
+    doc_fn!("first", |ctx, d, id| opt(d
+        .children(id)
+        .find(|&c| !d.unseen(c))));
+    doc_fn!("last", |ctx, d, id| opt(match d.first_unseen_child(id) {
+        Some(unseen) => d.node(unseen).prev_sibling(),
+        None => d.node(id).last_child(),
+    }));
+    doc_fn!("next", |ctx, d, id| {
+        let mut next = d.node(id).next_sibling();
+        while let Some(n) = next.filter(|&n| d.unseen(n)) {
+            next = d.node(n).next_sibling();
+        }
+        opt(next)
+    });
     doc_fn!("prev", |ctx, d, id| opt(d.node(id).prev_sibling()));
-    doc_fn!("childIds", |ctx, d, id| ids(d.children(id)));
+    doc_fn!("childIds", |ctx, d, id| ids(d
+        .children(id)
+        .filter(|&c| !d.unseen(c))));
     doc_fn!("elementChildIds", |ctx, d, id| ids(d
         .children(id)
-        .filter(|&c| d.node(c).is_element())));
+        .filter(|&c| d.node(c).is_element() && !d.unseen(c))));
+    // The parser made the nodes `from..to`: starts the blank frames among
+    // them, whose `load` fires now.
+    def!("parsedFrames", |sh, from: u32, to: u32| -> Vec<u32> {
+        let frames = sh.with_doc(|d| {
+            (from as usize..(to as usize).min(d.len()))
+                .map(NodeId::from_index)
+                .filter(|&n| {
+                    d.element(n)
+                        .is_some_and(|e| e.namespace == Namespace::Html && e.is_frame())
+                        && d.is_connected(n)
+                })
+                .collect()
+        });
+        start_frames(&sh, frames, true)
+    });
+    // The connected ones of the nodes with the numbers `from..to`, as
+    // `[parent, how many, ids…]` for each run of siblings.
+    def!("parsed", |sh, from: u32, to: u32| -> Vec<u32> {
+        sh.with_doc(|d| {
+            let mut out: Vec<u32> = Vec::new();
+            let mut run: Option<(NodeId, usize)> = None;
+            for n in (from as usize..(to as usize).min(d.len())).map(NodeId::from_index) {
+                let Some(parent) = d.node(n).parent().filter(|_| d.is_connected(n)) else {
+                    continue;
+                };
+                match run {
+                    Some((p, at)) if p == parent => out[at] += 1,
+                    _ => {
+                        out.extend([parent.index() as u32, 1]);
+                        run = Some((parent, out.len() - 1));
+                    }
+                }
+                out.push(n.index() as u32);
+            }
+            out
+        })
+    });
     doc_fn!("connected", |ctx, d, id| d.is_connected(id));
     doc_fn!("kept", |ctx, d, id| is_kept(d, id));
-    // Whether the `async` property of a `<script>` has been set (`set`: it is
-    // now): it no longer runs as soon as it is there by default.
-    def!("scriptInOrder", |sh, id: u32, set: bool| -> bool {
-        let id = NodeId::from_index(id as usize);
-        if set {
-            sh.with_doc_mut(|d| d.put_script_in_order(id));
-        }
-        sh.with_doc(|d| d.script_in_order(id))
-    });
     // In a document without a browsing context (template contents, script-
     // created documents): custom elements stay as they are.
     doc_fn!("inert", |ctx, d, id| {
@@ -2724,6 +2885,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         Ok(changed.is_some())
     });
 
+    // Whether the script element runs in the order of insertion, unless it has
+    // `async`; `set`: from now on.
+    def!("scriptInOrder", |sh,
+                           ctx: Ctx<'js>,
+                           raw: u32,
+                           set: bool|
+     -> Result<bool> {
+        sh.with_doc_mut(|d| {
+            let id = node(&ctx, d, raw)?;
+            if set {
+                d.order_script(id);
+            }
+            Ok(d.script_in_order(id))
+        })
+    });
     def!("checkAttrName", |_sh,
                            ctx: Ctx<'js>,
                            name: String|
@@ -2744,7 +2920,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .then(|| {
                 let mut found = None;
                 d.find_elements(scope, &[ElementKey::Id(&value)], |id, e| {
-                    if e.id() == Some(value.as_str()) {
+                    if e.id() == Some(value.as_str()) && !d.unseen(id) {
                         found = Some(id);
                     }
                     found.is_none()
@@ -2777,7 +2953,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 } else {
                     e.name == *name && d.prefix(n).is_none()
                 };
-            if is {
+            if is && !d.unseen(n) {
                 found.push(n);
             }
             true
@@ -2788,7 +2964,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     doc_fn!("docPart", |ctx, d, scope, head: bool| {
         let root = d.children(scope).find(|&n| d.node(n).is_element());
         opt(root.and_then(|root| {
-            d.children(root).find(|&n| {
+            d.children(root).filter(|&n| !d.unseen(n)).find(|&n| {
                 d.element(n).is_some_and(|e| {
                     if head {
                         e.is("head")
@@ -2806,6 +2982,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                         uri: Option<String>,
                         name: String| ids(d
         .descendants(scope)
+        .filter(|&n| !d.unseen(n))
         .filter(|&n| d.element(n).is_some_and(|e| {
             (name == "*" || e.name == name)
                 && uri
@@ -2824,7 +3001,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     true => e.classes().any(|c| c.eq_ignore_ascii_case(w)),
                     false => e.has_class(w),
                 };
-                if wanted.iter().all(has) {
+                if wanted.iter().all(has) && !d.unseen(n) {
                     found.push(n);
                 }
                 true
@@ -2843,7 +3020,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.host.borrow_mut().form_sync();
         let r = sh.with_doc(|d| -> Result<lumen_common::Result<Vec<NodeId>>> {
             let scope = node(&ctx, d, raw)?;
-            Ok(sh.services.style.select(d, scope, &sel, first))
+            let mut found = sh.services.style.select(d, scope, &sel, first);
+            if let Ok(found) = &mut found {
+                found.retain(|&n| !d.unseen(n));
+            }
+            Ok(found)
         })?;
         match r {
             Ok(v) => Ok(ids(v)),
@@ -2896,7 +3077,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         })?;
         r.map_err(|e| selector_error(&ctx, &sel, &e))
     });
-    def!("body", |sh| sh.with_doc(|d| opt(d.body())));
+    def!("body", |sh| sh
+        .with_doc(|d| opt(d.body().filter(|&b| !d.unseen(b)))));
     def!("focused", |sh| sh.with_doc(|d| opt(d.focused())));
     // `:focus-visible` for script focus (Selectors 4 heuristic, as Chrome):
     // a ring when the previously focused element has one, or when nothing
@@ -3003,7 +3185,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let (context, at, before) = match pos.as_str() {
                 "beforebegin" => (parent, parent, Some(id)),
                 "afterbegin" => (Some(id), Some(id), d.node(id).first_child()),
-                "beforeend" => (Some(id), Some(id), None),
+                "beforeend" => (Some(id), Some(id), d.first_unseen_child(id)),
                 "afterend" => (parent, parent, d.node(id).next_sibling()),
                 _ => return Err(dom_err(&ctx, "SyntaxError", &format!("The value provided ('{pos}') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'."))),
             };
@@ -3011,6 +3193,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             if at == NodeId::ROOT {
                 return Err(dom_err(&ctx, "NoModificationAllowedError", "The element has no parent."));
             }
+            // (What goes beside `<head>` and `<body>` is parsed as in a body.)
+            let context = if d.element(context).is_some_and(|e| e.is("html")) {
+                d.create_node(NodeData::Element(ElementData::new("body", Vec::new())))
+            } else {
+                context
+            };
             let nodes = html.parse_fragment(d, context, &markup);
             for &c in &nodes {
                 match before {
@@ -3538,6 +3726,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("isProperty", |_sh, name: String| {
         crate::inline_style::is_property(&name)
     });
+    def!("cssWhole", |_sh, value: String, custom: bool| {
+        Nullable(crate::inline_style::whole(&value, custom))
+    });
     def!("properties", |_sh| crate::inline_style::properties());
     def!("cssRules", |_sh, text: String| {
         crate::inline_style::rule_texts(&text)
@@ -4001,7 +4192,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                         "embed" | "form" | "iframe" | "frame" | "img" | "object"
                     )
                     && e.attr("name") == Some(&name);
-                if by_name || e.id() == Some(&name) {
+                if (by_name || e.id() == Some(&name)) && !d.unseen(n) {
                     iframes |= by_name && e.is_frame();
                     ids.push(n.index() as u32);
                 }
@@ -4200,9 +4391,17 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         }
         result
     });
-    def!("docUnblock", |sh| {
-        if let Some(parser) = sh.script_parser.borrow_mut().as_mut() {
-            parser.blocker = None;
+    // The parser no longer waits for the script `id`. (What that one wrote
+    // may have made it wait for another meanwhile: false then.)
+    def!("docUnblock", |sh, id: u32| -> bool {
+        let id = Some(NodeId::from_index(id as usize));
+        let mut parser = sh.script_parser.borrow_mut();
+        match parser.as_mut() {
+            Some(parser) if parser.blocker.is_none() || parser.blocker == id => {
+                parser.blocker = None;
+                true
+            }
+            _ => false,
         }
     });
     def!("docClose", |sh| {
@@ -6072,7 +6271,8 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         *sh.window_name.borrow_mut() = name;
     });
     def!("frameList", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
-        let info = sh.host.borrow_mut().frame_list();
+        let mut info = sh.host.borrow_mut().frame_list();
+        sh.with_doc(|d| info.retain(|f| !d.unseen(f.element)));
         *sh.frame_names.borrow_mut() = info
             .iter()
             .filter(|f| !f.name.is_empty())
