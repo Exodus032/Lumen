@@ -22,7 +22,11 @@ const getters = (o, map) => {
   }
 };
 const members = (o, map) => { for (const k of Object.keys(map)) Object.defineProperty(o, k, { value: map[k], writable: true, enumerable: true, configurable: true }); };
-const domErr = (name, msg) => new DOMException(msg || name, name);
+// (Exceptions of the browser say where script was; one that script makes does
+// not.)
+const captureStack = Error.captureStackTrace;
+const withStack = e => { captureStack(e, domErr); return e; };
+const domErr = (name, msg) => withStack(new DOMException(msg || name, name));
 
 // ---------------------------------------------------------------------------
 // Events (single target: no tree, no retargeting).

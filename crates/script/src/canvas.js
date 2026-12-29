@@ -614,7 +614,7 @@ function elementLang(k) {
   for (; id !== null && id !== undefined; id = N.parent(id)) { const lang = N.getAttr(id, 'lang'); if (lang) return lang; }
   return '';
 }
-const DOCUMENT = G.HTMLElement !== undefined;
+const DOCUMENT = I.ours.HTMLElement !== undefined;
 function attrDim(el, name, def) {
   const raw = N.getAttr(nid(el), name);
   if (raw == null) return def;
@@ -624,7 +624,7 @@ function attrDim(el, name, def) {
 // (`VideoFrame` only when script can have one.)
 const isFrame = v => I.VideoFrame !== undefined && v instanceof I.VideoFrame;
 function sourceInfo(img) {
-  const HC = G.HTMLCanvasElement;
+  const HC = I.ours.HTMLCanvasElement;
   if (!img || typeof img !== 'object') return null;
   if (HC && img instanceof HC) {
     const st = STATES.get(img);
@@ -1091,7 +1091,7 @@ function makeImageBitmapFrom(source, crop, options) {
       unused.unregister(off);
       resolve(makeBitmap(s.handle, dw, dh, straight));
     };
-    const HC = G.HTMLCanvasElement;
+    const HC = I.ours.HTMLCanvasElement;
     if (HC && source instanceof HC) { flushAll(); const info = sourceInfo(source); deliver(info && info.id ? C.copy(info.id) : 0); }
     else if (source instanceof OffscreenCanvas) { flushAll(); const info = sourceInfo(source); deliver(info.id ? C.copy(info.id) : 0); }
     else if (source instanceof ImageBitmap) {

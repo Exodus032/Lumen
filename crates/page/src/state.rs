@@ -539,6 +539,9 @@ pub(crate) struct DocState {
     pub(crate) askers: Vec<crate::host::HostLink>,
     /// Scripts `document.write` made (for content security policies).
     written_scripts: HashSet<NodeId>,
+    /// External scripts that run in the order they were inserted in
+    /// ([`Document::script_in_order`]), with what became of their fetch.
+    ordered_scripts: VecDeque<(NodeId, Option<Task>)>,
     /// `integrity` of module scripts by URL, from the import maps.
     pub(crate) module_integrity: HashMap<String, String>,
     /// Navigations of frames without an engine yet.
@@ -877,6 +880,7 @@ impl DocState {
             askers: Vec::new(),
             module_integrity: HashMap::new(),
             written_scripts: HashSet::new(),
+            ordered_scripts: VecDeque::new(),
             early_openings: Vec::new(),
             leaving: Default::default(),
             user_activated: false,
@@ -2430,6 +2434,8 @@ impl DocState {
         }
         self.started.remove(&node);
         self.written_scripts.remove(&node);
+        self.ordered_scripts.retain(|(n, _)| *n != node);
+        self.run_ordered_scripts();
         self.links.remove(&node);
         self.link_events.remove(&node);
         self.forms.purge(node);
@@ -2497,6 +2503,7 @@ impl DocState {
             return;
         };
         let src = el.script_src().map(str::to_owned);
+        let in_order = !el.has_attr("async") && self.doc.script_in_order(node);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -2526,6 +2533,9 @@ impl DocState {
             {
                 Some(url) => {
                     fetch.map_integrity(kind, &url, &self.module_integrity);
+                    if in_order {
+                        self.ordered_scripts.push_back((node, None));
+                    }
                     self.loader.push(
                         Target::Script {
                             node,
@@ -2559,6 +2569,14 @@ impl DocState {
                     external: false,
                 }));
             }
+        }
+    }
+
+    /// Those of the scripts that run in order whose turn it is.
+    fn run_ordered_scripts(&mut self) {
+        while let Some((_, Some(_))) = self.ordered_scripts.front() {
+            let next = self.ordered_scripts.pop_front();
+            self.tasks.extend(next.and_then(|(_, task)| task));
         }
     }
 
@@ -2799,7 +2817,7 @@ impl DocState {
                     }
                 }
                 (Target::Script { node, kind, url }, Payload::Script(source)) => {
-                    self.tasks.push_back(match source {
+                    let task = match source {
                         Some(source) => Task::Script(ReadyScript {
                             node,
                             kind,
@@ -2812,7 +2830,15 @@ impl DocState {
                             EventTarget::Node(node),
                             DomEvent::simple("error", false, false),
                         ),
-                    });
+                    };
+                    let mut ordered = self.ordered_scripts.iter_mut();
+                    match ordered.find(|(n, _)| *n == node) {
+                        Some(waiting) => {
+                            waiting.1 = Some(task);
+                            self.run_ordered_scripts();
+                        }
+                        None => self.tasks.push_back(task),
+                    }
                 }
                 (
                     Target::Sheet {

@@ -969,8 +969,11 @@ fn notifications_reach_the_worker_and_it_may_open_a_window() {
 #[test]
 fn navigation_preload_is_real() {
     let sw = r#"
-self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+let early = 'none';
+// (The worker that is being activated is the active one.)
+self.addEventListener('activate', e => e.waitUntil(registration.navigationPreload.disable().then(() => { early = 'allowed'; }, e => { early = e.name; }).then(() => clients.claim())));
 self.addEventListener('fetch', e => {
+  if (e.request.url.endsWith('/early')) e.respondWith(new Response(early));
   if (e.request.url.endsWith('/page')) e.respondWith((async () => {
     const r = await e.preloadResponse;
     return new Response(r ? [r.type, r.status, r.url, await r.text(), e.clientId, e.resultingClientId.length, e.request.mode, e.request.redirect, e.request.destination].join() : 'none');
@@ -989,6 +992,13 @@ self.addEventListener('fetch', e => {
         Duration::from_secs(15),
         controlled,
         "true"
+    ));
+    f.run("fetch('/early').then(r => r.text()).then(t => { window.early = t; });");
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(5),
+        "String(window.early)",
+        "allowed"
     ));
     let url = lumen_common::Url::parse("https://example.com/page").unwrap();
     let navigate = || {
