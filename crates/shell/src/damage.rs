@@ -383,7 +383,10 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
     let mut damage = Damage::default();
     let mut scopes = Scopes::default();
     let (mut a, mut b) = (old, new);
+    // So many items further on are others in the same order.
+    let mut paired = 0usize;
     while !(a.is_empty() && b.is_empty()) {
+        let first = new.len() - b.len();
         if let ([x, ..], [y, ..]) = (a, b) {
             let alike = same(x, y);
             if alike {
@@ -395,29 +398,37 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
                     damage.add(scopes.area(area));
                 }
                 scopes.push(area, spreads(x) || spreads(y));
-                marks.items.push((new.len() - b.len()) as u32);
+                marks.items.push(first as u32);
+            } else if paired > 0 {
+                if closes(x) || closes(y) {
+                    return None;
+                }
+                let areas = match picture_changes(x, y) {
+                    Some(areas) => areas,
+                    None => [x, y].iter().filter_map(|i| i.bounds()).collect(),
+                };
+                for r in areas {
+                    damage.add(scopes.area(r));
+                }
+                marks.items.push(first as u32);
             }
-            if alike || x.opens() && y.opens() {
+            if alike || x.opens() && y.opens() || paired > 0 {
                 (a, b) = (&a[1..], &b[1..]);
+                paired = paired.saturating_sub(1);
                 continue;
             }
         }
         let (i, j) = resync(a, b)?;
         let kind = |i: &DisplayItem| (i.opens(), closes(i));
-        let first = new.len() - b.len();
-        let pairs = a[..i].iter().zip(&b[..j]);
-        marks.moved_on |= i != j || pairs.clone().any(|(x, y)| kind(x) != kind(y));
-        let others = pairs.enumerate().filter(|(_, (x, y))| !same(x, y));
-        marks.items.extend(others.map(|(n, _)| (first + n) as u32));
-        if let ([x], [y]) = (&a[..i], &b[..j])
-            && let Some(changed) = picture_changes(x, y)
-        {
-            for r in changed {
-                damage.add(scopes.area(r));
-            }
-            (a, b) = (&a[1..], &b[1..]);
+        let mut pairs = a[..i].iter().zip(&b[..j]);
+        if i == j && pairs.all(|(x, y)| kind(x) == kind(y)) {
+            paired = i;
             continue;
         }
+        marks.moved_on = true;
+        let others = a[..i].iter().zip(&b[..j]).enumerate();
+        let others = others.filter(|(_, (x, y))| !same(x, y));
+        marks.items.extend(others.map(|(n, _)| (first + n) as u32));
         for changed in [&a[..i], &b[..j]] {
             let depth = scopes.open.len();
             for item in changed {
@@ -1592,5 +1603,31 @@ mod tests {
         assert_eq!(named(&old, &new), (vec![2, 6], false));
         new.remove(4);
         assert!(named(&old, &new).1);
+        // Neighbours in different scopes, from the last item of one into the
+        // next: bobbing letters.
+        let word = |dy: f32| {
+            let clip = |y: f32| DisplayItem::PushClip {
+                rect: Rect::new(20.0, y, 30.0, 30.0),
+                radii: CornerRadii::ZERO,
+            };
+            let mut items = old.clone();
+            items.extend([
+                clip(300.0),
+                rect_item(20.0, 300.0 + dy, 9.0, 9.0),
+                DisplayItem::PopClip,
+                rect_item(30.0, 300.0 + dy, 9.0, 9.0),
+                clip(300.0 + dy),
+                rect_item(40.0, 300.0 + dy, 9.0, 9.0),
+                DisplayItem::PopClip,
+            ]);
+            items.push(rect_item(0.0, 400.0, 10.0, 10.0));
+            items
+        };
+        let (old, new) = (word(0.0), word(2.0));
+        assert_eq!(named(&old, &new), (vec![10, 12, 13, 14], false));
+        let damage = list_damage(&list(old), &list(new.clone()));
+        for r in settled(damage, &list(new), Point::ZERO) {
+            assert!(r.y >= 300.0 && r.max_y() <= 332.0, "{r:?}");
+        }
     }
 }
