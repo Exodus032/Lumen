@@ -166,19 +166,28 @@ pub fn read_frame(
     })
 }
 
-/// Threads of one decoder, enough for 1080p at 60 frames per second. By
-/// default it starts one per core and waits for all of them, which takes
-/// about twice as long on a busy machine.
-const WORKERS: u32 = 4;
+/// Threads of one decoder for pictures of so many pixels: four are enough for
+/// 1080p at 60 frames per second. By default it starts one per core and waits
+/// for all of them, which takes about twice as long on a busy machine. Small
+/// pictures need no company: waiting for each other takes four threads half
+/// again the time one needs for all.
+fn workers(pixels: u64) -> u32 {
+    if (1..=1280 * 1024).contains(&pixels) {
+        1
+    } else {
+        4
+    }
+}
 
 /// Have a decoder's threads share each frame instead of decoding several
 /// ahead: 30 MB instead of 79 (H.264) and 122 instead of 246 (HEVC) at 1080p,
-/// and still more than 60 frames per second.
-pub fn limit_memory(transform: &IMFTransform) {
+/// and still more than 60 frames per second. `pixels`: of a picture, 0 if
+/// that is not known.
+pub fn limit_memory(transform: &IMFTransform, pixels: u64) {
     // SAFETY: attribute writes on a valid transform.
     if let Ok(attributes) = unsafe { transform.GetAttributes() } {
         // An optimization: older decoders may refuse it.
-        let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, WORKERS) };
+        let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, workers(pixels)) };
         let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
     }
 }

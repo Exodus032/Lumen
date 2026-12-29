@@ -13,6 +13,9 @@
 //! through [`CanvasService::create`] when the element is recycled or the
 //! document goes away.
 
+use std::sync::Arc;
+
+use crate::image::ImageRef;
 use crate::text::TextSystem;
 
 /// A bitmap: premultiplied RGBA8 in the canvas store, straight RGBA8 from
@@ -27,10 +30,66 @@ pub struct CanvasImage {
     pub origin_clean: bool,
 }
 
+/// The picture of an `<img>`/`<video>` for a canvas (premultiplied RGBA8):
+/// games draw large ones with every frame, so its pixels are not copied.
+#[derive(Clone, Debug)]
+pub struct ElementImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: ElementPixels,
+    /// See [`CanvasImage::origin_clean`].
+    pub origin_clean: bool,
+}
+
+/// `width * height * 4` bytes, whoever has them.
+#[derive(Clone, Debug)]
+pub enum ElementPixels {
+    Own(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+    Image(ImageRef),
+}
+
+impl std::ops::Deref for ElementPixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            ElementPixels::Own(pixels) => pixels,
+            ElementPixels::Shared(pixels) => pixels,
+            ElementPixels::Image(image) => &image.pixels,
+        }
+    }
+}
+
+impl From<CanvasImage> for ElementImage {
+    fn from(image: CanvasImage) -> ElementImage {
+        ElementImage {
+            width: image.width,
+            height: image.height,
+            pixels: ElementPixels::Own(image.pixels),
+            origin_clean: image.origin_clean,
+        }
+    }
+}
+
+impl From<ElementImage> for CanvasImage {
+    fn from(image: ElementImage) -> CanvasImage {
+        CanvasImage {
+            width: image.width,
+            height: image.height,
+            pixels: match image.pixels {
+                ElementPixels::Own(pixels) => pixels,
+                shared => shared.to_vec(),
+            },
+            origin_clean: image.origin_clean,
+        }
+    }
+}
+
 /// What a batch of drawing commands may read besides its own surface.
 pub trait CanvasSources {
     /// Pixels of the `<img>`/`<video>` with this node index (premultiplied).
-    fn element(&mut self, node: u32) -> Option<CanvasImage>;
+    fn element(&mut self, node: u32) -> Option<ElementImage>;
 
     /// Whether the drawing realm may use the surface `handle`: handles are
     /// process-wide, so another document's must not resolve.

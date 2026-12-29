@@ -4458,7 +4458,7 @@ impl ScriptHost for DocState {
         .map(|(source, _)| source.url.to_string())
     }
 
-    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::ElementImage> {
         self.pictures_used = true;
         DocState::image_pixels(self, element)
     }

@@ -205,7 +205,7 @@ pub enum NavigateResult {
     KeepScroll,
 }
 
-use crate::canvas::CanvasImage;
+use crate::canvas::ElementImage;
 use crate::dom::{Document, NodeId};
 use crate::forms::{TextSelection, Validity};
 use crate::geom::{Point, Rect, Size};
@@ -1167,7 +1167,7 @@ pub trait ScriptHost {
     /// Decoded pixels of an `<img>` or the current frame of a `<video>`
     /// (`drawImage`, `createPattern`, `createImageBitmap`): premultiplied
     /// RGBA8, `None` while not loaded. Default: no pixels (test hosts).
-    fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<ElementImage> {
         let _ = element;
         None
     }

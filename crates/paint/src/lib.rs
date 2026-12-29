@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bands;
 mod builder;
 mod busy;
 pub mod canvas;

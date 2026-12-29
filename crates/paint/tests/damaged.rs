@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
+use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, ElementImage, HitTest};
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::image::ImageDecoder;
 use lumen_damage::{Check, Meter, shape};
@@ -198,13 +198,14 @@ const SVG_WORDS: &[&str] = &[
 struct NoSources;
 
 impl CanvasSources for NoSources {
-    fn element(&mut self, node: u32) -> Option<CanvasImage> {
-        (node < 4).then(|| CanvasImage {
+    fn element(&mut self, node: u32) -> Option<ElementImage> {
+        let image = CanvasImage {
             width: 3,
-            height: node + 1,
-            pixels: vec![200; 12 * (node as usize + 1)],
+            height: node.min(3) + 1,
+            pixels: vec![200; 12 * (node.min(3) as usize + 1)],
             origin_clean: true,
-        })
+        };
+        (node < 4).then(|| image.into())
     }
 
     fn surface(&mut self, _handle: u32) -> bool {

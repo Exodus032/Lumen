@@ -17,6 +17,7 @@ pub(crate) struct Placed {
 }
 
 /// Rows and columns `x0..x1`, `y0..y1` of a destination of `width` pixels.
+#[derive(Clone)]
 pub(crate) struct Area {
     pub x: std::ops::Range<usize>,
     pub y: std::ops::Range<usize>,
@@ -46,6 +47,30 @@ fn cut(row: &mut [[u8; 4]], cover: &[u8]) {
 /// Bits of a weight; colors take 8 more, which leaves the sign of 16.
 const BITS: u32 = 7;
 const ONE: u32 = 1 << BITS;
+
+/// Each pixel of `to` becomes that of `new` as far as `cover` says.
+pub(crate) fn fade_to(to: &mut [u8], new: &[u8], cover: &[u8]) {
+    // Most masks are set or empty but for a few corners.
+    const RUN: usize = 32;
+    let runs = to.chunks_mut(RUN * 4).zip(new.chunks(RUN * 4));
+    for ((to, new), cover) in runs.zip(cover.chunks(RUN)) {
+        if cover.iter().fold(255, |all, &c| all & c) == 255 {
+            to.copy_from_slice(new);
+            continue;
+        }
+        if cover.iter().fold(0, |any, &c| any | c) == 0 {
+            continue;
+        }
+        let to = to.as_chunks_mut::<4>().0.iter_mut();
+        for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
+            let (c, rest) = (u16::from(c), 255 - u16::from(c));
+            *to = std::array::from_fn(|k| {
+                let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
+                ((v + (v >> 8)) >> 8) as u8
+            });
+        }
+    }
+}
 
 /// The two source pixels and the weight of the second for destination pixel
 /// `at`.
@@ -248,7 +273,10 @@ pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     let (many, few) = src.as_chunks::<8>();
     let (many_dst, few_dst) = dst.as_chunks_mut::<8>();
     for (d, s) in many_dst.iter_mut().zip(many) {
-        blend(d, s);
+        // (Snow, a canvas over a page: most of it is nothing.)
+        if s.as_flattened() != [0; 32] {
+            blend(d, s);
+        }
     }
     for (d, s) in few_dst.iter_mut().zip(few) {
         blend(std::array::from_mut(d), &[*s]);
