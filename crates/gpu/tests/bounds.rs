@@ -392,8 +392,8 @@ fn a_canvas_at_rest_keeps_what_is_needed() {
         &[
             image(1, 4),
             image(2, 4),
-            paint(1, [1.0; 4]),
-            paint(2, [1.0; 4]),
+            paint(1, [1f32.to_bits(); 4]),
+            paint(2, [1f32.to_bits(); 4]),
         ],
     );
     let rest = std::time::Duration::from_millis(3500);
@@ -405,7 +405,7 @@ fn a_canvas_at_rest_keeps_what_is_needed() {
     std::thread::sleep(rest);
     assert_eq!((red(1), red(2)), (Some(0), Some(255)));
     // It goes on, and may lose an image that rests.
-    run(&card, &[paint(1, [1.0; 4])]);
+    run(&card, &[paint(1, [1f32.to_bits(); 4])]);
     assert_eq!(show(&[1, 7]), 255);
     std::thread::sleep(rest);
     run(&card, &[Command::DropImage { id: 1 }, image(3, 4)]);
