@@ -2940,7 +2940,9 @@ impl TabManager {
                 if t.loading {
                     t.pending_scroll = Some(p);
                 }
-                t.scroll = t.clamp(p, viewport);
+                // (It may lie below the end of the frame here: what was added
+                // to the page and scrolled to comes with the next one.)
+                t.scroll = Point::new(p.x.max(0.0), p.y.max(0.0));
                 visible
             }
             EngineEvent::EvalResult(_) => false,
