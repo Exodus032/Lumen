@@ -3,7 +3,8 @@
 //! It is for the few that keep the processor busy: small ones cost less than
 //! the way to the card and back, and many at once would wait for each other.
 //! The first one brings the driver along, some 70 MB whatever its size: it has
-//! to be large, or to have played for a while; others may join it. While a
+//! to be large, or to have played for a while where it is seen well; others may
+//! join it. The short silent films that pages move with stay away. While a
 //! game has the screen the card is its alone. Whoever loses the card moves to
 //! an ordinary decoder at the next keyframe, so that nobody sees it.
 
@@ -19,6 +20,8 @@ const LEAST: u64 = 640 * 360;
 const FIRST: u64 = 3840 * 2160;
 /// The same if its decoder needs as much memory as the driver.
 const HEAVY: u64 = 1920 * 1080;
+/// Pixels of one on the screen that is worth the driver because it goes on.
+const WATCHED: u64 = 848 * 480;
 /// Pixels a second that are worth the driver, once the film goes on: 720p with
 /// 30 pictures a second takes a quarter of a processor core, 1080p a half; on
 /// the card it is 7 and 12 percent.
@@ -88,8 +91,10 @@ pub struct Wish {
     pub shown: Option<(u32, u32)>,
     /// The processor does not keep up with it.
     pub late: bool,
-    /// Pictures a second; 0 = not known yet.
+    /// Pictures a second, once it has played for a while; 0 = not yet.
     pub rate: u32,
+    /// Short and not heard: part of the page rather than something to watch.
+    pub brief: bool,
     /// Its ordinary decoder needs as much memory as the driver (HEVC: 107 MB
     /// for 1080p, 146 MB with ten bits; H.264 and VP9: 30 to 40).
     pub heavy: bool,
@@ -102,15 +107,16 @@ impl Wish {
         if any_size() {
             return (all >= LEAST).then_some(all);
         }
-        let least = if self.late || others || all * u64::from(self.rate) >= BUSY {
+        let shown = self.shown.map_or(all, pixels);
+        let lasting = all * u64::from(self.rate) >= BUSY && shown >= WATCHED;
+        let least = if self.late || !self.brief && (others || lasting) {
             LEAST
         } else if self.heavy {
             HEAVY
         } else {
             FIRST
         };
-        let seen = self.shown.is_none_or(|shown| pixels(shown) >= LEAST);
-        (all >= least && seen).then_some(all)
+        (all >= least && shown >= LEAST).then_some(all)
     }
 }
 
@@ -214,6 +220,7 @@ mod tests {
             shown: None,
             late: false,
             rate: 0,
+            brief: false,
             heavy: false,
         }
     }
@@ -273,6 +280,22 @@ mod tests {
             rate,
             ..wish(height)
         };
+        // Not where it is small, nor what a page moves with, which does not
+        // join others either.
+        let small = Wish {
+            shown: Some((800, 450)),
+            ..fast(1080, 30)
+        };
+        assert!(places.claim(small).is_none());
+        let brief = Wish {
+            brief: true,
+            ..fast(1080, 60)
+        };
+        assert!(places.claim(brief).is_none());
+        let watched = places.claim(fast(1080, 30)).unwrap();
+        assert!(places.claim(brief).is_none());
+        assert!(places.claim(small).is_some());
+        drop(watched);
         for (height, rate, card) in [
             (1080, 0, false),
             (1080, 24, true),
