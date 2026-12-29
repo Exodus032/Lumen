@@ -3953,8 +3953,8 @@ impl Ctx<'_> {
         }
     }
 
-    /// Have the surface of a video draw its picture into the pixmap itself.
-    /// `false`: it does not.
+    /// Have the surface of a video draw what shows of its picture into the
+    /// pixmap itself. `false`: it does not.
     #[allow(clippy::too_many_arguments)]
     fn moving_picture(
         &mut self,
@@ -3975,13 +3975,12 @@ impl Ctx<'_> {
             depth: 0,
         };
         let (picture, shown) = here.picture(rect, size, fit, position);
-        if shown.width() <= 0.0 || shown.height() <= 0.0 {
-            return false;
-        }
         let shown = shown.snap();
         let area = shown.intersect(clip.rect);
         if area.is_empty() {
-            return false;
+            // Beside the picture nothing of it is needed, least of all an
+            // image: a frame is drawn in parts, and these are its bars.
+            return surface.has_frame();
         }
         let straight = match opacity >= 1.0 {
             true => self.uncut_rows(clip, shown).intersect(area),
