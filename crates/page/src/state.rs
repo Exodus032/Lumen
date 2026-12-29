@@ -660,8 +660,28 @@ impl DocState {
         let container =
             std::iter::successors(self.doc.flat_parent(node), |&p| self.doc.flat_parent(p))
                 .find(|&p| !inline(p))
-                .and_then(|p| self.layout.first_fragment_for(p))
-                .map(|f| f.content_box());
+                .and_then(|p| {
+                    let content = self.layout.first_fragment_for(p)?;
+                    let shown = self
+                        .layout
+                        .document_rects_in(
+                            p,
+                            self.styles.get(p),
+                            self.viewport.scroll,
+                            &self.geometry,
+                        )
+                        .into_iter()
+                        .next()?;
+                    // (Transforms move and scale it like the box itself.)
+                    let (own, content) = (content.rect, content.content_box());
+                    let scale = if own.width > 0.0 {
+                        shown.width / own.width
+                    } else {
+                        1.0
+                    };
+                    let x = shown.x + (content.x - own.x) * scale;
+                    Some(Rect::new(x, 0.0, content.width * scale, 0.0))
+                });
         let mut out: Vec<Rect> = own.into_iter().filter(|r| r.width > 0.0).collect();
         for b in blocks {
             for r in self.layout.document_rects_in(

@@ -131,8 +131,7 @@ pub fn user_agent_for(url: &Url) -> &'static str {
 /// processed in script, ~2.3 s each), ebay, hm.com (and its consent banner
 /// host hmgroup.com) and tesco.com (Akamai "Access Denied"), itv.com, asos.com and its asos-media.com images (the connection stalls),
 /// expedia.co.uk (bot check), instagram.com, facebook.com and netflix.com (a
-/// plainer page), but not duckduckgo.com, whose html search answers the
-/// Chrome name without results, bing.com (no feed) and bilibili.com (whoever
+/// plainer page), bing.com (no feed) and bilibili.com (whoever
 /// names WebKit but none of its browsers is told to get a newer one). Not
 /// duckduckgo.com: html.duckduckgo.com, the default search, answers the Chrome
 /// name without results. Not a default: Cloudflare challenges a

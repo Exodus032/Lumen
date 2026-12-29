@@ -1365,6 +1365,19 @@ impl<'a> MatchCtx<'a> {
         }
     }
 
+    /// The document element, also of a script-created document (a fragment
+    /// marked `#doc`: `DOMParser`, `createHTMLDocument`).
+    pub fn is_root(&self, id: NodeId) -> bool {
+        match self.doc.node(id).parent() {
+            Some(NodeId::ROOT) => true,
+            Some(p) => self
+                .doc
+                .element(p)
+                .is_some_and(|e| e.name == "#document-fragment" && e.has_attr("#doc")),
+            None => false,
+        }
+    }
+
     fn match_simple(&self, s: &Simple, id: NodeId) -> bool {
         let el = self.el(id);
         match s {
@@ -1379,16 +1392,7 @@ impl<'a> MatchCtx<'a> {
             Simple::Class(c) if self.quirks => el.classes().any(|x| self.eq_ident(x, c)),
             Simple::Class(c) => el.attr("class").is_some_and(|list| has_token(list, c)),
             Simple::Attr(a) => match_attr(el, a),
-            // The document element, also of a script-created document (a
-            // fragment marked `#doc`: `DOMParser`, `createHTMLDocument`).
-            Simple::Root => match self.doc.node(id).parent() {
-                Some(NodeId::ROOT) => true,
-                Some(p) => self
-                    .doc
-                    .element(p)
-                    .is_some_and(|e| e.name == "#document-fragment" && e.has_attr("#doc")),
-                None => false,
-            },
+            Simple::Root => self.is_root(id),
             Simple::Scope => match self.scope {
                 Some(s) => s == id,
                 None => self.doc.node(id).parent() == Some(NodeId::ROOT),
@@ -1781,24 +1785,6 @@ impl Selector {
             }
         }
         key
-    }
-
-    /// The tags the subject has one of, when an `:is()` of it says so.
-    pub fn subject_tags(&self) -> Option<Vec<&str>> {
-        self.compounds[0].iter().find_map(|s| {
-            let Simple::Is(list) = s else { return None };
-            let mut tags = Vec::with_capacity(list.len());
-            for sel in list {
-                let tag = sel.compounds[0].iter().find_map(|s| match s {
-                    Simple::Tag { lower, .. } => Some(&**lower),
-                    _ => None,
-                })?;
-                if !tags.contains(&tag) {
-                    tags.push(tag);
-                }
-            }
-            (!tags.is_empty()).then_some(tags)
-        })
     }
 
     /// True if the selector can never match (e.g. an unsupported

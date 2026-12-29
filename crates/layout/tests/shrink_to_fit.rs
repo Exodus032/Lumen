@@ -292,3 +292,87 @@ fn template_areas_make_tracks() {
     assert_eq!(page.rect("d"), Rect::new(100.0, 30.0, 500.0, 10.0));
     assert_eq!(page.rect("e"), Rect::new(0.0, 50.0, 100.0, 10.0));
 }
+
+/// The breaks Chromium chooses: `balance` leaves the least sum of squares
+/// free, in the first paragraph; `pretty` ends no paragraph with a short
+/// single word and changes no line before its last four.
+#[test]
+fn breaks_of_balanced_and_pretty_text() {
+    let lines = |style: &str, text: &str| {
+        let words: Vec<String> = (text.split(' '))
+            .map(|w| match w {
+                "br" => "<br>".to_owned(),
+                w => format!("<i style='width: {w}0px'></i>"),
+            })
+            .collect();
+        // (Without spaces: an atom may be broken after.)
+        let page = load(&format!(
+            "{BASE}<style>i {{ display: inline-block; height: 10px; vertical-align: top }}</style>\
+             <div style='width: 100px; line-height: 10px; text-wrap: {style}'>{}</div>",
+            words.concat()
+        ));
+        let mut widths: Vec<(f32, f32)> = Vec::new();
+        for f in page.tree.fragments.iter().filter(|f| f.rect.height == 10.0) {
+            if f.style.display != lumen_common::style::Display::InlineBlock {
+                continue;
+            }
+            match widths.last_mut() {
+                Some((y, w)) if *y == f.rect.y => *w += f.rect.width,
+                _ => widths.push((f.rect.y, f.rect.width)),
+            }
+        }
+        (widths.iter())
+            .map(|(_, w)| (w / 10.0).to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(lines("wrap", "4 3 3 2"), "10 2");
+    assert_eq!(lines("pretty", "4 3 3 2"), "7 5");
+    assert_eq!(lines("balance", "4 3 3 2"), "7 5");
+    // Two words, or one of a third of the width: nothing to do.
+    assert_eq!(lines("pretty", "4 3 3 1 1"), "10 2");
+    assert_eq!(lines("pretty", "4 3 3 4"), "10 4");
+    // The line before gives as little as it can.
+    assert_eq!(lines("pretty", "4 2 2 1 2"), "8 3");
+    assert_eq!(lines("balance", "4 2 2 1 2"), "6 5");
+    // Only the first paragraph is balanced.
+    assert_eq!(lines("balance", "4 3 3 2 br 4 3 3 2"), "7 5 10 2");
+    // Balanced up to six lines.
+    let long = |n: usize| ["5 5"; 9][..n].join(" ") + " 2";
+    assert_eq!(lines("balance", &long(6)), "10 10 10 10 10 10 2");
+    assert_eq!(lines("balance", &long(5)), "10 10 10 10 5 7");
+    assert_eq!(lines("pretty", &long(6)), "10 10 10 10 10 5 7");
+}
+
+/// Rows of `fit-content()`: a definite minimum height is what an item asks
+/// for, and items over several rows do not grow one that is full
+/// (Chromium's numbers; lichess.org's news stood 95 px too low).
+#[test]
+fn fit_content_rows() {
+    let rows = |rows: &str, over: u32, style: &str| {
+        let page = load(&format!(
+            "{BASE}<style>i {{ display: block }}</style>
+             <div style='display: grid; row-gap: 15px; grid-template-rows: {rows}'>
+             <i style='grid-area: 1/1/3; height: {over}px'></i>
+             <u id=a style='display: block; grid-area: 1/2; {style}'><i style='height: 800px'></i></u>
+             <u id=b style='display: block; grid-area: 2/2; overflow: hidden'><i style='height: 200px'></i></u></div>"
+        ));
+        (page.rect("a").height, page.rect("b").height)
+    };
+    let least = "min-height: 224px";
+    assert_eq!(
+        rows(
+            "fit-content(0px)",
+            428,
+            "min-height: 224px; overflow: hidden"
+        ),
+        (224.0, 200.0)
+    );
+    assert_eq!(rows("fit-content(0px)", 428, least), (224.0, 200.0));
+    assert_eq!(rows("fit-content(300px)", 428, least), (300.0, 200.0));
+    // What is missing is shared.
+    assert_eq!(
+        rows("fit-content(0px) fit-content(200px)", 499, least),
+        (254.0, 230.0)
+    );
+}

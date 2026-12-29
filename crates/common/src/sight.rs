@@ -201,7 +201,9 @@ impl BoxIndex {
         // Nearly every fragment is of a node nobody asks about.
         let mut asked: Vec<u64> = Vec::new();
         for n in nodes {
-            if self.boxes.insert(n, None).is_none() {
+            // (Those found before stay.)
+            if let std::collections::hash_map::Entry::Vacant(new) = self.boxes.entry(n) {
+                new.insert(None);
                 let word = n.index() / 64;
                 if asked.len() <= word {
                     asked.resize(word + 1, 0);

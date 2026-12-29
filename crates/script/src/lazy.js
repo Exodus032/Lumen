@@ -1948,12 +1948,7 @@ getters(DOMTokenList.prototype, {
 defineProps(DOMTokenList.prototype, {
   item(i) { return tokens(this)[i >>> 0] ?? null; },
   contains(s) {
-    s = String(s);
-    const v = N.getAttr(this[KEY][0], this[KEY][1]);
-    if (!v || !s || /[ \t\n\f\r]/.test(s)) return false;
-    // Hot in page loops: no array for plain space-separated values.
-    if (!/[\t\n\f\r]/.test(v)) return (' ' + v + ' ').indexOf(' ' + s + ' ') >= 0;
-    return tokens(this).includes(s);
+    return N.hasToken(this[KEY][0], this[KEY][1], String(s));
   },
   add(...s) { s = s.map(checkToken); const t = tokens(this); setTokens(this, t.concat(s)); },
   remove(...s) { s = s.map(checkToken); const t = tokens(this); if (N.getAttr(this[KEY][0], this[KEY][1]) !== null) setTokens(this, t.filter(x => !s.includes(x))); },
@@ -2057,10 +2052,14 @@ NamedNodeMap.prototype[Symbol.iterator] = Array.prototype.values;
 // element's current attributes; Attr nodes keep their identity while the
 // attribute exists; indices are read-only).
 function attrMapNames(state) {
+  // (Loops over the map ask for every item and the length each time.)
+  const now = I.epoch();
+  if (state[2] === now) return state[3];
   const [el, nodes] = state;
-  const names = N.attrs(nid(el)).filter((_, i) => i % 2 === 0);
+  const names = N.attrNames(nid(el));
   if (nodes.size > names.length) for (const n of nodes.keys()) if (!names.includes(n)) nodes.delete(n);
-  return names;
+  state[2] = now;
+  return state[3] = names;
 }
 function attrMapNode(state, name) {
   let a = state[1].get(name);
@@ -2124,7 +2123,7 @@ function cssNamesOf(name) {
   return n;
 }
 // Chrome drops properties it does not know (`foo: 1`, `-moz-…`).
-const knownCss = n => n.startsWith('--') || n.startsWith('-webkit-') || CSS_PROPERTIES.includes(' ' + n + ' ');
+const knownCss = n => n.startsWith('--') || n.startsWith('-webkit-') || isProperty(n);
 const cssBlock = {
   // `desc`: an at-rule's descriptor block (`@font-face`), kept as written.
   parse(text, desc) {
@@ -2180,23 +2179,6 @@ function inlineDecls(text) {
   if (declMemo.text !== text) declMemo = { text, list: cssBlock.parse(text) };
   return declMemo.list;
 }
-// A value's unclosed strings, `(` and `[` close at its end (CSS syntax
-// EOF rules): `style.width = 'calc(100% - 1px'` stores `calc(100% - 1px)`
-// instead of swallowing the declarations after it in the attribute.
-function closeCss(v) {
-  let quote = '', stack = '';
-  for (let i = 0; i < v.length; i++) {
-    const c = v[i];
-    if (c === '\\') i++;
-    else if (quote) { if (c === quote) quote = ''; }
-    else if (c === '"' || c === "'") quote = c;
-    else if (c === '(') stack += ')';
-    else if (c === '[') stack += ']';
-    else if ((c === ')' || c === ']') && stack.endsWith(c)) stack = stack.slice(0, -1);
-  }
-  if (!quote && !stack) return v;
-  return v + quote + [...stack].reverse().join('');
-}
 const kebabs = new Map();
 const kebab = s => {
   let name = kebabs.get(s);
@@ -2223,7 +2205,7 @@ const declOps = {
   get(t, name) {
     const k = t[KEY];
     if (k.computed) { if (I.flushSheets) I.flushSheets(); return N.cs(k.id, k.pseudo, name); }
-    return cssBlock.get(declOps.list(t), name);
+    return k.onChange ? cssBlock.get(declOps.list(t), name) : N.styleGet(k.id, name);
   },
 };
 getters(CSSStyleDeclaration.prototype, {
@@ -2237,17 +2219,21 @@ defineProps(CSSStyleDeclaration.prototype, {
   getPropertyPriority(name) { return this[KEY].computed ? '' : cssBlock.priority(declOps.list(this), cssName(name)); },
   setProperty(name, value, priority) {
     name = cssName(name);
-    const list = declOps.list(this);
+    const k = this[KEY];
+    if (k.computed) throw domErr('NoModificationAllowedError', `These styles are computed, and therefore the '${name}' property is read-only.`);
     value = value == null ? '' : String(value).trim();
-    if (value === '') { if (cssBlock.remove(list, name)[1]) declOps.write(this, list); return; }
+    if (value === '') { const list = declOps.list(this); if (cssBlock.remove(list, name)[1]) declOps.write(this, list); return; }
     priority = String(priority ?? '').toLowerCase();
     if (priority !== '' && priority !== 'important') return;
-    value = closeCss(value);
-    // `;` inside strings and `url()` is data (`url(data:image/png;base64,…)`);
-    // custom properties may hold `{}` blocks.
-    const bare = value.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '').replace(/url\((?:[^)\\]|\\.)*\)/gi, '');
-    if ((name.startsWith('--') ? /;/ : /[;{}]/).test(bare)) return;
-    if (cssBlock.set(list, name, value, priority === 'important', this[KEY].desc)) declOps.write(this, list);
+    if (k.onChange) {
+      value = N.cssWhole(value, name.startsWith('--'));
+      const list = declOps.list(this);
+      if (value !== null && cssBlock.set(list, name, value, priority === 'important', k.desc)) declOps.write(this, list);
+      return;
+    }
+    if (!knownCss(name)) return;
+    const text = N.styleSet(k.id, name, value, priority === 'important');
+    if (text !== null) setAttr(k.id, 'style', text, true);
   },
   removeProperty(name) {
     const list = declOps.list(this);
@@ -2261,100 +2247,20 @@ CSSStyleDeclaration.prototype[Symbol.iterator] = Array.prototype.values;
 // The properties `name in el.style` reports (Chrome's unprefixed list):
 // libraries probe support this way (gsap's CSSPlugin skips a property
 // that is not `in` the style; jQuery then tries vendor-prefixed names).
-const CSS_PROPERTIES = ' ' +
-  'accent-color additive-symbols align-content align-items align-self alignment-baseline all anchor-name anchor-scope animation animation-composition ' +
-  'animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state ' +
-  'animation-range animation-range-end animation-range-start animation-timeline animation-timing-function animation-trigger app-region appearance ' +
-  'ascent-override aspect-ratio backdrop-filter backface-visibility background background-attachment background-blend-mode background-clip ' +
-  'background-color background-image background-origin background-position background-position-x background-position-y background-repeat ' +
-  'background-size base-palette baseline-shift baseline-source block-size border border-block border-block-color border-block-end ' +
-  'border-block-end-color border-block-end-style border-block-end-width border-block-start border-block-start-color border-block-start-style ' +
-  'border-block-start-width border-block-style border-block-width border-bottom border-bottom-color border-bottom-left-radius ' +
-  'border-bottom-right-radius border-bottom-style border-bottom-width border-collapse border-color border-end-end-radius border-end-start-radius ' +
-  'border-image border-image-outset border-image-repeat border-image-slice border-image-source border-image-width border-inline border-inline-color ' +
-  'border-inline-end border-inline-end-color border-inline-end-style border-inline-end-width border-inline-start border-inline-start-color ' +
-  'border-inline-start-style border-inline-start-width border-inline-style border-inline-width border-left border-left-color border-left-style ' +
-  'border-left-width border-radius border-right border-right-color border-right-style border-right-width border-shape border-spacing ' +
-  'border-start-end-radius border-start-start-radius border-style border-top border-top-color border-top-left-radius border-top-right-radius ' +
-  'border-top-style border-top-width border-width bottom box-decoration-break box-shadow box-sizing break-after break-before break-inside ' +
-  'buffered-rendering caption-side caret-animation caret-color caret-shape clear clip clip-path clip-rule color color-interpolation ' +
-  'color-interpolation-filters color-rendering color-scheme column-count column-fill column-gap column-height column-rule column-rule-break ' +
-  'column-rule-color column-rule-inset column-rule-inset-cap column-rule-inset-cap-end column-rule-inset-cap-start column-rule-inset-end ' +
-  'column-rule-inset-junction column-rule-inset-junction-end column-rule-inset-junction-start column-rule-inset-start column-rule-style ' +
-  'column-rule-visibility-items column-rule-width column-span column-width column-wrap columns contain contain-intrinsic-block-size ' +
-  'contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width container container-name container-type ' +
-  'content content-visibility corner-block-end-shape corner-block-start-shape corner-bottom-left-shape corner-bottom-right-shape corner-bottom-shape ' +
-  'corner-end-end-shape corner-end-start-shape corner-inline-end-shape corner-inline-start-shape corner-left-shape corner-right-shape corner-shape ' +
-  'corner-start-end-shape corner-start-start-shape corner-top-left-shape corner-top-right-shape corner-top-shape counter-increment counter-reset ' +
-  'counter-set cursor cx cy d descent-override direction display dominant-baseline dynamic-range-limit empty-cells fallback field-sizing fill ' +
-  'fill-opacity fill-rule filter flex flex-basis flex-direction flex-flow flex-grow flex-line-count flex-shrink flex-wrap float flood-color ' +
-  'flood-opacity font font-display font-family font-feature-settings font-kerning font-language-override font-optical-sizing font-palette font-size ' +
-  'font-size-adjust font-stretch font-style font-synthesis font-synthesis-small-caps font-synthesis-style font-synthesis-weight font-variant ' +
-  'font-variant-alternates font-variant-caps font-variant-east-asian font-variant-emoji font-variant-ligatures font-variant-numeric ' +
-  'font-variant-position font-variation-settings font-weight forced-color-adjust frame-sizing gap grid grid-area grid-auto-columns grid-auto-flow ' +
-  'grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start grid-gap grid-row grid-row-end grid-row-gap grid-row-start ' +
-  'grid-template grid-template-areas grid-template-columns grid-template-rows height hyphenate-character hyphenate-limit-chars hyphens ' +
-  'image-orientation image-rendering inherits initial-letter initial-value inline-size inset inset-block inset-block-end inset-block-start ' +
-  'inset-inline inset-inline-end inset-inline-start interactivity interest-delay interest-delay-end interest-delay-start interpolate-size isolation ' +
-  'justify-content justify-items justify-self left letter-spacing lighting-color line-break line-gap-override line-height list-style list-style-image ' +
-  'list-style-position list-style-type margin margin-block margin-block-end margin-block-start margin-bottom margin-inline margin-inline-end ' +
-  'margin-inline-start margin-left margin-right margin-top margin-trim marker marker-end marker-mid marker-start mask mask-clip mask-composite ' +
-  'mask-image mask-mode mask-origin mask-position mask-repeat mask-size mask-type math-depth math-shift math-style max-block-size max-height ' +
-  'max-inline-size max-width min-block-size min-height min-inline-size min-width mix-blend-mode navigation negative object-fit object-position ' +
-  'object-view-box offset offset-anchor offset-distance offset-path offset-position offset-rotate opacity order orphans outline outline-color ' +
-  'outline-offset outline-style outline-width overflow overflow-anchor overflow-block overflow-clip-margin overflow-inline overflow-wrap overflow-x ' +
-  'overflow-y overlay override-colors overscroll-behavior overscroll-behavior-block overscroll-behavior-inline overscroll-behavior-x ' +
-  'overscroll-behavior-y pad padding padding-block padding-block-end padding-block-start padding-bottom padding-inline padding-inline-end ' +
-  'padding-inline-start padding-left padding-right padding-top page page-break-after page-break-before page-break-inside page-margin-safety ' +
-  'page-orientation paint-order perspective perspective-origin place-content place-items place-self pointer-events position position-anchor ' +
-  'position-area position-try position-try-fallbacks position-try-order position-visibility prefix print-color-adjust quotes r range reading-flow ' +
-  'reading-order resize result right rotate row-gap row-rule row-rule-break row-rule-color row-rule-inset row-rule-inset-cap row-rule-inset-cap-end ' +
-  'row-rule-inset-cap-start row-rule-inset-end row-rule-inset-junction row-rule-inset-junction-end row-rule-inset-junction-start row-rule-inset-start ' +
-  'row-rule-style row-rule-visibility-items row-rule-width ruby-align ruby-overhang ruby-position rule rule-break rule-color rule-inset rule-inset-cap ' +
-  'rule-inset-end rule-inset-junction rule-inset-start rule-overlap rule-style rule-visibility-items rule-width rx ry scale scroll-axis-lock ' +
-  'scroll-behavior scroll-initial-target scroll-margin scroll-margin-block scroll-margin-block-end scroll-margin-block-start scroll-margin-bottom ' +
-  'scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start scroll-margin-left scroll-margin-right scroll-margin-top ' +
-  'scroll-marker-group scroll-padding scroll-padding-block scroll-padding-block-end scroll-padding-block-start scroll-padding-bottom ' +
-  'scroll-padding-inline scroll-padding-inline-end scroll-padding-inline-start scroll-padding-left scroll-padding-right scroll-padding-top ' +
-  'scroll-snap-align scroll-snap-stop scroll-snap-type scroll-target-group scroll-timeline scroll-timeline-axis scroll-timeline-name scrollbar-color ' +
-  'scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering size size-adjust speak speak-as src stop-color ' +
-  'stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width suffix symbols ' +
-  'syntax system tab-size table-layout text-align text-align-last text-anchor text-autospace text-box text-box-edge text-box-trim text-combine-upright ' +
-  'text-decoration text-decoration-color text-decoration-inset text-decoration-line text-decoration-skip-ink text-decoration-style ' +
-  'text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style text-fit text-indent text-justify ' +
-  'text-orientation text-overflow text-rendering text-shadow text-size-adjust text-spacing-trim text-transform text-underline-offset ' +
-  'text-underline-position text-wrap text-wrap-mode text-wrap-style timeline-scope timeline-trigger timeline-trigger-activation-range ' +
-  'timeline-trigger-activation-range-end timeline-trigger-activation-range-start timeline-trigger-active-range timeline-trigger-active-range-end ' +
-  'timeline-trigger-active-range-start timeline-trigger-name timeline-trigger-source top touch-action transform transform-box transform-origin ' +
-  'transform-style transition transition-behavior transition-delay transition-duration transition-property transition-timing-function translate ' +
-  'trigger-scope types unicode-bidi unicode-range user-select vector-effect vertical-align view-timeline view-timeline-axis view-timeline-inset ' +
-  'view-timeline-name view-transition-class view-transition-group view-transition-name view-transition-scope visibility white-space ' +
-  'white-space-collapse widows width will-change window-drag word-break word-spacing word-wrap writing-mode x y z-index zoom ';
-// Those with a `-webkit-` prefix.
-const WEBKIT_PROPERTIES = ' ' +
-  'align-content align-items align-self animation animation-delay animation-direction animation-duration animation-fill-mode ' +
-  'animation-iteration-count animation-name animation-play-state animation-timing-function app-region appearance backface-visibility ' +
-  'background-clip background-origin background-size border-after border-after-color border-after-style border-after-width border-before ' +
-  'border-before-color border-before-style border-before-width border-bottom-left-radius border-bottom-right-radius border-end border-end-color ' +
-  'border-end-style border-end-width border-horizontal-spacing border-image border-radius border-start border-start-color border-start-style ' +
-  'border-start-width border-top-left-radius border-top-right-radius border-vertical-spacing box-align box-decoration-break box-direction ' +
-  'box-flex box-ordinal-group box-orient box-pack box-reflect box-shadow box-sizing clip-path column-break-after column-break-before ' +
-  'column-break-inside column-count column-gap column-rule column-rule-color column-rule-style column-rule-width column-span column-width ' +
-  'columns filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap font-feature-settings font-smoothing ' +
-  'hyphenate-character justify-content line-break line-clamp locale logical-height logical-width margin-after margin-before margin-end ' +
-  'margin-start mask mask-box-image mask-box-image-outset mask-box-image-repeat mask-box-image-slice mask-box-image-source mask-box-image-width ' +
-  'mask-clip mask-composite mask-image mask-origin mask-position mask-position-x mask-position-y mask-repeat mask-size max-logical-height ' +
-  'max-logical-width min-logical-height min-logical-width opacity order padding-after padding-before padding-end padding-start perspective ' +
-  'perspective-origin perspective-origin-x perspective-origin-y print-color-adjust rtl-ordering ruby-position shape-image-threshold ' +
-  'shape-margin shape-outside tap-highlight-color text-combine text-decorations-in-effect text-emphasis text-emphasis-color ' +
-  'text-emphasis-position text-emphasis-style text-fill-color text-orientation text-security text-size-adjust text-stroke text-stroke-color ' +
-  'text-stroke-width transform transform-origin transform-origin-x transform-origin-y transform-origin-z transform-style transition ' +
-  'transition-delay transition-duration transition-property transition-timing-function user-drag user-modify user-select writing-mode ';
-const isProperty = name => name.startsWith('-webkit-') ? WEBKIT_PROPERTIES.includes(` ${name.slice(8)} `) : CSS_PROPERTIES.includes(` ${name} `);
+// (Asked at every write: `N.isProperty` once per name.)
+const properties = new Map();
+const isProperty = name => {
+  let is = properties.get(name);
+  if (is === undefined) {
+    is = N.isProperty(name);
+    if (properties.size < 1000) properties.set(name, is);
+  }
+  return is;
+};
 // The properties are members of every declaration block of an element, by
 // their IDL names in order.
 let styleNames = null;
-const styleKeys = () => styleNames || (styleNames = (CSS_PROPERTIES.trim() + ' ' + WEBKIT_PROPERTIES.trim().replace(/\S+/g, '-webkit-$&')).split(' ').filter(n => n !== 'float').map(n => camel(n).replace(/^Webkit/, 'webkit')).sort());
+const styleKeys = () => styleNames || (styleNames = N.properties().filter(n => n !== 'float').map(n => camel(n).replace(/^Webkit/, 'webkit')).sort());
 const styleHandler = {
   ownKeys(t) { return Array.from({ length: t.length }, (_, i) => String(i)).concat(styleKeys(), Reflect.ownKeys(t)); },
   getOwnPropertyDescriptor(t, k) {
@@ -2401,16 +2307,24 @@ const styleDecl = (id, computed, pseudo) => I.styleBlock({ id, computed, pseudo 
 class DOMStringMap {
   constructor() { illegal(); }
 }
+const dataNames = new Map();
+const attrOf = k => {
+  let name = dataNames.get(k);
+  if (name === undefined) {
+    name = 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+    if (dataNames.size < 1000) dataNames.set(k, name);
+  }
+  return name;
+};
 function dataset(el) {
   const id = el[ID];
   const t = Object.create(DOMStringMap.prototype);
-  const attrOf = k => 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
   return new Proxy(t, {
     get(o, k) { if (typeof k !== 'string') return o[k]; return N.getAttr(id, attrOf(k)) ?? o[k]; },
     set(o, k, v) { if (typeof k !== 'string') return false; if (/-[a-z]/.test(k)) throw domErr('SyntaxError'); setAttr(id, attrOf(k), v); return true; },
     deleteProperty(o, k) { if (typeof k === 'string') removeAttr(id, attrOf(k)); return true; },
     has(o, k) { return k in o || typeof k === 'string' && N.getAttr(id, attrOf(k)) !== null; },
-    ownKeys() { return N.attrs(id).filter((_, i) => i % 2 === 0).filter(n => n.startsWith('data-')).map(n => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())); },
+    ownKeys() { return N.attrNames(id).filter(n => n.startsWith('data-')).map(n => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())); },
     getOwnPropertyDescriptor(o, k) { const v = typeof k === 'string' ? N.getAttr(id, attrOf(k)) : null; return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; },
   });
 }
@@ -4048,7 +3962,7 @@ I.own = (doc, w) => {
 };
 I.ownerOf = (node, id) => {
   if (N.inTemplate(id)) return I.inertDoc || (I.inertDoc = liteDocument(null));
-  const a = N.ancestors(id), root = a.length ? wrap(a[a.length - 1]) : node;
+  const top = N.root(id), root = top === id ? node : wrap(top);
   if (root === document) return document;
   if (I.isA(root, 9)) return root;
   return I.owners && (I.owners.get(node) || I.owners.get(root)) || document;
@@ -4302,7 +4216,7 @@ function moveNode(parent, node, child, iface) {
   }
   const refuse = (why = 'State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.') => domErr('HierarchyRequestError', on + why);
   if (I.foreign(node)) throw refuse();
-  const root = n => { const W = popN(); for (let r = n; ;) { const a = N.ancestors(r), top = a.length ? a[a.length - 1] : r, host = W.host(top); if (host == null) return top; r = host; } };
+  const root = n => { const W = popN(); for (let r = n; ;) { const top = N.root(r), host = W.host(top); if (host == null) return top; r = host; } };
   if (root(id) !== root(node[ID])) throw refuse();
   if (N.contains(node[ID], id)) throw refuse('The new child element contains the parent.');
   if (child && N.parent(child[ID]) !== id) throw domErr('NotFoundError', on + 'The node before which the new node is to be inserted is not a child of this node.');
@@ -6424,7 +6338,7 @@ const buttonType = id => { const t = (N.getAttr(id, 'type') || '').trim().toLowe
 const LISTED = /^(button|fieldset|input|object|output|select|textarea)$/;
 const LABELABLE = /^(button|input|meter|output|progress|select|textarea)$/;
 const labelable = id => N.kind(id) === 1 && N.ns(id) === 0 && (LABELABLE.test(N.name(id)) || (N.name(id).includes('-') && F.associated(id))) && (N.name(id) !== 'input' || inputType(id) !== 'hidden');
-const treeRoot = id => { const a = N.ancestors(id); return a.length ? a[a.length - 1] : id; };
+const treeRoot = id => N.root(id);
 function labelControl(lid) {
   const f = N.getAttr(lid, 'for');
   if (f !== null) { const t = f === '' ? null : N.byIdIn(treeRoot(lid), f); return t != null && labelable(t) ? t : null; }
@@ -9936,40 +9850,6 @@ defineProps(HTMLElement.prototype, { attachInternals() { I.loadChunk('internals'
 // Rule lists are parsed here on first `cssRules` access; modified sheets go
 // back to the host as text (`W.override` for `<style>`, `W.constructed` for
 // constructed sheets), once per microtask checkpoint.
-function stripComments(t) {
-  let out = '', i = 0;
-  while (i < t.length) {
-    const c = t[i];
-    if (c === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? t.length : e + 2; continue; }
-    // (An escaped quote starts no string: Tailwind has them in class names.)
-    if (c === '\\') { out += t.slice(i, i + 2); i += 2; continue; }
-    if (c === '"' || c === "'") {
-      let j = i + 1;
-      while (j < t.length && t[j] !== c) j += t[j] === '\\' ? 2 : 1;
-      out += t.slice(i, j + 1);
-      i = j + 1;
-      continue;
-    }
-    out += c;
-    i++;
-  }
-  return out;
-}
-// Top-level rule texts of comment-free `t`.
-function splitRules(t) {
-  const out = [];
-  let depth = 0, start = 0;
-  for (let i = 0; i < t.length; i++) {
-    const c = t[i];
-    if (c === '\\') { i++; continue; }
-    if (c === '"' || c === "'") { let j = i + 1; while (j < t.length && t[j] !== c) j += t[j] === '\\' ? 2 : 1; i = j; continue; }
-    if (c === '{') depth++;
-    else if (c === '}') {
-      if (depth > 0 && --depth === 0) { const r = t.slice(start, i + 1).trim(); if (r) out.push(r); start = i + 1; }
-    } else if (c === ';' && depth === 0) { const r = t.slice(start, i + 1).trim(); if (r.length > 1) out.push(r); start = i + 1; }
-  }
-  return out;
-}
 const camelToProp = k => (k === 'cssFloat' ? 'float' : k.replace(/[A-Z]/g, m => '-' + m.toLowerCase()).replace(/^(webkit|moz|ms)-/, '-$1-'));
 // A rule's declaration block (`rule.style`): the CSSOM block model shared
 // with inline styles (`declOps`), parsed on first use. `desc`: an at-rule's
@@ -10266,7 +10146,7 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
       C = g[0]; s.type = g[1]; s.head = head; s.cond = cond;
       s.rules = [];
       const r = { [KEY]: s };
-      s.rules = nested ? bodyRules(body, sheet, r, changed) : splitRules(body).map(t => makeRule(t, sheet, r, changed, false));
+      s.rules = nested ? bodyRules(body, sheet, r, changed) : N.cssRules(body).map(t => makeRule(t, sheet, r, changed, false));
       const rule = Object.setPrototypeOf(r, C.prototype);
       for (const x of s.rules) x[KEY].parent = rule;
       return rule;
@@ -10274,7 +10154,7 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
     if (/keyframes$/.test(name) && body !== null) {
       C = CSSKeyframesRule; s.type = 7; s.at = '@' + name; s.cond = cond;
       const r = Object.setPrototypeOf({ [KEY]: s }, C.prototype);
-      s.rules = splitRules(body).map(t => makeRule(t, sheet, r, changed, true));
+      s.rules = N.cssRules(body).map(t => makeRule(t, sheet, r, changed, true));
       return r;
     }
     if (name === 'import') { C = CSSImportRule; s.type = 3; }
@@ -10323,7 +10203,7 @@ function insertInto(rules, text, index, sheet, parent, changed, nested) {
   index = index === undefined ? 0 : index >>> 0;
   if (index > rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'insertRule' on '${parent.constructor.name}': the index ${index} must be less than or equal to the length of the rule list.`);
   if (index > rules.length) throw domErr('IndexSizeError', `Failed to execute 'insertRule': The index provided (${index}) is larger than the maximum index (${rules.length}).`);
-  const parts = splitRules(stripComments(String(text)));
+  const parts = N.cssRules(String(text));
   if (parts.length !== 1 || (!parts[0].includes('{') && !/^@(import|namespace|charset|layer)\b/i.test(parts[0]))) throw domErr('SyntaxError', `Failed to execute 'insertRule': Failed to parse the rule '${text}'.`);
   rules.splice(index, 0, makeRule(parts[0], sheet, parent, changed, false, nested));
   changed();
@@ -10376,7 +10256,10 @@ function flushSheets() {
 function sheetState(sheet) { return sheet[KEY]; }
 function ensureRules(s) {
   if (s.owner != null && s.kind === 'style') {
-    const t = N.text(s.owner);
+    // (`insertRule` in a loop does not read the whole sheet each time.)
+    const now = I.epoch();
+    const t = s.read === now ? s.src : N.text(s.owner);
+    s.read = now;
     if (t !== s.src) { s.src = t; s.rules = null; s.list = null; s.modified = false; }
   }
   if (s.rules) return s.rules;
@@ -10390,7 +10273,7 @@ function ensureRules(s) {
     text = s.linkText;
   }
   s.rules = [];
-  s.rules = splitRules(stripComments(text || '')).map(t => makeRule(t, s.sheet, null, s.changed, false));
+  s.rules = N.cssRules(text || '').map(t => makeRule(t, s.sheet, null, s.changed, false));
   return s.rules;
 }
 class StyleSheet {
@@ -10437,7 +10320,7 @@ class CSSStyleSheet extends StyleSheet {
     const s = this[KEY];
     if (!s.constructed) throw domErr('NotAllowedError', "Failed to execute 'replaceSync' on 'CSSStyleSheet': Can't call replaceSync on non-constructed CSSStyleSheets.");
     s.rules.length = 0;
-    for (const t of splitRules(stripComments(nstr(text)))) if (!/^@import\b/i.test(t)) s.rules.push(makeRule(t, this, null, s.changed, false));
+    for (const t of N.cssRules(nstr(text))) if (!/^@import\b/i.test(t)) s.rules.push(makeRule(t, this, null, s.changed, false));
     s.changed();
   }
   replace(text) {

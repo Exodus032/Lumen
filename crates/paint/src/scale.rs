@@ -12,6 +12,8 @@ pub(crate) struct Placed {
     pub sy: f32,
     /// Take the pixel under the middle of each one drawn, unmixed.
     pub nearest: bool,
+    /// The picture repeats; else its outermost pixels go on.
+    pub repeat: bool,
 }
 
 /// Rows and columns `x0..x1`, `y0..y1` of a destination of `width` pixels.
@@ -27,10 +29,15 @@ const ONE: u32 = 1 << BITS;
 
 /// The two source pixels and the weight of the second for destination pixel
 /// `at`.
-fn sample(at: usize, origin: f32, scale: f32, len: usize, nearest: bool) -> (usize, usize, u32) {
-    let clamp = |v: f32| (v.max(0.0) as usize).min(len - 1);
+fn sample(at: usize, (origin, scale): (f32, f32), len: usize, how: Placed) -> (usize, usize, u32) {
+    let clamp = |v: f32| {
+        if how.repeat {
+            return (v.floor() as i64).rem_euclid(len as i64) as usize;
+        }
+        (v.max(0.0) as usize).min(len - 1)
+    };
     let p = (at as f32 + 0.5 - origin) / scale;
-    if nearest {
+    if how.nearest {
         return (clamp(p), clamp(p), 0);
     }
     let first = (p - 0.5).floor();
@@ -38,20 +45,35 @@ fn sample(at: usize, origin: f32, scale: f32, len: usize, nearest: bool) -> (usi
     (clamp(first), clamp(first + 1.0), weight)
 }
 
-/// The four bytes of a pixel in lanes of 16 bits.
-#[inline(always)]
-fn spread(p: [u8; 4]) -> u64 {
-    let p = u64::from(u32::from_le_bytes(p));
-    let p = (p | p << 16) & 0x0000_ffff_0000_ffff;
-    (p | p << 8) & 0x00ff_00ff_00ff_00ff
+/// Source row `y`, sampled at `columns`.
+/// (Compiled into `draw` the loop is not vectorized.)
+#[inline(never)]
+fn sample_row(src: &[[u8; 4]], columns: &[(u32, u32, u32)], out: &mut [[i16; 4]]) {
+    let (many, few) = columns.as_chunks::<8>();
+    let (many_out, few_out) = out.as_chunks_mut::<8>();
+    for (out, columns) in many_out.iter_mut().zip(many) {
+        sample_some(src, columns, out);
+    }
+    for (out, column) in few_out.iter_mut().zip(few) {
+        sample_some(src, &[*column], std::array::from_mut(out));
+    }
 }
 
-/// Source row `y`, sampled at `columns`.
-fn sample_row(src: &[[u8; 4]], columns: &[(u32, u32, u32)], out: &mut [[i16; 4]]) {
-    for (out, &(a, b, w)) in out.iter_mut().zip(columns) {
-        let (a, b) = (spread(src[a as usize]), spread(src[b as usize]));
-        let v = (a * u64::from(ONE - w) + b * u64::from(w)).to_le_bytes();
-        *out = std::array::from_fn(|c| i16::from_le_bytes([v[2 * c], v[2 * c + 1]]));
+/// (The pixels are fetched first; what follows is the same for each byte.)
+#[inline(always)]
+fn sample_some<const N: usize>(
+    src: &[[u8; 4]],
+    columns: &[(u32, u32, u32); N],
+    out: &mut [[i16; 4]; N],
+) {
+    let first = columns.map(|(a, ..)| src[a as usize]);
+    let second = columns.map(|(_, b, _)| src[b as usize]);
+    let weight = columns.map(|(.., w)| [w as i16; 4]);
+    let pairs = first.as_flattened().iter().zip(second.as_flattened());
+    let out = out.as_flattened_mut().iter_mut();
+    for ((out, (&a, &b)), &w) in out.zip(pairs).zip(weight.as_flattened()) {
+        let (a, b) = (i16::from(a), i16::from(b));
+        *out = (a << BITS).wrapping_add((b - a).wrapping_mul(w));
     }
 }
 
@@ -75,29 +97,43 @@ pub(crate) fn draw(
         .x
         .clone()
         .map(|x| {
-            let (a, b, w) = sample(x, placed.x0, placed.sx, width, placed.nearest);
+            let (a, b, w) = sample(x, (placed.x0, placed.sx), width, placed);
             (a as u32, b as u32, w)
         })
         .collect();
-    let fade = (opacity.clamp(0.0, 1.0) * 32767.0 + 0.5) as i32;
-    let first = columns[0].0 as usize;
-    // Only moved (canvases mostly are): the rows as they are.
-    if fade == 32767 && placed.nearest && columns.iter().map(|c| c.0 as usize).eq(first..first + n)
-    {
+    let fade = (opacity.clamp(0.0, 1.0) * 32767.0 + 0.5) as i16;
+    let mut mixed = vec![[0u8; 4]; n];
+    if placed.nearest {
+        // Neighbours that are neighbours in the picture too go at once.
+        let runs: Vec<&[(u32, u32, u32)]> = columns.chunk_by(|a, b| a.0 + 1 == b.0).collect();
         for y in area.y.clone() {
-            let (row, ..) = sample(y, placed.y0, placed.sy, height, true);
-            let from = (y * area.width + area.x.start) * 4;
-            let row = &src[row * width + first..][..n];
-            over(&mut dst[from..from + 4 * n], row.as_flattened());
+            let (row, ..) = sample(y, (placed.y0, placed.sy), height, placed);
+            let row = &src[row * width..(row + 1) * width];
+            let mut from = (y * area.width + area.x.start) * 4;
+            let mut put = |run: &[[u8; 4]]| {
+                over(&mut dst[from..from + 4 * run.len()], run.as_flattened());
+                from += 4 * run.len();
+            };
+            if fade == i16::MAX && runs.len() * 8 <= n {
+                for run in &runs {
+                    let start = run[0].0 as usize;
+                    put(&row[start..start + run.len()]);
+                }
+                continue;
+            }
+            for (out, &(x, ..)) in mixed.iter_mut().zip(&columns) {
+                *out = row[x as usize];
+            }
+            faded(&mut mixed, fade);
+            put(&mixed);
         }
         return;
     }
     // The sampled source rows last used.
     let mut rows = [vec![[0i16; 4]; n], vec![[0i16; 4]; n]];
     let mut held = [usize::MAX; 2];
-    let mut mixed = vec![[0u8; 4]; n];
     for y in area.y.clone() {
-        let (a, b, w) = sample(y, placed.y0, placed.sy, height, placed.nearest);
+        let (a, b, w) = sample(y, (placed.y0, placed.sy), height, placed);
         if held[0] != a {
             rows.swap(0, 1);
             held.swap(0, 1);
@@ -108,26 +144,67 @@ pub(crate) fn draw(
                 held[k] = row;
             }
         }
-        let weight = (w << (15 - BITS)).min(32767) as i32;
+        let weight = (w << (15 - BITS)).min(32767) as i16;
         let [first, second] = &rows;
         mix(first, second, weight, &mut mixed);
-        if fade < 32767 {
-            for v in mixed.as_flattened_mut() {
-                *v = ((i32::from(*v) * fade + 16384) >> 15) as u8;
-            }
-        }
+        faded(&mut mixed, fade);
         let from = (y * area.width + area.x.start) * 4;
         over(&mut dst[from..from + 4 * n], mixed.as_flattened());
     }
 }
 
-/// `first` and `second` with `weight` (of 2¹⁵) of the latter.
-fn mix(first: &[[i16; 4]], second: &[[i16; 4]], weight: i32, out: &mut [[u8; 4]]) {
-    let pairs = first.as_flattened().iter().zip(second.as_flattened());
-    for (out, (&a, &b)) in out.as_flattened_mut().iter_mut().zip(pairs) {
-        let step = ((i32::from(b.wrapping_sub(a)) * weight) >> 15) as i16;
-        *out = (a.wrapping_add(step).wrapping_add(1 << (BITS - 1)) >> BITS) as u8;
+/// `row` times `fade` (of 2¹⁵ - 1).
+#[inline(never)]
+fn faded(row: &mut [[u8; 4]], fade: i16) {
+    if fade == i16::MAX {
+        return;
     }
+    let fades = each(fade);
+    let some = |row: &mut [u8]| {
+        for (v, &fade) in row.iter_mut().zip(&fades) {
+            *v = ((high(i16::from(*v) << 7, fade) + 32) >> 6) as u8;
+        }
+    };
+    let (many, few) = row.as_flattened_mut().as_chunks_mut::<16>();
+    for row in many {
+        some(row);
+    }
+    some(few);
+}
+
+/// `first` and `second` with `weight` (of 2¹⁵) of the latter.
+#[inline(never)]
+fn mix(first: &[[i16; 4]], second: &[[i16; 4]], weight: i16, out: &mut [[u8; 4]]) {
+    let (first, first_few) = first.as_flattened().as_chunks::<16>();
+    let (second, second_few) = second.as_flattened().as_chunks::<16>();
+    let (out, out_few) = out.as_flattened_mut().as_chunks_mut::<16>();
+    let weights = each(weight);
+    for ((out, a), b) in out.iter_mut().zip(first).zip(second) {
+        mix_some(a, b, &weights, out);
+    }
+    mix_some(first_few, second_few, &weights, out_few);
+}
+
+#[inline(always)]
+fn mix_some(first: &[i16], second: &[i16], weights: &[i16; 16], out: &mut [u8]) {
+    let pairs = first.iter().zip(second);
+    for ((out, (&a, &b)), &weight) in out.iter_mut().zip(pairs).zip(weights) {
+        // (Half of it all: the product of 2¹⁵ keeps its upper 16 bits.)
+        let half = (a >> 1) + high(b - a, weight);
+        *out = ((half + (1 << (BITS - 2))) >> (BITS - 1)) as u8;
+    }
+}
+
+/// One factor for sixteen bytes. (A factor the compiler knows to be the same
+/// for all it widens to 32 bits, which takes four times as many products.)
+fn each(factor: i16) -> [i16; 16] {
+    std::hint::black_box([factor; 16])
+}
+
+/// The upper half of a product.
+#[inline(always)]
+fn high(a: i16, b: i16) -> i16 {
+    ((i32::from(a) * i32::from(b)) >> 16) as i16
 }
 
 /// `src` over `dst`, both premultiplied.
@@ -138,12 +215,23 @@ pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
         return;
     }
     let (dst, _) = dst.as_chunks_mut::<4>();
-    for (d, s) in dst.iter_mut().zip(src) {
-        let rest = 255 - u16::from(s[3]);
-        *d = std::array::from_fn(|c| {
-            let v = u16::from(d[c]) * rest + 128;
-            s[c].saturating_add(((v + (v >> 8)) >> 8) as u8)
-        });
+    let (many, few) = src.as_chunks::<8>();
+    let (many_dst, few_dst) = dst.as_chunks_mut::<8>();
+    for (d, s) in many_dst.iter_mut().zip(many) {
+        blend(d, s);
+    }
+    for (d, s) in few_dst.iter_mut().zip(few) {
+        blend(std::array::from_mut(d), &[*s]);
+    }
+}
+
+#[inline(always)]
+fn blend<const N: usize>(dst: &mut [[u8; 4]; N], src: &[[u8; 4]; N]) {
+    let rest = src.map(|s| [255 - u16::from(s[3]); 4]);
+    let (dst, src) = (dst.as_flattened_mut(), src.as_flattened());
+    for ((d, &s), &rest) in dst.iter_mut().zip(src).zip(rest.as_flattened()) {
+        let v = u16::from(*d) * rest + 128;
+        *d = s.saturating_add(((v + (v >> 8)) >> 8) as u8);
     }
 }
 
@@ -174,17 +262,20 @@ mod tests {
     #[test]
     fn samples_like_the_pattern_shader() {
         let (w, h) = (97usize, 61usize);
-        for (opaque, opacity, sx, sy, x0, y0) in [
-            (true, 1.0, 0.71, 0.63, 3.25, -8.5),
-            (true, 1.0, 2.4, 3.1, -20.0, 1.0),
-            (false, 1.0, 0.9, 1.3, 10.4, 5.9),
-            (false, 0.35, 1.7, 0.6, 0.5, 0.0),
+        for (opaque, opacity, sx, sy, x0, y0, repeat) in [
+            (true, 1.0, 0.71, 0.63, 3.25, -8.5, false),
+            (true, 1.0, 2.4, 3.1, -20.0, 1.0, false),
+            (false, 1.0, 0.9, 1.3, 10.4, 5.9, false),
+            (false, 0.35, 1.7, 0.6, 0.5, 0.0, false),
             // (Which does not mix pixels that are only moved.)
-            (false, 0.35, 1.0, 1.0, 0.3, 0.0),
-            (true, 1.0, 1.0, 1.0, 7.0, 9.0),
-            (false, 1.0, 1.0, 1.0, 11.0, -3.0),
-            (true, 1.0, 1.0, 1.0, -15.0, 2.0),
-            (true, 1.0, 1.0, 1.0, 30.0, 40.0),
+            (false, 0.35, 1.0, 1.0, 0.3, 0.0, false),
+            (true, 1.0, 1.0, 1.0, 7.0, 9.0, false),
+            (false, 1.0, 1.0, 1.0, 40.0, -9.0, true),
+            (true, 0.5, 1.0, 1.0, 40.3, 60.0, true),
+            (false, 1.0, 0.53, 0.77, 40.4, 30.1, true),
+            (false, 1.0, 1.0, 1.0, 11.0, -3.0, false),
+            (true, 1.0, 1.0, 1.0, -15.0, 2.0, false),
+            (true, 1.0, 1.0, 1.0, 30.0, 40.0, false),
         ] {
             let src = noise(w * h, opaque);
             let (dw, dh) = (120usize, 90usize);
@@ -201,13 +292,18 @@ mod tests {
                 sx,
                 sy,
                 nearest: sx == 1.0,
+                repeat,
             };
             draw(&mut ours, &area, &src, (w, h), placed, opacity);
             let mut theirs = back.clone();
             let paint = Paint {
                 shader: Pattern::new(
                     PixmapRef::from_bytes(&src, w as u32, h as u32).unwrap(),
-                    SpreadMode::Pad,
+                    if repeat {
+                        SpreadMode::Repeat
+                    } else {
+                        SpreadMode::Pad
+                    },
                     FilterQuality::Bilinear,
                     opacity,
                     Transform::from_row(sx, 0.0, 0.0, sy, x0, y0),
@@ -245,6 +341,7 @@ mod tests {
             sx: 1.7,
             sy: 0.8,
             nearest: false,
+            repeat: false,
         };
         let part = |x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
             let mut dst = back.clone();
@@ -282,6 +379,7 @@ mod tests {
             sx: 0.8,
             sy: 0.8,
             nearest: false,
+            repeat: false,
         };
         for _ in 0..3 {
             let t = std::time::Instant::now();

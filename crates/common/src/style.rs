@@ -1759,7 +1759,7 @@ pub enum TextWrapStyle {
     Auto,
     /// Lines of (nearly) equal length (Chrome: blocks of up to 6 lines).
     Balance,
-    /// Avoids a short last line (laid out like `auto` here).
+    /// No last line of one short word.
     Pretty,
     Stable,
 }

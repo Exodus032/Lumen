@@ -1714,6 +1714,7 @@ impl<'a> OpCtx<'a> {
                     sx: whole.sx,
                     sy: whole.sy,
                     nearest: true,
+                    repeat: false,
                 };
                 crate::scale::draw(
                     pixmap.data_mut(),

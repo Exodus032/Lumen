@@ -404,7 +404,11 @@ attributes, members and globals that load on first use, named access). Lookups
 go through it as ever, and `lumen:` files see it; script's `getPrototypeOf`,
 `__proto__`, `isPrototypeOf`, `instanceof` and `for…in` see its target
 (`lumen_shown_proto()`). A prototype script sets goes behind the link: the
-object gets a new one with the same handler. Marking an ordinary object fixes
+object gets a new one with the same handler. The second argument says what the
+traps only pass on to the target (1: symbols and names that start with neither
+`on` nor a digit; 2: symbols and what is found behind the link; 0: nothing):
+`lumen_through_link()` goes on there without a call, which every `document.x`
+and every missing property of an element took before. Marking an ordinary object fixes
 its prototype, as Web IDL asks for the window's chain. Pinned by
 `crates/script/tests/interfaces.rs` (`prototype_chains_are_those_of_web_idl`).
 

@@ -96,7 +96,7 @@ mod sheet;
 mod subst;
 mod values;
 
-use std::collections::HashMap;
+use lumen_common::hash::KeyedMap as HashMap;
 use std::sync::{Arc, Mutex};
 
 use cssparser::Parser;
