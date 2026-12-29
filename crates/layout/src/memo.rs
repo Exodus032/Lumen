@@ -428,7 +428,8 @@ pub(crate) fn collect(
             _ => continue,
         };
         let same = |s: &Arc<ComputedStyle>| Arc::ptr_eq(s, &node.style);
-        if node.table.is_none() && !styles.get(el).is_some_and(same) {
+        let own = node.table.is_some() || node.flags & flags::COLLAPSED != 0;
+        if !own && !styles.get(el).is_some_and(same) {
             continue;
         }
         let climbs = passed[i] & flags::CLIMBS != 0;

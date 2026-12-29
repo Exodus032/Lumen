@@ -3439,7 +3439,9 @@ impl<'a> Builder<'a> {
         self.tree.node_mut(grid).children = columns.chain(group_nodes).collect();
         self.tree.node_mut(grid).kind = BoxKind::Table(Box::new(data));
         if collapse {
-            table::collapse_borders(&mut self.tree, grid);
+            table::collapse_borders(&mut self.tree, grid, self.styles, self.keep);
+        } else {
+            self.tree.uncollapsed(grid);
         }
 
         let (top, bottom): (Vec<NodeId>, Vec<NodeId>) = captions.into_iter().partition(|&c| {

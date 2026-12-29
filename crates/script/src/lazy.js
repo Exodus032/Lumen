@@ -1520,7 +1520,7 @@ I.keepWatching = (parent, ids) => {
   const regs = I.observers.filter(r => r.opts.subtree && (r.target === parent || (above ||= N.ancestors(parent)).includes(r.target)));
   if (I.left.size) for (const id of [parent, ...above || N.ancestors(parent)]) regs.push(...I.left.get(id) || []);
   if (!regs.length) return;
-  for (const id of ids) I.left.set(id, [...I.left.get(id) || [], ...regs]);
+  for (const id of ids) I.left.set(id, [...new Set([...I.left.get(id) || [], ...regs])]);
   tellSoon();
 };
 I.attributeRecord = (id, name, ns) => {
@@ -3518,20 +3518,10 @@ htmlClass('HTMLDialogElement', ['dialog'], p => {
   });
 });
 htmlClass('HTMLTableCellElement', ['td', 'th'], p => reflect(p, [['colSpan', 'colspan', 'int', 1], ['rowSpan', 'rowspan', 'int', 1], ['headers'], ['scope'], ['abbr']]));
-htmlClass('HTMLTableElement', ['table'], p => {
-  getters(p, {
-    rows() { const id = nid(this); return liveElements(() => N.byTag(id, 'tr')); },
-    tBodies() { const id = nid(this); return liveElements(() => N.elementChildIds(id).filter(c => N.name(c) === 'tbody')); },
-    tHead() { return this.querySelector(':scope > thead'); },
-    tFoot() { return this.querySelector(':scope > tfoot'); },
-    caption() { return this.querySelector(':scope > caption'); },
-  });
-});
-htmlClass('HTMLTableRowElement', ['tr'], p => getters(p, {
-  cells() { const id = nid(this); return liveElements(() => N.elementChildIds(id).filter(c => /^t[dh]$/.test(N.name(c)))); },
-  rowIndex() { const t = this.closest('table'); return t ? [...t.rows].indexOf(this) : -1; },
-}));
-htmlClass('HTMLTableSectionElement', ['thead', 'tbody', 'tfoot'], p => getters(p, { rows() { const id = nid(this); return liveElements(() => N.elementChildIds(id).filter(c => N.name(c) === 'tr')); } }));
+// (The members of tables, sections and rows: `elements.js`.)
+htmlClass('HTMLTableElement', ['table'], () => {});
+htmlClass('HTMLTableRowElement', ['tr'], () => {});
+htmlClass('HTMLTableSectionElement', ['thead', 'tbody', 'tfoot'], () => {});
 htmlClass('HTMLOListElement', ['ol'], p => reflect(p, [['start', 'start', 'int', 1], ['reversed', 'reversed', 'bool'], ['type']]));
 htmlClass('HTMLLIElement', ['li'], p => reflect(p, [['value', 'value', 'int', 0]]));
 htmlClass('HTMLProgressElement', ['progress'], p => reflect(p, [['value', 'value', 'int', 0], ['max', 'max', 'int', 1]]));
@@ -4001,7 +3991,7 @@ I.cloneDocument = (doc, deep) => {
 I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, 'application/xml')), Document.prototype);
 // CSSOM and timeline of the document (`wc` chunk).
 defineProps(Document.prototype, {
-  getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
+  getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.select(s, '[name]', false).filter(id => N.getAttr(id, 'name') === name)); },
   hasFocus() { return I.hasFocus(); },
   // (The chunk with the animations puts its own here.)
   getAnimations() { wc(); return this.getAnimations(); },
@@ -4060,7 +4050,7 @@ getters(Document.prototype, {
     const id = docScope(this);
     return memo(this, 'all', () => {
       I.loadChunk('forms');
-      const all = I.liveList(I.HTMLAllCollection.prototype, () => N.byTag(id, '*'));
+      const all = I.liveList(I.HTMLAllCollection.prototype, () => N.byTag(id, '*'), true);
       N.markHTMLDDA(all);
       return [all];
     })[0];
@@ -4083,8 +4073,8 @@ getters(Document.prototype, {
   scripts() { return this.getElementsByTagName('script'); },
   embeds() { return this.getElementsByTagName('embed'); },
   plugins() { return this.getElementsByTagName('embed'); },
-  links() { const s = docScope(this); return liveElements(() => N.byTag(s, '*').filter(id => /^(a|area)$/.test(N.name(id)) && N.getAttr(id, 'href') !== null)); },
-  anchors() { const s = docScope(this); return liveElements(() => N.byTag(s, 'a').filter(id => N.getAttr(id, 'name') !== null)); },
+  links() { const s = docScope(this); return liveElements(() => N.select(s, 'a[href],area[href]', false)); },
+  anchors() { const s = docScope(this); return liveElements(() => N.select(s, 'a[name]', false)); },
   dir: [function () { const h = this.documentElement; return h ? h.dir : ''; }, function (v) { const h = this.documentElement; if (h) h.dir = v; }],
   lastModified() { const d = new Date(); const p = n => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; },
   designMode: [function () { return 'off'; }, function () {}],
@@ -6823,7 +6813,7 @@ htmlClass('HTMLSelectElement', ['select'], p => {
   getters(p, {
     value: [function () { return F.value(this[ID]) ?? ''; }, function (v) { F.setValue(this[ID], nstr(v)); }],
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
-    options() { return memo(this, 'op', () => { const s = this, c = I.liveList(OPTIONS, () => optionIds(s[ID])); c[KEY] = s; return c; }); },
+    options() { return memo(this, 'op', () => { const s = this, c = I.liveList(OPTIONS, () => optionIds(s[ID]), true); c[KEY] = s; return c; }); },
     length: [function () { return optionIds(this[ID]).length; }, function (n) {
       n = Number(n) >>> 0;
       if (n > 100000) return;

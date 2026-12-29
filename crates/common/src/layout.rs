@@ -1458,10 +1458,19 @@ impl LayoutTree {
         node: NodeId,
         geometry: &GeometryTables,
     ) -> Option<(Size, Size)> {
-        let overflow = *self.scroll_overflow.get(&node)?;
+        if !self.scroll_overflow.contains_key(&node) {
+            return None;
+        }
         let i = geometry
             .fragments_of(self, node)
             .find(|&i| matches!(self.fragments[i].kind, FragmentKind::Box))?;
+        self.scroll_extent_at(i)
+    }
+
+    /// [`Self::scroll_extent`] of the scroll container whose box is fragment
+    /// `i`, without a search for it.
+    pub fn scroll_extent_at(&self, i: usize) -> Option<(Size, Size)> {
+        let overflow = *self.scroll_overflow.get(&self.fragments[i].node?)?;
         let client_rect = self.scroll_client_rect(i)?;
         let client = client_rect.size();
         // Overflow measured from the padding-box origin, never below the
@@ -1495,7 +1504,12 @@ impl LayoutTree {
     /// The scroll range of inner scroll-container `node`: the largest
     /// `(scrollLeft, scrollTop)`.
     pub fn scroll_range(&self, node: NodeId) -> Option<Point> {
-        let (scroll, client) = self.scroll_extent(node)?;
+        self.scroll_range_in(node, &GeometryTables::default())
+    }
+
+    /// [`Self::scroll_range`] with derived tables computed for this tree.
+    pub fn scroll_range_in(&self, node: NodeId, geometry: &GeometryTables) -> Option<Point> {
+        let (scroll, client) = self.scroll_extent_in(node, geometry)?;
         Some(Point::new(
             (scroll.width - client.width).max(0.0),
             (scroll.height - client.height).max(0.0),
