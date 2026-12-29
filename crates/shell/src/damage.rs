@@ -1420,7 +1420,7 @@ mod tests {
     #[test]
     fn a_dot_that_moves_in_a_vector_image_is_all_that_changes() {
         use lumen_common::image::ImageDecoder as _;
-        let decoder = lumen_paint::ImageCodec::default();
+        let decoder = lumen_paint::ImageCodec;
         let picture = |x: u32| {
             let svg = format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="red"/><circle cx="{x}" cy="50" r="5"/></svg>"#
