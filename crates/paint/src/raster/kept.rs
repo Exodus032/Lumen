@@ -63,6 +63,8 @@ pub(crate) struct Kept {
     page: u64,
     /// Where the page's origin was, and the scale.
     place: Option<[f32; 5]>,
+    /// Counts the frames.
+    frame: u32,
     moving: Vec<u32>,
     steps: Vec<Step>,
     runs: Vec<Run>,
@@ -72,8 +74,10 @@ pub(crate) struct Kept {
 struct Run {
     items: Range<usize>,
     base: bool,
-    /// How often its items were drawn for want of a picture, and where.
+    /// In how many frames its items were drawn for want of a picture, the
+    /// last of them, and where.
     drawn: Cell<u32>,
+    last: Cell<u32>,
     wanted: Cell<IRect>,
     /// Drawing its items is no more work than copying a picture of them.
     cheap: bool,
@@ -306,30 +310,6 @@ impl Planner<'_> {
     }
 }
 
-impl IRect {
-    fn union(self, o: IRect) -> IRect {
-        if self.is_empty() {
-            return o;
-        }
-        if o.is_empty() {
-            return self;
-        }
-        IRect {
-            x0: self.x0.min(o.x0),
-            y0: self.y0.min(o.y0),
-            x1: self.x1.max(o.x1),
-            y1: self.y1.max(o.y1),
-        }
-    }
-
-    fn pixels(self) -> usize {
-        match self.is_empty() {
-            true => 0,
-            false => (self.x1 - self.x0) as usize * (self.y1 - self.y0) as usize,
-        }
-    }
-}
-
 impl Kept {
     /// Nothing moves any more, or the page is another one.
     pub(crate) fn clear(&mut self) {
@@ -360,6 +340,7 @@ impl Kept {
                 items: items.clone(),
                 base,
                 drawn: Cell::new(0),
+                last: Cell::new(0),
                 wanted: Cell::new(NOWHERE),
                 cheap: false,
                 picture: None,
@@ -528,6 +509,7 @@ pub(crate) fn rasterize_moving(
     regions: &[Rect],
     moving: &Moving<'_>,
 ) {
+    scratch.vectors.release_unused();
     let mut kept = std::mem::take(&mut scratch.kept);
     prepare(&mut kept, list, page, moving);
     if let Some((within, _)) = destination(target, page) {
@@ -556,6 +538,7 @@ fn prepare(kept: &mut Kept, list: &DisplayList, page: &RasterParams, moving: &Mo
         kept.page = moving.page;
         kept.place = Some(place);
     }
+    kept.frame = kept.frame.wrapping_add(1);
     if kept.moving != moving.items || kept.steps.is_empty() {
         kept.moving = moving.items.to_vec();
         kept.steps = plan(&list.items, moving.items)
@@ -605,7 +588,7 @@ fn make_pictures(
             continue;
         }
         let known = run.picture.as_ref().map_or(NOWHERE, |p| p.area);
-        let area = known.union(run.wanted.take());
+        let area = known.union(run.wanted.replace(NOWHERE));
         let area = IRect {
             x0: (area.x0 - within.x0).div_euclid(GRID) * GRID + within.x0,
             y0: (area.y0 - within.y0).div_euclid(GRID) * GRID + within.y0,
@@ -631,17 +614,6 @@ fn make_pictures(
         run.cheap = took < Duration::from_nanos((picture.cost() * 1.5) as u64 + 20_000);
         run.picture = (!run.cheap).then_some(picture);
     }
-}
-
-/// The device origins of scrolled and of fixed content.
-fn origins(params: &RasterParams) -> ((f32, f32), (f32, f32)) {
-    let of = |p: Point| {
-        (
-            device_origin(params.dest.x, p.x, params.scale),
-            device_origin(params.dest.y, p.y, params.scale),
-        )
-    };
-    (of(params.scroll), of(params.fixed_offset))
 }
 
 /// The window's pixels in `area` as `run` alone, inside the clips of
@@ -751,7 +723,9 @@ impl Ctx<'_> {
                 }
                 _ => {
                     if let Some(run) = run {
-                        run.drawn.set(run.drawn.get().saturating_add(1));
+                        if run.last.replace(kept.frame) != kept.frame {
+                            run.drawn.set(run.drawn.get().saturating_add(1));
+                        }
                         run.wanted.set(run.wanted.get().union(clip.rect));
                     }
                     let hidden = hidden.saturating_sub(range.start);
@@ -888,5 +862,209 @@ mod tests {
         add_spans(&row, &mut spans);
         let all: Vec<_> = spans.iter().map(|s| (s.x.clone(), s.opaque)).collect();
         assert_eq!(all, [(10..50, true), (50..72, false)]);
+    }
+
+    /// Numbers that look random, below `n`.
+    struct Dice(u32);
+
+    impl Dice {
+        fn roll(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 12) % n
+        }
+
+        fn rect(&mut self) -> Rect {
+            let mut side = |n: u32| self.roll(n * 4) as f32 / 4.0;
+            Rect::new(
+                side(180) - 10.0,
+                side(140) - 10.0,
+                5.0 + side(90),
+                5.0 + side(60),
+            )
+        }
+
+        fn color(&mut self) -> Color {
+            let a = [255, 255, 120, 40][self.roll(4) as usize];
+            let mut c = || self.roll(256) as u8;
+            Color::rgba(c(), c(), c(), a)
+        }
+
+        /// Something to draw.
+        fn shape(&mut self) -> DisplayItem {
+            let radii = match self.roll(2) {
+                0 => CornerRadii::ZERO,
+                _ => CornerRadii::uniform(1.0 + self.roll(12) as f32),
+            };
+            match self.roll(4) {
+                0 => DisplayItem::BoxShadow {
+                    rect: self.rect(),
+                    radii,
+                    color: self.color(),
+                    offset: Point::new(2.0, 3.0),
+                    blur: self.roll(9) as f32,
+                    spread: 1.0,
+                    inset: false,
+                },
+                _ => DisplayItem::Rect {
+                    rect: self.rect(),
+                    color: self.color(),
+                    radii,
+                },
+            }
+        }
+
+        /// A page of nested scopes.
+        fn items(&mut self, depth: u32, out: &mut Vec<DisplayItem>) {
+            for _ in 0..3 + self.roll(5) {
+                for _ in 0..self.roll(12) {
+                    let shape = self.shape();
+                    out.push(shape);
+                }
+                if depth == 0 {
+                    continue;
+                }
+                let close = match self.roll(6) {
+                    0 => {
+                        out.push(DisplayItem::PushFixed);
+                        DisplayItem::PopFixed
+                    }
+                    kind => {
+                        let rect = self.rect();
+                        let layer = |op: FilterOp| DisplayItem::PushFilter {
+                            ops: [op].into(),
+                            // (What it holds never reaches out of it.)
+                            bounds: Rect::new(-50.0, -50.0, 500.0, 500.0),
+                        };
+                        out.push(match kind {
+                            1 => layer(FilterOp::Opacity(0.6)),
+                            2 => layer(FilterOp::Blend(BlendMode::Multiply)),
+                            3 => DisplayItem::PushClip {
+                                rect,
+                                radii: CornerRadii::ZERO,
+                            },
+                            _ => DisplayItem::PushClip {
+                                rect,
+                                radii: CornerRadii::uniform(7.0),
+                            },
+                        });
+                        DisplayItem::PopClip
+                    }
+                };
+                self.items(depth - 1, out);
+                out.push(close);
+            }
+        }
+    }
+
+    /// Whatever moves in whatever page: with the pictures kept it looks as
+    /// without any.
+    #[test]
+    fn kept_pictures_change_nothing() {
+        let (w, h) = (200u32, 150u32);
+        let mut pictures = 0;
+        for seed in 1..13 {
+            let mut dice = Dice(seed * 7919);
+            let mut list = DisplayList {
+                size: lumen_common::geom::Size::new(200.0, 400.0),
+                background: Color::rgb(240, 250, 255),
+                ..DisplayList::default()
+            };
+            dice.items(2, &mut list.items);
+            let page = RasterParams {
+                dest: Rect::new(0.0, 0.0, w as f32, h as f32),
+                scroll: Point::new(0.0, dice.roll(40) as f32 / 4.0),
+                scale: [1.0, 1.25][dice.roll(2) as usize],
+                fixed_offset: Point::ZERO,
+            };
+            let shapes: Vec<u32> = (0u32..)
+                .zip(&list.items)
+                .filter(|(_, i)| {
+                    matches!(i, DisplayItem::Rect { .. } | DisplayItem::PushClip { .. })
+                })
+                .map(|(n, _)| n)
+                .collect();
+            let mut moving: Vec<u32> = (0..1 + dice.roll(3))
+                .map(|_| shapes[dice.roll(shapes.len() as u32) as usize])
+                .collect();
+            moving.sort_unstable();
+            moving.dedup();
+            let text = lumen_common::fakes::FixedWidthText;
+            let (mut scratch, mut window) = (Scratch::default(), vec![0u32; (w * h) as usize]);
+            for frame in 0..9 {
+                for &n in &moving {
+                    if let DisplayItem::Rect { rect, .. } | DisplayItem::PushClip { rect, .. } =
+                        &mut list.items[n as usize]
+                    {
+                        *rect =
+                            rect.translate(dice.roll(7) as f32 - 3.0, dice.roll(5) as f32 - 2.0);
+                    }
+                }
+                let mut target = FrameBufferMut {
+                    width: w,
+                    height: h,
+                    pixels: &mut window,
+                };
+                let now = Moving {
+                    page: 1,
+                    items: &moving,
+                    now: &moving,
+                };
+                // (In parts now and then, as damage comes.)
+                let cut = 20.0 + 10.0 * frame as f32;
+                let parts = [
+                    Rect::new(0.0, 0.0, w as f32, cut),
+                    Rect::new(0.0, cut, w as f32, h as f32 - cut),
+                ];
+                let regions = if frame % 2 == 0 {
+                    &parts[..]
+                } else {
+                    &[page.dest]
+                };
+                rasterize_moving(
+                    &mut scratch,
+                    &list,
+                    &text,
+                    &mut target,
+                    &page,
+                    regions,
+                    &now,
+                );
+                let mut plain = vec![0u32; window.len()];
+                let mut target = FrameBufferMut {
+                    width: w,
+                    height: h,
+                    pixels: &mut plain,
+                };
+                let mut fresh = Scratch::default();
+                for r in regions {
+                    let by = Point::new(r.x / page.scale, r.y / page.scale);
+                    let part = RasterParams {
+                        dest: *r,
+                        scroll: Point::new(page.scroll.x + by.x, page.scroll.y + by.y),
+                        fixed_offset: by,
+                        ..page
+                    };
+                    rasterize(&mut fresh, &list, &text, &mut target, &part);
+                }
+                // (What is mixed in another order is rounded otherwise, and
+                // each layer around it does that again.)
+                let (mut off, mut sum) = (0, 0);
+                for (a, b) in window.iter().zip(&plain) {
+                    let far = |shift: u32| (a >> shift & 255).abs_diff(b >> shift & 255);
+                    let far = far(0).max(far(8)).max(far(16));
+                    (off, sum) = (off + u32::from(far > 6), sum + far);
+                }
+                let mean = sum as f32 / plain.len() as f32;
+                assert!(
+                    off == 0 && mean < 0.5,
+                    "seed {seed}, frame {frame}: {off} pixels off, {mean} on average"
+                );
+            }
+            let kept = scratch.kept.runs.iter();
+            pictures += kept.filter(|r| r.picture.is_some()).count();
+            scratch.rest();
+            assert!(scratch.kept.runs.is_empty());
+        }
+        assert!(pictures > 0, "none was ever kept");
     }
 }

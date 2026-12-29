@@ -3867,6 +3867,11 @@ impl StyleMap {
         std::mem::take(&mut self.motion)
     }
 
+    /// Neither [`Self::take_motion`] nor [`Self::take_boxes`] has anything.
+    pub fn all_taken(&self) -> bool {
+        self.motion.is_empty() && self.boxes.is_empty()
+    }
+
     /// Some applicable rule carries an `@container` condition (the page then
     /// feeds layout container sizes back and restyles after layout).
     pub fn has_container_queries(&self) -> bool {

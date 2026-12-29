@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -125,6 +126,30 @@ pub enum PlayerSource {
     Stream,
 }
 
+/// The bytes of a pixel in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelOrder {
+    /// Red, green, blue, 255.
+    Rgba,
+    /// The number `0x00RRGGBB`.
+    Window,
+}
+
+/// The pixels a picture is drawn into ([`VideoSurface::draw`]).
+pub struct PictureTarget<'a> {
+    pub bytes: &'a mut [u8],
+    /// Pixels from one row in `bytes` to the next.
+    pub stride: usize,
+    /// The pixel that `bytes` begins with.
+    pub origin: (usize, usize),
+    /// The columns and rows to draw.
+    pub x: Range<usize>,
+    pub y: Range<usize>,
+    pub order: PixelOrder,
+    /// Where all of the picture lies, in pixels.
+    pub place: Rect,
+}
+
 /// The pixels of one media element, shared by the player threads, the page's
 /// [`VideoMap`], layout fragments, display lists and the shell.
 pub trait VideoSurface: Send + Sync {
@@ -135,6 +160,17 @@ pub trait VideoSurface: Send + Sync {
     /// The same with all of its pixels, for script.
     fn whole_frame(&self) -> Option<ImageRef> {
         self.current_frame()
+    }
+    /// Whether there is a frame to show.
+    fn has_frame(&self) -> bool {
+        false
+    }
+    /// Draw the current frame, scaled, over what is there: for the screen,
+    /// without making an image of it. `false`: nothing was drawn; ask for
+    /// [`Self::current_frame`] instead.
+    fn draw(&self, to: &mut PictureTarget<'_>) -> bool {
+        let _ = to;
+        false
     }
     /// The size in device pixels the whole picture is painted at.
     fn shown_at(&self, width: u32, height: u32) {

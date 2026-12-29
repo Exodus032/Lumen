@@ -1031,6 +1031,9 @@ impl DocState {
         if asked.is_some() {
             self.fit_frame();
         }
+        if self.at_rest(asked) {
+            return;
+        }
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
         let why = (*crate::engine::TRACE_ENGINE).then(|| {
@@ -1068,6 +1071,23 @@ impl DocState {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    /// Whether every style is what it was after the last update: scripts ask
+    /// far more often than anything changes.
+    fn at_rest(&mut self, asked: Option<Asked>) -> bool {
+        self.collect_changes();
+        let changed = self.restyle_all
+            || self.sheets_dirty
+            || self.sheets_changed
+            || self.containers_changed
+            || self.pending.overflowed
+            || !self.pending.is_empty();
+        let waiting = !self.styles.all_taken()
+            || !self.animated.is_empty()
+            || self.doc.top_layer().iter().any(|e| e.leaves);
+        let framed = asked.is_none() && self.viewport.visible;
+        !changed && !waiting && self.motion_plan.at_rest(framed)
     }
 
     /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).

@@ -3,8 +3,8 @@
 //! Implements the [`lumen_common::media`] contract on Windows with Media
 //! Foundation (H.264/VP8/VP9 video, AAC/Opus/FLAC audio), `lewton` (Vorbis),
 //! `lumen-av1` and WASAPI. Everything here is safe
-//! Rust except the thin wrappers in [`sys`] (MF/WASAPI COM calls), which are
-//! the crate's single `unsafe` island.
+//! Rust except the thin wrappers in [`sys`] (MF/WASAPI COM calls) and the calls
+//! of `blit` into code for the vectors of the processor.
 //!
 //! Layout:
 //! - [`mime`]: `canPlayType` / `MediaSource.isTypeSupported`
@@ -18,6 +18,7 @@
 //! - [`track_buffer`]: coded-frame buffers of files
 //! - [`source_track`]: coded frames of a `SourceBuffer`
 //! - [`convert`]: NV12 and P010 → RGBA (matrix, crop, turning, shrinking)
+//! - `blit`: pictures scaled straight into the window
 //! - [`colour`]: other primaries, transfer curves and high dynamic range → sRGB
 //! - [`crypt`]: Common Encryption and WebM encryption
 //! - [`surface`]: the shared, double-buffered video surface
@@ -41,6 +42,7 @@
 pub mod accel;
 pub mod audio;
 pub mod av1;
+mod blit;
 #[cfg(windows)]
 pub mod call;
 pub mod capture;

@@ -30,23 +30,32 @@ pub(crate) struct PageShown {
 pub(crate) struct Damage {
     /// Unknown: everywhere.
     all: bool,
-    /// In px of the document or, with `true` (fixed content, which the
-    /// scroll offset does not move), of the viewport.
-    rects: Vec<(Rect, bool)>,
+    areas: Vec<Area>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Area {
+    /// In px of the document or, of `fixed` content (which the scroll offset
+    /// does not move), of the viewport.
+    rect: Rect,
+    fixed: bool,
+    /// Only whole pixels change, up to the nearest at each side: the picture
+    /// of a video.
+    sharp: bool,
 }
 
 impl Damage {
     const ALL: Damage = Damage {
         all: true,
-        rects: Vec::new(),
+        areas: Vec::new(),
     };
 
-    fn add(&mut self, area: Option<(Rect, bool)>) {
-        if let Some((rect, _)) = area
+    fn add(&mut self, area: Option<Area>) {
+        if let Some(Area { rect, .. }) = area
             && !self.all
             && !rect.is_empty()
         {
-            self.rects.extend(area);
+            self.areas.extend(area);
         }
     }
 
@@ -54,21 +63,23 @@ impl Damage {
         if self.all || other.all {
             return Damage::ALL;
         }
-        self.rects.extend(other.rects);
+        self.areas.extend(other.areas);
         self
     }
 
     /// The areas in px of the viewport of `list`, which shows from `scroll`
-    /// on; `None`: everywhere.
-    fn settle(&self, list: &DisplayList, scroll: Point) -> Option<Vec<Rect>> {
+    /// on, and which are sharp; `None`: everywhere.
+    fn settle(&self, list: &DisplayList, scroll: Point) -> Option<Vec<(Rect, bool)>> {
         if self.all {
             return None;
         }
-        let place = |&(r, fixed): &(Rect, bool)| match fixed {
-            true => r,
+        let place = |r: &Rect, fixed: bool| match fixed {
+            true => *r,
             false => r.translate(-scroll.x, -scroll.y),
         };
-        let mut rects: Vec<Rect> = self.rects.iter().map(place).collect();
+        let areas = self.areas.iter();
+        let mut rects: Vec<(Rect, bool)> =
+            areas.map(|a| (place(&a.rect, a.fixed), a.sharp)).collect();
         if rects.is_empty() {
             return Some(rects);
         }
@@ -81,18 +92,19 @@ impl Damage {
                 DisplayItem::PushFixed => fixed += 1,
                 DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
                 DisplayItem::BackdropFilter { rect, .. } => {
-                    backdrops.push(place(&(*rect, fixed > 0)));
+                    backdrops.push(place(rect, fixed > 0));
                 }
                 _ => {}
             }
         }
         let mut grown = !backdrops.is_empty();
         while std::mem::take(&mut grown) {
-            for r in &mut rects {
+            for (r, sharp) in &mut rects {
                 for b in &backdrops {
                     let all = r.union(b);
                     if r.intersects(b) && all != *r {
                         *r = all;
+                        *sharp = false;
                         grown = true;
                     }
                 }
@@ -140,7 +152,7 @@ impl Scopes {
                 self.open.pop();
             }
             item if item.opens() => {
-                self.push(scope_area(item), spreads(item));
+                self.push(item.scope_area(), spreads(item));
             }
             _ => return false,
         }
@@ -148,14 +160,26 @@ impl Scopes {
     }
 
     /// What drawing something else in `rect` here can change.
-    fn area(&self, rect: Rect) -> Option<(Rect, bool)> {
+    fn area(&self, rect: Rect) -> Option<Area> {
         let (limit, layer) = self.inner();
         let rect = match (layer, limit) {
             (Some(layer), _) => Some(layer),
             (None, Some(limit)) => rect.intersection(&limit),
             (None, None) => Some(rect),
         };
-        Some((rect?, self.fixed > 0))
+        Some(Area {
+            rect: rect?,
+            fixed: self.fixed > 0,
+            sharp: false,
+        })
+    }
+
+    /// [`Self::area`] of a picture that changes only the pixels of `rect`.
+    fn picture(&self, rect: Rect) -> Option<Area> {
+        self.area(rect).map(|area| Area {
+            sharp: area.rect == rect && self.inner().1.is_none(),
+            ..area
+        })
     }
 }
 
@@ -284,7 +308,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
                 scopes.step(y);
             } else if x.opens() && y.opens() {
                 // What is inside may be clipped or filtered differently.
-                let area = scope_area(x).union(&scope_area(y));
+                let area = x.scope_area().union(&y.scope_area());
                 if !same_group(x, y) {
                     damage.add(scopes.area(area));
                 }
@@ -307,7 +331,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
             let depth = scopes.open.len();
             for item in changed {
                 if !scopes.step(item) {
-                    damage.add(item_bounds(item).and_then(|r| scopes.area(r)));
+                    damage.add(item.bounds().and_then(|r| scopes.area(r)));
                 } else if scopes.open.len() < depth {
                     return None;
                 }
@@ -337,9 +361,9 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
         match &a[prefix] {
             item if item.opens() => {
                 if spreads(item) {
-                    layers.push((open.len(), scope_area(item)));
+                    layers.push((open.len(), item.scope_area()));
                 }
-                open.push(scope_area(item));
+                open.push(item.scope_area());
             }
             DisplayItem::PopClip => {
                 open.pop();
@@ -364,7 +388,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
         for item in middle {
             let r = match item {
                 item if item.opens() => {
-                    let r = scope_area(item);
+                    let r = item.scope_area();
                     stack.push(r);
                     Some(r)
                 }
@@ -375,7 +399,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
                 // Fixed items paint at the viewport; their document bounds
                 // do not map through the scroll offset.
                 DisplayItem::PushFixed | DisplayItem::PopFixed => return Damage::ALL,
-                item => item_bounds(item),
+                item => item.bounds(),
             };
             if let Some(r) = r {
                 damage = Some(damage.map_or(r, |d| d.union(&r)));
@@ -384,7 +408,14 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
     }
     Damage {
         all: false,
-        rects: damage.map(|r| (r, fixed > 0)).into_iter().collect(),
+        areas: damage
+            .map(|rect| Area {
+                rect,
+                fixed: fixed > 0,
+                sharp: false,
+            })
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -535,7 +566,7 @@ impl Live {
                     if let Some(old) = videos.next()
                         && *old != (surface_id(surface), surface.serial())
                     {
-                        damage.add(scopes.area(*rect));
+                        damage.add(scopes.picture(*rect));
                         changed.items.push(n as u32);
                     }
                 }
@@ -545,8 +576,11 @@ impl Live {
                     if !parts.is_empty() {
                         changed.items.push(n as u32);
                     }
-                    for r in parts {
-                        damage.add(scopes.area(r));
+                    for (r, sharp) in parts {
+                        damage.add(match sharp {
+                            true => scopes.picture(r),
+                            false => scopes.area(r),
+                        });
                     }
                 }
                 item if scopes.step(item) => {}
@@ -658,21 +692,22 @@ fn seen_in(rect: &Rect, scroll: Point) -> Rect {
 }
 
 impl FrameLive {
-    /// Where the frame in the box `rect` shows something else now.
+    /// Where the frame in the box `rect` shows something else now, and
+    /// whether that is sharp.
     fn damage(
         &self,
         rect: &Rect,
         content: &lumen_common::display::FrameContentRef,
         now: Instant,
-    ) -> Vec<Rect> {
+    ) -> Vec<(Rect, bool)> {
         let serial = content.serial();
         let (list, scroll, _) = content.snapshot();
         let changed = serial != self.serial;
         let (Some(old), Some(new)) = (&self.list, &list) else {
-            return changed.then_some(*rect).into_iter().collect();
+            return changed.then_some((*rect, false)).into_iter().collect();
         };
         if scroll != self.scroll {
-            return vec![*rect];
+            return vec![(*rect, false)];
         }
         let mut inside = Changed::default();
         let mut damage = self.live.damage(new, now, &mut inside);
@@ -680,121 +715,15 @@ impl FrameLive {
             damage = damage.and(changes(old, new, &mut inside));
         }
         match damage.settle(new, scroll) {
-            None => vec![*rect],
+            None => vec![(*rect, false)],
             Some(rects) => rects
                 .iter()
-                .filter_map(|r| r.translate(rect.x, rect.y).intersection(rect))
+                .filter_map(|(r, sharp)| {
+                    let moved = r.translate(rect.x, rect.y);
+                    let part = moved.intersection(rect)?;
+                    Some((part, *sharp && part == moved))
+                })
                 .collect(),
-        }
-    }
-}
-
-/// Ink bounds of a glyph run (an em around the pen positions).
-fn glyph_bounds(font_size: f32, glyphs: &[lumen_common::layout::PositionedGlyph]) -> Option<Rect> {
-    let first = glyphs.first()?;
-    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
-    for g in glyphs {
-        x0 = x0.min(g.x);
-        x1 = x1.max(g.x);
-        y0 = y0.min(g.y);
-        y1 = y1.max(g.y);
-    }
-    let em = font_size.abs().max(1.0);
-    Some(Rect::new(
-        x0 - em,
-        y0 - 1.5 * em,
-        x1 - x0 + 3.0 * em,
-        y1 - y0 + 2.5 * em,
-    ))
-}
-
-/// The area a clip, mask or filter scope can paint in.
-fn scope_area(item: &DisplayItem) -> Rect {
-    match item {
-        DisplayItem::PushClip { rect, .. } => *rect,
-        DisplayItem::PushMask { tiling, .. } | DisplayItem::PushGradientMask { tiling, .. } => {
-            tiling.area
-        }
-        DisplayItem::PushMaskLayers { layers } => layers
-            .iter()
-            .map(|l| l.tiling.area)
-            .reduce(|a, b| a.union(&b))
-            .unwrap_or(Rect::ZERO),
-        DisplayItem::PushFilter { ops, bounds } => match ops.last() {
-            // Drawn elsewhere than its items say.
-            Some(lumen_common::style::FilterOp::Map(map)) => {
-                bounds.union(&map.apply_bounds(bounds))
-            }
-            _ => *bounds,
-        },
-        DisplayItem::PushClipPolygon { points } => points
-            .iter()
-            .map(|p| Rect::new(p.x, p.y, 0.0, 0.0))
-            .reduce(|a, b| a.union(&b))
-            .unwrap_or(Rect::ZERO),
-        DisplayItem::PushTextMask { runs } => runs
-            .iter()
-            .filter_map(|r| glyph_bounds(r.font_size, &r.glyphs))
-            .reduce(|a, b| a.union(&b))
-            .unwrap_or(Rect::ZERO),
-        _ => Rect::ZERO,
-    }
-}
-
-/// Document-space bounds of a drawing item (generous for glyphs, whose
-/// outlines are not known here: one em left, two right, 1.5 em above and
-/// one below the baselines).
-fn item_bounds(item: &DisplayItem) -> Option<Rect> {
-    match item {
-        DisplayItem::Rect { rect, .. }
-        | DisplayItem::BackdropFilter { rect, .. }
-        | DisplayItem::Border { rect, .. }
-        | DisplayItem::Image { rect, .. }
-        | DisplayItem::Video { rect, .. }
-        | DisplayItem::Frame { rect, .. }
-        | DisplayItem::Icon { rect, .. } => Some(*rect),
-        DisplayItem::Decoration(run) => Some(run.bounds()),
-        DisplayItem::TiledImage { tiling, .. } => Some(tiling.area),
-        DisplayItem::Gradient { tiling, .. } => Some(tiling.area),
-        DisplayItem::TextShadow {
-            run, offset, blur, ..
-        } => {
-            let r = glyph_bounds(run.font_size, &run.glyphs)?;
-            let pad = blur.abs() * 1.5;
-            Some(Rect::new(
-                r.x + offset.x - pad,
-                r.y + offset.y - pad,
-                r.width + 2.0 * pad,
-                r.height + 2.0 * pad,
-            ))
-        }
-        DisplayItem::Glyphs {
-            font_size, glyphs, ..
-        } => glyph_bounds(*font_size, glyphs),
-        DisplayItem::PushClip { .. }
-        | DisplayItem::PushMask { .. }
-        | DisplayItem::PushMaskLayers { .. }
-        | DisplayItem::PushGradientMask { .. }
-        | DisplayItem::PushTextMask { .. }
-        | DisplayItem::PushFilter { .. }
-        | DisplayItem::PushClipPolygon { .. }
-        | DisplayItem::PopClip
-        | DisplayItem::PushFixed
-        | DisplayItem::PopFixed => None,
-        DisplayItem::BoxShadow {
-            rect,
-            offset,
-            blur,
-            spread,
-            ..
-        } => {
-            let pad = spread.max(0.0) + 3.0 * blur.abs().max(0.0);
-            Some(Rect::new(
-                rect.x + offset.x - pad,
-                rect.y + offset.y - pad,
-                rect.width + 2.0 * pad,
-                rect.height + 2.0 * pad,
-            ))
         }
     }
 }
@@ -806,14 +735,15 @@ const MAX_REGIONS: usize = 8;
 const SPARE_PIXELS: u64 = 64 * 64;
 
 /// The device rects of the page area to redraw for `damage` of `list` on a
-/// page shown as `shown`: rounded outwards plus 2 px for antialiasing,
-/// clipped to the page area, apart from each other.
+/// page shown as `shown`: rounded outwards plus 2 px for antialiasing (the
+/// sharp ones to the nearest), clipped to the page area, apart from each
+/// other.
 pub(crate) fn page_regions(damage: &Damage, list: &DisplayList, shown: &PageShown) -> Vec<PxRect> {
     let Some(rects) = damage.settle(list, shown.scroll) else {
         return vec![shown.dest];
     };
     let mut out: Vec<PxRect> = Vec::new();
-    for r in rects.iter().filter_map(|r| device_rect(r, shown)) {
+    for r in rects.iter().filter_map(|r| device_rect(*r, shown)) {
         add_region(&mut out, r);
     }
     while out.len() > MAX_REGIONS {
@@ -831,12 +761,20 @@ pub(crate) fn page_regions(damage: &Damage, list: &DisplayList, shown: &PageShow
     out
 }
 
-fn device_rect(r: &Rect, shown: &PageShown) -> Option<PxRect> {
+fn device_rect((r, sharp): (Rect, bool), shown: &PageShown) -> Option<PxRect> {
+    // How far the coordinates of the rasterizer may be from these.
+    const OFF: f32 = 1.0 / 64.0;
     let (s, d) = (shown.scale, shown.dest);
-    let x0 = (r.x * s).floor() - 2.0 + d.x as f32;
-    let y0 = (r.y * s).floor() - 2.0 + d.y as f32;
-    let x1 = (r.max_x() * s).ceil() + 2.0 + d.x as f32;
-    let y1 = (r.max_y() * s).ceil() + 2.0 + d.y as f32;
+    let low = |v: f32| match sharp {
+        true => (v * s - OFF).round(),
+        false => (v * s).floor() - 2.0,
+    };
+    let high = |v: f32| match sharp {
+        true => (v * s + OFF).round(),
+        false => (v * s).ceil() + 2.0,
+    };
+    let (x0, y0) = (low(r.x) + d.x as f32, low(r.y) + d.y as f32);
+    let (x1, y1) = (high(r.max_x()) + d.x as f32, high(r.max_y()) + d.y as f32);
     let x0 = x0.max(d.x as f32);
     let y0 = y0.max(d.y as f32);
     let x1 = x1.min((d.x + d.w) as f32);
@@ -905,17 +843,35 @@ mod tests {
         }
     }
 
+    fn area(rect: Rect, fixed: bool) -> Area {
+        Area {
+            rect,
+            fixed,
+            sharp: false,
+        }
+    }
+
+    fn settled(damage: Damage, list: &DisplayList, scroll: Point) -> Vec<Rect> {
+        let areas = damage.settle(list, scroll).unwrap();
+        areas.into_iter().map(|(rect, _)| rect).collect()
+    }
+
     fn at(rects: &[Rect]) -> Damage {
         Damage {
             all: false,
-            rects: rects.iter().map(|&r| (r, false)).collect(),
+            areas: rects.iter().map(|&rect| area(rect, false)).collect(),
         }
+    }
+
+    fn sharp(mut damage: Damage) -> Damage {
+        damage.areas.iter_mut().for_each(|a| a.sharp = true);
+        damage
     }
 
     fn fixed(rect: Rect) -> Damage {
         Damage {
             all: false,
-            rects: vec![(rect, true)],
+            areas: vec![area(rect, true)],
         }
     }
 
@@ -1040,7 +996,7 @@ mod tests {
         let layer = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut items = old.items.clone();
         items[1] = rect_item(10.0, 10.0, 20.0, 30.0);
-        let shown = |d: Damage| d.settle(&old, Point::ZERO).unwrap();
+        let shown = |d| settled(d, &old, Point::ZERO);
         assert!(
             shown(list_damage(&old, &list(items)))
                 .iter()
@@ -1076,9 +1032,7 @@ mod tests {
         };
         let (old, new) = (list(items(20.0)), list(items(21.0)));
         // Scrolled so that the first is under the fixed header.
-        let rects = list_damage(&old, &new)
-            .settle(&new, Point::new(0.0, 120.0))
-            .unwrap();
+        let rects = settled(list_damage(&old, &new), &new, Point::new(0.0, 120.0));
         assert!(
             rects.contains(&Rect::new(90.0, 0.0, 210.0, 50.0)),
             "{rects:?}"
@@ -1145,7 +1099,7 @@ mod tests {
             inner.clone(),
         ]);
         let damage = list_damage(&old, &new);
-        let r = damage.rects[0].0;
+        let r = damage.areas[0].rect;
         assert!(r.contains(Point::new(0.0, 0.0)) && r.contains(Point::new(505.0, 505.0)));
     }
 
@@ -1263,8 +1217,14 @@ mod tests {
             (true, Some(later + Duration::from_millis(100))),
             "the second frame is due"
         );
-        assert_eq!(live.damage(&list, later), at(&[rect]));
-        assert_eq!(live.damage(&list, t0), Damage::default());
+        assert_eq!(
+            live.damage(&list, later, &mut Changed::default()),
+            at(&[rect])
+        );
+        assert_eq!(
+            live.damage(&list, t0, &mut Changed::default()),
+            Damage::default()
+        );
     }
 
     #[test]
@@ -1303,11 +1263,17 @@ mod tests {
         let page = list(vec![rect_item(0.0, 0.0, 800.0, 50.0), video.clone()]);
         let now = Instant::now();
         let live = Live::of(&page, now);
-        assert_eq!(live.damage(&page, now), Damage::default());
+        assert_eq!(
+            live.damage(&page, now, &mut Changed::default()),
+            Damage::default()
+        );
         assert!(!live.moved(&page, VIEW));
 
         still.serial.store(1, Ordering::Relaxed);
-        assert_eq!(live.damage(&page, now), at(&[rect]));
+        assert_eq!(
+            live.damage(&page, now, &mut Changed::default()),
+            sharp(at(&[rect]))
+        );
         assert!(live.moved(&page, VIEW));
         // Nobody sees one that is scrolled away.
         assert!(!live.moved(&page, Rect::new(0.0, 900.0, 800.0, 600.0)));
@@ -1320,7 +1286,10 @@ mod tests {
         ]);
         let live = Live::of(&pinned, now);
         still.serial.store(2, Ordering::Relaxed);
-        assert_eq!(live.damage(&pinned, now), fixed(rect));
+        assert_eq!(
+            live.damage(&pinned, now, &mut Changed::default()),
+            sharp(fixed(rect))
+        );
         assert!(live.moved(&pinned, Rect::new(0.0, 900.0, 800.0, 600.0)));
     }
 
@@ -1343,15 +1312,122 @@ mod tests {
         let now = Instant::now();
         let live = Live::of(&page, now);
         content.set(Some(child(12.0)), Point::new(0.0, 50.0), size);
-        let areas = |d: Damage| d.settle(&page, Point::ZERO).unwrap();
-        let changed = areas(live.damage(&page, now));
+        let areas = |d| settled(d, &page, Point::ZERO);
+        let changed = areas(live.damage(&page, now, &mut Changed::default()));
         assert_eq!(changed.last(), Some(&Rect::new(120.0, 210.0, 12.0, 10.0)));
         assert!(changed.iter().all(|r| r.height == 10.0), "{changed:?}");
         // Scrolled: all of it.
         content.set_scroll(Point::new(0.0, 60.0));
         assert_eq!(
-            areas(live.damage(&page, now)),
+            areas(live.damage(&page, now, &mut Changed::default())),
             [Rect::new(100.0, 200.0, 300.0, 250.0)]
         );
+    }
+
+    /// A new picture of a video changes the pixels it covers and no others,
+    /// also in an embedded page: around it nothing is drawn again.
+    #[test]
+    fn a_video_is_redrawn_to_the_pixel() {
+        use lumen_common::fakes::StillSurface;
+        use lumen_common::media::VideoSurfaceRef;
+        let surface = Arc::new(StillSurface::default());
+        let serial = std::cell::Cell::new(0);
+        let next = || {
+            serial.set(serial.get() + 1);
+            surface.serial.store(serial.get(), Ordering::Relaxed);
+        };
+        let video = |rect| video_item(rect, VideoSurfaceRef(surface.clone()));
+        let shown = PageShown {
+            scroll: Point::new(0.0, 30.0),
+            scale: 1.25,
+            dest: PxRect {
+                x: 0,
+                y: 80,
+                w: 1000,
+                h: 800,
+            },
+            overlays: false,
+        };
+        let now = Instant::now();
+        let regions = |page: &DisplayList| {
+            let live = Live::of(page, now);
+            next();
+            let damage = live.damage(page, now, &mut Changed::default());
+            page_regions(&damage, page, &shown)
+        };
+        // 125.75 … 527 and 80 + 87.5 … 80 + 338.75 device px.
+        let place = Rect::new(100.6, 100.0, 321.0, 201.0);
+        let exact = PxRect {
+            x: 126,
+            y: 167,
+            w: 401,
+            h: 252,
+        };
+        assert_eq!(regions(&list(vec![video(place)])), [exact]);
+        let content = FrameContentRef::new();
+        let inside = list(vec![video(Rect::new(0.0, 0.0, 321.0, 201.0))]);
+        content.set(Some(Arc::new(inside)), Point::ZERO, Size::new(321.0, 201.0));
+        let frame = DisplayItem::Frame {
+            rect: place,
+            content,
+        };
+        assert_eq!(regions(&list(vec![frame])), [exact]);
+        // Cut by a clip: that may mix colors at its edge.
+        let clip = DisplayItem::PushClip {
+            rect: Rect::new(100.6, 100.0, 300.0, 201.0),
+            radii: CornerRadii::ZERO,
+        };
+        let cut = list(vec![clip, video(place), DisplayItem::PopClip]);
+        let [region] = regions(&cut)[..] else {
+            panic!("one region");
+        };
+        assert!(region.x < 125 && region.x + region.w > 501);
+    }
+
+    /// What moves is told apart from what stands still, until it has not
+    /// moved for a while.
+    #[test]
+    fn movers_are_the_items_that_changed_lately() {
+        let t0 = Instant::now();
+        let mut movers = Movers::default();
+        let of = |items: &[u32], moved_on| Changed {
+            items: items.to_vec(),
+            moved_on,
+        };
+        let step = |movers: &mut Movers, changed, at| {
+            let m = movers.step(changed, at);
+            (m.page, m.items.to_vec(), m.now.to_vec())
+        };
+        let (page, items, now) = step(&mut movers, of(&[7, 3, 7], false), t0);
+        assert_eq!((items, now), (vec![3, 7], vec![3, 7]));
+        let later = t0 + Duration::from_secs(2);
+        let all = step(&mut movers, of(&[5], false), later);
+        assert_eq!(all, (page, vec![3, 5, 7], vec![5]));
+        let late = t0 + Duration::from_secs(4);
+        let all = step(&mut movers, of(&[], false), late);
+        assert_eq!(all, (page, vec![5], vec![]));
+        assert_eq!(movers.until(), Some(later + Movers::STILL));
+        // Items came or went: the numbers mean others.
+        let (other, items, _) = step(&mut movers, of(&[1], true), late);
+        assert_eq!(items, [1]);
+        assert_ne!(other, page);
+    }
+
+    #[test]
+    fn changes_name_the_items_that_differ() {
+        let named = |a: &[DisplayItem], b: &[DisplayItem]| {
+            let mut changed = Changed::default();
+            changes(&list(a.to_vec()), &list(b.to_vec()), &mut changed);
+            (changed.items, changed.moved_on)
+        };
+        let old: Vec<DisplayItem> = (0..9)
+            .map(|i| rect_item(0.0, 20.0 * i as f32, 10.0, 10.0))
+            .collect();
+        let mut new = old.clone();
+        new[2] = rect_item(1.0, 40.0, 10.0, 10.0);
+        new[6] = rect_item(1.0, 120.0, 10.0, 10.0);
+        assert_eq!(named(&old, &new), (vec![2, 6], false));
+        new.remove(4);
+        assert!(named(&old, &new).1);
     }
 }
