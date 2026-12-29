@@ -1898,35 +1898,58 @@ pub fn show(
         _ => 2,
     };
     presented.store(UNDER_WAY, Ordering::Release);
+    // (The drawing buffer is cleared before it is used again: see
+    // `settle_frame`.)
+    let buffer = [Some(&ctx.color), Some(&ctx.depth_buf), ctx.samples.as_ref()];
+    let buffer: Vec<Id> = (buffer.into_iter().flatten())
+        .filter_map(|image| Some(image.card.as_ref()?.id))
+        .collect();
+    let spent = {
+        let (presented, canvas, preserve) = (presented.clone(), ctx.canvas.clone(), ctx.preserve);
+        Box::new(move || {
+            let revision = presented.load(Ordering::Acquire);
+            let seen = !matches!(revision, 0 | UNDER_WAY) && canvas.shown(surface) >= revision;
+            if seen && !preserve {
+                buffer.clone()
+            } else {
+                Vec::new()
+            }
+        })
+    };
     let (presented, canvas) = (presented.clone(), ctx.canvas.clone());
     let wanted = (width as usize, height as usize);
-    gpu.card.show(image.id, way, move |(w, h), fill| {
-        let (w, h) = (w as usize, h as usize);
-        let revision = canvas.write(surface, &mut |out| {
-            if out.len() != wanted.0 * wanted.1 * 4 {
-                return;
-            }
-            if (w, h) == wanted {
-                fill(out);
-                return;
-            }
-            // (The canvas shows a drawing buffer of another size stretched.)
-            let mut picture = vec![0; w * h * 4];
-            if !fill(&mut picture) {
-                return;
-            }
-            for (y, out) in out.chunks_exact_mut(wanted.0 * 4).enumerate() {
-                let row = &picture[(2 * y + 1) * h / (2 * wanted.1) * w * 4..][..w * 4];
-                for (x, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    out.copy_from_slice(&row[(2 * x + 1) * w / (2 * wanted.0) * 4..][..4]);
+    gpu.card.show(
+        image.id,
+        way,
+        move |(w, h), fill| {
+            let (w, h) = (w as usize, h as usize);
+            let revision = canvas.write(surface, &mut |out| {
+                if out.len() != wanted.0 * wanted.1 * 4 {
+                    return;
                 }
+                if (w, h) == wanted {
+                    fill(out);
+                    return;
+                }
+                // (The canvas shows a drawing buffer of another size stretched.)
+                let mut picture = vec![0; w * h * 4];
+                if !fill(&mut picture) {
+                    return;
+                }
+                for (y, out) in out.chunks_exact_mut(wanted.0 * 4).enumerate() {
+                    let row = &picture[(2 * y + 1) * h / (2 * wanted.1) * w * 4..][..w * 4];
+                    for (x, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        out.copy_from_slice(&row[(2 * x + 1) * w / (2 * wanted.0) * 4..][..4]);
+                    }
+                }
+            });
+            presented.store(revision, Ordering::Release);
+            if let Some(arrived) = arrived {
+                arrived();
             }
-        });
-        presented.store(revision, Ordering::Release);
-        if let Some(arrived) = arrived {
-            arrived();
-        }
-    });
+        },
+        spent,
+    );
 }
 
 /// The software goes on: bring everything back from the card.

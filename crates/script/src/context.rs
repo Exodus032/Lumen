@@ -1029,8 +1029,10 @@ impl JsContext {
     fn meet_service_workers(&self) {
         let s = &self.shared;
         if let Some(client) = s.sw_client.borrow().as_ref() {
-            let view = s.host.borrow().viewport();
+            let host = s.host.borrow();
+            let view = host.viewport();
             client.set_view(view.visible, view.focused);
+            client.moved(&host.document().url);
             return;
         }
         if !s.sw_checked.replace(true)
@@ -2692,11 +2694,13 @@ pub(crate) fn nonce_of(s: &Shared, url: &str) -> String {
 fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
     let cx = module_fetch_context(s);
     let nonce = nonce_of(s, name);
-    let source = s.paused(|| {
-        s.module_prefetch
-            .take(name)
-            .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
-    })?;
+    let source = s
+        .paused(|| {
+            s.module_prefetch
+                .take(name)
+                .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
+        })?
+        .source;
     s.module_prefetch
         .prefetch_imports(&cx, name, &source, &nonce);
     Ok(source)

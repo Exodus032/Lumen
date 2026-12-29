@@ -42,6 +42,8 @@ pub(crate) struct Pointer {
     pub pos: Point,
     /// The document scroll offset `pos` was taken at.
     pub pos_scroll: Point,
+    /// The layout `over` was found in.
+    pub layout: u64,
     /// The pointer is over the page (a move arrived since the last leave).
     pub inside: bool,
     /// DOM `buttons` mask.
@@ -80,6 +82,7 @@ impl Default for Pointer {
             over: None,
             pos: Point::ZERO,
             pos_scroll: Point::ZERO,
+            layout: 0,
             inside: false,
             buttons: 0,
             split: None,
@@ -441,10 +444,17 @@ impl Engine {
         )
     }
 
-    /// After a scroll: re-hit the still pointer and move `:hover`, the
+    /// The page was laid out anew under a pointer that hovers over it: what
+    /// covered it may be gone.
+    pub(crate) fn hover_is_old(&self, st: &DocState) -> bool {
+        let p = &self.pointer;
+        p.inside && p.buttons == 0 && p.layout != st.layout_epoch
+    }
+
+    /// After a scroll or a layout: re-hit the still pointer and move `:hover`, the
     /// boundary events and the link/cursor state to what is now under it.
     /// Skipped while a button is held (a drag keeps its target).
-    pub(crate) fn hover_after_scroll(&mut self) {
+    pub(crate) fn hover_again(&mut self) {
         if !self.pointer.inside || self.pointer.buttons != 0 {
             return;
         }
@@ -666,6 +676,9 @@ impl Engine {
     /// `mouseenter` for the change.
     fn update_hover(&mut self, new: Option<NodeId>, modifiers: Modifiers) {
         let old = self.pointer.over;
+        if let Some(state) = self.state() {
+            self.pointer.layout = state.borrow().layout_epoch;
+        }
         if old == new {
             return;
         }

@@ -1516,23 +1516,12 @@ function tellSoon() {
 // Nodes that left `parent` stay observed by those that observe all below it
 // until their callbacks ran (DOM "transient registered observers").
 I.keepWatching = (parent, ids) => {
-  if (!I.observers.deep && !I.left.size) return;
-  const regs = [];
-  for (const id of [parent, ...N.ancestors(parent)]) {
-    for (const r of I.observers.at.get(id) || []) if (r.opts.subtree) regs.push(r);
-    regs.push(...I.left.get(id) || []);
-  }
+  let above = null;
+  const regs = I.observers.filter(r => r.opts.subtree && (r.target === parent || (above ||= N.ancestors(parent)).includes(r.target)));
+  if (I.left.size) for (const id of [parent, ...above || N.ancestors(parent)]) regs.push(...I.left.get(id) || []);
   if (!regs.length) return;
   for (const id of ids) I.left.set(id, [...new Set([...I.left.get(id) || [], ...regs])]);
   tellSoon();
-};
-I.interestedStill = (type, id, attr, out) => {
-  // (A task may take thousands of nodes out: looked up, not gone through.)
-  for (const root of [id, ...N.ancestors(id)]) {
-    const regs = I.left.get(root);
-    if (regs) for (const r of regs) if (I.asks(r.opts, type, attr)) (out ||= []).push(r);
-  }
-  return out;
 };
 I.attributeRecord = (id, name, ns) => {
   if (!N.ns(id)) name = name.toLowerCase();
@@ -1543,30 +1532,14 @@ I.attributeRecord = (id, name, ns) => {
   if (regs) I.notify(regs, { type: 'attributes', target: wrap(id), attributeName: local, attributeNamespace: ns || null, oldValue: N.getAttr(id, name) });
 };
 I.observe = (mo, target, opts) => {
-  const all = I.observers, regs = all.at.get(target) || [], old = regs.find(r => r.mo === mo);
-  if (old) {
-    all.deep -= !!old.opts.subtree;
-    old.opts = opts;
-    stopWatching(r => r === old);
-  } else {
-    const r = { mo, target, opts };
-    all.at.set(target, [...regs, r]);
-    all.length++;
-    (mo[KEY].watched ||= []).push(r);
-  }
-  all.deep += !!opts.subtree;
+  const existing = I.observers.find(r => r.mo === mo && r.target === target);
+  if (existing) { stopWatching(r => r === existing); I.dropObservers(r => r === existing); }
+  I.addObserver({ mo, target, opts });
 };
 const stopWatching = f => { for (const [id, regs] of I.left) { const rest = regs.filter(r => !f(r)); if (rest.length) I.left.set(id, rest); else I.left.delete(id); } };
 I.disconnect = mo => {
   stopWatching(r => r.mo === mo);
-  const all = I.observers;
-  for (const r of mo[KEY].watched || []) {
-    const rest = all.at.get(r.target).filter(x => x !== r);
-    if (rest.length) all.at.set(r.target, rest); else all.at.delete(r.target);
-    all.length--;
-    all.deep -= !!r.opts.subtree;
-  }
-  mo[KEY].watched = null;
+  I.dropObservers(r => r.mo === mo);
 };
 
 
@@ -13914,7 +13887,13 @@ const { I, N } = this;
 const G = globalThis;
 const { KEY, Event, getters, defineProps, illegal, domErr, dispatch, evClass, getHandler, setHandler } = I;
 const schedule = fn => setTimeout(fn, 0);
-const cloneValue = v => { I.loadChunk('win'); return I.structuredCloneLite(v); };
+const cloneValue = v => {
+  if (!I.plainClone) I.loadChunk('worker');
+  const copy = I.plainClone(v);
+  if (copy !== undefined) return copy;
+  I.loadChunk('win');
+  return I.structuredCloneLite(v);
+};
 const err = (name, m) => domErr(name, m);
 // Persistence (Rust `idb_store.rs`): each committed transaction appends its
 // operations, as one structured-clone string, before `complete`; a database

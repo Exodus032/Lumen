@@ -290,24 +290,55 @@ I.collect = () => { sweepDirty = sweepAll = true; I.sweep(); };
 // ---------------------------------------------------------------------------
 // Mutation observers (script-originated mutations).
 // ---------------------------------------------------------------------------
-// By the node they watch: pages have hundreds, one for each button.
-// `at`: node -> [{mo, target, opts}], `length`: how many, `deep`: how many watch
-// what is below as well.
-const observers = I.observers = { at: new Map(), length: 0, deep: 0 };
+const observers = I.observers = []; // {mo, target, opts}
 // Observers of subtrees that nodes left, until their callbacks run.
 const left = I.left = new Map(); // node -> [{mo, opts}]
-const asks = (o, type, attr) => o[type] && (type !== 'attributes' || !o.attributeFilter || o.attributeFilter.includes(attr));
+// Those that want a kind of change, by target: a page of web components has
+// an observer or more for each of them, and every change asks.
+const kinds = new Map(); // type and attribute -> { at: Map(node -> [observer]), deep }
+const wants = (o, type, attr) => o[type] && (type !== 'attributes' || !o.attributeFilter || o.attributeFilter.includes(attr));
+function enroll(kind, r) {
+  const { opts, target } = r;
+  if (!wants(opts, kind.type, kind.attr)) return;
+  const there = kind.at.get(target);
+  if (there) there.push(r); else kind.at.set(target, [r]);
+  if (opts.subtree) kind.deep = true;
+}
+// Add an observer, or drop some (whose options may have changed).
+I.addObserver = r => { observers.push(r); for (const kind of kinds.values()) enroll(kind, r); };
+I.dropObservers = drop => {
+  for (let i = observers.length - 1; i >= 0; i--) if (drop(observers[i])) observers.splice(i, 1);
+  kinds.clear();
+};
 function interested(type, id, attr) {
+  const name = type === 'attributes' ? 'a ' + attr : type;
+  let kind = kinds.get(name);
+  if (!kind) {
+    kind = { type, attr, at: new Map(), deep: false };
+    for (const r of observers) enroll(kind, r);
+    if (kinds.size >= 64) kinds.clear();
+    kinds.set(name, kind);
+  }
   let out = null;
-  const own = observers.at.get(id);
-  if (own) for (const r of own) if (asks(r.opts, type, attr)) (out || (out = [])).push(r);
-  if (observers.deep) {
-    for (const above of N.ancestors(id)) {
-      const regs = observers.at.get(above);
-      if (regs) for (const r of regs) if (r.opts.subtree && asks(r.opts, type, attr)) (out || (out = [])).push(r);
+  const here = kind.at.get(id);
+  if (here) out = here.slice();
+  if (kind.deep || left.size) {
+    const above = N.ancestors(id);
+    if (kind.deep) {
+      for (const a of above) {
+        const there = kind.at.get(a);
+        if (there) for (const r of there) if (r.opts.subtree) (out || (out = [])).push(r);
+      }
+    }
+    if (left.size) {
+      above.push(id);
+      for (const a of above) {
+        const regs = left.get(a);
+        if (regs) for (const r of regs) if (wants(r.opts, type, attr)) (out || (out = [])).push(r);
+      }
     }
   }
-  return left.size ? I.interestedStill(type, id, attr, out) : out;
+  return out;
 }
 // The record that a removal and an insertion make together.
 let merged = null;
@@ -436,7 +467,8 @@ function setAttr(id, name, value, cssom = false, ns = '') {
   written(name);
 }
 function removeAttr(id, name, ns = '') {
-  if (observers.length && N.getAttr(id, String(name)) !== null) I.attributeRecord(id, String(name), ns);
+  if (N.getAttr(id, String(name)) === null) return;
+  if (observers.length) I.attributeRecord(id, String(name), ns);
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
   if (N.removeAttr(id, String(name))) keepLoading(id);
@@ -2059,7 +2091,7 @@ Object.assign(I, {
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, asks, observed: () => observers.length > 0, adopt,
+  DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
