@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
-    DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory6,
+    DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice3, IDXGIFactory6,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -68,7 +68,18 @@ pub struct Device {
 pub struct Context {
     pub context: ID3D11DeviceContext,
     pub page: u64,
+    /// Bytes of pictures dropped since the last [`Device::trim`], and when
+    /// that was.
+    dropped: u64,
+    trimmed: Instant,
 }
+
+/// The driver keeps the memory of what was dropped, for more of the same
+/// size: a canvas that is resized thirty times leaves 350 MB behind. With so
+/// many bytes dropped it has to give them back,
+const KEPT: u64 = 8 << 20;
+/// but not more often than this.
+const TRIM_INTERVAL: Duration = Duration::from_millis(500);
 
 // SAFETY: the device is free-threaded, and the context is only used by the
 // thread that holds its lock.
@@ -106,8 +117,27 @@ impl Device {
             context: Mutex::new(Context {
                 context: context.ok_or(E_FAIL)?,
                 page: 0,
+                dropped: 0,
+                trimmed: Instant::now(),
             }),
         })
+    }
+
+    /// Pictures of `bytes` were dropped, by commands the card has by now.
+    pub fn dropped(&self, held: &mut Context, bytes: u64) {
+        held.dropped += bytes;
+        if held.dropped > KEPT && held.trimmed.elapsed() >= TRIM_INTERVAL {
+            self.trim(held);
+        }
+    }
+
+    /// Have the driver give back what it does not use.
+    pub fn trim(&self, held: &mut Context) {
+        (held.dropped, held.trimmed) = (0, Instant::now());
+        if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+            // SAFETY: a plain call; the lock on the context is held.
+            unsafe { device.Trim() };
+        }
     }
 
     pub fn shared(software: bool) -> Result<Arc<Device>> {

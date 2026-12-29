@@ -90,7 +90,10 @@ impl Pictures {
         self.reduced() >= shrink
             && !self.clear
             && self.source.as_ref().is_some_and(|s| {
-                !s.frame.deep && !s.opts.look.needed() && s.opts.turn == Turn::default()
+                let look = s.opts.look;
+                !s.frame.deep
+                    && (!look.needed() || look.is_bt601())
+                    && s.opts.turn == Turn::default()
             })
     }
 
@@ -103,7 +106,8 @@ impl Pictures {
         if self.drawable(shrink)
             && let Some(source) = &self.source
             && let factors = Factors::new(&source.opts)
-            && self.scaler.nv12(&source.frame, &factors, to)
+            && let bt601 = source.opts.look.is_bt601()
+            && self.scaler.nv12(&source.frame, &factors, bt601, to)
         {
             return true;
         }

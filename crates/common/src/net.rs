@@ -317,10 +317,17 @@ impl Destination {
 /// Cache behaviour for one request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CacheMode {
-    /// Use the in-memory cache when the entry is fresh.
+    /// Use the cached response while it is fresh, then ask the server whether
+    /// it changed.
     #[default]
     Default,
-    /// Bypass the cache for the lookup but store the fresh response (user reload).
+    /// Use the cached response however old it is (going back in history).
+    Stored,
+    /// The same, and fail without one.
+    OnlyStored,
+    /// Ask the server whether the cached response changed (a reload).
+    Validate,
+    /// Bypass the cache for the lookup but store the fresh response.
     Reload,
     /// Neither read nor write the cache.
     NoStore,

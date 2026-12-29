@@ -351,3 +351,64 @@ fn nonsense_ends_its_context_only() {
     assert!(bad.read(layer(1), [0, 0, 1, 1]).is_none());
     assert_eq!(bad.loss().map(|l| l.0), Some(Loss::Refused));
 }
+
+/// A canvas that rests has no memory for its drawing buffer, which nobody
+/// needs any more, and all else of it stays as it was.
+#[test]
+fn a_canvas_at_rest_keeps_what_is_needed() {
+    let card = card();
+    let paint = |id, value| Command::ClearColor {
+        to: Layer {
+            image: id,
+            layer: 0,
+        },
+        value,
+        mask: 15,
+        rect: ALL,
+    };
+    let red = |id| {
+        let at = Layer {
+            image: id,
+            layer: 0,
+        };
+        card.read(at, [1, 1, 1, 1]).map(|(_, texel)| texel[0])
+    };
+    let show = |spent: &'static [Id]| {
+        let (tell, told) = std::sync::mpsc::channel();
+        card.show(
+            1,
+            1,
+            move |size, fill| {
+                let mut out = vec![0; (size.0 * size.1 * 4) as usize];
+                assert!(fill(&mut out));
+                tell.send(out[0]).unwrap();
+            },
+            Box::new(|| spent.to_vec()),
+        );
+        told.recv().unwrap()
+    };
+    run(
+        &card,
+        &[
+            image(1, 4),
+            image(2, 4),
+            paint(1, [1.0; 4]),
+            paint(2, [1.0; 4]),
+        ],
+    );
+    let rest = std::time::Duration::from_millis(3500);
+    // Not shown so far, as its page says.
+    assert_eq!(show(&[]), 255);
+    std::thread::sleep(rest);
+    assert_eq!((red(1), red(2)), (Some(255), Some(255)));
+    assert_eq!(show(&[1]), 255);
+    std::thread::sleep(rest);
+    assert_eq!((red(1), red(2)), (Some(0), Some(255)));
+    // It goes on, and may lose an image that rests.
+    run(&card, &[paint(1, [1.0; 4])]);
+    assert_eq!(show(&[1, 7]), 255);
+    std::thread::sleep(rest);
+    run(&card, &[Command::DropImage { id: 1 }, image(3, 4)]);
+    assert_eq!((red(1), red(3)), (None, Some(0)));
+    assert!(card.loss().is_none());
+}

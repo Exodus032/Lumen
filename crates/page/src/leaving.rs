@@ -123,7 +123,7 @@ impl Engine {
             match kind {
                 LoadKind::Normal => st.is_fragment_navigation(url),
                 LoadKind::Traverse => st.shows_document(entry),
-                LoadKind::Reload | LoadKind::ScriptReload => false,
+                LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => false,
             }
         })
     }

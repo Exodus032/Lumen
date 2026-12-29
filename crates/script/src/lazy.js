@@ -10256,7 +10256,9 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
   const open = text.indexOf('{');
   const head = (open < 0 ? text.replace(/;$/, '') : text.slice(0, open)).trim();
   const body = open < 0 ? null : text.slice(open + 1, text.lastIndexOf('}'));
-  const s = { text, sheet, parent, changed, type: 0, nested };
+  const s = { text, sheet, parent, changed, type: 0, nested, edited: false };
+  const report = changed;
+  changed = s.changed = () => { s.edited = true; if (report) report(); };
   let C;
   if (keyframe) { C = CSSKeyframeRule; s.type = 8; s.selector = head; s.style = ruleStyle(body || '', changed); }
   else if (head[0] === '@') {
@@ -10314,6 +10316,13 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
   }
   return Object.setPrototypeOf({ [KEY]: s }, C.prototype);
 }
+// What the engine reads of a rule: its source until script edits it. (Its
+// `cssText` can say less: the longhands of `font: var(--f); line-height: 1`
+// serialize as empty.)
+function engineText(rule) {
+  const { edited, text } = rule[KEY];
+  return edited || (text.includes('{') && !text.endsWith('}')) ? rule.cssText : text;
+}
 function insertInto(rules, text, index, sheet, parent, changed, nested) {
   index = index === undefined ? 0 : index >>> 0;
   if (index > rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'insertRule' on '${parent.constructor.name}': the index ${index} must be less than or equal to the length of the rule list.`);
@@ -10359,7 +10368,7 @@ function flushSheets() {
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
-    let text = s.constructed && s.disabled ? '' : s.rules.map(r => r.cssText).join('\n');
+    let text = s.constructed && s.disabled ? '' : s.rules.map(engineText).join('\n');
     // (The media of an element's sheet are its attribute's until script
     // changes the list.)
     const media = text === '' ? '' : s.constructed ? s.sheet.media.mediaText : s.ownMedia || '';

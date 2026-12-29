@@ -196,14 +196,14 @@ fn cssom_rules_and_constructed_sheets() {
     assert!(
         host.sheet_overrides
             .iter()
-            .any(|(_, css)| css.contains(".x { top: 1px; }") && !css.contains("a {")),
+            .any(|(_, css)| css.contains(".x { top: 1px }") && !css.contains("a {")),
         "{:?}",
         host.sheet_overrides
     );
     assert!(
         host.constructed_sheets
             .iter()
-            .any(|(_, css)| css == "p { color: blue; }")
+            .any(|(_, css)| css == "p { color: blue }")
     );
     assert_eq!(
         host.adopted_sheets.last().map(|(s, ids)| (*s, ids.len())),
