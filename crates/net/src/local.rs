@@ -4,9 +4,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use lumen_common::net::{
-    Method, Request, Response, ResponseHead, Tainting, mime_from_extension,
-};
+use lumen_common::net::{Method, Request, Response, ResponseHead, Tainting, mime_from_extension};
 use lumen_common::{Error, Result, Url};
 
 use crate::sniff::sniff;

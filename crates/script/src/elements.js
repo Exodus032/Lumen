@@ -345,16 +345,16 @@ EXTRA.HTMLMediaElement = p => {
 };
 EXTRA.HTMLMapElement = p => getters(p, { areas() { const id = nid(this); return memo(this, 'areas', () => liveElements(() => N.byTag(id, 'area'))); } });
 EXTRA.HTMLLegendElement = p => getters(p, { form() { const f = this.parentNode; return f && f.localName === 'fieldset' ? f.form : null; } });
+const loadingOf = el => (/^(lazy|eager)$/i.exec(attrOf(el, 'loading') ?? '')?.[1] ?? 'auto').toLowerCase();
 EXTRA.HTMLImageElement = p => {
   // Where the image's box is in the document, 0 without one.
   const size = (key, i) => [function () { const r = N.rects(nid(this)); if (r.length) return Math.round(r[i + 2]); const v = parseUnsigned(attrOf(this, key)); return isNaN(v) ? N.imgState(nid(this))[i] : v; }, unsigned(key, 0, true)[1]];
   getters(p, { width: size('width', 0), height: size('height', 1) });
   const place = i => function () { const r = N.rects(nid(this)); return r.length ? Math.round(r[i]) : 0; };
   getters(p, { x: place(0), y: place(1) });
-  const state = el => (/^lazy$/i.test(attrOf(el, 'loading') ?? '') ? 'lazy' : 'auto');
-  getters(p, { loading: [function () { return state(this); }, function (v) { setAttr(nid(this), 'loading', v); }] });
+  getters(p, { loading: [function () { return loadingOf(this); }, function (v) { setAttr(nid(this), 'loading', v); }] });
 };
-EXTRA.HTMLIFrameElement = p => getters(p, { loading: [function () { return /^lazy$/i.test(attrOf(this, 'loading') ?? '') ? 'lazy' : 'auto'; }, function (v) { setAttr(nid(this), 'loading', v); }] });
+EXTRA.HTMLIFrameElement = p => getters(p, { loading: [function () { return loadingOf(this); }, function (v) { setAttr(nid(this), 'loading', v); }] });
 EXTRA.HTMLOutputElement = p => {
   // `defaultValue` is the content until `value` is set; then the two part.
   const own = el => I.ownState(el);
@@ -417,7 +417,7 @@ getters(I.Element.prototype, { part: [function () { return memo(this, 'tl part',
 // an empty value), else those its ids name.
 {
   const explicit = new WeakMap();
-  const root = id => I.WC ? I.WC.W.rootNode(id, false) : N.ancestors(id).pop() ?? id;
+  const root = id => I.WC ? I.WC.W.rootNode(id, false) : N.root(id);
   // A reference counts when its target is in the element's tree or one that
   // holds it.
   const reachable = (id, target) => {

@@ -13,8 +13,8 @@
 //! left out holds `\u{2}<initial>` (it reads as `initial` and is omitted
 //! when the shorthand serializes, like Blink's implicit initial values).
 
+use lumen_common::hash::{KeyedMap as HashMap, KeyedSet as HashSet};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use cssparser::{
@@ -194,7 +194,7 @@ pub(crate) fn shorthand(name: &str) -> Option<&'static Sh> {
 /// in this order when serializing).
 fn candidates(longhand: &str) -> &'static [usize] {
     static MAP: LazyLock<HashMap<&'static str, Vec<usize>>> = LazyLock::new(|| {
-        let mut m: HashMap<&'static str, Vec<usize>> = HashMap::new();
+        let mut m: HashMap<&'static str, Vec<usize>> = HashMap::default();
         for (i, s) in SHORTHANDS.iter().enumerate() {
             for l in s.longhands {
                 m.entry(l).or_default().push(i);
@@ -413,7 +413,7 @@ pub fn parse_block(text: &str, quirks: bool, descriptors: bool) -> Vec<CssDecl> 
     // Blink's `FilterProperties`: the last declaration of a property wins,
     // an important one beats any normal one; normal declarations come
     // first, then the important ones, each in source order.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::default();
     let mut keep = vec![false; expanded.len()];
     for important in [true, false] {
         for (i, d) in expanded.iter().enumerate().rev() {
