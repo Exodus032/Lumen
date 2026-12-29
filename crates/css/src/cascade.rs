@@ -2161,6 +2161,8 @@ fn motion_starts(
 
 /// The transitions that start when `id`'s style goes from `old` to `new`.
 fn transition_starts(id: Subject, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) {
+    // (That a link was visited starts none.)
+    let (old, new) = (old.told(), new.told());
     let Some(items) = &new.transitions else {
         return;
     };
@@ -2976,6 +2978,7 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     // Copy the paint-only properties over; if what remains is equal, only
     // painting changed.
     let mut t = new.clone();
+    t.unvisited.clone_from(&old.unvisited);
     t.color = old.color;
     t.background_color = old.background_color;
     t.background_image.clone_from(&old.background_image);
@@ -3812,7 +3815,7 @@ impl<'a> Ctx<'a> {
             self.motion_customs(id.into(), &mut customs, before, cq);
         }
         let is_root = self.doc.node(id).parent() == Some(NodeId::ROOT);
-        let parent_style: &ComputedStyle = parent.map_or(initial_style(), |p| p);
+        let parent_style: &ComputedStyle = parent.map_or(initial_style(), |p| p.told());
         let grid_parent = paux.grid.as_deref();
         let (mut style, grid) = Builder::new(
             parent_style,
@@ -3849,40 +3852,29 @@ impl<'a> Ctx<'a> {
         if !self.typed_customs.is_empty() {
             self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq, id);
         }
-        if let Some(vbuf) = &visited_buf {
+        // The colors in a visited link: painted, never told to scripts.
+        let painted_parent = parent.filter(|p| p.unvisited.is_some());
+        if visited_buf.is_some() || painted_parent.is_some() {
+            let vbuf = visited_buf.as_ref().unwrap_or(&buf);
             let vmatched = self.matched(vbuf, hints.as_ref(), inline_block.as_ref());
             let vcustoms =
                 compute_customs(&paux.customs, &vmatched, self.reset_customs, &self.host(id));
-            let (v, _) = Builder::new(
-                parent_style,
-                is_root,
-                self,
-                &vcustoms,
-                id,
-                el,
-                None,
-                grid_parent,
-                cq,
-            )
-            .build(&vmatched);
-            style.color = v.color;
-            style.background_color = v.background_color;
-            style.border_color = v.border_color;
-            style.text_decoration_color = v.text_decoration_color;
-            // `:visited` rules only recolor the lines.
-            if let (Some(d), Some(vd)) = (&mut style.decorations, &v.decorations)
-                && d.len() == vd.len()
-                && d.iter().zip(vd.iter()).any(|(a, b)| a.color != b.color)
-            {
-                *d = d
-                    .iter()
-                    .zip(vd.iter())
-                    .map(|(a, b)| AppliedDecoration {
-                        color: b.color,
-                        ..*a
-                    })
-                    .collect();
+            let (v, _) = Builder {
+                only_colors: true,
+                ..Builder::new(
+                    parent.map_or(initial_style(), |p| p),
+                    is_root,
+                    self,
+                    &vcustoms,
+                    id,
+                    el,
+                    None,
+                    grid_parent,
+                    cq,
+                )
             }
+            .build(&vmatched);
+            style = recolored(style, &v);
         }
         let style = if animated {
             Arc::new(style)
@@ -4084,20 +4076,29 @@ impl<'a> Ctx<'a> {
                         };
                         self.motion_customs(subject, &mut customs, Some(style), cq);
                     }
-                    let mut b = Builder::new(
-                        style,
-                        false,
-                        self,
-                        &customs,
-                        id,
-                        el,
-                        Some(which),
-                        aux.grid.as_deref(),
-                        cq,
-                    );
-                    b.build_only(&matched);
-                    let used_attr = b.used_attr.get();
-                    let (s, _) = b.finish();
+                    let build = |parent, only_colors| {
+                        let mut b = Builder {
+                            only_colors,
+                            ..Builder::new(
+                                parent,
+                                false,
+                                self,
+                                &customs,
+                                id,
+                                el,
+                                Some(which),
+                                aux.grid.as_deref(),
+                                cq,
+                            )
+                        };
+                        b.build_only(&matched);
+                        let used_attr = b.used_attr.get();
+                        (b.finish().0, used_attr)
+                    };
+                    let (mut s, used_attr) = build(style.told(), false);
+                    if style.unvisited.is_some() {
+                        s = recolored(s, &build(style, true).0);
+                    }
                     let keep = match which {
                         PseudoElement::Before | PseudoElement::After => {
                             matches!(s.content, Content::Items(_)) && s.display != Display::None
@@ -4805,6 +4806,20 @@ struct Builder<'b, 'a> {
     /// `cqw`/`cqh` reference sizes (nearest query containers) in px, or
     /// `None` when layout has measured no containers (viewport fallback).
     cq: Option<(f32, f32)>,
+    /// Only the colors `:visited` may set are wanted: nothing of it is
+    /// noted for animations and transitions.
+    only_colors: bool,
+}
+
+/// `style` painted in the colors of `visited`.
+fn recolored(style: ComputedStyle, visited: &ComputedStyle) -> ComputedStyle {
+    let mut painted = style.clone();
+    painted.take_visited_colors(visited);
+    if painted == style {
+        return style;
+    }
+    painted.unvisited = Some(Arc::new(style));
+    painted
 }
 
 fn side(p: Prop) -> usize {
@@ -5510,6 +5525,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             },
             used_attr: Cell::new(false),
             cq,
+            only_colors: false,
         }
     }
 
@@ -6562,6 +6578,10 @@ impl<'b, 'a> Builder<'b, 'a> {
                     self.set_motion_value(t.prop, current);
                     continue;
                 }
+                // (`:visited` has another color: it is there at once.)
+                if self.only_colors {
+                    continue;
+                }
                 if (item.discrete || current.interpolates_to(&end(&to)))
                     && item.duration.max(0.0) + item.delay > 0.0
                 {
@@ -6575,11 +6595,12 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut scripted: Vec<Effect> = Vec::new();
         for p in playing {
             match &p.name {
-                Some(name) if !p.known => {
+                Some(name) if !p.known && !self.only_colors => {
                     let effect = self.animation_effect(&p.frames, p.easing);
                     cell.borrow_mut().set_effect(self.subject(), name, effect);
                 }
                 Some(_) => {}
+                None if self.only_colors => {}
                 None => scripted.push(self.animation_effect(&p.frames, p.easing)),
             }
             let Some(at) = p.at else {
@@ -6592,6 +6613,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
             }));
             self.apply_animation(p, at);
+        }
+        if self.only_colors {
+            return;
         }
         let mut motion = cell.borrow_mut();
         if !scripted.is_empty() {
