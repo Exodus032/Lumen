@@ -329,3 +329,32 @@ fn run_page(page: &str) -> Option<String> {
     let _ = tx.send(EngineCommand::Shutdown);
     title
 }
+
+/// Rules of a sheet made or changed by script are read as written: a
+/// shorthand with `var()` before one of its longhands is not lost (the font
+/// of Reddit's buttons).
+const SCRIPT_SHEETS: &str = r#"<!doctype html><style>div{font:600 12px/16px serif}</style>
+<style id="own">.o{font:var(--no);line-height:20px}</style>
+<div><button class="a"></button><button class="o"></button><button class="i"></button></div>
+<script>
+const sheet = new CSSStyleSheet();
+sheet.replaceSync('.a{font:var(--no);line-height:20px}');
+document.adoptedStyleSheets = [sheet];
+const own = document.getElementById('own').sheet;
+own.insertRule('.i{font:var(--no);line-height:22px}');
+const fonts = () => [...document.querySelectorAll('button')].map(b => {
+  const s = getComputedStyle(b);
+  return [s.fontSize, s.fontWeight, s.lineHeight].join(' ');
+}).join('|');
+const before = fonts();
+sheet.cssRules[0].style.fontSize = '9px';
+document.title = before + '#' + fonts();
+</script>"#;
+
+#[test]
+fn rules_of_script_keep_shorthands_with_variables() {
+    let title = run_page(SCRIPT_SHEETS).unwrap();
+    let (before, after) = title.split_once('#').unwrap();
+    assert_eq!(before, "12px 600 20px|12px 600 20px|12px 600 22px");
+    assert!(after.starts_with("9px "), "{after}");
+}
