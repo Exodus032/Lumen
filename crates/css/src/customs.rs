@@ -1,7 +1,7 @@
 //! Computed custom properties of an element.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use lumen_common::hash::KeyedMap as HashMap;
+use std::sync::Arc;
 
 /// Differences from the shared properties that a map keeps for itself
 /// before it becomes a shared one.
@@ -15,12 +15,13 @@ pub(crate) struct CustomMap {
     shared: Option<Arc<Shared>>,
     /// `None`: removed.
     own: HashMap<Arc<str>, Option<Arc<str>>>,
+    /// The sum of the hashes of the properties.
+    fingerprint: u64,
 }
 
 #[derive(Debug, Default)]
-struct Shared {
+pub(crate) struct Shared {
     map: HashMap<Arc<str>, Arc<str>>,
-    fingerprint: OnceLock<u64>,
 }
 
 /// Some names of custom properties, as bits of a filter: two sets that share
@@ -83,12 +84,46 @@ impl std::ops::BitOrAssign for NameSet {
     }
 }
 
+/// What differs between the shared properties of two maps, for the pairs met
+/// in one pass: when a design system's root changes, that of all elements
+/// below it is the same.
+#[derive(Default)]
+pub(crate) struct SharedPairs(Vec<(Option<Arc<Shared>>, Option<Arc<Shared>>, NameSet)>);
+
+impl SharedPairs {
+    const MAX: usize = 32;
+
+    fn differing(&mut self, a: &Option<Arc<Shared>>, b: &Option<Arc<Shared>>) -> NameSet {
+        let at = |s: &Option<Arc<Shared>>| s.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+        if at(a) == at(b) {
+            return NameSet::NONE;
+        }
+        let known = self.0.iter();
+        if let Some((.., set)) = known
+            .rev()
+            .find(|(x, y, _)| (at(x), at(y)) == (at(a), at(b)))
+        {
+            return *set;
+        }
+        let get = |s: &Option<Arc<Shared>>, name| s.as_ref()?.map.get(name).cloned();
+        let mut set = NameSet::NONE;
+        for name in [a, b].into_iter().flatten().flat_map(|s| s.map.keys()) {
+            if get(a, name) != get(b, name) {
+                set |= NameSet::one(name);
+            }
+        }
+        if self.0.len() == Self::MAX {
+            self.0.remove(0);
+        }
+        // (The maps are held: another one cannot take their address.)
+        self.0.push((a.clone(), b.clone(), set));
+        set
+    }
+}
+
 fn entry_hash(name: &str, value: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    name.hash(&mut h);
-    value.hash(&mut h);
-    h.finish()
+    use std::hash::BuildHasher;
+    lumen_common::hash::Keyed::default().hash_one((name, value))
 }
 
 impl CustomMap {
@@ -103,7 +138,17 @@ impl CustomMap {
         }
     }
 
+    fn recount(&mut self, name: &str, new: Option<&str>) {
+        let hash = |v: Option<&str>| v.map_or(0, |v| entry_hash(name, v));
+        let old = hash(self.get(name).map(|v| &**v));
+        self.fingerprint = (self.fingerprint.wrapping_sub(old)).wrapping_add(hash(new));
+    }
+
     pub(crate) fn insert(&mut self, name: Arc<str>, value: Arc<str>) {
+        if (self.get(&name)).is_some_and(|v| Arc::ptr_eq(v, &value) || **v == *value) {
+            return;
+        }
+        self.recount(&name, Some(&value));
         if self.shared(&name).is_some_and(|v| Arc::ptr_eq(v, &value)) {
             self.own.remove(&name);
         } else {
@@ -112,6 +157,7 @@ impl CustomMap {
     }
 
     pub(crate) fn remove(&mut self, name: &Arc<str>) {
+        self.recount(name, None);
         if self.shared(name).is_some() {
             self.own.insert(name.clone(), None);
         } else {
@@ -140,56 +186,39 @@ impl CustomMap {
             };
         }
         CustomMap {
-            shared: Some(Arc::new(Shared {
-                map,
-                fingerprint: OnceLock::new(),
-            })),
-            own: HashMap::new(),
+            shared: Some(Arc::new(Shared { map })),
+            own: HashMap::default(),
+            fingerprint: self.fingerprint,
         }
     }
 
-    /// The names whose values differ between the two.
-    pub(crate) fn differing(&self, other: &CustomMap) -> NameSet {
-        let shared = |m: &CustomMap| m.shared.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
-        let mut set = NameSet::NONE;
+    /// The names whose values differ between the two (and perhaps some that
+    /// differ only in what both have for themselves).
+    pub(crate) fn differing(&self, other: &CustomMap, known: &mut SharedPairs) -> NameSet {
+        let mut set = known.differing(&self.shared, &other.shared);
         let mut look = |name: &Arc<str>| {
             if self.get(name) != other.get(name) {
                 set |= NameSet::one(name);
             }
         };
-        self.own.keys().chain(other.own.keys()).for_each(&mut look);
-        if shared(self) != shared(other) {
-            let maps = [self, other].map(|m| m.shared.as_ref());
-            let names = maps.iter().flatten().flat_map(|s| s.map.keys());
-            names.for_each(&mut look);
-        }
+        self.own.keys().for_each(&mut look);
+        (other.own.keys().filter(|n| !self.own.contains_key(*n))).for_each(&mut look);
         set
     }
 
     /// Hash of the properties, however they are split and ordered.
     pub(crate) fn fingerprint(&self) -> u64 {
-        let shared = self.shared.as_ref().map_or(0, |s| {
-            *s.fingerprint.get_or_init(|| {
-                s.map
-                    .iter()
-                    .fold(0u64, |acc, (k, v)| acc.wrapping_add(entry_hash(k, v)))
-            })
-        });
-        self.own.iter().fold(shared, |acc, (name, value)| {
-            let old = self.shared(name).map_or(0, |v| entry_hash(name, v));
-            let new = value.as_ref().map_or(0, |v| entry_hash(name, v));
-            acc.wrapping_sub(old).wrapping_add(new)
-        })
+        self.fingerprint
     }
 }
 
 impl FromIterator<(Arc<str>, Arc<str>)> for CustomMap {
     fn from_iter<T: IntoIterator<Item = (Arc<str>, Arc<str>)>>(iter: T) -> CustomMap {
-        CustomMap {
-            shared: None,
-            own: iter.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+        let mut map = CustomMap::default();
+        for (name, value) in iter {
+            map.insert(name, value);
         }
-        .settled()
+        map.settled()
     }
 }
 
@@ -216,11 +245,20 @@ mod tests {
         };
         let a = entries("x");
         let mut b = a.clone();
-        assert_eq!(a.differing(&b), NameSet::NONE);
+        assert_eq!(a.differing(&b, &mut SharedPairs::default()), NameSet::NONE);
         b.insert(Arc::from("--p3"), Arc::from("y"));
-        assert_eq!(a.differing(&b), NameSet::one("--p3"));
-        assert_eq!(a.differing(&entries("x")), NameSet::NONE);
-        assert!(a.differing(&entries("y")).meets(NameSet::one("--p98")));
+        assert_eq!(
+            a.differing(&b, &mut SharedPairs::default()),
+            NameSet::one("--p3")
+        );
+        assert_eq!(
+            a.differing(&entries("x"), &mut SharedPairs::default()),
+            NameSet::NONE
+        );
+        assert!(
+            a.differing(&entries("y"), &mut SharedPairs::default())
+                .meets(NameSet::one("--p98"))
+        );
     }
 
     /// The same properties read and hash the same whether they are shared

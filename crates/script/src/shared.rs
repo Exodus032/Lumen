@@ -882,6 +882,8 @@ pub(crate) struct Shared {
     /// owned by the page instead.
     pub canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
     pub next_body: Cell<u32>,
+    /// The `style` attributes script wrote last.
+    pub inline_styles: RefCell<crate::inline_style::InlineStyles>,
     /// `blob:` URLs created by script: URL → (content type, bytes).
     pub blobs: RefCell<HashMap<String, (String, Vec<u8>)>>,
     console: RefCell<ConsoleLimiter>,
@@ -1204,6 +1206,7 @@ impl Shared {
             bodies: RefCell::new(HashMap::new()),
             canvas_handles: Rc::default(),
             next_body: Cell::new(1),
+            inline_styles: RefCell::default(),
             blobs: RefCell::new(HashMap::new()),
             console: RefCell::new(ConsoleLimiter {
                 window: None,

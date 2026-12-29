@@ -6,7 +6,7 @@
 //! parsed for the element, so every property takes them. What they read of
 //! the element goes through [`Host`], which notes the dependency.
 
-use std::collections::HashMap;
+use lumen_common::hash::KeyedMap as HashMap;
 use std::sync::Arc;
 
 use cssparser::{
@@ -671,7 +671,7 @@ fn call(name: &str, args: Vec<String>, env: &mut Env<'_>) -> Option<String> {
     }
     let mut args = args.into_iter();
     // The parameters as they are seen in the body: `None` is invalid.
-    let mut bound: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::new();
+    let mut bound: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::default();
     for param in &rule.params {
         let fits = |v: &String| param.syntax.as_deref().is_none_or(|s| matches_syntax(v, s));
         let given = args.next().filter(|v| !v.trim().is_empty());
