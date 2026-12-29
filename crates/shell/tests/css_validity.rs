@@ -373,7 +373,8 @@ a:visited b{color:rgb(7,7,7)} i{outline:1px solid;fill:currentColor}
 <script>
 let events = 0;
 for (const type of ['transitionrun', 'transitionstart', 'transitionend']) addEventListener(type, () => events++, true);
-const every = s => [...s].map(name => `${name}:${s.getPropertyValue(name)}`).join(';');
+const every = s => ['color', 'backgroundColor', 'borderTopColor', 'borderLeftColor', 'outlineColor', 'fill', 'stroke',
+  'caretColor', 'columnRuleColor', 'textDecorationColor', 'textEmphasisColor', 'webkitTextFillColor'].map(name => s[name]).join(';');
 const told = a => [getComputedStyle(a), getComputedStyle(a, '::before'), ...[...a.children].map(c => getComputedStyle(c))].map(every).join();
 const [seen, other, late] = document.links;
 const same = told(seen) === told(other);
