@@ -436,6 +436,16 @@ pub(crate) fn taffy_style(
         flex_basis: c.dimension(cs.flex_basis),
         grid_template_columns: c.template(&cs.grid_template_columns),
         grid_template_rows: c.template(&cs.grid_template_rows),
+        // (Their names are resolved to lines already; what is left is that
+        // the explicit grid is at least as large as the areas.)
+        grid_template_areas: cs.grid_template_areas.first().map(|row| {
+            let count = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+            taffy::GridTemplateAreas {
+                areas: Default::default(),
+                row_count: count(cs.grid_template_areas.len()),
+                column_count: count(row.split(' ').count()),
+            }
+        }),
         grid_auto_columns: c.auto_tracks(&cs.grid_auto_columns),
         grid_auto_rows: c.auto_tracks(&cs.grid_auto_rows),
         grid_auto_flow: match cs.grid_auto_flow {
