@@ -818,6 +818,11 @@ impl crate::webgl::Host for Rc<WorkerShared> {
     fn painted(&self) {
         self.wake_page();
     }
+
+    fn arrival_notice(&self) -> crate::webgl::Notices {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.arrival_notice(realm))
+    }
 }
 
 pub(crate) fn worker_main(
@@ -1357,6 +1362,7 @@ impl WorkerThread {
             HubEvent::WebGlPace => {
                 self.call::<_, ()>(ctx, i, "glWake", ());
             }
+            HubEvent::WebGlShown => self.shared.wake_page(),
         }
     }
 

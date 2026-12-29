@@ -22,6 +22,8 @@ pub enum Action {
     CloseTab,
     FocusOmnibox,
     Reload,
+    /// Everything from the server again.
+    HardReload,
     /// Ctrl+1..8 (0-based index).
     ActivateTab(usize),
     /// Ctrl+9.
@@ -117,6 +119,7 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
             'u' => Some(Action::ViewSource),
             'p' if !shift => Some(Action::Print),
             'l' => Some(Action::FocusOmnibox),
+            'r' if shift => Some(Action::HardReload),
             'r' => Some(Action::Reload),
             '9' => Some(Action::ActivateLastTab),
             d @ '1'..='8' => Some(Action::ActivateTab(usize::from(d as u8 - b'1'))),
@@ -138,6 +141,7 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
         msg::Key::Named(DomKey::PageUp) if ctrl => Some(Action::CycleTab { forward: false }),
         msg::Key::Named(DomKey::F(4)) if ctrl && !alt => Some(Action::CloseTab),
         msg::Key::Named(DomKey::Delete) if ctrl && shift && !alt => Some(Action::ClearBrowsingData),
+        msg::Key::Named(DomKey::F(5)) if ctrl || shift => Some(Action::HardReload),
         msg::Key::Named(DomKey::F(5)) => Some(Action::Reload),
         msg::Key::Named(DomKey::F(6)) => Some(Action::FocusOmnibox),
         msg::Key::Named(DomKey::F(11)) => Some(Action::Fullscreen),
@@ -562,13 +566,12 @@ mod tests {
             (ch("0"), ctrl, Route::Shell(Action::Zoom(ZoomStep::Reset))),
             (ch("T"), ctrl_shift, Route::Shell(Action::ReopenTab)),
             (ch("t"), ctrl, Route::Shell(Action::NewTab)),
-            // Hard reload: the engine's reload already bypasses the cache.
-            (ch("R"), ctrl_shift, Route::Shell(Action::Reload)),
-            (Key::Named(NamedKey::F5), ctrl, Route::Shell(Action::Reload)),
+            (ch("R"), ctrl_shift, Route::Shell(Action::HardReload)),
+            (Key::Named(NamedKey::F5), ctrl, Route::Shell(Action::HardReload)),
             (
                 Key::Named(NamedKey::F5),
                 shift,
-                Route::Shell(Action::Reload),
+                Route::Shell(Action::HardReload),
             ),
             (Key::Named(NamedKey::Home), alt, Route::Shell(Action::Home)),
             (

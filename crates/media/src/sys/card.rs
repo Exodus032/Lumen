@@ -21,8 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory6,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_WAS_STILL_DRAWING,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFTransform, MF_SA_D3D11_AWARE,
@@ -136,36 +135,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Card {
-    /// The card that needs the least power of those a screen is connected to:
-    /// it is awake anyway. (Another one would be woken for the video.)
-    fn adapter() -> Result<IDXGIAdapter1> {
-        // SAFETY: plain calls.
-        unsafe {
-            let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
-            let by_power = |i| {
-                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    i,
-                    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                )
-            };
-            let awake = |adapter: &IDXGIAdapter1| {
-                let real = adapter
-                    .GetDesc1()
-                    .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0);
-                real && adapter.EnumOutputs(0).is_ok()
-            };
-            (0..)
-                .map_while(|i| by_power(i).ok())
-                .find(awake)
-                .ok_or_else(|| E_FAIL.into())
-        }
-    }
-
     fn new() -> Result<Card> {
         if fault(fault::MISSING) {
             return Err(E_FAIL.into());
         }
-        let adapter = Card::adapter()?;
+        let adapter = lumen_gpu::adapter()?;
         let mut device = None;
         // SAFETY: valid out-pointers; plain calls on the new objects.
         unsafe {

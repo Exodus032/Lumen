@@ -466,6 +466,7 @@ impl JsContext {
             .realms
             .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
         let internals = enter(&shared, &context, |ctx| {
+            crate::imports::install(&ctx, &shared);
             let built = (|| {
                 let mut last = None;
                 if let Some(window) = window {
@@ -952,6 +953,8 @@ impl JsContext {
             }
             // (The page asks for the next frame's time again.)
             HubEvent::WebGlPace => s.gl_pace.borrow_mut().woken(),
+            // (The rendering update after this event finds it.)
+            HubEvent::WebGlShown => {}
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
@@ -1053,6 +1056,21 @@ impl JsContext {
     /// Deliver WebSocket/EventSource events produced by their threads. Each
     /// event is dispatched as a task of the page's event loop, like a
     /// finished fetch.
+    /// Go on with the `import()`s whose modules are here.
+    fn deliver_imports<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
+        let s = &self.shared;
+        while crate::imports::proceed(ctx, s) {
+            self.drain(ctx, i);
+            if s.interrupted.get() {
+                break;
+            }
+            if Instant::now() >= until {
+                s.wake();
+                break;
+            }
+        }
+    }
+
     fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
         let started = Instant::now();
@@ -1735,6 +1753,14 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn import_fetcher(&self) -> Option<lumen_common::script::ImportFetcher> {
+        let cx = module_fetch_context(&self.shared);
+        let modules = self.shared.module_prefetch.clone();
+        Some(Arc::new(move |source, url, nonce| {
+            modules.prefetch_imports(&cx, url.as_str(), source, nonce);
+        }))
+    }
+
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
         let s = self.shared.clone();
         let external = element
@@ -1915,6 +1941,7 @@ impl ScriptContext for JsContext {
         self.run(|ctx, i| {
             let until = started + TURN_BUDGET;
             self.deliver_network(ctx, i, until);
+            self.deliver_imports(ctx, i, until);
             self.deliver_media(ctx, i);
             self.deliver_events(ctx, i);
             if crate::audio::pending(&s) {
@@ -1954,6 +1981,7 @@ impl ScriptContext for JsContext {
             let sockets = s.sockets.borrow();
             net.in_flight()
                 || !net.streams.is_empty()
+                || !s.imports.borrow().is_empty()
                 || !s.workers.borrow().is_empty()
                 || s.events_waiting()
                 || crate::audio::live(s)
@@ -2609,7 +2637,7 @@ struct ModuleLoader {
     realms: Rc<crate::shared::RealmRegistry>,
 }
 
-fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
+pub(crate) fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
     let (client, base) = (s.client(), s.with_doc(|d| d.base_url()));
     crate::modprefetch::FetchContext {
         client,
@@ -2634,7 +2662,7 @@ fn remember_nonce(s: &Shared, element: Option<NodeId>, url: &str) {
 }
 
 /// The nonce of the script `url` (`""`: none).
-fn nonce_of(s: &Shared, url: &str) -> String {
+pub(crate) fn nonce_of(s: &Shared, url: &str) -> String {
     let nonces = s.module_nonces.borrow();
     nonces.get(url).cloned().unwrap_or_default()
 }

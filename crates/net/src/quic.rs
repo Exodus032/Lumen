@@ -1,27 +1,30 @@
 //! Minimal QUIC v1 client (RFC 9000/9001/9002) for HTTP/3.
 //!
-//! The fetcher is blocking, so this is a synchronous single-connection client:
-//! a connected UDP socket, rustls's `quic` API for the TLS handshake and
+//! A connected UDP socket, rustls's `quic` API for the TLS handshake and
 //! packet/header keys (the ring provider does the AEAD and header protection),
 //! and our own packet spaces, ACK ranges, loss detection/PTO, NewReno
-//! congestion control, flow control and stream reassembly. One request stream
-//! per connection; no migration, no key update, no 0-RTT.
+//! congestion control, flow control and stream reassembly. No migration, no
+//! 0-RTT; key updates only when the server starts one.
 //!
-//! Memory is bounded: the response body by [`BODY_LIMIT`], the send/receive
-//! buffers by the advertised flow-control windows (which never let a server
-//! send more than [`MAX_RECEIVED`]), handshake data that arrives out of order
-//! by [`MAX_CRYPTO_GAP`].
+//! The requests to one server share a connection ([`Pool`]): each is a stream
+//! of it, sent by the thread that makes the request, which then waits. The
+//! connection's own thread reads, and ends with it ([`IDLE_TIMEOUT`]).
+//!
+//! Memory is bounded: a response body by [`BODY_LIMIT`], what arrives out of
+//! order by the advertised flow-control windows (which never let a server
+//! send more than [`MAX_RECEIVED`] on a stream), handshake data by
+//! [`MAX_CRYPTO_GAP`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rustls::Side;
 use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use rustls::pki_types::ServerName;
-use rustls::quic::{self, KeyChange, Keys};
+use rustls::quic::{self, KeyChange, Keys, PacketKey, PacketKeySet, Secrets};
 
 use lumen_common::{Error, Result};
 
@@ -39,8 +42,8 @@ const MIN_INITIAL: usize = 1200;
 /// Our receive windows, as Chromium's (transport parameters 0x04 to 0x07).
 const CONN_WINDOW: u64 = 15 * 1024 * 1024;
 const STREAM_WINDOW: u64 = 6 * 1024 * 1024;
-/// Most stream bytes a server may send on one connection: the largest body
-/// and room for headers and framing.
+/// Most bytes a server may send on one stream: the largest body and room for
+/// headers and framing.
 const MAX_RECEIVED: u64 = BODY_LIMIT as u64 + (2 << 20);
 /// Unidirectional streams the server may open (transport parameter 0x09).
 const MAX_SERVER_STREAMS: u64 = 103;
@@ -53,12 +56,26 @@ const MAX_PIECES: usize = 16 * 1024;
 const MAX_ACK_RANGES: usize = 64;
 /// AEAD tag length for all TLS 1.3 suites.
 const TAG_LEN: usize = 16;
+/// The bit of a short header that says which keys the packet has.
+const KEY_PHASE: u8 = 0x04;
 /// Header-protection sample length (AES-128/ChaCha20 QUIC).
 const SAMPLE_LEN: usize = 16;
 /// Give up after this many PTOs without progress.
-const MAX_PTO_COUNT: u32 = 7;
-/// How long one `recv` waits before timers are checked.
+const MAX_PTO_COUNT: u32 = 6;
+/// How long one `recv` waits before timers are checked and what was received
+/// is acknowledged (less than the 25 ms we may take).
 const POLL: Duration = Duration::from_millis(20);
+/// A connection without requests ends after this long (servers forget it
+/// after 30 seconds, as our parameters say, or earlier, as theirs do).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Payload of the packets that carry several frames.
+const PAYLOAD: usize = MAX_DATAGRAM - 100;
+/// Connection IDs of the server kept for later (it may give us two at once).
+const MAX_SPARE_CIDS: usize = 8;
+/// Client-initiated streams for the HTTP/3 control stream and for what the
+/// QPACK decoder says.
+const CONTROL_STREAM: u64 = 2;
+const DECODER_STREAM: u64 = 6;
 
 // ------------------------------------------------------------------ varints
 
@@ -159,6 +176,12 @@ impl AckRanges {
 
     /// Record `pn`, merging it into a neighbour when adjacent/overlapping.
     pub fn insert(&mut self, pn: u64) {
+        if let Some((_, last)) = self.ranges.first_mut()
+            && pn == *last + 1
+        {
+            *last = pn;
+            return;
+        }
         if self.contains(pn) {
             return;
         }
@@ -184,10 +207,6 @@ impl AckRanges {
         self.ranges = merged;
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
     /// Descending `(smallest, largest)` ranges.
     pub fn ranges(&self) -> &[(u64, u64)] {
         &self.ranges
@@ -204,15 +223,18 @@ pub(crate) struct RecvFlow {
     limit: u64,
     used: u64,
     window: u64,
+    /// `limit` never exceeds this.
+    most: u64,
 }
 
 impl RecvFlow {
     /// `window`: what the transport parameters advertised.
-    pub fn new(window: u64) -> RecvFlow {
+    pub fn new(window: u64, most: u64) -> RecvFlow {
         RecvFlow {
             limit: window,
             used: 0,
             window,
+            most,
         }
     }
 
@@ -231,9 +253,9 @@ impl RecvFlow {
     }
 
     /// The new limit to advertise once more than half of the window is used,
-    /// never above [`MAX_RECEIVED`].
+    /// never above `most`.
     pub fn grant(&mut self) -> Option<u64> {
-        let limit = (self.used + self.window).min(MAX_RECEIVED);
+        let limit = (self.used + self.window).min(self.most);
         if (self.limit - self.used) * 2 >= self.window || limit <= self.limit {
             return None;
         }
@@ -254,21 +276,17 @@ impl SendFlow {
         SendFlow { limit, sent: 0 }
     }
 
-    pub fn can_send(&self, len: u64) -> bool {
-        self.sent.saturating_add(len) <= self.limit
-    }
-
-    /// Record `len` bytes as sent; false when that exceeds the window.
-    pub fn record(&mut self, len: u64) -> bool {
-        if !self.can_send(len) {
-            return false;
-        }
-        self.sent += len;
-        true
+    /// How many bytes may be sent now.
+    pub fn room(&self) -> u64 {
+        self.limit.saturating_sub(self.sent)
     }
 }
 
 // ------------------------------------------------------------------ frames
+
+/// What ends a packet by which a server says that it does not know the
+/// connection any more (RFC 9000 §10.3).
+type ResetToken = [u8; 16];
 
 /// An ACK frame's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,7 +331,12 @@ pub(crate) enum Frame {
         bidi: bool,
         max: u64,
     },
-    NewConnectionId,
+    NewConnectionId {
+        seq: u64,
+        retire: u64,
+        cid: Vec<u8>,
+        reset: ResetToken,
+    },
     RetireConnectionId(u64),
     PathChallenge([u8; 8]),
     PathResponse([u8; 8]),
@@ -336,6 +359,20 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
+    /// Whether it has to arrive: a lost one is sent again.
+    fn is_needed(&self) -> bool {
+        matches!(
+            self,
+            Frame::Crypto { .. }
+                | Frame::Stream { .. }
+                | Frame::MaxData(_)
+                | Frame::MaxStreamData { .. }
+                | Frame::RetireConnectionId(_)
+                | Frame::ResetStream { .. }
+                | Frame::StopSending { .. }
+        )
+    }
+
     /// Whether receiving this frame obliges us to acknowledge the packet.
     pub fn is_ack_eliciting(&self) -> bool {
         !matches!(
@@ -412,7 +449,19 @@ impl Frame {
                 out.push(if *bidi { 0x16 } else { 0x17 });
                 write_varint(*max, out);
             }
-            Frame::NewConnectionId => {}
+            Frame::NewConnectionId {
+                seq,
+                retire,
+                cid,
+                reset,
+            } => {
+                out.push(0x18);
+                write_varint(*seq, out);
+                write_varint(*retire, out);
+                out.push(cid.len() as u8);
+                out.extend_from_slice(cid);
+                out.extend_from_slice(reset);
+            }
             Frame::RetireConnectionId(seq) => {
                 out.push(0x19);
                 write_varint(*seq, out);
@@ -562,13 +611,16 @@ impl Frame {
                 max: read_varint(buf, pos)?,
             },
             0x18 => {
-                let _seq = read_varint(buf, pos)?;
-                let _retire = read_varint(buf, pos)?;
-                let len = *buf.get(*pos)? as usize;
-                *pos += 1;
-                read_bytes(buf, pos, len)?;
-                read_bytes(buf, pos, 16)?;
-                Frame::NewConnectionId
+                let seq = read_varint(buf, pos)?;
+                let retire = read_varint(buf, pos)?;
+                let cid = read_cid(buf, pos)?.to_vec();
+                let reset = read_bytes(buf, pos, 16)?.try_into().ok()?;
+                Frame::NewConnectionId {
+                    seq,
+                    retire,
+                    cid,
+                    reset,
+                }
             }
             0x19 => Frame::RetireConnectionId(read_varint(buf, pos)?),
             0x1a => {
@@ -622,11 +674,12 @@ struct Rtt {
 
 impl Default for Rtt {
     fn default() -> Self {
-        // RFC 9002 §6.2.2 initial values.
+        // Chromium's guess (RFC 9002 §6.2.2 would wait a second for a lost
+        // ClientHello).
         Rtt {
-            latest: Duration::from_millis(333),
-            smoothed: Duration::from_millis(333),
-            variance: Duration::from_millis(166),
+            latest: Duration::from_millis(100),
+            smoothed: Duration::from_millis(100),
+            variance: Duration::from_millis(50),
             initialised: false,
         }
     }
@@ -692,9 +745,10 @@ impl Congestion {
         self.bytes_in_flight += size;
     }
 
-    fn on_ack(&mut self, acked: u64, now: Instant, rtt: Duration) {
+    /// `acked` bytes sent at `sent` arrived.
+    fn on_ack(&mut self, acked: u64, sent: Instant) {
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(acked);
-        if self.recovery_start.is_some_and(|start| now <= start) {
+        if self.recovery_start.is_some_and(|start| sent <= start) {
             return;
         }
         if self.cwnd < self.ssthresh {
@@ -702,15 +756,17 @@ impl Congestion {
         } else {
             self.cwnd += self.max_datagram * acked / self.cwnd.max(1);
         }
-        if rtt > Duration::ZERO {
-            self.cwnd = self.cwnd.max(2 * self.max_datagram);
-        }
     }
 
-    fn on_loss(&mut self, now: Instant) {
+    /// Something sent at `sent` was lost: once per round trip the window is
+    /// halved.
+    fn on_loss(&mut self, sent: Instant, now: Instant) {
+        if self.recovery_start.is_some_and(|start| sent <= start) {
+            return;
+        }
         self.cwnd = (self.cwnd / 2).max(2 * self.max_datagram);
         self.ssthresh = self.cwnd;
-        self.recovery_start = Some(now + Duration::from_millis(1));
+        self.recovery_start = Some(now);
     }
 }
 
@@ -826,6 +882,9 @@ struct PeerParams {
     max_streams_bidi: u64,
     max_streams_uni: u64,
     max_ack_delay: Duration,
+    /// It forgets a quiet connection after this long.
+    idle: Option<Duration>,
+    reset: Option<ResetToken>,
 }
 
 impl PeerParams {
@@ -840,6 +899,8 @@ impl PeerParams {
             max_streams_bidi: 0,
             max_streams_uni: 0,
             max_ack_delay: Duration::from_millis(25),
+            idle: None,
+            reset: None,
         };
         let mut pos = 0;
         while pos < bytes.len() {
@@ -856,6 +917,11 @@ impl PeerParams {
             };
             match id {
                 0x00 => params.original_dcid = Some(value.to_vec()),
+                0x01 => {
+                    let idle = number().filter(|ms| *ms > 0);
+                    params.idle = idle.map(Duration::from_millis);
+                }
+                0x02 => params.reset = value.try_into().ok(),
                 0x0f => params.initial_scid = Some(value.to_vec()),
                 0x10 => params.retry_scid = Some(value.to_vec()),
                 0x04 => params.max_data = number().unwrap_or(0),
@@ -950,7 +1016,8 @@ struct Space {
     largest_acked: Option<u64>,
     largest_recv: Option<u64>,
     ack: AckRanges,
-    ack_pending: bool,
+    /// Packets that want an acknowledgement and have none yet.
+    unacked: u32,
     recv_crypto: Reasm,
     crypto_out: Vec<u8>,
     crypto_sent: usize,
@@ -966,8 +1033,9 @@ enum StreamKind {
     Request,
     Control,
     QpackEncoder,
-    QpackDecoder,
-    Push,
+    /// Of no interest: the peer's QPACK decoder, pushes, a response nobody
+    /// waits for any more.
+    Ignored,
     Unknown,
 }
 
@@ -991,9 +1059,10 @@ struct RecvStream {
 }
 
 impl RecvStream {
-    fn new() -> RecvStream {
+    fn new(kind: StreamKind) -> RecvStream {
         RecvStream {
-            flow: RecvFlow::new(STREAM_WINDOW),
+            kind: Some(kind),
+            flow: RecvFlow::new(STREAM_WINDOW, MAX_RECEIVED),
             ..RecvStream::default()
         }
     }
@@ -1039,7 +1108,128 @@ impl RecvStream {
     }
 }
 
+/// What goes out on one of our streams.
+struct SendStream {
+    data: Vec<u8>,
+    /// How much of it is under way, and of the stream before it.
+    sent: usize,
+    offset: u64,
+    flow: SendFlow,
+    /// The stream ends with `data`.
+    fin: bool,
+}
+
+impl SendStream {
+    fn new(data: Vec<u8>, fin: bool) -> SendStream {
+        SendStream {
+            data,
+            sent: 0,
+            offset: 0,
+            flow: SendFlow::new(0),
+            fin,
+        }
+    }
+}
+
+/// The keys of the 1-RTT packets before and after those in use
+/// (RFC 9001 §6).
+struct KeyUpdates {
+    /// The bit packets under the keys in use carry.
+    phase: bool,
+    /// The lowest packet number received under them.
+    first: u64,
+    /// For what arrives late.
+    old: Option<Box<dyn PacketKey>>,
+    next: PacketKeySet,
+    secrets: Secrets,
+}
+
+impl KeyUpdates {
+    fn new(mut secrets: Secrets) -> KeyUpdates {
+        KeyUpdates {
+            phase: false,
+            first: 0,
+            old: None,
+            next: secrets.next_packet_keys(),
+            secrets,
+        }
+    }
+
+    /// Decrypt a packet without header protection; the first one under the
+    /// next keys makes them the ones in `keys`.
+    fn open(&mut self, keys: &mut Keys, packet: &mut [u8], pn: u64, at: usize) -> Option<Vec<u8>> {
+        let phase = packet[0] & KEY_PHASE != 0;
+        if phase == self.phase {
+            self.first = self.first.min(pn);
+            return decrypt(&*keys.remote.packet, packet, pn, at);
+        }
+        if pn < self.first {
+            return decrypt(self.old.as_deref()?, packet, pn, at);
+        }
+        let plain = decrypt(&*self.next.remote, packet, pn, at)?;
+        let next = std::mem::replace(&mut self.next, self.secrets.next_packet_keys());
+        self.old = Some(std::mem::replace(&mut keys.remote.packet, next.remote));
+        keys.local.packet = next.local;
+        (self.phase, self.first) = (phase, pn);
+        Some(plain)
+    }
+}
+
+/// Remove `packet`'s header protection: its number and where its payload
+/// starts.
+fn unprotect(
+    key: &dyn quic::HeaderProtectionKey,
+    packet: &mut [u8],
+    pn_offset: usize,
+    largest: Option<u64>,
+) -> Option<(u64, usize)> {
+    let sample_start = pn_offset + 4;
+    let sample: [u8; SAMPLE_LEN] = packet
+        .get(sample_start..sample_start + SAMPLE_LEN)?
+        .try_into()
+        .ok()?;
+    let (before, rest) = packet.split_at_mut(pn_offset);
+    let (pn_area, _) = rest.split_at_mut(4);
+    key.decrypt_in_place(&sample, &mut before[0], pn_area)
+        .ok()?;
+    let pn_len = (packet[0] & 0x03) as usize + 1;
+    let mut truncated = 0u64;
+    for byte in &packet[pn_offset..pn_offset + pn_len] {
+        truncated = (truncated << 8) | *byte as u64;
+    }
+    Some((decode_pn(largest, truncated, pn_len), pn_offset + pn_len))
+}
+
+/// The payload of `packet`, number `pn`, which starts at `at`.
+fn decrypt(key: &dyn PacketKey, packet: &mut [u8], pn: u64, at: usize) -> Option<Vec<u8>> {
+    let (header, payload) = packet.split_at_mut(at);
+    let plain = key.decrypt_in_place(pn, header, payload).ok()?;
+    Some(plain.to_vec())
+}
+
+/// A request under way.
+struct Exchange {
+    headers: Option<(u16, Vec<(String, String)>)>,
+    body: Vec<u8>,
+    /// When something of the response arrived last.
+    progress: Instant,
+    result: Option<Result<H3Response>>,
+    /// There is a result.
+    done: Arc<Condvar>,
+}
+
+impl Exchange {
+    /// The first result counts.
+    fn finish(&mut self, result: Result<H3Response>) {
+        if self.result.is_none() {
+            self.result = Some(result);
+            self.done.notify_one();
+        }
+    }
+}
+
 /// A completed HTTP/3 response.
+#[derive(Debug, PartialEq)]
 pub(crate) struct H3Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -1061,11 +1251,16 @@ pub(crate) struct H3Request {
     pub path: String,
     /// Regular fields (already includes cookies and `accept-encoding`).
     pub headers: Vec<(String, String)>,
+    /// Without credentials: on connections of its own.
+    pub anonymous: bool,
+    /// The server has to have answered by then,
+    pub answer_by: Instant,
+    /// and the connection has to be there.
     pub deadline: Instant,
     pub tls: Arc<rustls::ClientConfig>,
 }
 
-/// One QUIC connection carrying one HTTP/3 request.
+/// One QUIC connection.
 pub(crate) struct Connection {
     socket: UdpSocket,
     tls: quic::ClientConnection,
@@ -1080,35 +1275,49 @@ pub(crate) struct Connection {
     token: Vec<u8>,
     /// A packet of the server was decrypted.
     heard: bool,
-    request: H3Request,
+    /// When the last packet came, or we asked for one.
+    heard_at: Instant,
+    /// The number of the server's connection ID in use and its token, and
+    /// those it gave us for later.
+    peer_cid_seq: u64,
+    reset: Option<ResetToken>,
+    spare_cids: BTreeMap<u64, (Vec<u8>, ResetToken)>,
     spaces: [Space; 3],
+    updates: Option<KeyUpdates>,
     output_space: usize,
     params: Option<PeerParams>,
-    request_sent: bool,
-    handshake_done: bool,
-    response_headers: Option<(u16, Vec<(String, String)>)>,
-    body: Vec<u8>,
+    exchanges: BTreeMap<u64, Exchange>,
+    /// The stream of the next request.
+    next_stream: u64,
+    outgoing: BTreeMap<u64, SendStream>,
+    /// 1-RTT frames the congestion window has no room for yet.
+    waiting: VecDeque<Frame>,
     streams: BTreeMap<u64, RecvStream>,
     qpack: h3::QpackDecoder,
     conn_recv: RecvFlow,
     conn_send: SendFlow,
-    stream_send: SendFlow,
-    uni_send: SendFlow,
     cc: Congestion,
     rtt: Rtt,
-    response: Option<H3Response>,
-    close_sent: bool,
+    /// It takes no more requests: the server said so, or it was forgotten.
+    draining: bool,
+    /// Why it ended.
+    failed: Option<Error>,
+    /// The last request ended.
+    used: Instant,
+    /// The reader waits for longer than timers can: whoever sends sees to
+    /// them until something arrives.
+    asleep: bool,
 }
 
 impl Connection {
-    fn new(socket: UdpSocket, request: H3Request) -> Result<Connection> {
+    fn new(socket: UdpSocket, sni: &str, config: Arc<rustls::ClientConfig>) -> Result<Connection> {
         let local_cid = random_bytes::<8>().to_vec();
         let dcid = random_bytes::<8>().to_vec();
-        let name = ServerName::try_from(request.sni.clone())
+        let name = ServerName::try_from(sni.to_owned())
             .map_err(|e| Error::Network(format!("invalid server name: {e}")))?;
         let suite = quic_suite();
         let tls = quic::ClientConnection::new(
-            Arc::clone(&request.tls),
+            config,
             quic::Version::V1,
             name,
             encode_transport_params(&local_cid),
@@ -1116,6 +1325,10 @@ impl Connection {
         .map_err(|e| Error::Network(format!("QUIC TLS setup failed: {e}")))?;
         let mut spaces = [Space::default(), Space::default(), Space::default()];
         spaces[0].keys = Some(suite.keys(&dcid, Side::Client, quic::Version::V1));
+        // The control stream: type 0 and SETTINGS.
+        let mut control = Vec::new();
+        write_varint(0x00, &mut control);
+        h3::write_frame(h3::FRAME_SETTINGS, &h3::settings_payload(), &mut control);
         let mut conn = Connection {
             socket,
             tls,
@@ -1126,27 +1339,157 @@ impl Connection {
             retry_scid: None,
             token: Vec::new(),
             heard: false,
-            conn_recv: RecvFlow::new(CONN_WINDOW),
+            heard_at: Instant::now(),
+            peer_cid_seq: 0,
+            reset: None,
+            spare_cids: BTreeMap::new(),
+            conn_recv: RecvFlow::new(CONN_WINDOW, 1 << 61),
             conn_send: SendFlow::new(0),
-            stream_send: SendFlow::new(0),
-            uni_send: SendFlow::new(0),
             cc: Congestion::new(),
             rtt: Rtt::default(),
-            request,
             spaces,
+            updates: None,
             output_space: 0,
             params: None,
-            request_sent: false,
-            handshake_done: false,
-            response_headers: None,
-            body: Vec::new(),
+            exchanges: BTreeMap::new(),
+            next_stream: 0,
+            outgoing: BTreeMap::from([(CONTROL_STREAM, SendStream::new(control, false))]),
+            waiting: VecDeque::new(),
             streams: BTreeMap::new(),
             qpack: h3::QpackDecoder::new(65_536),
-            response: None,
-            close_sent: false,
+            draining: false,
+            failed: None,
+            used: Instant::now(),
+            asleep: false,
         };
-        conn.pump()?;
+        conn.pump(true)?;
         Ok(conn)
+    }
+
+    /// Whether it takes another request.
+    fn has_room(&self) -> bool {
+        let streams = self.params.as_ref().map_or(100, |p| p.max_streams_bidi);
+        self.failed.is_none()
+            && !self.draining
+            && self.next_stream >> 2 < streams
+            && !self.is_forgotten()
+    }
+
+    /// Whether nothing happened for so long that the server may not know
+    /// this connection any more.
+    fn is_forgotten(&self) -> bool {
+        self.exchanges.is_empty() && self.used.elapsed() >= self.idle()
+    }
+
+    /// How long it may be without requests.
+    fn idle(&self) -> Duration {
+        let theirs = self.params.as_ref().and_then(|p| p.idle);
+        theirs.map_or(IDLE_TIMEOUT, |idle| (idle / 4 * 3).min(IDLE_TIMEOUT))
+    }
+
+    /// Send `request` as soon as the server is verified; its stream.
+    fn start(&mut self, request: &H3Request) -> u64 {
+        let mut fields = vec![
+            (":method".to_owned(), request.method.clone()),
+            (":scheme".to_owned(), "https".to_owned()),
+            (":authority".to_owned(), request.authority.clone()),
+            (":path".to_owned(), request.path.clone()),
+        ];
+        for (name, value) in &request.headers {
+            if name.starts_with(':') {
+                continue;
+            }
+            fields.push((name.to_ascii_lowercase(), value.clone()));
+        }
+        let section = h3::encode_field_section(&fields);
+        let mut data = Vec::with_capacity(section.len() + 8);
+        h3::write_frame(h3::FRAME_HEADERS, &section, &mut data);
+        let id = self.next_stream;
+        self.next_stream += 4;
+        let mut stream = SendStream::new(data, true);
+        stream.flow.limit = self.params.as_ref().map_or(0, |p| p.max_stream_bidi);
+        self.outgoing.insert(id, stream);
+        self.streams
+            .insert(id, RecvStream::new(StreamKind::Request));
+        self.exchanges.insert(
+            id,
+            Exchange {
+                headers: None,
+                body: Vec::new(),
+                progress: Instant::now(),
+                result: None,
+                done: Arc::default(),
+            },
+        );
+        id
+    }
+
+    /// The outcome of the request on stream `id`.
+    fn take(&mut self, id: u64) -> Option<Result<H3Response>> {
+        let result = self.exchanges.get_mut(&id)?.result.take()?;
+        self.exchanges.remove(&id);
+        self.rest();
+        Some(result)
+    }
+
+    /// A request ended.
+    fn rest(&mut self) {
+        self.used = Instant::now();
+        if self.draining {
+            self.drain();
+        }
+    }
+
+    /// Take no more requests, and end after those under way.
+    fn drain(&mut self) {
+        self.draining = true;
+        if self.exchanges.is_empty() && self.failed.is_none() {
+            self.close();
+        }
+    }
+
+    /// Nobody waits for stream `id` any more.
+    fn cancel(&mut self, id: u64) {
+        const REQUEST_CANCELLED: u64 = 0x10c;
+        self.exchanges.remove(&id);
+        self.ignore(id, REQUEST_CANCELLED);
+        let _ = self.flush();
+        self.rest();
+    }
+
+    /// Take nothing more from stream `id`, and send nothing more.
+    fn ignore(&mut self, id: u64, code: u64) {
+        self.drop_section(id);
+        let unsent = self.outgoing.remove(&id);
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.kind = Some(StreamKind::Ignored);
+            stream.buffer = Vec::new();
+            self.waiting.push_back(Frame::StopSending { id, code });
+        }
+        if let Some(stream) = unsent {
+            self.waiting.push_back(Frame::ResetStream {
+                id,
+                code,
+                final_size: stream.offset,
+            });
+        }
+    }
+
+    /// The headers on stream `id` are not decoded any more; the server's
+    /// table has to keep nothing for them (RFC 9204 §4.4.2).
+    fn drop_section(&mut self, id: u64) {
+        if self.qpack.is_used() {
+            let decoder = decoder_stream(&mut self.outgoing, self.params.as_ref());
+            h3::write_prefixed_int(0x40, 6, id, &mut decoder.data);
+        }
+    }
+
+    /// The end, for everybody who waits.
+    fn fail(&mut self, error: Error) {
+        for exchange in self.exchanges.values_mut() {
+            exchange.finish(Err(error.clone()));
+        }
+        self.failed.get_or_insert(error);
     }
 
     fn max_ack_delay(&self, kind: usize) -> Duration {
@@ -1157,6 +1500,7 @@ impl Connection {
         }
     }
 
+    /// The time until a lost packet is missed.
     fn pto(&self, kind: usize) -> Duration {
         let base = self.rtt.pto(self.max_ack_delay(kind));
         let shift = self.spaces[kind].pto_count.min(10);
@@ -1164,8 +1508,9 @@ impl Connection {
     }
 
     /// Flush TLS handshake output, install new keys, and send/queue whatever
-    /// became ready.
-    fn pump(&mut self) -> Result<()> {
+    /// became ready. `quiet`: nothing more arrives right now, so what did is
+    /// to be acknowledged.
+    fn pump(&mut self, quiet: bool) -> Result<()> {
         self.flush_tls_writes()?;
         // Handshake-space CRYPTO can only be fed to rustls once the
         // ServerHello has been processed — which is exactly when the
@@ -1196,9 +1541,14 @@ impl Connection {
                     "QUIC connection IDs do not match the handshake".into(),
                 ));
             }
+            self.reset = params.reset;
             self.conn_send = SendFlow::new(params.max_data);
-            self.stream_send = SendFlow::new(params.max_stream_bidi);
-            self.uni_send = SendFlow::new(params.max_stream_uni);
+            for (id, stream) in &mut self.outgoing {
+                stream.flow.limit = match id & 2 {
+                    0 => params.max_stream_bidi,
+                    _ => params.max_stream_uni,
+                };
+            }
             if params.max_streams_bidi < 1 {
                 return Err(Error::Network(
                     "peer allows no bidirectional streams".into(),
@@ -1208,11 +1558,9 @@ impl Connection {
         }
         self.send_queued_crypto(0)?;
         self.send_queued_crypto(1)?;
-        if !self.request_sent && self.spaces[2].keys.is_some() && self.params.is_some() {
-            self.send_request()?;
-        }
-        self.flush_acks()?;
-        Ok(())
+        self.flush_acks(quiet)?;
+        self.queue_streams();
+        self.flush()
     }
 
     fn flush_tls_writes(&mut self) -> Result<()> {
@@ -1228,7 +1576,8 @@ impl Connection {
                     self.spaces[1].keys = Some(keys);
                     self.output_space = 1;
                 }
-                Some(KeyChange::OneRtt { keys, .. }) => {
+                Some(KeyChange::OneRtt { keys, next }) => {
+                    self.updates = Some(KeyUpdates::new(next));
                     self.spaces[2].keys = Some(keys);
                     self.output_space = 2;
                 }
@@ -1271,130 +1620,100 @@ impl Connection {
         Ok(())
     }
 
-    fn send_request(&mut self) -> Result<()> {
-        // Control stream (client unidirectional stream 2): type 0 + SETTINGS.
-        let mut control = Vec::new();
-        write_varint(0x00, &mut control);
-        h3::write_frame(h3::FRAME_SETTINGS, &h3::settings_payload(), &mut control);
-        self.send_stream(2, true, &control, false)?;
-
-        // Request stream (client bidirectional stream 0): HEADERS + FIN.
-        let mut fields = vec![
-            (":method".to_owned(), self.request.method.clone()),
-            (":scheme".to_owned(), "https".to_owned()),
-            (":authority".to_owned(), self.request.authority.clone()),
-            (":path".to_owned(), self.request.path.clone()),
-        ];
-        for (name, value) in &self.request.headers {
-            if name.starts_with(':') {
-                continue;
+    /// Cut what our streams have to say into frames, as far as the server's
+    /// flow control lets them.
+    fn queue_streams(&mut self) {
+        let Some(params) = self.params.as_ref() else {
+            return;
+        };
+        let (bidi, uni) = (params.max_streams_bidi, params.max_streams_uni);
+        self.outgoing.retain(|&id, stream| {
+            if id >> 2 >= if id & 2 == 0 { bidi } else { uni } {
+                return true;
             }
-            fields.push((name.to_ascii_lowercase(), value.clone()));
-        }
-        let section = h3::encode_field_section(&fields);
-        let mut headers_frame = Vec::with_capacity(section.len() + 8);
-        h3::write_frame(h3::FRAME_HEADERS, &section, &mut headers_frame);
-        // A large :path (Google's challenge token rides in the query) or many
-        // cookies can make the HEADERS frame bigger than one datagram; split
-        // it across STREAM frames, as QUIC intends.
-        self.send_stream(0, false, &headers_frame, true)?;
-        self.request_sent = true;
-        Ok(())
+            while stream.sent < stream.data.len() {
+                let len = ((stream.data.len() - stream.sent).min(PAYLOAD - 50) as u64)
+                    .min(stream.flow.room())
+                    .min(self.conn_send.room());
+                if len == 0 {
+                    return true;
+                }
+                let end = stream.sent + len as usize;
+                stream.flow.sent += len;
+                self.conn_send.sent += len;
+                self.waiting.push_back(Frame::Stream {
+                    id,
+                    offset: stream.offset,
+                    data: stream.data[stream.sent..end].to_vec(),
+                    fin: stream.fin && end == stream.data.len(),
+                });
+                stream.offset += len;
+                stream.sent = end;
+            }
+            stream.data.clear();
+            stream.sent = 0;
+            !stream.fin
+        });
     }
 
-    /// Send `data` on stream `id`, split into packets no larger than the
-    /// datagram budget and accounted against the peer's flow-control windows.
-    fn send_stream(&mut self, id: u64, uni: bool, data: &[u8], fin: bool) -> Result<()> {
-        if data.is_empty() {
-            self.send_frames(
-                2,
-                vec![Frame::Stream {
-                    id,
-                    offset: 0,
-                    data: Vec::new(),
-                    fin,
-                }],
-                false,
-            )?;
-            return Ok(());
-        }
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + MAX_DATAGRAM - 200).min(data.len());
-            let last = end == data.len();
-            let chunk = data[offset..end].to_vec();
-            let len = chunk.len() as u64;
-            if !self.conn_send.record(len) {
-                return Err(Error::Network("connection flow control blocked".into()));
+    /// Send the waiting frames, several to a packet, while the congestion
+    /// window has room.
+    fn flush(&mut self) -> Result<()> {
+        while !self.waiting.is_empty() && self.spaces[2].keys.is_some() {
+            let mut frames = Vec::new();
+            let mut size = 0;
+            while let Some(frame) = self.waiting.front() {
+                size += match frame {
+                    Frame::Stream { data, .. } => data.len() + 25,
+                    _ => 25,
+                };
+                if size > PAYLOAD && !frames.is_empty() {
+                    break;
+                }
+                frames.extend(self.waiting.pop_front());
             }
-            let allowed = if uni {
-                self.uni_send.record(len)
-            } else {
-                self.stream_send.record(len)
-            };
-            if !allowed {
-                return Err(Error::Network("stream flow control blocked".into()));
+            if !self.cc.can_send(MAX_DATAGRAM as u64) {
+                for frame in frames.into_iter().rev() {
+                    self.waiting.push_front(frame);
+                }
+                break;
             }
-            self.send_frames(
-                2,
-                vec![Frame::Stream {
-                    id,
-                    offset: offset as u64,
-                    data: chunk,
-                    fin: fin && last,
-                }],
-                false,
-            )?;
-            offset = end;
+            self.send_frames(2, frames, false)?;
         }
         Ok(())
     }
 
-    fn flush_acks(&mut self) -> Result<()> {
+    /// Handshake packets are acknowledged at once, others in pairs.
+    fn flush_acks(&mut self, quiet: bool) -> Result<()> {
         for kind in 0..3 {
-            let pending = {
-                let space = &mut self.spaces[kind];
-                if !space.ack_pending || space.ack.is_empty() {
-                    continue;
-                }
-                space.ack_pending = false;
-                let ranges = space.ack.ranges().to_vec();
-                let largest = ranges.first().map_or(0, |r| r.1);
-                // ACK delay is reported in `2^ack_delay_exponent` units; we
-                // acknowledge immediately, so it is zero.
-                AckFrame {
-                    largest,
-                    delay: 0,
-                    ranges,
-                }
-            };
-            if self.spaces[kind].keys.is_none() {
+            let space = &mut self.spaces[kind];
+            let enough = if kind == 2 && !quiet { 2 } else { 1 };
+            if space.unacked < enough || space.keys.is_none() {
                 continue;
             }
-            self.send_frames(kind, vec![Frame::Ack(pending)], false)?;
+            space.unacked = 0;
+            let ranges = space.ack.ranges().to_vec();
+            let largest = ranges.first().map_or(0, |r| r.1);
+            // (The delay is one of ours, which no one needs to know.)
+            let ack = AckFrame {
+                largest,
+                delay: 0,
+                ranges,
+            };
+            // (Any datagram with an Initial packet is a large one.)
+            self.send_frames(kind, vec![Frame::Ack(ack)], kind == 0)?;
         }
         Ok(())
     }
 
-    fn keys_for_send(&self, kind: usize) -> Option<&Keys> {
-        self.spaces[kind].keys.as_ref()
-    }
-
-    /// Encrypt and send one packet carrying `frames`. Returns false when the
-    /// congestion window had no room (the caller retries later).
+    /// Encrypt and send one packet carrying `frames`; `false` without keys.
     fn send_frames(&mut self, kind: usize, frames: Vec<Frame>, pad: bool) -> Result<bool> {
         let ack_eliciting = frames.iter().any(Frame::is_ack_eliciting);
-        if ack_eliciting
-            && kind == 2
-            && self.cc.bytes_in_flight > 0
-            && !self.cc.can_send(MAX_DATAGRAM as u64)
-        {
-            return Ok(false);
-        }
         let pn = self.spaces[kind].next_pn;
-        let Some(keys) = self.keys_for_send(kind) else {
+        let Some(keys) = &self.spaces[kind].keys else {
             return Ok(false);
         };
+        let phase = kind == 2 && self.updates.as_ref().is_some_and(|u| u.phase);
         let packet = Self::build_packet(
             keys,
             kind,
@@ -1405,6 +1724,7 @@ impl Connection {
             self.spaces[kind].largest_acked,
             &frames,
             pad,
+            phase,
         )?;
         let size = packet.len() as u64;
         self.socket
@@ -1424,19 +1744,7 @@ impl Connection {
                     time: now,
                     size,
                     ack_eliciting,
-                    frames: frames
-                        .iter()
-                        .filter(|f| {
-                            matches!(
-                                f,
-                                Frame::Crypto { .. }
-                                    | Frame::Stream { .. }
-                                    | Frame::MaxData(_)
-                                    | Frame::MaxStreamData { .. }
-                            )
-                        })
-                        .cloned()
-                        .collect(),
+                    frames: frames.into_iter().filter(Frame::is_needed).collect(),
                 },
             );
             if space.pto_deadline.is_none() {
@@ -1466,6 +1774,7 @@ impl Connection {
         largest_acked: Option<u64>,
         frames: &[Frame],
         pad: bool,
+        phase: bool,
     ) -> Result<Vec<u8>> {
         let mut plaintext = Vec::new();
         for frame in frames {
@@ -1489,7 +1798,8 @@ impl Connection {
                 token_prefix.extend_from_slice(token);
             }
         } else {
-            header.push(0x40 | (pn_len as u8 - 1));
+            let phase = if phase { KEY_PHASE } else { 0 };
+            header.push(0x40 | phase | (pn_len as u8 - 1));
             header.extend_from_slice(peer_cid);
         }
         // Header protection needs `pn_offset + 4 + SAMPLE_LEN` bytes in the
@@ -1557,42 +1867,22 @@ impl Connection {
         pn_offset: usize,
         largest: Option<u64>,
     ) -> Option<(u64, Vec<u8>)> {
-        let sample_start = pn_offset + 4;
-        if sample_start + SAMPLE_LEN > packet.len() || pn_offset >= packet.len() {
-            return None;
-        }
-        let sample: [u8; SAMPLE_LEN] = packet[sample_start..sample_start + SAMPLE_LEN]
-            .try_into()
-            .ok()?;
-        {
-            let (before, rest) = packet.split_at_mut(pn_offset);
-            let (first, _) = before.split_at_mut(1);
-            let (pn_area, _) = rest.split_at_mut(4);
-            keys.remote
-                .header
-                .decrypt_in_place(&sample, &mut first[0], pn_area)
-                .ok()?;
-        }
-        let pn_len = (packet[0] & 0x03) as usize + 1;
-        if pn_offset + pn_len > packet.len() {
-            return None;
-        }
-        let mut truncated = 0u64;
-        for byte in &packet[pn_offset..pn_offset + pn_len] {
-            truncated = (truncated << 8) | *byte as u64;
-        }
-        let pn = decode_pn(largest, truncated, pn_len);
-        let header_end = pn_offset + pn_len;
-        let (header, payload) = packet.split_at_mut(header_end);
-        let plain = keys
-            .remote
-            .packet
-            .decrypt_in_place(pn, header, payload)
-            .ok()?;
-        Some((pn, plain.to_vec()))
+        let (pn, at) = unprotect(&*keys.remote.header, packet, pn_offset, largest)?;
+        let plain = decrypt(&*keys.remote.packet, packet, pn, at)?;
+        Some((pn, plain))
+    }
+
+    /// The same for one with a short header.
+    fn open_short(&mut self, packet: &mut [u8]) -> Option<(u64, Vec<u8>)> {
+        let (space, updates) = (&mut self.spaces[2], self.updates.as_mut()?);
+        let keys = space.keys.as_mut()?;
+        let pn_offset = 1 + self.local_cid.len();
+        let (pn, at) = unprotect(&*keys.remote.header, packet, pn_offset, space.largest_recv)?;
+        Some((pn, updates.open(keys, packet, pn, at)?))
     }
 
     fn handle_datagram(&mut self, data: &[u8], now: Instant) -> Result<()> {
+        self.heard_at = now;
         let mut pos = 0;
         while pos < data.len() {
             let first = data[pos];
@@ -1680,19 +1970,21 @@ impl Connection {
                 }
                 pos = packet_end;
             } else {
-                let pn_offset = 1 + self.local_cid.len();
-                if data[pos + 1..].get(..self.local_cid.len()) != Some(&*self.local_cid) {
-                    break;
-                }
-                let mut packet = data[pos..].to_vec();
-                let opened = {
-                    let space = &self.spaces[2];
-                    space.keys.as_ref().and_then(|keys| {
-                        Self::open_packet(keys, &mut packet, pn_offset, space.largest_recv)
-                    })
-                };
-                if let Some((pn, plain)) = opened {
-                    self.on_packet(2, pn, &plain, now)?;
+                let packet = &data[pos..];
+                let ours = packet[1..].starts_with(&self.local_cid);
+                match ours
+                    .then(|| self.open_short(&mut packet.to_vec()))
+                    .flatten()
+                {
+                    Some((pn, plain)) => self.on_packet(2, pn, &plain, now)?,
+                    None if packet.len() > 20
+                        && self.reset.is_some_and(|token| packet.ends_with(&token)) =>
+                    {
+                        return Err(Error::Network(
+                            "the server does not know the QUIC connection".into(),
+                        ));
+                    }
+                    None => {}
                 }
                 break;
             }
@@ -1707,7 +1999,6 @@ impl Connection {
                 return Ok(());
             }
             space.ack.insert(pn);
-            space.ack_pending = true;
             space.largest_recv = Some(space.largest_recv.map_or(pn, |l| l.max(pn)));
         }
         let mut pos = 0;
@@ -1718,11 +2009,14 @@ impl Connection {
             };
             frames.push(frame);
         }
+        if frames.iter().any(Frame::is_ack_eliciting) {
+            let space = &mut self.spaces[kind];
+            // (The server wants to hear of a gap at once.)
+            let gap = space.ack.ranges().len() > 1;
+            space.unacked += if gap { 2 } else { 1 };
+        }
         for frame in frames {
             self.on_frame(kind, frame, now)?;
-            if self.response.is_some() {
-                break;
-            }
         }
         Ok(())
     }
@@ -1760,25 +2054,24 @@ impl Connection {
                 self.conn_send.update(limit);
             }
             Frame::MaxStreamData { id, max } => {
-                if id == 0 {
-                    self.stream_send.update(max);
+                if let Some(stream) = self.outgoing.get_mut(&id) {
+                    stream.flow.update(max);
                 }
             }
             Frame::MaxStreams { bidi, max } => {
-                if bidi {
-                    if let Some(params) = self.params.as_mut() {
-                        params.max_streams_bidi = max;
-                    }
-                } else if let Some(params) = self.params.as_mut() {
-                    params.max_streams_uni = max;
+                if let Some(params) = self.params.as_mut() {
+                    let limit = match bidi {
+                        true => &mut params.max_streams_bidi,
+                        false => &mut params.max_streams_uni,
+                    };
+                    *limit = (*limit).max(max);
                 }
             }
             Frame::HandshakeDone => {
-                self.handshake_done = true;
                 self.discard(1);
             }
             Frame::PathChallenge(data) => {
-                let _ = self.send_frames(2, vec![Frame::PathResponse(data)], false);
+                self.waiting.push_back(Frame::PathResponse(data));
             }
             Frame::ConnectionClose { app, code, reason } => {
                 let kind = if app { "application" } else { "transport" };
@@ -1787,19 +2080,56 @@ impl Connection {
                     String::from_utf8_lossy(&reason)
                 )));
             }
-            Frame::ResetStream { id, code, .. } => {
-                if id == 0 {
-                    return Err(Error::Network(format!(
-                        "response stream reset by peer (code {code})"
-                    )));
+            Frame::ResetStream {
+                id,
+                code,
+                final_size,
+            } => {
+                // (What it had sent counts, received or not.)
+                if let Some(stream) = self.streams.remove(&id) {
+                    let missed = final_size.saturating_sub(stream.highest);
+                    let used = self.conn_recv.used.saturating_add(missed);
+                    if self.conn_recv.extend(used).is_err() {
+                        return Err(Error::Network(
+                            "peer exceeded connection flow control".into(),
+                        ));
+                    }
+                    self.waiting
+                        .extend(self.conn_recv.grant().map(Frame::MaxData));
+                }
+                self.outgoing.remove(&id);
+                self.drop_section(id);
+                self.refuse(
+                    id,
+                    Error::Network(format!("response stream reset by peer (code {code})")),
+                );
+            }
+            // (A request is sent whole; the server says so when it has
+            // answered without needing all of it.)
+            Frame::StopSending { .. } => {}
+            Frame::NewConnectionId {
+                seq,
+                retire,
+                cid,
+                reset,
+            } => {
+                if seq > self.peer_cid_seq && self.spare_cids.len() < MAX_SPARE_CIDS {
+                    self.spare_cids.insert(seq, (cid, reset));
+                }
+                if retire > self.peer_cid_seq {
+                    let later = self.spare_cids.split_off(&retire);
+                    let gone = std::mem::replace(&mut self.spare_cids, later);
+                    let Some((seq, (cid, reset))) = self.spare_cids.pop_first() else {
+                        return Err(Error::Network("peer left no connection ID".into()));
+                    };
+                    let old = std::mem::replace(&mut self.peer_cid_seq, seq);
+                    self.peer_cid = cid;
+                    self.reset = Some(reset);
+                    self.waiting.push_back(Frame::RetireConnectionId(old));
+                    self.waiting
+                        .extend(gone.into_keys().map(Frame::RetireConnectionId));
                 }
             }
-            Frame::StopSending { id: 0, .. } => {
-                return Err(Error::Network(
-                    "peer asked us to stop the request stream".into(),
-                ));
-            }
-            Frame::StopSending { .. } => {}
             _ => {}
         }
         Ok(())
@@ -1851,6 +2181,9 @@ impl Connection {
         }
         let mut rtt_sample = None;
         let mut acked_bytes = 0u64;
+        let mut acked_sent = None;
+        let mut lost_bytes = 0u64;
+        let mut lost_sent = None;
         let mut lost_frames = Vec::new();
         {
             let space = &mut self.spaces[kind];
@@ -1869,6 +2202,7 @@ impl Connection {
             for pn in acked_pns {
                 if let Some(sent) = space.sent.remove(&pn) {
                     acked_bytes += sent.size;
+                    acked_sent = Some(sent.time);
                 }
             }
             let loss_delay = self.rtt.latest.max(Duration::from_millis(1)) * 9 / 8;
@@ -1882,8 +2216,9 @@ impl Connection {
                 .collect();
             for pn in &lost {
                 if let Some(sent) = space.sent.remove(pn) {
+                    lost_bytes += sent.size;
+                    lost_sent = Some(sent.time);
                     lost_frames.extend(sent.frames);
-                    lost_frames.push(Frame::Ping);
                 }
             }
             space.largest_acked = Some(space.largest_acked.map_or(largest, |l| l.max(largest)));
@@ -1897,18 +2232,23 @@ impl Connection {
         if let Some(sample) = rtt_sample {
             self.rtt.sample(sample);
         }
-        self.cc.on_ack(acked_bytes, now, self.rtt.latest);
-        if !lost_frames.is_empty() {
-            self.cc.on_loss(now);
-            for frame in lost_frames {
+        if let Some(sent) = acked_sent {
+            self.cc.on_ack(acked_bytes, sent);
+        }
+        if let Some(sent) = lost_sent {
+            self.cc.bytes_in_flight = self.cc.bytes_in_flight.saturating_sub(lost_bytes);
+            self.cc.on_loss(sent, now);
+            // (In front of what was not sent yet.)
+            for frame in lost_frames.into_iter().rev() {
                 self.retransmit(kind, frame)?;
             }
+            self.flush()?;
         }
         Ok(())
     }
 
     fn retransmit(&mut self, kind: usize, frame: Frame) -> Result<()> {
-        match frame {
+        let frame = match frame {
             Frame::Crypto { offset, data } => {
                 let mut sent = 0usize;
                 while sent < data.len() {
@@ -1924,82 +2264,38 @@ impl Connection {
                     )?;
                     sent = end;
                 }
-            }
-            Frame::Stream {
-                id,
-                offset,
-                data,
-                fin,
-            } => {
-                let mut sent = 0usize;
-                if data.is_empty() {
-                    self.send_frames(
-                        kind,
-                        vec![Frame::Stream {
-                            id,
-                            offset,
-                            data: Vec::new(),
-                            fin,
-                        }],
-                        false,
-                    )?;
-                }
-                while sent < data.len() {
-                    let end = (sent + MAX_DATAGRAM - 160).min(data.len());
-                    let chunk = data[sent..end].to_vec();
-                    let last = end == data.len();
-                    self.send_frames(
-                        kind,
-                        vec![Frame::Stream {
-                            id,
-                            offset: offset + sent as u64,
-                            data: chunk,
-                            fin: fin && last,
-                        }],
-                        false,
-                    )?;
-                    sent = end;
-                }
+                return Ok(());
             }
             // Window updates are sent once, so a lost one would stall the
             // server; what counts is the limit now.
-            Frame::MaxData(_) => {
-                let limit = self.conn_recv.limit;
-                self.send_frames(kind, vec![Frame::MaxData(limit)], false)?;
-            }
-            Frame::MaxStreamData { id, .. } => {
-                if let Some(max) = self.streams.get(&id).map(|s| s.flow.limit) {
-                    self.send_frames(kind, vec![Frame::MaxStreamData { id, max }], false)?;
-                }
-            }
-            Frame::Ping => {
-                self.send_frames(kind, vec![Frame::Ping], false)?;
-            }
-            _ => {}
-        }
+            Frame::MaxData(_) => Frame::MaxData(self.conn_recv.limit),
+            Frame::MaxStreamData { id, .. } => match self.streams.get(&id) {
+                Some(stream) => Frame::MaxStreamData {
+                    id,
+                    max: stream.flow.limit,
+                },
+                None => return Ok(()),
+            },
+            frame => frame,
+        };
+        self.waiting.push_front(frame);
         Ok(())
     }
 
     fn on_stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) -> Result<()> {
-        // Only stream 0 (our request) and server-initiated unidirectional
-        // streams (control/QPACK, ids 0b11 mod 4) are expected.
+        // Only our requests' and server-initiated unidirectional streams
+        // (control/QPACK, ids 0b11 mod 4) are expected. (One not known any
+        // more is over.)
         let uni = id & 0x03 == 0x03;
-        if id != 0 && !uni {
+        if !uni && !self.streams.contains_key(&id) {
             return Ok(());
         }
         if uni && id >> 2 >= MAX_SERVER_STREAMS {
             return Err(Error::Network("peer opened too many streams".into()));
         }
         let highest = offset + data.len() as u64;
-        let mut stream = self.streams.remove(&id).unwrap_or_else(|| {
-            let mut stream = RecvStream::new();
-            if uni {
-                stream.kind = Some(StreamKind::Unknown);
-            } else {
-                stream.kind = Some(StreamKind::Request);
-            }
-            stream
-        });
+        let mut stream =
+            (self.streams.remove(&id)).unwrap_or_else(|| RecvStream::new(StreamKind::Unknown));
         if highest > stream.highest {
             let growth = highest - stream.highest;
             if stream.flow.extend(highest).is_err() {
@@ -2021,10 +2317,11 @@ impl Connection {
         }
         // Extend the receive windows once they are more than half consumed,
         // so a long response is never blocked by our own flow control.
-        let mut updates = Vec::new();
-        updates.extend(self.conn_recv.grant().map(Frame::MaxData));
+        self.waiting
+            .extend(self.conn_recv.grant().map(Frame::MaxData));
         let grant = stream.flow.grant();
-        updates.extend(grant.map(|max| Frame::MaxStreamData { id, max }));
+        self.waiting
+            .extend(grant.map(|max| Frame::MaxStreamData { id, max }));
         if stream.reasm.pending.len() > MAX_PIECES {
             return Err(Error::Network("stream in too many pieces".into()));
         }
@@ -2034,14 +2331,16 @@ impl Connection {
             stream.buffer.extend_from_slice(&fresh);
         }
         // An empty STREAM frame with FIN still completes the response.
-        if had_fresh || fin {
-            self.parse_stream(&mut stream, id, uni)?;
+        let result = match had_fresh || fin {
+            true => self.parse_stream(&mut stream, id, uni),
+            false => Ok(()),
+        };
+        // (Control streams stay for as long as the connection.)
+        if uni || !stream.complete() || stream.blocked {
+            self.streams.insert(id, stream);
         }
-        self.streams.insert(id, stream);
-        for frame in updates {
-            self.send_frames(2, vec![frame], false)?;
-        }
-        Ok(())
+        result?;
+        self.flush()
     }
 
     fn parse_stream(&mut self, stream: &mut RecvStream, id: u64, uni: bool) -> Result<()> {
@@ -2053,20 +2352,38 @@ impl Connection {
             stream.buffer.drain(..pos);
             stream.kind = Some(match kind {
                 0x00 => StreamKind::Control,
-                0x01 => StreamKind::Push,
                 0x02 => StreamKind::QpackEncoder,
-                0x03 => StreamKind::QpackDecoder,
-                _ => StreamKind::Unknown,
+                _ => StreamKind::Ignored,
             });
         }
         match stream.kind {
             Some(StreamKind::Request) => self.parse_request_stream(stream, id),
-            // SETTINGS/GOAWAY and other control frames: read and ignore (the
-            // current request may complete after a GOAWAY).
-            Some(StreamKind::Control) => match stream.frames(|_, _, _| Ok(()))? {
-                false => Ok(()),
-                true => Err(Error::Network("HEADERS on the control stream".into())),
-            },
+            // SETTINGS and other control frames are read and ignored.
+            Some(StreamKind::Control) => {
+                let mut goaway = None;
+                let headers = stream.frames(|kind, payload, missing| {
+                    if kind == h3::FRAME_GOAWAY {
+                        // (Without its number, if that came in pieces.)
+                        let whole = payload.len() as u64 == missing;
+                        let id = whole.then(|| read_varint(payload, &mut 0)).flatten();
+                        goaway = Some(id.unwrap_or(u64::MAX));
+                    }
+                    Ok(())
+                })?;
+                if headers {
+                    return Err(Error::Network("HEADERS on the control stream".into()));
+                }
+                if let Some(first) = goaway {
+                    self.draining = true;
+                    let refused: Vec<u64> =
+                        self.exchanges.range(first..).map(|(id, _)| *id).collect();
+                    for id in refused {
+                        self.outgoing.remove(&id);
+                        self.refuse(id, Error::Network("request not processed".into()));
+                    }
+                }
+                Ok(())
+            }
             Some(StreamKind::QpackEncoder) => {
                 if self.qpack.feed_encoder(&mut stream.buffer).is_err() {
                     return Err(Error::Network("bad QPACK encoder stream".into()));
@@ -2074,8 +2391,6 @@ impl Connection {
                 self.retry_blocked()
             }
             _ => {
-                // Our own QPACK encoder stream is unused (we send no encoder
-                // instructions) and push is disabled.
                 stream.buffer.clear();
                 Ok(())
             }
@@ -2096,28 +2411,64 @@ impl Connection {
                 continue;
             };
             let result = self.parse_stream(&mut stream, id, false);
-            self.streams.insert(id, stream);
+            if !stream.complete() || stream.blocked {
+                self.streams.insert(id, stream);
+            }
             result?;
         }
         Ok(())
     }
 
+    /// The request on stream `id` fails, the others go on.
+    fn refuse(&mut self, id: u64, error: Error) {
+        if let Some(exchange) = self.exchanges.get_mut(&id) {
+            exchange.finish(Err(error));
+        }
+    }
+
     fn parse_request_stream(&mut self, stream: &mut RecvStream, id: u64) -> Result<()> {
-        let body = &mut self.body;
-        while stream.frames(|kind, payload, missing| {
-            if kind == h3::FRAME_DATA {
-                if missing > (BODY_LIMIT - body.len()) as u64 {
-                    return Err(Error::TooLarge);
-                }
-                body.extend_from_slice(payload);
+        const INTERNAL_ERROR: u64 = 0x102;
+        match self.read_response(stream, id) {
+            Err(Broken::Request(error)) => {
+                self.refuse(id, error);
+                self.drop_section(id);
+                stream.kind = Some(StreamKind::Ignored);
+                stream.buffer = Vec::new();
+                self.waiting.push_back(Frame::StopSending {
+                    id,
+                    code: INTERNAL_ERROR,
+                });
+                Ok(())
             }
-            Ok(())
-        })? {
+            Err(Broken::Connection(error)) => Err(error),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn read_response(&mut self, stream: &mut RecvStream, id: u64) -> Result<(), Broken> {
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return Ok(());
+        };
+        let refused = |why: &str| Broken::Request(Error::Network(why.to_owned()));
+        exchange.progress = Instant::now();
+        let body = &mut exchange.body;
+        while stream
+            .frames(|kind, payload, missing| {
+                if kind == h3::FRAME_DATA {
+                    if missing > (BODY_LIMIT - body.len()) as u64 {
+                        return Err(Error::TooLarge);
+                    }
+                    body.extend_from_slice(payload);
+                }
+                Ok(())
+            })
+            .map_err(Broken::Request)?
+        {
             // The HEADERS frame is kept at the front of the buffer until it is
             // whole and the encoder stream has inserted what it references.
             let len = stream.frame.map_or(0, |(_, len)| len);
             if len > h3::MAX_FIELD_SECTION as u64 {
-                return Err(Error::Network("response headers too large".into()));
+                return Err(refused("response headers too large"));
             }
             let Some(payload) = stream.buffer.get(..len as usize) else {
                 break;
@@ -2129,13 +2480,19 @@ impl Connection {
                     return Ok(());
                 }
                 Err(()) => {
-                    return Err(Error::Network("bad QPACK header block".into()));
+                    let why = "bad QPACK header block";
+                    return Err(Broken::Connection(Error::Network(why.into())));
                 }
             };
+            if section.referenced {
+                // (Until it knows, the server's table cannot drop the entries.)
+                let decoder = decoder_stream(&mut self.outgoing, self.params.as_ref());
+                h3::write_prefixed_int(0x80, 7, id, &mut decoder.data);
+            }
             stream.blocked = false;
             stream.frame = None;
             stream.buffer.drain(..len as usize);
-            let got_final = matches!(self.response_headers, Some((200.., _)));
+            let got_final = matches!(exchange.headers, Some((200.., _)));
             match section.status() {
                 // (Informational responses come before the final one.)
                 Some(status) if !got_final => {
@@ -2143,25 +2500,23 @@ impl Connection {
                         .headers()
                         .map(|(name, value)| (name.clone(), value.clone()))
                         .collect();
-                    self.response_headers = Some((status, headers));
+                    exchange.headers = Some((status, headers));
                 }
                 // Trailers.
                 None if got_final => {}
-                _ => return Err(Error::Network("unexpected response headers".into())),
+                _ => return Err(refused("unexpected response headers")),
             }
         }
-        if stream.complete() && !stream.blocked && self.response.is_none() {
-            let Some((status, headers)) = self.response_headers.take() else {
-                return Err(Error::Network(
-                    "response stream ended without headers".into(),
-                ));
+        if stream.complete() && !stream.blocked && exchange.result.is_none() {
+            let Some((status, headers)) = exchange.headers.take() else {
+                return Err(refused("response stream ended without headers"));
             };
-            self.response = Some(H3Response {
+            let body = std::mem::take(&mut exchange.body);
+            exchange.finish(Ok(H3Response {
                 status,
                 headers,
-                body: std::mem::take(&mut self.body),
-            });
-            let _ = id;
+                body,
+            }));
         }
         Ok(())
     }
@@ -2186,71 +2541,54 @@ impl Connection {
             crypto_out: old.crypto_out,
             ..Space::default()
         };
-        self.pump()
+        self.pump(true)
     }
 
-    fn advance(&mut self, deadline: Instant) -> Result<()> {
-        self.socket.set_read_timeout(Some(POLL)).ok();
-        let mut buf = [0u8; 2048];
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(self.timed_out());
-            }
-            self.pump()?;
-            if self.response.is_some() {
-                self.close();
-                return Ok(());
-            }
-            // PTO expiry: retransmit the oldest outstanding packet (or ping).
-            let mut pto_due = None;
-            for (kind, space) in self.spaces.iter_mut().enumerate() {
-                if let Some(due) = space.pto_deadline
-                    && now >= due
-                    && !space.sent.is_empty()
-                {
-                    space.pto_count += 1;
-                    pto_due = Some(kind);
-                    break;
-                }
-            }
-            if let Some(kind) = pto_due {
-                let frames = {
-                    let space = &self.spaces[kind];
-                    if space.pto_count > MAX_PTO_COUNT {
-                        return Err(self.timed_out());
-                    }
-                    space
-                        .sent
-                        .iter()
-                        .find(|(_, sent)| sent.ack_eliciting)
-                        .map(|(_, sent)| sent.frames.clone())
-                        .unwrap_or_default()
-                };
-                if frames.is_empty() {
-                    self.send_frames(kind, vec![Frame::Ping], false)?;
-                } else {
-                    for frame in frames {
-                        self.retransmit(kind, frame)?;
-                    }
-                }
-                let pto = self.pto(kind);
-                self.spaces[kind].pto_deadline = Some(now + pto);
+    /// Send again what was not acknowledged in time.
+    fn check_timers(&mut self, now: Instant) -> Result<()> {
+        // The server may have to hear from us before it can send again what
+        // was lost of its handshake (RFC 9002 §6.2.2.1).
+        let handshake = usize::from(self.spaces[1].keys.is_some());
+        if self.params.is_none()
+            && self.spaces.iter().all(|space| space.sent.is_empty())
+            && now.saturating_duration_since(self.heard_at) >= self.pto(handshake)
+        {
+            self.heard_at = now;
+            self.send_frames(handshake, vec![Frame::Ping], handshake == 0)?;
+        }
+        for kind in 0..3 {
+            let space = &mut self.spaces[kind];
+            if space.sent.is_empty() || space.pto_deadline.is_none_or(|due| now < due) {
                 continue;
             }
-            match self.socket.recv(&mut buf) {
-                Ok(n) => {
-                    let datagram = buf[..n].to_vec();
-                    self.handle_datagram(&datagram, Instant::now())?;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
-                Err(e) => return Err(Error::Network(format!("QUIC recv failed: {e}"))),
+            space.pto_count += 1;
+            if space.pto_count > MAX_PTO_COUNT {
+                return Err(self.timed_out());
             }
+            // The oldest packet once more (or a ping), whatever the congestion
+            // window says.
+            let mut frames = (space.sent.values())
+                .find(|sent| sent.ack_eliciting)
+                .map(|sent| sent.frames.clone())
+                .unwrap_or_default();
+            if frames.is_empty() {
+                frames.push(Frame::Ping);
+            }
+            self.send_frames(kind, frames, kind == 0)?;
+            self.spaces[kind].pto_deadline = Some(now + self.pto(kind));
+        }
+        Ok(())
+    }
+
+    /// How long to wait for the next packet.
+    fn poll(&self) -> Duration {
+        let quiet = self.exchanges.is_empty()
+            && self.spaces[2].unacked == 0
+            && self.spaces.iter().all(|space| space.sent.is_empty());
+        if quiet {
+            (self.idle().saturating_sub(self.used.elapsed())).max(POLL)
+        } else {
+            POLL
         }
     }
 
@@ -2264,27 +2602,40 @@ impl Connection {
         }
     }
 
+    /// Say goodbye.
     fn close(&mut self) {
-        if self.close_sent {
-            return;
-        }
-        self.close_sent = true;
-        let _ = self.send_frames(
-            2,
-            vec![Frame::ConnectionClose {
-                app: true,
-                code: 0x100, // H3_NO_ERROR
-                reason: Vec::new(),
-            }],
-            false,
-        );
+        let bye = Frame::ConnectionClose {
+            app: true,
+            code: 0x100, // H3_NO_ERROR
+            reason: Vec::new(),
+        };
+        let _ = self.send_frames(2, vec![bye], false);
+        self.fail(Error::Network("the QUIC connection was closed".into()));
     }
+}
+
+/// What a response that cannot be read ends.
+enum Broken {
+    Request(Error),
+    Connection(Error),
 }
 
 impl SendFlow {
     fn update(&mut self, limit: u64) {
         self.limit = self.limit.max(limit);
     }
+}
+
+/// Our stream for what the QPACK decoder has to say.
+fn decoder_stream<'a>(
+    outgoing: &'a mut BTreeMap<u64, SendStream>,
+    params: Option<&PeerParams>,
+) -> &'a mut SendStream {
+    outgoing.entry(DECODER_STREAM).or_insert_with(|| {
+        let mut stream = SendStream::new(vec![0x03], false);
+        stream.flow.limit = params.map_or(0, |p| p.max_stream_uni);
+        stream
+    })
 }
 
 /// A connection ID behind its length, at most 20 bytes (RFC 9000 §17.2).
@@ -2310,23 +2661,205 @@ fn bind_socket(addr: SocketAddr) -> Result<UdpSocket> {
     Ok(socket)
 }
 
-/// Perform one HTTP/3 request over a fresh QUIC connection.
-///
-/// Any failure (DNS, UDP, TLS, QUIC, HTTP/3) is an `Err`: the caller falls
-/// back to the HTTP/1.1 path.
-pub(crate) fn fetch(request: H3Request) -> Result<H3Response> {
-    let deadline = request.deadline;
-    let addrs = crate::tcp::resolve(&request.connect_host, request.port)
-        .map_err(|e| Error::Network(format!("QUIC DNS failed: {e}")))?;
-    let Some(addr) = addrs.first().copied() else {
-        return Err(Error::Network("QUIC DNS returned no addresses".into()));
-    };
-    let socket = bind_socket(addr)?;
-    let mut conn = Connection::new(socket, request)?;
-    conn.advance(deadline)?;
-    conn.response
-        .take()
-        .ok_or_else(|| Error::Network("QUIC connection ended without a response".into()))
+/// Whose requests share a connection.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    connect_host: String,
+    port: u16,
+    sni: String,
+    anonymous: bool,
+}
+
+/// A connection between its reader and those who wait for a response.
+struct Shared {
+    conn: Mutex<Connection>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The connection to a server; locked while one is being opened, so that
+/// requests made meanwhile use the same.
+type Slot = Arc<Mutex<Option<Arc<Shared>>>>;
+
+/// The open connections of a profile.
+#[derive(Default)]
+pub(crate) struct Pool {
+    slots: Mutex<HashMap<Key, Slot>>,
+}
+
+impl Pool {
+    /// Perform one HTTP/3 request.
+    ///
+    /// Any failure (DNS, UDP, TLS, QUIC, HTTP/3) is an `Err`: the caller falls
+    /// back to the TCP path.
+    pub(crate) fn fetch(&self, request: &H3Request) -> Result<H3Response> {
+        let (shared, opened) = self.connection(request)?;
+        match shared.exchange(request) {
+            // The server closed the connection meanwhile, or lost it.
+            Err(Failure::Used(error)) if !opened && error != Error::TooLarge => {}
+            Err(Failure::Used(error) | Failure::New(error)) => return Err(error),
+            Ok(response) => return Ok(response),
+        }
+        lock(&shared.conn).drain();
+        let (shared, _) = self.connection(request)?;
+        shared
+            .exchange(request)
+            .map_err(|(Failure::Used(error) | Failure::New(error))| error)
+    }
+
+    /// A connection for `request`, and whether it is a new one.
+    fn connection(&self, request: &H3Request) -> Result<(Arc<Shared>, bool)> {
+        let key = Key {
+            connect_host: request.connect_host.clone(),
+            port: request.port,
+            sni: request.sni.clone(),
+            anonymous: request.anonymous,
+        };
+        let slot = lock(&self.slots).entry(key).or_default().clone();
+        let mut slot = lock(&slot);
+        if let Some(shared) = &*slot
+            && lock(&shared.conn).has_room()
+        {
+            return Ok((shared.clone(), false));
+        }
+        let addrs = crate::tcp::resolve(&request.connect_host, request.port)
+            .map_err(|e| Error::Network(format!("QUIC DNS failed: {e}")))?;
+        let Some(addr) = addrs.first().copied() else {
+            return Err(Error::Network("QUIC DNS returned no addresses".into()));
+        };
+        let socket = bind_socket(addr)?;
+        let reader =
+            (socket.try_clone()).map_err(|e| Error::Network(format!("QUIC socket: {e}")))?;
+        let shared = Arc::new(Shared {
+            conn: Mutex::new(Connection::new(socket, &request.sni, request.tls.clone())?),
+        });
+        let own = shared.clone();
+        std::thread::Builder::new()
+            .name("lumen-quic".to_owned())
+            .stack_size(256 << 10)
+            .spawn(move || own.read(&reader))
+            .map_err(|e| Error::Network(format!("QUIC thread: {e}")))?;
+        *slot = Some(shared.clone());
+        drop(slot);
+        // (Those that ended meanwhile.)
+        lock(&self.slots).retain(|_, slot| {
+            slot.try_lock().is_err()
+                || Arc::strong_count(slot) > 1
+                || (lock(slot).as_ref()).is_some_and(|s| lock(&s.conn).failed.is_none())
+        });
+        Ok((shared, true))
+    }
+
+    /// Start over with every server. (Requests under way finish.)
+    pub(crate) fn clear(&self) {
+        let slots: Vec<Slot> = lock(&self.slots).drain().map(|(_, slot)| slot).collect();
+        for slot in slots {
+            // (A slot in use is connecting, for requests already under way.)
+            if let Some(shared) = slot.try_lock().ok().and_then(|mut slot| slot.take()) {
+                lock(&shared.conn).drain();
+            }
+        }
+    }
+}
+
+/// How a request failed: with a connection that had worked, or with one that
+/// never did.
+enum Failure {
+    Used(Error),
+    New(Error),
+}
+
+impl Shared {
+    fn exchange(&self, request: &H3Request) -> Result<H3Response, Failure> {
+        let mut conn = lock(&self.conn);
+        let id = conn.start(request);
+        let done = conn.exchanges[&id].done.clone();
+        let failed = conn.failed.clone();
+        if let Some(error) = failed.or_else(|| conn.pump(false).err()) {
+            conn.fail(error);
+        }
+        loop {
+            if let Some(result) = conn.take(id) {
+                return result.map_err(|error| match conn.params.is_some() {
+                    true => Failure::Used(error),
+                    false => Failure::New(error),
+                });
+            }
+            let now = Instant::now();
+            let connected = conn.params.is_some();
+            let progress = conn.exchanges.get(&id).map_or(now, |e| e.progress);
+            let until = match connected {
+                true => progress + crate::TIMEOUT,
+                false if conn.heard => request.deadline,
+                false => request.answer_by,
+            };
+            if now >= until {
+                let error = conn.timed_out();
+                if connected {
+                    conn.cancel(id);
+                    return Err(Failure::New(error));
+                }
+                conn.fail(error);
+                continue;
+            }
+            let wait = if conn.asleep { POLL } else { until - now };
+            let waited = done.wait_timeout(conn, wait.min(until - now));
+            conn = waited.unwrap_or_else(PoisonError::into_inner).0;
+            if conn.asleep
+                && let Err(error) = conn.check_timers(Instant::now())
+            {
+                conn.fail(error);
+            }
+        }
+    }
+
+    /// The connection's thread.
+    fn read(&self, socket: &UdpSocket) {
+        use std::io::ErrorKind as K;
+        let mut buf = [0u8; 2048];
+        let mut poll = Duration::ZERO;
+        loop {
+            let wanted = {
+                let mut conn = lock(&self.conn);
+                let wanted = conn.poll();
+                conn.asleep = wanted > POLL;
+                wanted
+            };
+            if poll != wanted {
+                poll = wanted;
+                socket.set_read_timeout(Some(poll)).ok();
+            }
+            let received = socket.recv(&mut buf);
+            let now = Instant::now();
+            let mut conn = lock(&self.conn);
+            conn.asleep = false;
+            let result = match received {
+                Ok(n) => conn
+                    .handle_datagram(&buf[..n], now)
+                    .and_then(|()| conn.pump(false)),
+                // (Nobody listens there. Later on this could be anyone's
+                // word.)
+                Err(e) if e.kind() == K::ConnectionReset && !conn.heard => {
+                    Err(Error::Network("QUIC port unreachable".into()))
+                }
+                Err(e) if matches!(e.kind(), K::WouldBlock | K::TimedOut | K::ConnectionReset) => {
+                    conn.pump(true)
+                }
+                Err(e) => Err(Error::Network(format!("QUIC recv failed: {e}"))),
+            };
+            if let Err(error) = result.and_then(|()| conn.check_timers(now)) {
+                conn.fail(error);
+            }
+            if conn.failed.is_none() && conn.is_forgotten() {
+                conn.close();
+            }
+            if conn.failed.is_some() {
+                return;
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -2446,6 +2979,12 @@ mod tests {
             },
             Frame::MaxData(1 << 20),
             Frame::MaxStreamData { id: 0, max: 4096 },
+            Frame::NewConnectionId {
+                seq: 2,
+                retire: 1,
+                cid: vec![5; 8],
+                reset: [6; 16],
+            },
             Frame::MaxStreams {
                 bidi: true,
                 max: 100,
@@ -2498,17 +3037,21 @@ mod tests {
             method: "GET".into(),
             path: "/".into(),
             headers: Vec::new(),
+            anonymous: false,
+            answer_by: Instant::now() + Duration::from_secs(60),
             deadline: Instant::now() + Duration::from_secs(60),
             tls: crate::tcp::Tcp::new().quic_config(false),
         };
-        (Connection::new(socket, request).unwrap(), peer)
+        let mut conn = Connection::new(socket, &request.sni, request.tls.clone()).unwrap();
+        assert_eq!(conn.start(&request), 0);
+        (conn, peer)
     }
 
     /// An Initial packet anyone who sees `conn`'s first one can make.
     fn initial(conn: &Connection, scid: &[u8], pn: u64, frame: Frame) -> Vec<u8> {
         let keys = quic_suite().keys(&conn.original_dcid, Side::Server, quic::Version::V1);
         let to = &conn.local_cid;
-        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true).unwrap()
+        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true, false).unwrap()
     }
 
     #[test]
@@ -2640,6 +3183,85 @@ mod tests {
         assert_eq!(conn.spaces[2].sent[&4].frames, [update]);
     }
 
+    /// What the congestion window has no room for goes out later, in order.
+    #[test]
+    fn requests_wait_for_the_congestion_window() {
+        let (mut conn, _peer) = connection();
+        conn.spaces[2].keys = Some(quic_suite().keys(b"any", Side::Client, quic::Version::V1));
+        let mut params = PeerParams::parse(&[]).unwrap();
+        (params.max_streams_bidi, params.max_streams_uni) = (50, 3);
+        (params.max_stream_bidi, params.max_stream_uni) = (1 << 20, 1 << 20);
+        conn.conn_send = SendFlow::new(1 << 20);
+        for stream in conn.outgoing.values_mut() {
+            stream.flow.limit = 1 << 20;
+        }
+        conn.params = Some(params);
+        let request = H3Request {
+            connect_host: String::new(),
+            sni: String::new(),
+            port: 443,
+            authority: "bank.example".into(),
+            method: "GET".into(),
+            path: format!("/{}", "x".repeat(2000)),
+            headers: Vec::new(),
+            anonymous: false,
+            answer_by: Instant::now(),
+            deadline: Instant::now(),
+            tls: crate::tcp::Tcp::new().quic_config(false),
+        };
+        for _ in 0..60 {
+            conn.start(&request);
+        }
+        conn.queue_streams();
+        conn.flush().unwrap();
+        assert!(!conn.waiting.is_empty());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..1000 {
+            let space = &conn.spaces[2];
+            for frame in space.sent.values().flat_map(|sent| &sent.frames) {
+                if let Frame::Stream { id, fin: true, .. } = frame {
+                    seen.insert(*id);
+                }
+            }
+            let Some((&last, _)) = space.sent.last_key_value() else {
+                break;
+            };
+            let ack = AckFrame {
+                largest: last,
+                delay: 0,
+                ranges: vec![(0, last)],
+            };
+            conn.on_ack(2, ack, Instant::now()).unwrap();
+            conn.flush().unwrap();
+        }
+        // (The rest needs more streams than the server allows.)
+        assert_eq!(seen, (0..50).map(|n| n * 4).collect());
+        assert!(!conn.has_room());
+        assert_eq!(conn.outgoing.len(), 12);
+    }
+
+    #[test]
+    fn a_retired_connection_id_is_replaced() {
+        let (mut conn, _peer) = connection();
+        let new = |seq, retire| Frame::NewConnectionId {
+            seq,
+            retire,
+            cid: vec![seq as u8; 8],
+            reset: [seq as u8; 16],
+        };
+        let now = Instant::now();
+        conn.on_frame(2, new(1, 0), now).unwrap();
+        assert_eq!(conn.peer_cid_seq, 0);
+        conn.on_frame(2, new(2, 2), now).unwrap();
+        assert_eq!((conn.peer_cid_seq, &conn.peer_cid), (2, &vec![2; 8]));
+        assert_eq!(conn.reset, Some([2; 16]));
+        assert_eq!(
+            conn.waiting,
+            [Frame::RetireConnectionId(0), Frame::RetireConnectionId(1)]
+        );
+        assert!(conn.on_frame(2, new(3, 9), now).is_err());
+    }
+
     #[test]
     fn servers_open_only_the_streams_allowed() {
         let (mut conn, _peer) = connection();
@@ -2666,12 +3288,14 @@ mod tests {
         let (mut conn, _peer) = connection();
         let mut head = vec![0x01, 0x03, 0x00, 0x00, 0xd9, 0x00];
         write_varint(BODY_LIMIT as u64 + 1, &mut head);
-        assert_eq!(conn.on_stream(0, 0, &head, false), Err(Error::TooLarge));
+        conn.on_stream(0, 0, &head, false).unwrap();
+        assert_eq!(conn.take(0), Some(Err(Error::TooLarge)));
         // HEADERS are needed whole, so their length is limited.
         let (mut conn, _peer) = connection();
         let mut head = vec![0x01];
         write_varint(h3::MAX_FIELD_SECTION as u64 + 1, &mut head);
-        assert!(conn.on_stream(0, 0, &head, false).is_err());
+        conn.on_stream(0, 0, &head, false).unwrap();
+        assert!(conn.take(0).is_some_and(|result| result.is_err()));
     }
 
     /// The largest body fits the windows, which follow it only so far.
@@ -2688,15 +3312,14 @@ mod tests {
             conn.on_stream(0, offset, &chunk, fin).unwrap();
             offset += chunk.len() as u64;
         }
-        assert_eq!(
-            conn.response.as_ref().map(|r| r.body.len()),
-            Some(BODY_LIMIT)
-        );
-        assert_eq!(conn.conn_recv.limit, MAX_RECEIVED);
-        for i in 0..2 {
-            let more = conn.on_stream(3, i << 20, &chunk, false);
-            assert_eq!(more.is_ok(), i == 0);
+        let response = conn.take(0).unwrap().unwrap();
+        assert_eq!(response.body.len(), BODY_LIMIT);
+        // Another stream goes on, but no further than that either.
+        let more = |conn: &mut Connection, i: u64| conn.on_stream(3, i << 20, &chunk, false);
+        for i in 0..MAX_RECEIVED >> 20 {
+            more(&mut conn, i).unwrap();
         }
+        assert!(more(&mut conn, MAX_RECEIVED >> 20).is_err());
     }
 
     /// Someone on the path knows the Initial keys (they derive from the
@@ -2729,11 +3352,12 @@ mod tests {
                     fin: true,
                 }],
                 true,
+                false,
             )
             .unwrap();
             let result = conn.handle_datagram(&packet, Instant::now());
             assert!(
-                conn.response.is_none(),
+                conn.take(0).is_none(),
                 "space {kind}: a forged response was accepted"
             );
             assert!(result.is_err(), "space {kind}: the connection must fail");
@@ -2742,7 +3366,7 @@ mod tests {
 
     #[test]
     fn recv_flow_control() {
-        let mut flow = RecvFlow::new(100);
+        let mut flow = RecvFlow::new(100, 220);
         assert_eq!(flow.extend(10), Ok(10));
         assert_eq!(flow.extend(5), Ok(0));
         assert_eq!(flow.extend(60), Ok(50));
@@ -2752,19 +3376,56 @@ mod tests {
         assert_eq!(flow.grant(), None, "one update per half window");
         assert_eq!(flow.extend(150), Ok(90));
         assert_eq!(flow.used, 150);
+        assert_eq!(flow.grant(), Some(220), "never more than `most`");
     }
 
+    /// A request larger than the server's windows goes out as far as they
+    /// allow, to the last byte: the server may wait for just that.
     #[test]
-    fn send_flow_control() {
-        let mut flow = SendFlow::new(10);
-        assert!(flow.can_send(10));
-        assert!(flow.record(7));
-        assert!(!flow.can_send(4));
-        assert!(!flow.record(4));
-        assert_eq!(flow.sent, 7);
-        flow.update(20);
-        assert!(flow.record(4));
-        assert_eq!(flow.sent, 11);
+    fn requests_fill_the_servers_windows() {
+        let (mut conn, _peer) = connection();
+        conn.params = Some(PeerParams {
+            max_streams_bidi: 1,
+            ..PeerParams::parse(&[]).unwrap()
+        });
+        conn.outgoing.remove(&CONTROL_STREAM);
+        let whole = conn.outgoing[&0].data.clone();
+        let limits = |conn: &mut Connection, stream: u64, all: u64| {
+            let now = Instant::now();
+            conn.on_frame(2, Frame::MaxStreamData { id: 0, max: stream }, now)
+                .unwrap();
+            conn.on_frame(2, Frame::MaxData(all), now).unwrap();
+            conn.queue_streams();
+            let sent = conn.waiting.iter().map(|frame| match frame {
+                Frame::Stream { data, fin, .. } => (data.len(), *fin),
+                other => panic!("{other:?}"),
+            });
+            sent.collect::<Vec<_>>()
+        };
+        assert_eq!(limits(&mut conn, 0, 9), []);
+        assert_eq!(limits(&mut conn, 5, 9), [(5, false)]);
+        assert_eq!(limits(&mut conn, 100, 9), [(5, false), (4, false)]);
+        // (An older, smaller limit takes nothing back.)
+        assert_eq!(limits(&mut conn, 7, 3).len(), 2);
+        let rest = whole.len() - 9;
+        assert_eq!(limits(&mut conn, 1000, 1000)[2..], [(rest, true)]);
+        assert!(conn.outgoing.is_empty());
+    }
+
+    /// Losses within one round trip halve the window once.
+    #[test]
+    fn one_loss_event_halves_the_window_once() {
+        let mut cc = Congestion::new();
+        let (sent, now) = (Instant::now(), Instant::now() + Duration::from_millis(50));
+        let before = cc.cwnd;
+        cc.on_loss(sent, now);
+        cc.on_loss(sent + Duration::from_millis(1), now);
+        assert_eq!(cc.cwnd, before / 2);
+        cc.on_loss(
+            now + Duration::from_millis(1),
+            now + Duration::from_millis(60),
+        );
+        assert_eq!(cc.cwnd, before / 4);
     }
 
     #[test]
@@ -2779,7 +3440,7 @@ mod tests {
 
     #[test]
     fn stream_with_fin_waits_for_the_gap() {
-        let mut stream = RecvStream::new();
+        let mut stream = RecvStream::new(StreamKind::Request);
         // "world" arrives first in a FIN-carrying frame: the stream ends at
         // offset 10, but only a suffix is contiguous, so it is not complete.
         stream.fin_at = Some(10);
@@ -2800,11 +3461,11 @@ mod tests {
         let initial = cc.cwnd;
         cc.on_sent(1200);
         assert_eq!(cc.bytes_in_flight, 1200);
-        cc.on_ack(1200, Instant::now(), Duration::from_millis(50));
+        cc.on_ack(1200, Instant::now());
         assert_eq!(cc.bytes_in_flight, 0);
         assert!(cc.cwnd > initial);
         let grown = cc.cwnd;
-        cc.on_loss(Instant::now());
+        cc.on_loss(Instant::now(), Instant::now());
         assert_eq!(cc.cwnd, grown / 2);
         assert_eq!(cc.ssthresh, cc.cwnd);
     }
