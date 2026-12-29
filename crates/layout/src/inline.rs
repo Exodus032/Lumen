@@ -687,8 +687,9 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
     // buttons keep their baseline. (Not `taffy.overflow`, which also stands
     // for other independent formatting contexts.)
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+    let button = n.center_content || matches!(&n.kind, BoxKind::Kept(k) if k.button);
     let clips = n.style.display == lumen_common::style::Display::InlineBlock
-        && !n.center_content
+        && !button
         && (scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y));
     let annotation = match n.ruby {
         Some(r) if !r.under => n
@@ -702,7 +703,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
-        _ if n.center_content => out.baselines.last.or(out.baselines.first),
+        _ if button => out.baselines.last.or(out.baselines.first),
         BoxKind::Inline(_) | BoxKind::Block => out.baselines.last,
         BoxKind::Kept(k) if k.outside == Outside::Block => out.baselines.last,
         _ => out.baselines.first,

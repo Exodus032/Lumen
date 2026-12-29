@@ -87,6 +87,9 @@ pub(crate) struct Kept {
     pub first: u32,
     pub flags: u16,
     pub outside: Outside,
+    /// A `<button>` that is a block container
+    /// ([`BoxNode::center_content`](crate::tree::BoxNode::center_content)).
+    pub button: bool,
 }
 
 /// Which boxes of the layout before can stay.

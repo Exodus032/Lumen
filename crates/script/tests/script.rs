@@ -162,6 +162,14 @@ fn text_classlist_attributes_and_style() {
         );
     }
     assert_eq!(f.eval("document.getElementById('a').dataset.k"), "v");
+    // (TikTok asks a `dataset` for its own properties.)
+    assert_eq!(
+        f.eval(
+            "(d => [d.hasOwnProperty('k'), d.hasOwnProperty('no'), \
+             'k' in d, 'toString' in d, 'no' in d, d.no, String(d)].join())(document.getElementById('a').dataset)"
+        ),
+        "true,false,true,true,false,,[object DOMStringMap]"
+    );
     assert_eq!(
         f.eval("document.getElementById('a').style.marginTop"),
         "4px"
@@ -3510,4 +3518,23 @@ fn animations_of_dropped_elements_go() {
     f.run("document.body.append(held)");
     assert_eq!(f.eval("document.getAnimations().length"), "1");
     assert_eq!(f.eval("held.firstChild.getAnimations().length"), "1");
+}
+
+/// Exceptions the browser throws say where script was, those that script
+/// makes do not (as in Chrome).
+#[test]
+fn browser_exceptions_have_a_stack() {
+    let mut f = fixture();
+    assert_eq!(
+        f.eval(
+            r"(() => { const out = [];
+             const at = s => s === undefined ? 'none' : s.replace(/ \([^)]*\)/g, '').split('\n').slice(0, 2).join().replace(/ {4}/, '');
+             function g() { document.createElement('1'); }
+             try { g(); } catch (e) { out.push(at(e.stack), Object.keys(e).length, e.name); }
+             out.push(at(new DOMException('a', 'SecurityError').stack));
+             return out.join('|'); })()"
+        ),
+        "InvalidCharacterError: Failed to execute 'createElement' on 'Document': \
+         The tag name provided is not a valid name.,at g|0|InvalidCharacterError|none"
+    );
 }

@@ -1693,6 +1693,14 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn parser_moved(&mut self, nodes: std::ops::Range<usize>) {
+        self.run(|ctx, i| {
+            let range = (nodes.start as u32, nodes.end as u32);
+            self.call::<_, ()>(ctx, i, "parsed", range);
+            self.drain(ctx, i);
+        });
+    }
+
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
         let s = self.shared.clone();
         s.current_script.set(element);

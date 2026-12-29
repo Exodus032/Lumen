@@ -1300,16 +1300,7 @@ impl NetFetcher {
         let Some((content_type, bytes)) = map.get(&key) else {
             return Err(Error::Network(format!("blob URL not found: {key}")));
         };
-        Ok(Response {
-            url: request.url.clone(),
-            status: 200,
-            headers: vec![
-                ("content-type".to_owned(), content_type.clone()),
-                ("content-length".to_owned(), bytes.len().to_string()),
-            ],
-            body: bytes.clone(),
-            tainting: Tainting::Basic,
-        })
+        Ok(local::fetch_bytes(request, content_type, bytes))
     }
 
     /// Streaming variant of [`Self::fetch_http`]: headers first, then the

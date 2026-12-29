@@ -243,7 +243,7 @@ impl StoreDecoder {
                 headers, nal_len, ..
             } => {
                 let headers = if keyframe { headers.as_slice() } else { &[] };
-                annexb = hevc::to_annexb(headers, data, *nal_len);
+                annexb = hevc::to_annexb(headers, data, *nal_len, |b| b >> 1 & 63 == 33);
                 &annexb
             }
             _ => data,

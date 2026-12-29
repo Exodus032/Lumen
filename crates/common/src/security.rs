@@ -21,6 +21,9 @@ pub struct DocSecurity {
     pub policy: PermissionsPolicy,
     /// `crossOriginIsolated`: it may share memory with its workers.
     pub isolated: bool,
+    /// The origins of the documents around it, its parent's first
+    /// (`location.ancestorOrigins`).
+    pub ancestors: Vec<Origin>,
 }
 
 impl DocSecurity {
@@ -32,6 +35,7 @@ impl DocSecurity {
             sandbox: Sandbox::NONE,
             origin,
             isolated: false,
+            ancestors: Vec::new(),
         }
     }
 }
@@ -139,10 +143,10 @@ impl std::ops::BitOr for Sandbox {
 }
 
 /// The policy-controlled features Lumen has. Chrome's default allowlist is
-/// `self` for all but [`UNLOAD`] and [`PICTURE`]: a frame gets one when its parent document
-/// has it and the frame is same-origin with the parent or the `allow`
-/// attribute names its origin.
-const FEATURES: [&str; 10] = [
+/// `self` for all but [`UNLOAD`] and those for [`EVERYONE`]: a frame gets one
+/// when its parent document has it and the frame is same-origin with the
+/// parent or the `allow` attribute names its origin.
+const FEATURES: [&str; 16] = [
     "geolocation",
     "camera",
     "microphone",
@@ -151,17 +155,28 @@ const FEATURES: [&str; 10] = [
     "display-capture",
     "encrypted-media",
     "fullscreen",
-    PICTURE,
+    "picture-in-picture",
     UNLOAD,
+    "autoplay",
+    "clipboard-write",
+    "gamepad",
+    "midi",
+    "storage-access",
+    "sync-xhr",
+];
+
+/// Features whose default allowlist is everyone.
+const EVERYONE: [&str; 4] = [
+    "picture-in-picture",
+    "gamepad",
+    "storage-access",
+    "sync-xhr",
 ];
 
 /// `unload` events, which Chrome is taking away: the default allowlist is
 /// empty, only the `Permissions-Policy` header (and `allow`, in a frame) gives
 /// them back.
 pub const UNLOAD: &str = "unload";
-
-/// The default allowlist is everyone.
-const PICTURE: &str = "picture-in-picture";
 
 /// An origin list of the `allow` attribute or the `Permissions-Policy`
 /// header.
@@ -231,6 +246,26 @@ impl PermissionsPolicy {
         self.allows_feature(name.as_str())
     }
 
+    /// Every feature with whom the document of `origin` may use it for (`*`:
+    /// everyone; nobody without it), as `document.featurePolicy` tells.
+    pub fn allowlists(&self, origin: &Origin) -> Vec<(&'static str, Vec<String>)> {
+        let all = FEATURES.iter().zip(self.enabled).zip(&self.declared);
+        all.map(|((&name, enabled), declared)| {
+            let list = match declared {
+                _ if !enabled => Vec::new(),
+                Some(list) if !list.any => list
+                    .origins
+                    .iter()
+                    .map(|o| o.ascii_serialization())
+                    .collect(),
+                None if !EVERYONE.contains(&name) => vec![origin.ascii_serialization()],
+                _ => vec!["*".to_owned()],
+            };
+            (name, list)
+        })
+        .collect()
+    }
+
     /// The same for a feature that is no permission.
     pub fn allows_feature(&self, name: &str) -> Option<bool> {
         Some(self.enabled[feature(name)?])
@@ -275,11 +310,26 @@ impl FrameContainer {
                 && match &allow[i] {
                     Some(list) => list.matches(origin),
                     None => {
-                        FEATURES[i] == PICTURE || FEATURES[i] != UNLOAD && *origin == parent.origin
+                        EVERYONE.contains(&FEATURES[i])
+                            || FEATURES[i] != UNLOAD && *origin == parent.origin
                     }
                 }
         });
         PermissionsPolicy::declare(enabled, origin, parent.policy.top.clone(), header)
+    }
+
+    /// [`PermissionsPolicy::allowlists`] of the frame, as far as its element
+    /// tells.
+    pub fn allowlists(&self, url: &Url) -> Vec<(&'static str, Vec<String>)> {
+        let allow = self.allow.as_deref();
+        let allow = allow.map_or_else(Default::default, |a| self.parse_allow(a, &self.src, url));
+        let mut lists = self.policy(&self.src, url, None).allowlists(&self.src);
+        for ((_, list), allow) in lists.iter_mut().zip(allow) {
+            if allow.is_some() && !list.is_empty() {
+                *list = vec![self.src.ascii_serialization()];
+            }
+        }
+        lists
     }
 
     /// The `allow` attribute's lists (`camera; geolocation 'self' https://b`).
@@ -390,6 +440,7 @@ mod tests {
             sandbox: Sandbox::NONE,
             policy: PermissionsPolicy::top_level(&origin, header),
             isolated: false,
+            ancestors: Vec::new(),
         };
         let has = |p: &PermissionsPolicy| p.allows_feature(UNLOAD).unwrap();
         assert!(!has(&top(None).policy) && !has(&top(Some("unload=()")).policy));

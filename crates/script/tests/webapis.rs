@@ -637,6 +637,20 @@ fn web_crypto_digest_accepts_cross_realm_array_buffer() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// (A page could end its engine with one.)
+#[test]
+fn keys_without_a_curve_are_refused() {
+    let mut f = fixture();
+    f.run(
+        "const der = new Uint8Array([0x30, 5, 0x30, 0, 3, 1, 0]);
+         crypto.subtle.importKey('spki', der, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']).then(() => console.log('a key'), e => console.log(e.name));",
+    );
+    f.pump_until(Duration::from_secs(15), |f| {
+        !f.host.borrow().logs().is_empty()
+    });
+    assert_eq!(f.host.borrow().logs(), ["DataError"]);
+}
+
 /// Asymmetric WebCrypto: fixed P-256/RSA PEM key pairs (OpenSSL), a known
 /// ECDSA raw r||s signature, a known PKCS#1 v1.5 signature, an OAEP
 /// ciphertext, plus generate/roundtrip/JWK/raw checks.

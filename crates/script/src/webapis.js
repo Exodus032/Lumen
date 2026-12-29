@@ -159,7 +159,7 @@ function navigate({ type, url, same, user = false, cancelable = true, source = n
   const target = entry && entry[KEY];
   destination[KEY] = { url, sameDocument: same, key: target ? target.key : '', id: target ? target.id : '', index: target ? target.index : -1, state: target ? target.state : api ? api.state : type === 'reload' && from ? from[KEY].state : null };
   if (ongoing) abort(ongoing, abortError('Navigation was aborted'));
-  const controller = new G.AbortController();
+  const controller = new I.ours.AbortController();
   const nav = { type, url, same, state: destination[KEY].state, json, controller, api, from, entry, event: null, intercepted: false, committed: false, over: false, scrolled: false, before: [], handlers: [], focusReset: null, scroll: null, transition: null };
   const canIntercept = rewritable(url) && (type !== 'traverse' || same) && list.length > 0;
   const event = trusted(new NavigateEvent('navigate', {
@@ -250,7 +250,7 @@ function abort(nav, error) {
   if (ongoing === nav) ongoing = null;
   if (nav.event[EV].dispatching) nav.event.preventDefault();
   nav.controller.abort(error);
-  const message = error instanceof G.DOMException ? '' : N.errorInfo(error)[0] ?? String(error);
+  const message = error instanceof I.ours.DOMException ? '' : N.errorInfo(error)[0] ?? String(error);
   dispatch(navigation, trusted(new I.ErrorEvent('navigateerror', { error, message: `Uncaught ${message}`, filename: N.docUrl() })));
   settle(nav.api, error);
   if (nav.transition) { const { committed, finished } = nav.transition[KEY].settle; committed.reject(error); finished.reject(error); if (transition === nav.transition) transition = null; }
@@ -284,7 +284,7 @@ I.submitHook = (form, submitter) => {
   let url = N.resolve(read('formaction', 'action') || N.docUrl());
   if (url === null || /^(?:javascript|mailto):/.test(url)) return true;
   const data = I.formDataOf(form, submitter ? submitter[ID] : null);
-  if (!post) url = N.urlSet(url.split('#', 1)[0], 'search', new G.URLSearchParams([...data].map(([k, v]) => [k, typeof v === 'string' ? v : v.name])).toString());
+  if (!post) url = N.urlSet(url.split('#', 1)[0], 'search', new I.ours.URLSearchParams([...data].map(([k, v]) => [k, typeof v === 'string' ? v : v.name])).toString());
   return navigate({ type: 'push', url, same: false, user: N.activation()[0], source: submitter || form, formData: post ? data : null }) === 'go';
 };
 I.reloadHook = () => navigate({ type: 'reload', url: N.docUrl(), same: false }) === 'go';
@@ -547,7 +547,7 @@ const changed = () => {
 const using = h => { for (const other of registry[KEY].values()) if (other === h) { changed(); return; } };
 I.rangeMoved = () => { if (registry[KEY].size) changed(); };
 const TYPES = ['highlight', 'spelling-error', 'grammar-error'];
-const rangeArg = (r, on) => { if (!(r instanceof G.AbstractRange)) throw new TypeError(`${on}parameter 1 is not of type 'AbstractRange'.`); return r; };
+const rangeArg = (r, on) => { if (!(r instanceof I.ours.AbstractRange)) throw new TypeError(`${on}parameter 1 is not of type 'AbstractRange'.`); return r; };
 class Highlight {
   constructor(...ranges) { for (const r of ranges) rangeArg(r, "Failed to construct 'Highlight': "); this[KEY] = { set: new Set(ranges), priority: 0, type: 'highlight' }; }
   add(range) { if (!arguments.length) I.needArgs(0, 1, 'add', 'Highlight'); this[KEY].set.add(rangeArg(range, "Failed to execute 'add' on 'Highlight': ")); using(this); return this; }
@@ -940,7 +940,7 @@ class CSSTransformComponent {
   toMatrix() {
     const parts = Object.values(this[KEY]).filter(v => v instanceof CSSNumericValue);
     if (parts.some(v => v.type().percent || (v.type().length && !(v.toSum && [...(canonical(v) || new Map([['em', 1]])).keys()].every(k => k === 'px'))))) throw new TypeError("Failed to execute 'toMatrix' on 'CSSTransformComponent': Cannot create matrix if units are not compatible with px");
-    return new G.DOMMatrix(String(this));
+    return new I.ours.DOMMatrix(String(this));
   }
 }
 const component = (C, fields) => {
@@ -991,11 +991,11 @@ const DISTANCE = (v, name) => (typeof v === 'string' || v instanceof CSSKeywordV
 class CSSPerspective extends CSSTransformComponent { constructor(length) { super(MAKE, false); this[KEY].length = DISTANCE(length, 'CSSPerspective'); } toString() { return `perspective(${this.length})`; } }
 component(CSSPerspective, { length: DISTANCE });
 class CSSMatrixComponent extends CSSTransformComponent {
-  constructor(matrix, options) { super(MAKE, options && options.is2D !== undefined ? !!options.is2D : matrix.is2D); this[KEY].matrix = G.DOMMatrix.fromMatrix(matrix); }
+  constructor(matrix, options) { super(MAKE, options && options.is2D !== undefined ? !!options.is2D : matrix.is2D); this[KEY].matrix = I.ours.DOMMatrix.fromMatrix(matrix); }
   toString() { return String(this.matrix); }
-  toMatrix() { return G.DOMMatrix.fromMatrix(this.matrix); }
+  toMatrix() { return I.ours.DOMMatrix.fromMatrix(this.matrix); }
 }
-component(CSSMatrixComponent, { matrix: m => G.DOMMatrix.fromMatrix(m) });
+component(CSSMatrixComponent, { matrix: m => I.ours.DOMMatrix.fromMatrix(m) });
 class CSSTransformValue extends CSSStyleValue {
   constructor(parts) {
     super(MAKE);
@@ -1006,7 +1006,7 @@ class CSSTransformValue extends CSSStyleValue {
   }
   get length() { return list(this).length; }
   get is2D() { return list(this).every(p => p.is2D); }
-  toMatrix() { return list(this).reduce((m, p) => m.multiply(p.toMatrix()), new G.DOMMatrix()); }
+  toMatrix() { return list(this).reduce((m, p) => m.multiply(p.toMatrix()), new I.ours.DOMMatrix()); }
   toString() { return list(this).join(' '); }
 }
 iterable(CSSTransformValue);
@@ -1026,7 +1026,7 @@ const transform = text => {
     if (!m) return null;
     const end = closing(rest, m[0].length), name = m[1].toLowerCase(), body = rest.slice(m[0].length, end);
     rest = rest.slice(end + 1).trim();
-    if (name.startsWith('matrix')) { parts.push(new CSSMatrixComponent(new G.DOMMatrix(`${name}(${body})`))); continue; }
+    if (name.startsWith('matrix')) { parts.push(new CSSMatrixComponent(new I.ours.DOMMatrix(`${name}(${body})`))); continue; }
     const args = commas(body).map(a => (a === 'none' ? new CSSKeywordValue('none') : parseNumeric(a)));
     // (A unitless zero is a length or an angle here.)
     const zeros = name.startsWith('translate') ? 'px' : /^(skew|rotate)/.test(name) ? 'deg' : null;
@@ -1189,7 +1189,7 @@ const watch = (source, o, signal) => {
   let s = k.subscriber, start = false;
   if (!s || !s[KEY].active) {
     s = k.subscriber = Object.create(Subscriber.prototype);
-    s[KEY] = { active: true, observers: [], teardowns: [], controller: new G.AbortController() };
+    s[KEY] = { active: true, observers: [], teardowns: [], controller: new I.ours.AbortController() };
     start = true;
   }
   const { observers } = s[KEY];
@@ -1215,8 +1215,8 @@ const pipe = (source, handlers) => new Observable(s => {
 // A promise for what `handlers(resolve, reject)` finds; settling ends the
 // subscription.
 const settle = (source, options, handlers) => new Promise((resolve, reject) => {
-  const own = new G.AbortController(), given = options && options.signal;
-  const signal = given ? G.AbortSignal.any([own.signal, given]) : own.signal;
+  const own = new I.ours.AbortController(), given = options && options.signal;
+  const signal = given ? I.ours.AbortSignal.any([own.signal, given]) : own.signal;
   if (signal.aborted) { reject(signal.reason); return; }
   I.listen.call(signal, 'abort', () => reject(signal.reason));
   const done = f => v => { f(v); own.abort(); };
@@ -1289,8 +1289,8 @@ class Observable {
       return {
         next: v => {
           if (inner) inner.abort();
-          const mine = inner = new G.AbortController();
-          watch(Observable.from(f(v, i++)), { next: x => s.next(x), error: e => s.error(e), complete: () => { if (inner === mine) inner = null; if (ended && !inner) s.complete(); } }, G.AbortSignal.any([mine.signal, s.signal]));
+          const mine = inner = new I.ours.AbortController();
+          watch(Observable.from(f(v, i++)), { next: x => s.next(x), error: e => s.error(e), complete: () => { if (inner === mine) inner = null; if (ended && !inner) s.complete(); } }, I.ours.AbortSignal.any([mine.signal, s.signal]));
         },
         complete: () => { ended = true; if (!inner) s.complete(); },
       };

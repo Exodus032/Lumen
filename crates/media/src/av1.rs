@@ -117,6 +117,7 @@ impl Av1Decoder {
                         pts: frame.pts,
                         dur: frame.dur,
                         reduced: None,
+                        alpha: None,
                     }));
                 }
                 Report::Done(result) => {

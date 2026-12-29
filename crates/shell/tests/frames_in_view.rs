@@ -136,3 +136,32 @@ fn history_keeps_states_of_a_megabyte() {
     assert_eq!(got, "1500000,DataCloneError");
     page.close();
 }
+
+/// Sandboxes take classes away from the scripts they run (Shopify's
+/// workers); what the engine makes of them itself goes on.
+#[test]
+fn removed_classes_do_not_break_requests() {
+    let web = Arc::new(
+        MapFetcher::new()
+            .with("https://a.test/", "text/html", "<!doctype html>")
+            .with("https://a.test/data", "text/plain", "data"),
+    );
+    let page = Page::visit(web, "https://a.test/");
+    let work = "const make = Request, get = fetch, X = XMLHttpRequest;
+        for (const k of ['URL', 'URLSearchParams', 'ReadableStream', 'Blob', 'FormData', 'AbortSignal', 'DOMException', 'Request', 'Response'])
+          Object.defineProperty(globalThis, k, { value: undefined, configurable: true });
+        const run = async () => {
+          const r = new make('https://a.test/data', { referrer: 'https://a.test/x' });
+          const x = new X; x.open('POST', 'https://a.test/data');
+          const loaded = new Promise(done => { x.onload = () => done(x.responseText); }); x.send('b');
+          return [await (await get(r)).text(), await loaded].join();
+        };";
+    let got = page.run(&format!(
+        "const work = {work:?};
+         const w = new Worker(URL.createObjectURL(new Blob([work + 'run().then(postMessage, e => postMessage(String(e)))'])));
+         const of = await new Promise(r => {{ w.onmessage = e => r(e.data); }});
+         return of + ' ' + await (0, eval)('(() => {{' + work + 'return run(); }})()');"
+    ));
+    assert_eq!(got, "data,data data,data");
+    page.close();
+}

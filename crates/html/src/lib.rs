@@ -28,6 +28,7 @@ mod sink;
 use html5ever::driver::parse_fragment_for_element;
 use html5ever::interface::QuirksMode;
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{ParseOpts, parse_document};
 use lumen_common::Url;
@@ -162,7 +163,12 @@ fn fragment(doc: &mut Document, context: NodeId, html: &str, shadows: bool) -> V
             quirks_mode,
             ..TreeBuilderOpts::default()
         },
-        ..ParseOpts::default()
+        // (A mark at the start of a file is not content, one at the start of
+        // `innerHTML` is.)
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..TokenizerOpts::default()
+        },
     };
     let parser = parse_fragment_for_element(sink, opts, context, true, form);
     *doc = parser.one(StrTendril::from_slice(html));

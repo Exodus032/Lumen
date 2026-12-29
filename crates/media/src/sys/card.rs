@@ -37,11 +37,13 @@ const AHEAD: usize = 3;
 /// Pictures handed out small that can still be had whole: those that wait to
 /// be shown, the shown one, and the one before.
 const KEPT: usize = 5;
-/// Pictures this side holds in the decoder's memory.
-const HELD: u32 = (AHEAD + KEPT) as u32;
+/// Pictures this side holds in the decoder's memory: the one it copies. (A
+/// decoder that has none left for its next picture waits for one without end,
+/// and how many it needs for itself differs between streams.)
+const HELD: u32 = 1;
 /// A card that takes longer for a copy hangs, or is too busy for video. (4 to
 /// 33 ms are usual; Windows resets a card after two seconds.)
-const PATIENCE: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(750);
 /// The same for a decoder, which takes its time to begin.
 const DECODER_PATIENCE: Duration = Duration::from_secs(1);
 
@@ -313,11 +315,12 @@ impl Reader {
                 reader: Arc::clone(self),
                 texture,
                 index,
-                _sample: sample.clone(),
+                _sample: Some(sample.clone()),
             }),
             pts,
             dur,
             reduced: None,
+            alpha: None,
         })
     }
 
@@ -405,8 +408,9 @@ pub struct CardFrame {
     reader: Arc<Reader>,
     texture: ID3D11Texture2D,
     index: u32,
-    /// (The decoder writes to the texture again once this is gone.)
-    _sample: IMFSample,
+    /// (The decoder writes to the texture again once this is gone.) `None`:
+    /// the texture is this side's own.
+    _sample: Option<IMFSample>,
 }
 
 // SAFETY: Direct3D 11 resources and Media Foundation samples are
@@ -422,6 +426,45 @@ struct Copy {
 }
 
 impl CardFrame {
+    /// The picture of `frame`, whose data this is, in memory of its own: that
+    /// of `old` if it fits.
+    fn own(&self, frame: Nv12Frame, old: Option<Nv12Frame>) -> Result<Nv12Frame> {
+        let format = if frame.deep {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        let size = (frame.width, frame.height);
+        let old =
+            old.filter(|old| (old.width, old.height, old.deep) == (size.0, size.1, frame.deep));
+        let texture = match old.map(|old| old.data) {
+            Some(FrameData::Card(old)) => old.texture,
+            _ => self.reader.card.texture(&describe(format, size))?,
+        };
+        // SAFETY: textures of one device, of the same format and size.
+        unsafe {
+            self.reader.card.context.CopySubresourceRegion(
+                &texture,
+                0,
+                0,
+                0,
+                0,
+                &self.texture,
+                self.index,
+                None,
+            );
+        }
+        Ok(Nv12Frame {
+            data: FrameData::Card(CardFrame {
+                reader: Arc::clone(&self.reader),
+                texture,
+                index: 0,
+                _sample: None,
+            }),
+            ..frame
+        })
+    }
+
     /// Start to copy the picture of `frame`, whose data this is, `shrink`
     /// times smaller if the card can do that.
     fn copy(&self, frame: &Nv12Frame, shrink: u32) -> Result<Copy> {
@@ -451,6 +494,7 @@ impl CardFrame {
                 pts: frame.pts,
                 dur: frame.dur,
                 reduced: (shrink > 1).then_some((shrink, frame.size())),
+                alpha: None,
             },
             staging,
             since: Instant::now(),
@@ -594,10 +638,20 @@ impl Pipe {
             return false;
         };
         if copy.frame.reduced.is_some() {
-            if self.kept.len() == KEPT {
-                self.kept.pop_front();
-            }
-            self.kept.push_back(frame);
+            let old = if self.kept.len() == KEPT {
+                self.kept.pop_front()
+            } else {
+                None
+            };
+            let shape = Nv12Frame {
+                data: FrameData::default(),
+                ..frame
+            };
+            let Ok(own) = data.own(shape, old) else {
+                self.fail();
+                return false;
+            };
+            self.kept.push_back(own);
         }
         self.copies.push_back(copy);
         true

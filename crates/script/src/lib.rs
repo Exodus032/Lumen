@@ -217,10 +217,11 @@ pub struct ScriptLimits {
 impl Default for ScriptLimits {
     fn default() -> Self {
         ScriptLimits {
-            // App-scale pages (YouTube's watch page, LinkedIn) need well
-            // over 128 MiB of QuickJS heap (its objects are larger than
-            // V8's compressed ones); this is a runaway cap, not a budget.
-            memory_limit: 512 << 20,
+            // A runaway cap, not a budget: pages expect the 4 GiB of
+            // Chrome. (Duolingo's start page parses 14 MB of JSON for one
+            // animation, 1.3 MB many times for others, and stayed blank
+            // with 512 MiB.)
+            memory_limit: 2 << 30,
             gc_threshold: 2 << 20,
             // QuickJS measures the native stack between its stack top and
             // the current frame (≈0.9 KiB per JS call); Chrome allows

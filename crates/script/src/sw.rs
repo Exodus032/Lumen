@@ -1409,7 +1409,8 @@ impl Drop for ServiceWorkers {
 
 impl Registration {
     fn active_or_installed(&self) -> bool {
-        self.state().active
+        let state = self.state();
+        state.active || state.phase == Phase::Activating
     }
 }
 
