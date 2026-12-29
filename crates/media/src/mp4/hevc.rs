@@ -228,22 +228,37 @@ fn push_unit(out: &mut Vec<u8>, unit: &[u8]) {
 }
 
 /// The length-prefixed NAL units of a sample with start codes, after
-/// `headers` (which have them). A prefix of 0 bytes: it has them already.
-pub(crate) fn to_annexb(headers: &[u8], mut data: &[u8], nal_len: u8) -> Vec<u8> {
-    let whole = data;
+/// `headers` (which have them), unless the sample has headers of its own:
+/// `is_header` knows one by its first byte. (Those may say it differently, and
+/// a decoder told both begins anew at each keyframe.) A prefix of 0 bytes: it
+/// has start codes already.
+pub(crate) fn to_annexb(
+    headers: &[u8],
+    data: &[u8],
+    nal_len: u8,
+    is_header: fn(u8) -> bool,
+) -> Vec<u8> {
+    let units = || {
+        let mut left = data;
+        std::iter::from_fn(move || {
+            let (prefix, rest) = left.split_at_checked(usize::from(nal_len))?;
+            let len = prefix.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+            if len == 0 {
+                return None;
+            }
+            let (unit, after) = rest.split_at_checked(len)?;
+            left = after;
+            Some(unit)
+        })
+    };
     let mut out = Vec::with_capacity(headers.len() + data.len() + 64);
-    out.extend_from_slice(headers);
-    while let Some((prefix, rest)) = data.split_at_checked(usize::from(nal_len)) {
-        let len = prefix.iter().fold(0, |n, b| n << 8 | usize::from(*b));
-        if len == 0 || len > rest.len() {
-            break;
-        }
-        push_unit(&mut out, &rest[..len]);
-        data = &rest[len..];
+    if !headers.is_empty() && !units().any(|unit| is_header(unit[0])) {
+        out.extend_from_slice(headers);
     }
+    units().for_each(|unit| push_unit(&mut out, unit));
     // (Not framed at all.)
     if out.is_empty() {
-        out.extend_from_slice(whole);
+        out.extend_from_slice(data);
     }
     out
 }
@@ -321,9 +336,12 @@ mod tests {
 
     #[test]
     fn length_prefixes_become_start_codes() {
-        let annexb = to_annexb(b"H", &[0, 2, 8, 9, 0, 1, 7], 2);
+        let annexb = to_annexb(b"H", &[0, 2, 8, 9, 0, 1, 7], 2, |b| b == 9);
         assert_eq!(annexb, [b'H', 0, 0, 0, 1, 8, 9, 0, 0, 0, 1, 7]);
+        // It brings its own.
+        let annexb = to_annexb(b"H", &[1, 8, 1, 7], 1, |b| b == 7);
+        assert_eq!(annexb, [0, 0, 0, 1, 8, 0, 0, 0, 1, 7]);
         // The second unit is longer than the sample.
-        assert_eq!(to_annexb(&[], &[1, 8, 9, 7], 1), [0, 0, 0, 1, 8]);
+        assert_eq!(to_annexb(&[], &[1, 8, 9, 7], 1, |_| false), [0, 0, 0, 1, 8]);
     }
 }
