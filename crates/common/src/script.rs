@@ -841,7 +841,8 @@ pub trait ScriptHost {
     fn viewport(&self) -> ViewportInfo;
 
     /// A frame's viewport follows its box in the parent document, which script
-    /// may just have changed ([`Self::viewport`] is asked next).
+    /// may just have changed, and the scroll position what a layout moves
+    /// ([`Self::viewport`] is asked next).
     fn settle_viewport(&mut self) {}
 
     /// How this document came; `None` in hosts that do not load it.
@@ -1837,9 +1838,16 @@ pub trait ScriptContext {
         Err("JavaScript is disabled".to_owned())
     }
 
-    /// Run a module script (`<script type=module>`); static imports are
-    /// fetched synchronously through the fetcher (`Destination::Script`),
-    /// dynamic `import()` asynchronously. `false`: one of the former could
+    /// Whether all that the module script `source` imports statically is
+    /// there; else it is fetched, and the host's waker called as it arrives.
+    fn module_ready(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
+        let _ = (source, url, element);
+        true
+    }
+
+    /// Run a module script (`<script type=module>`); static imports that are
+    /// not there yet ([`Self::module_ready`]) are fetched synchronously
+    /// through the fetcher (`Destination::Script`). `false`: one of the former could
     /// not be loaded, so nothing ran.
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool;
 
