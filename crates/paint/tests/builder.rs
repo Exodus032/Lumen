@@ -634,6 +634,33 @@ fn hidden_fragments_are_skipped_but_visible_children_paint() {
     assert_eq!(ops(&list), [Op::Fill(GREEN)]);
 }
 
+/// The frame of a native button is grey, though its border computes to
+/// `ButtonBorder`, which is black, or white in dark.
+#[test]
+fn native_button_frames_are_grey() {
+    for (border, frame) in [
+        (Color::BLACK, Color::rgb(0x76, 0x76, 0x76)),
+        (Color::WHITE, Color::rgb(0x6B, 0x6B, 0x6B)),
+        (RED, RED),
+    ] {
+        let mut tb = TreeBuilder::new();
+        let html = root(&mut tb);
+        let style = ComputedStyle {
+            native_frame: true,
+            border_color: Edges::all(border),
+            ..ComputedStyle::default()
+        };
+        let button = tb.block(Some(html), style, r(5.0, 5.0, 60.0, 21.0));
+        tb.tree.fragments[button.index()].border = Edges::all(2.0);
+        let list = tb.build();
+        let colors = list.items.iter().find_map(|item| match item {
+            DisplayItem::Border { colors, .. } => Some(colors.top),
+            _ => None,
+        });
+        assert_eq!(colors, Some(frame));
+    }
+}
+
 /// A dot drawn as the spread shadow of a box without a size.
 #[test]
 fn boxes_without_a_size_have_shadows() {

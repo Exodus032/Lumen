@@ -226,7 +226,8 @@ fn styled_sliders_have_a_thumb_in_their_track() {
         "{BASE}<style>input {{ display: block; margin: 0; appearance: none; width: 200px; height: 30px }}
          input::-webkit-slider-runnable-track {{ height: 4px; background: #ccc }}
          input::-webkit-slider-thumb {{ appearance: none; width: 20px; height: 12px; \
-         margin-top: -4px; background: red }}</style><input id=s type=range value=30>"
+         margin-top: -4px; background: red }}</style><input id=s type=range value=30>
+         <input dir=rtl type=range value=30 style='position: absolute; top: 100px; left: 0'>"
     ));
     let at = |width: f32, height: f32| {
         let found = page.tree.fragments.iter().map(|f| f.rect);
@@ -236,8 +237,9 @@ fn styled_sliders_have_a_thumb_in_their_track() {
             .collect::<Vec<_>>()
     };
     assert_eq!(page.rect("s"), Rect::new(0.0, 0.0, 200.0, 30.0));
-    assert_eq!(at(200.0, 4.0), [(0.0, 13.0)], "track");
-    assert_eq!(at(20.0, 12.0), [(54.0, 9.0)], "thumb: 30 % of 180 px");
+    assert_eq!(at(200.0, 4.0), [(0.0, 13.0), (0.0, 113.0)], "tracks");
+    // 30 % of 180 px, from the right in the second.
+    assert_eq!(at(20.0, 12.0), [(54.0, 9.0), (126.0, 109.0)], "thumbs");
 }
 
 /// Controls the page takes the look of (Chromium's sizes).
