@@ -135,6 +135,7 @@ mod forms;
 mod hub;
 mod idb_store;
 mod importmap;
+mod inline_style;
 mod inner_text;
 mod intl;
 mod leave;

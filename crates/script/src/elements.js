@@ -417,7 +417,7 @@ getters(I.Element.prototype, { part: [function () { return memo(this, 'tl part',
 // an empty value), else those its ids name.
 {
   const explicit = new WeakMap();
-  const root = id => I.WC ? I.WC.W.rootNode(id, false) : N.ancestors(id).pop() ?? id;
+  const root = id => I.WC ? I.WC.W.rootNode(id, false) : N.root(id);
   // A reference counts when its target is in the element's tree or one that
   // holds it.
   const reachable = (id, target) => {

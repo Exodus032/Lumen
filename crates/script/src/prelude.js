@@ -9,17 +9,18 @@
 const RAW_N = globalThis.__lumenNatives;
 delete globalThis.__lumenNatives;
 // The native functions are installed on first use (see `natives::fill`): an
-// empty context pays only these two traps.
+// empty context pays only these two traps. Then `N` is that object itself:
+// every call of a native function would go through them.
 // (`N`, `I` and the trap object have no prototype and the traps call no
 // builtin: page script may have replaced those and must not see `N`.)
-const N = new Proxy(RAW_N, {
+let N = new Proxy(RAW_N, {
   __proto__: null,
   get(t, k) {
-    if (!(k in t) && !t.__ready) t.__initN(t);
+    if (!(k in t)) { t.__initN(t); N = t; }
     return t[k];
   },
   has(t, k) {
-    if (!(k in t) && !t.__ready) t.__initN(t);
+    if (!(k in t)) { t.__initN(t); N = t; }
     return k in t;
   },
 });
@@ -776,7 +777,7 @@ const handlerProxy = N.markLink(new Proxy(EventTarget.prototype, {
   // Accessor pairs as in Chrome (`win` chunk): code walks prototypes for the
   // own `onerror` and calls its getter.
   getOwnPropertyDescriptor(t, k) { const y = handlerType(k, t); return y ? (loadChunk('win'), I.onDesc(y)) : describe(t, k); },
-}));
+}), 1);
 
 // The propagation path of `target` (only nodes that can have listeners).
 function eventPath(target, type, ids) {
@@ -1060,8 +1061,7 @@ defineProps(Node.prototype, {
   getRootNode(o) {
     const id = nid(this);
     if (o && o.composed && I.WC) return wrap(I.WC.W.rootNode(id, true));
-    const a = N.ancestors(id);
-    return wrap(a.length ? a[a.length - 1] : id);
+    return wrap(N.root(id));
   },
   appendChild(node) { nid(this); return insertNode(this, node, null); },
   insertBefore(node, ref) { nid(this); return insertNode(this, node, ref == null ? null : ref); },
@@ -1226,10 +1226,10 @@ defineProps(Element.prototype, Object.assign({
   },
   removeAttribute(n) { removeAttr(nid(this), n); },
   removeAttributeNS(ns, n) { ns = nstr(ns); n = N.attrNS(nid(this), ns, String(n)); if (n) removeAttr(this[ID], n, ns); },
-  hasAttribute(n) { return N.getAttr(nid(this), String(n)) !== null; },
+  hasAttribute(n) { return N.hasAttr(nid(this), String(n)); },
   hasAttributeNS(ns, n) { return N.attrNS(nid(this), nstr(ns), String(n)) !== null; },
-  hasAttributes() { return N.attrs(nid(this)).length > 0; },
-  getAttributeNames() { return N.attrs(nid(this)).filter((_, i) => i % 2 === 0); },
+  hasAttributes() { return N.attrNames(nid(this)).length > 0; },
+  getAttributeNames() { return N.attrNames(nid(this)); },
   toggleAttribute(n, force) {
     N.checkAttrName(n = String(n));
     const id = nid(this), has = N.getAttr(id, n) !== null;
@@ -1240,9 +1240,8 @@ defineProps(Element.prototype, Object.assign({
   matches(sel) { return N.matches(nid(this), String(sel)); },
   webkitMatchesSelector(sel) { return this.matches(sel); },
   closest(sel) {
-    sel = String(sel);
-    for (let id = nid(this); id != null; id = N.parent(id)) if (N.kind(id) === 1 && N.matches(id, sel)) return wrap(id);
-    return null;
+    const id = N.closest(nid(this), String(sel));
+    return id == null ? null : wrap(id);
   },
 }, parentNodeMixin, childNodeMixin));
 
@@ -1480,7 +1479,7 @@ I.syncFrames = syncFrames;
 Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {
   get(t, k, r) { if (namedLookup(k) && !(k in t)) { const el = docNamed(k); if (el) return el; } return readFrom(t, k, r); },
   has(t, k) { return hasMember(t, k) || (namedLookup(k) && !!docNamed(k)); },
-})));
+}), 2));
 
 // console, navigator and performance are built by the `win` chunk on first
 // use (their implementations are large and an empty context never touches
@@ -1798,7 +1797,7 @@ function lazyLayer(upper, chunk, only) {
     get(t, k, r) { if (missing(k)) { loadChunk(chunk); return r[k]; } return readFrom(t, k, r); },
     set(t, k, v, r) { if (missing(k)) { loadChunk(chunk); r[k] = v; return true; } return writeTo(t, k, v, r); },
     has(t, k) { if (missing(k)) { loadChunk(chunk); return k in upper; } return hasMember(t, k); },
-  }));
+  }), 2);
   layers.push([upper, lower, chunk, layer]);
   setProto(upper, layer);
 }

@@ -216,7 +216,7 @@ const handlerProxy = W.markLink(new Proxy(EventTarget.prototype, {
   get(t, k, r) { const type = handlerType(k); return type ? getHandler(r, type) : readFrom(t, k, r); },
   set(t, k, v, r) { const type = handlerType(k); if (!type) return writeTo(t, k, v, r); setHandler(r, type, v); return true; },
   has(t, k) { return handlerType(k) !== null || hasMember(t, k); },
-}));
+}), 1);
 
 // ---------------------------------------------------------------------------
 // Uncaught errors: worker `error` event, then the page's `Worker.onerror`.

@@ -4267,7 +4267,7 @@ impl Ctx<'_> {
             SpreadMode::Pad
         };
         let (x0, y0) = (r.x0 + part_x as f32 * sx, r.y0 + part_y as f32 * sy);
-        if spread == SpreadMode::Pad && sx > 0.0 && sy > 0.0 {
+        if sx > 0.0 && sy > 0.0 {
             // Where no rounded clip cuts it: at once.
             let nearest = aligned || (sx, sy) == (1.0, 1.0);
             let placed = crate::scale::Placed {
@@ -4276,6 +4276,7 @@ impl Ctx<'_> {
                 sx,
                 sy,
                 nearest,
+                repeat: spread == SpreadMode::Repeat,
             };
             let straight = self.uncut_rows(clip, fill.snap()).intersect(area);
             if !straight.is_empty() {
