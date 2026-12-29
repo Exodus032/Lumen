@@ -1,11 +1,11 @@
 //! The coded frames of one `SourceBuffer`: script appends and removes them in
 //! any order, playback reads them. What was played stays (a seek back finds
-//! it, `buffered` says so) until it is old or the quota needs the space.
+//! it, `buffered` says so) until the quota needs the space.
 
 use std::collections::VecDeque;
 
 use crate::mp4::Kind;
-use crate::track_buffer::{RETAIN_SECONDS, Sample, TrackBuffer};
+use crate::track_buffer::{Sample, TrackBuffer};
 
 /// Where a track's coded frames come from.
 #[allow(clippy::large_enum_variant)] // one or two per player
@@ -216,15 +216,11 @@ impl SourceTrack {
     }
 
     /// Free space for `added` bytes while `clock` plays; `false`: the script
-    /// has to remove something first.
+    /// has to remove something first. (While there is space nothing goes: some
+    /// scripts append each part once, BBC's among them, and a seek back would
+    /// wait for good.)
     pub fn make_room(&mut self, clock: f64, added: usize) -> bool {
         let before = self.samples.len();
-        while let Some((group, end)) = self.first_group()
-            && end <= clock - RETAIN_SECONDS
-            && self.read_past(group)
-        {
-            self.cut(0, group);
-        }
         while self.bytes + added > self.quota
             && let Some((group, end)) = self.first_group()
             && end <= clock
@@ -706,7 +702,7 @@ mod tests {
         track.append(film(0..200, 1));
         read(&mut track);
         assert!(track.make_room(15.0, 0));
-        assert_eq!(ranges(&track), [(50, 200)], "ten seconds stay");
+        assert_eq!(ranges(&track), [(0, 200)], "there is room");
         // Back to where the film was: the end of it is far away now.
         track.seek(5.0);
         track.append(film(300..500, 1));

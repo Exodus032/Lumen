@@ -43,6 +43,8 @@ enum Container {
     Adts,
     /// MPEG transport streams: only for Media Source.
     Ts,
+    /// Playlists of HTTP Live Streaming: not for Media Source.
+    Hls,
 }
 
 /// A codec string this crate can decode.
@@ -123,6 +125,10 @@ fn parse(mime: &str) -> Option<Parsed> {
         "audio/ogg" | "video/ogg" | "application/ogg" => (Kind::Audio, Container::Ogg),
         "audio/flac" => (Kind::Audio, Container::Flac),
         "audio/wav" | "audio/x-wav" => (Kind::Audio, Container::Wav),
+        "application/vnd.apple.mpegurl"
+        | "application/x-mpegurl"
+        | "audio/mpegurl"
+        | "audio/x-mpegurl" => (Kind::Video, Container::Hls),
         _ => return None,
     };
     let mut param_map = Vec::new();
@@ -298,15 +304,21 @@ fn level_of(codec: CodecName) -> Level {
 fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
     match codec {
         CodecName::Avc1 { .. } => {
-            matches!(container, Container::Mp4 | Container::Ts) && kind == Kind::Video
+            matches!(container, Container::Mp4 | Container::Ts | Container::Hls)
+                && kind == Kind::Video
         }
         CodecName::Hevc { .. } => container == Container::Mp4 && kind == Kind::Video,
         CodecName::Av1 { .. } => {
             matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
         }
-        CodecName::Aac { .. } => matches!(container, Container::Mp4 | Container::Ts),
+        CodecName::Aac { .. } => {
+            matches!(container, Container::Mp4 | Container::Ts | Container::Hls)
+        }
         CodecName::Mpeg4Audio => container == Container::Mp4,
-        CodecName::Mp3 => matches!(container, Container::Mp4 | Container::Mp3 | Container::Ts),
+        CodecName::Mp3 => matches!(
+            container,
+            Container::Mp4 | Container::Mp3 | Container::Ts | Container::Hls
+        ),
         CodecName::Vp8 => container == Container::Webm && kind == Kind::Video,
         CodecName::Vp9 => {
             matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
@@ -529,7 +541,7 @@ pub fn container(mime: &str) -> Option<segment::Container> {
         Container::Webm => segment::Container::Webm,
         Container::Mp3 => segment::Container::Mpeg(Format::Mp3),
         Container::Adts => segment::Container::Mpeg(Format::Adts),
-        Container::Ogg | Container::Flac | Container::Wav => return None,
+        Container::Ogg | Container::Flac | Container::Wav | Container::Hls => return None,
     })
 }
 
@@ -547,6 +559,26 @@ mod tests {
         assert!(!is_type_supported("audio/mp4"));
         assert!(!is_type_supported("video/webm"));
         assert!(!is_type_supported("audio/webm"));
+    }
+
+    /// As in Chromium 150.
+    #[test]
+    fn playlists() {
+        for kind in [
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegURL",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ] {
+            assert_eq!(can_play(kind), CanPlay::Maybe, "{kind}");
+            assert!(!is_type_supported(kind));
+        }
+        let with = |codecs| can_play(&format!("application/x-mpegurl; codecs=\"{codecs}\""));
+        assert_eq!(with("avc1.42E01E,mp4a.40.2"), CanPlay::Probably);
+        for codecs in ["hvc1.1.6.L93.B0", "vp9", "ac-3", "foo"] {
+            assert_eq!(with(codecs), CanPlay::No, "{codecs}");
+        }
+        assert_eq!(can_play("video/mpegurl"), CanPlay::No);
     }
 
     #[test]
