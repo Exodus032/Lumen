@@ -42,6 +42,9 @@ extern "C" {
 #define LRE_FLAG_INDICES    (1 << 6) /* Unused by libregexp, just recorded. */
 #define LRE_FLAG_NAMED_GROUPS (1 << 7) /* named groups are present in the regexp */
 #define LRE_FLAG_UNICODE_SETS (1 << 8)
+/* Lumen patch: see re_first_chars() */
+#define LRE_FLAG_FIRST_CHARS (1 << 9) /* the header has the first characters */
+#define LRE_FLAG_FIRST_OTHER (1 << 10) /* or any from 128 on */
 
 #define LRE_RET_MEMORY_ERROR   (-1)
 #define LRE_RET_TIMEOUT        (-2)
