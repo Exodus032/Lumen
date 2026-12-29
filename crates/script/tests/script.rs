@@ -631,8 +631,13 @@ fn dynamic_import_resolves() {
         "export default 'dyn';",
     );
     let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
-    f.run("import('./m.js').then(m => console.log(m.default));");
-    assert_eq!(f.host.borrow().logs(), ["dyn"]);
+    f.run("import('./m.js').then(m => console.log(m.default)); console.log('goes on');");
+    let done = |f: &Fixture| f.host.borrow().logs().len() == 2;
+    assert!(f.pump_until(Duration::from_secs(20), done));
+    assert_eq!(f.host.borrow().logs(), ["goes on", "dyn"]);
+    // One the engine has needs no turn.
+    f.run("import('./m.js').then(m => console.log('again ' + m.default));");
+    assert_eq!(f.host.borrow().logs()[2..], ["again dyn"]);
 }
 
 /// Two modules that import each other are linked as one graph and evaluated

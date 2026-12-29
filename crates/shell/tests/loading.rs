@@ -634,6 +634,52 @@ fn modules_fetch_their_imports_side_by_side() {
     assert_eq!(asked.len(), 7, "each once: {asked:?}");
 }
 
+/// `import()` waits for nothing: the page goes on, and all it asked for, in
+/// one script or several, is on the way at once with what that imports.
+#[test]
+fn dynamic_imports_come_side_by_side() {
+    let js = "text/javascript";
+    let load = |n: u32| {
+        format!("<script>import('./r{n}.js').then(m => console.log('got ' + m.x), e => console.log(e.name + {n}))</script>")
+    };
+    let page = format!(
+        "{}{}{}<script>setTimeout(() => console.log('timer'), 1)</script>",
+        load(1),
+        load(2),
+        load(3)
+    );
+    let mut tab = Tab::open(
+        &[
+            ("", "text/html", &page),
+            ("r1.js", js, "import {x as y} from './d1.js'; export const x = y + 1"),
+            ("d1.js", js, "export {x} from './e1.js'"),
+            ("e1.js", js, "export const x = 10"),
+            ("r2.js", js, "import {x as y} from './d2.js'; export const x = y + 1"),
+            ("d2.js", js, "export const x = 20"),
+        ],
+        &["e1.js"],
+    );
+    tab.until("timer");
+    tab.until_asked("/e1.js");
+    // The second is there before the first; the third does not exist.
+    if !tab.saw("got 21") {
+        tab.until("got 21");
+    }
+    if !tab.saw("TypeError3") {
+        tab.until("TypeError3");
+    }
+    assert!(!tab.saw("got 11"));
+    tab.answer("e1.js");
+    tab.until("got 11");
+    // What is there comes without another request, and without a wait.
+    let before = tab.gates.asked.lock().unwrap().len();
+    tab.send(EngineCommand::Eval {
+        source: "import('./r1.js').then(m => console.log('again ' + m.x)), 0".to_owned(),
+    });
+    tab.until("again 11");
+    assert_eq!(tab.gates.asked.lock().unwrap().len(), before);
+}
+
 /// What is fetched ahead still has to be what the import map says.
 #[test]
 fn imports_fetched_ahead_obey_the_import_map() {

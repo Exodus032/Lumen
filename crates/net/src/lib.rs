@@ -76,10 +76,11 @@ mod socket;
 mod tcp;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use lumen_common::fetch::MAX_REDIRECTS;
@@ -138,6 +139,7 @@ pub struct NetFetcher {
     /// [`H3_TIMEOUT`] except in tests.
     h3_timeout: Duration,
     cache: HttpCache,
+    underway: Underway,
     /// `%APPDATA%\Lumen\cookies.tsv` when persistence is enabled.
     cookie_file: Option<PathBuf>,
     jar: Arc<Mutex<Jar>>,
@@ -154,6 +156,43 @@ pub struct NetFetcher {
     /// How the last responses came, by requested URL (newest last).
     /// By initiator and URL: what one origin may see, another may not.
     timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
+}
+
+/// The files on their way, by cache key: who else wants one waits for it and
+/// finds it in the cache, as in Chromium (pages name the same script or
+/// picture many times).
+#[derive(Default)]
+struct Underway {
+    keys: Mutex<HashSet<String>>,
+    ended: Condvar,
+}
+
+/// Until it is dropped, others wait for this file.
+struct Turn<'a> {
+    of: &'a Underway,
+    key: &'a str,
+}
+
+impl Underway {
+    /// `None`: somebody else was at it, and is done now or takes long.
+    fn turn<'a>(&'a self, key: &'a str) -> Option<Turn<'a>> {
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if keys.insert(key.to_owned()) {
+            return Some(Turn { of: self, key });
+        }
+        let there = |keys: &mut HashSet<String>| keys.contains(key);
+        drop(self.ended.wait_timeout_while(keys, PATIENCE, there));
+        None
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let keys = self.of.keys.lock();
+        keys.unwrap_or_else(PoisonError::into_inner).remove(self.key);
+        self.of.ended.notify_all();
+    }
 }
 
 /// Longest streamed body that is kept for the cache.
@@ -231,6 +270,7 @@ impl NetFetcher {
             routes,
             h3_timeout: H3_TIMEOUT,
             cache: HttpCache::default(),
+            underway: Underway::default(),
             cookie_file: None,
             jar: Arc::default(),
             prefs: Arc::default(),
@@ -528,8 +568,21 @@ impl NetFetcher {
     }
 
     fn fetch_http(&self, request: &Request, mut walk: Walk<'_>) -> Result<Response> {
-        let key = Self::cache_key(request, &walk);
-        let stored = match self.cached(request, &mut walk, &key)? {
+        let asked = Self::cache_key(request, &walk);
+        let mut found = self.cached(request, &mut walk, &asked)?;
+        // (Files only: others may be answers that take their time.)
+        let file = matches!(
+            request.destination,
+            Destination::Script | Destination::Style | Destination::Font | Destination::Image
+        ) && matches!(cache_mode(request), CacheMode::Default | CacheMode::Stored);
+        let mut turn = None;
+        if file && !matches!(found, Some(Found::Fresh(_))) {
+            turn = self.underway.turn(&asked);
+            if turn.is_none() {
+                found = self.cached(request, &mut walk, &asked)?;
+            }
+        }
+        let stored = match found {
             Some(Found::Fresh(hit)) => return Ok(hit),
             Some(Found::Stale(hit)) => Some(hit),
             None => None,
@@ -562,6 +615,7 @@ impl NetFetcher {
         if cacheable(request) && response.tainting != Tainting::OpaqueRedirect {
             self.remember(&key, Cow::Borrowed(&response), (&sent, asked), renewed);
         }
+        drop(turn);
         Ok(response)
     }
 

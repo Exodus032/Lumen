@@ -1838,3 +1838,29 @@ fn http11_servers_get_six_connections() {
     let most = MOST.load(Ordering::SeqCst);
     assert!((2..=6).contains(&most), "{most} at once");
 }
+
+/// Who wants a file that is on its way waits for that one, if it may be kept.
+#[test]
+fn files_asked_for_at_once_come_once() {
+    let server = Server::start(|req| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let control = match req.path.as_str() {
+            "/kept" => "max-age=60",
+            _ => "no-store",
+        };
+        reply(200, &[("Cache-Control", control)], b"body")
+    });
+    let fetcher = NetFetcher::new();
+    let ask = |path: &str, destination| {
+        thread::scope(|scope| {
+            for _ in 0..5 {
+                let request = Request::from_browser(server.url(path), destination);
+                let fetcher = &fetcher;
+                scope.spawn(move || assert_eq!(fetcher.fetch(&request).unwrap().body, b"body"));
+            }
+        });
+        server.hits(path)
+    };
+    assert_eq!(ask("/kept", Destination::Script), 1);
+    assert_eq!(ask("/not-kept", Destination::Image), 5);
+}

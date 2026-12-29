@@ -1396,6 +1396,7 @@ impl Engine {
             notes: self.resource_notes.clone(),
             script: self.services.script.clone(),
             media: self.services.media.clone(),
+            pictures: Arc::default(),
         }
     }
 

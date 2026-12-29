@@ -968,6 +968,8 @@ pub(crate) struct Shared {
     pub imported: RefCell<HashSet<String>>,
     /// Module sources fetched ahead of the loader (`modprefetch.rs`).
     pub module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
+    /// `import()`s whose modules are on their way, oldest first.
+    pub imports: RefCell<VecDeque<crate::imports::Waiting>>,
     pub rejections: Rc<RefCell<Rejections>>,
     pub trusted: crate::trusted::State,
     /// What `eval` asks before it evaluates a string.
@@ -1248,6 +1250,7 @@ impl Shared {
             modules: RefCell::new(HashSet::new()),
             imported: RefCell::new(HashSet::new()),
             module_prefetch: Arc::default(),
+            imports: RefCell::default(),
             rejections: Rc::new(RefCell::new(Vec::new())),
             trusted: Default::default(),
             gate: Rc::default(),
@@ -1459,7 +1462,8 @@ impl Shared {
         // (Dropping one can run code that asks for these.)
         let element = self.frame_element.borrow_mut().take();
         let rejections = std::mem::take(&mut *self.rejections.borrow_mut());
-        drop((element, rejections));
+        let imports = std::mem::take(&mut *self.imports.borrow_mut());
+        drop((element, rejections, imports));
         // (The windows of its frames, which go with it.)
         let frames = std::mem::take(&mut *self.frames.borrow_mut());
         if !frames.is_empty() {

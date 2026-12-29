@@ -23,7 +23,7 @@ use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
 };
 use lumen_common::script::{ResourceTiming, ScriptService};
-use lumen_common::stored::StoredImage;
+use lumen_common::stored::{StoredImage, StoredImages};
 use lumen_common::style::{FontFace, StyleEngine, Stylesheet};
 
 use crate::css;
@@ -61,6 +61,8 @@ pub(crate) struct FetchCx {
     /// Compiles fetched classic scripts off the tab thread.
     pub script: Option<Arc<dyn ScriptService>>,
     pub media: Arc<dyn MediaService>,
+    /// The document's pictures.
+    pub pictures: Arc<StoredImages>,
 }
 
 /// The element a subresource is fetched for: its `integrity`, and what a
@@ -269,6 +271,7 @@ impl FetchCx {
         let mut image =
             DecodedImage::open(response.body, content_type.as_deref(), &self.decoder).ok()?;
         let foreign_object = foreign_object && image.vector.is_some();
+        image.stored = image.stored.map(|stored| self.pictures.one(stored));
         image.origin_clean = response.tainting != Tainting::Opaque && !foreign_object;
         Some(Arc::new(image))
     }
