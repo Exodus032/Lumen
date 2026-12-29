@@ -246,6 +246,42 @@ fn head_scripts_run_before_the_first_frame() {
     tab.until("raf");
 }
 
+/// Files in the body that are all here when the page is do not keep its text
+/// from showing. What is in the head does, and a line or two on the way.
+#[test]
+fn text_shows_before_the_body_scripts_run() {
+    let js = "text/javascript";
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<head><link rel=stylesheet href=slow.css><script src=head.js></script></head>
+                 <body><script>console.log('theme')</script><p>text</p>
+                 <script src=a.js></script><script>console.log('b')</script>",
+            ),
+            ("slow.css", "text/css", "p { color: red }"),
+            ("head.js", js, "console.log('head')"),
+            ("a.js", js, "console.log('a')"),
+        ],
+        &["slow.css"],
+    );
+    tab.until_asked("/head.js");
+    tab.until_asked("/a.js");
+    // (Both answered: nothing holds them.)
+    std::thread::sleep(Duration::from_millis(300));
+    tab.answer("slow.css");
+    tab.until("b");
+    let at = |what: &str| tab.log.iter().position(|l| l == what);
+    assert!(at("head") < at("theme"), "{:?}", tab.log);
+    assert!(at("theme") < at("frame"), "{:?}", tab.log);
+    assert!(
+        at("frame").is_some() && at("frame") < at("a"),
+        "{:?}",
+        tab.log
+    );
+}
+
 /// The page being left goes on until the next one's response is here.
 #[test]
 fn the_old_page_works_until_the_next_one_commits() {

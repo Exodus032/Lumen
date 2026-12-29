@@ -479,6 +479,9 @@ pub(crate) struct ParserRun {
     hinted: bool,
     /// A sheet of the document's own links has to come in first.
     awaits_sheet: bool,
+    /// The page had its chance to show before the scripts that do not keep it
+    /// from that.
+    pub(crate) shown: bool,
     /// `DOMContentLoaded` was dispatched (or there was nothing to run).
     pub(crate) content_loaded: bool,
     pub(crate) started: Instant,
@@ -559,6 +562,25 @@ impl ParserRun {
             Some(_) => (self.arrived.iter()).position(|&i| !self.before(self.scripts[i].node)),
             None => (!self.arrived.is_empty()).then_some(0),
         }
+    }
+
+    /// The page may show, and what runs next is more than a few lines in the
+    /// document. (Those run on the way, as in every browser: they often choose
+    /// the page's colours.)
+    fn takes_time(&self) -> bool {
+        const FEW: usize = 4 << 10;
+        let next = match self.next_async() {
+            Some(at) => self.arrived.get(at),
+            None => self.order.front(),
+        };
+        next.is_some_and(|&next| {
+            let script = &self.scripts[next];
+            let long = |s: &ScriptSource| s.text.len() > FEW;
+            !self.blocks_rendering()
+                && (script.external()
+                    || script.kind == ScriptKind::Module
+                    || script.source.as_ref().is_some_and(long))
+        })
     }
 
     /// Something can be done without waiting.
@@ -651,6 +673,7 @@ impl Engine {
             runs: false,
             hinted: false,
             awaits_sheet: false,
+            shown: false,
             content_loaded: false,
             started: Instant::now(),
         };
@@ -763,6 +786,16 @@ impl Engine {
             self.new_task();
             if run.runs && !run.content_loaded && !run.blocked() {
                 run.awaits_sheet = self.hinted_sheets_load(&mut run);
+            }
+            // What is there shows before the first script in the body that takes
+            // time, also when they are all here already.
+            if run.runs
+                && !self.painted
+                && self.renders()
+                && run.takes_time()
+                && !std::mem::replace(&mut run.shown, true)
+            {
+                break;
             }
             let next = match (run.next_async(), run.order.front().copied()) {
                 (Some(at), _) => run.arrived.remove(at),
