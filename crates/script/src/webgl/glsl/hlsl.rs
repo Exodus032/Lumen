@@ -100,6 +100,8 @@ struct Writer<'a> {
     out: String,
     /// Functions whose calls cannot be left out or made twice.
     impure: Vec<bool>,
+    /// Functions that loops call, themselves or through others.
+    repeated: HashSet<String>,
     samplers: Vec<SamplerUse>,
     /// Byte of every plain uniform in `U0`, by slot.
     bytes: Vec<(u32, u32)>,
@@ -239,6 +241,7 @@ pub fn translate(source: &str, stage: Stage, wiring: &Wiring<'_>) -> Out<Transla
         known: HashSet::new(),
         out: String::new(),
         impure: Vec::new(),
+        repeated: HashSet::new(),
         samplers: Vec::new(),
         bytes: Vec::new(),
         temps: 0,
@@ -252,6 +255,7 @@ pub fn translate(source: &str, stage: Stage, wiring: &Wiring<'_>) -> Out<Transla
 impl Writer<'_> {
     fn shader(&mut self, inits: &[(String, RawExpr)]) -> Out<Translated> {
         self.find_impure();
+        self.find_repeated();
         if self.compiled.uniform_blocks.len() > BLOCKS {
             return Err("too many uniform blocks".to_string());
         }
@@ -415,7 +419,7 @@ impl Writer<'_> {
             return Ok(name);
         }
         if ty.is_struct() {
-            let name = format!("S{}", ty.struct_id);
+            let name = format!("St{}", ty.struct_id);
             if !self.known.contains(&name) {
                 let fields = self.c.structs[ty.struct_id as usize].fields.clone();
                 let mut text = format!("struct {name} {{");
@@ -473,6 +477,22 @@ impl Writer<'_> {
         }
     }
 
+    fn find_repeated(&mut self) {
+        let bodies = |f: &FnSig| f.raw.clone().map(|body| (f.name.clone(), body));
+        let funcs: Vec<_> = self.c.funcs.iter().filter_map(bodies).collect();
+        for (_, body) in &funcs {
+            body.iter().for_each(|s| looped(s, &mut self.repeated));
+        }
+        let mut known = 0;
+        while std::mem::replace(&mut known, self.repeated.len()) != self.repeated.len() {
+            for (name, body) in &funcs {
+                if self.repeated.contains(name) {
+                    body.iter().for_each(|s| called(s, &mut self.repeated));
+                }
+            }
+        }
+    }
+
     fn calls_impure(&self, name: &str) -> bool {
         let named = self.c.funcs.iter().zip(&self.impure);
         named
@@ -502,7 +522,7 @@ impl Writer<'_> {
         self.c.locals_next = 0;
         self.c.fn_ret = ret;
         self.out.clear();
-        self.loops = 0;
+        self.loops = u32::from(self.repeated.contains(&self.c.funcs[index].name));
         let mut list = Vec::new();
         for (name, ty, out) in &params {
             let off = self.c.alloc_local(*ty);
@@ -2372,6 +2392,37 @@ fn stmt_has(s: &RawStmt, test: &impl Fn(&RawExpr) -> bool) -> bool {
         RawStmt::Return(x) => x.as_ref().is_some_and(e),
         RawStmt::Discard => true,
         RawStmt::Break | RawStmt::Continue | RawStmt::Empty => false,
+    }
+}
+
+/// The names of the functions `s` calls.
+fn called(s: &RawStmt, names: &mut HashSet<String>) {
+    let found = std::cell::RefCell::new(names);
+    stmt_has(s, &|e| {
+        if let RawExpr::Call(name, _) = e {
+            found.borrow_mut().insert(name.clone());
+        }
+        false
+    });
+}
+
+/// The same for its loops only.
+fn looped(s: &RawStmt, names: &mut HashSet<String>) {
+    match s {
+        RawStmt::For(..) | RawStmt::While(..) | RawStmt::DoWhile(..) => called(s, names),
+        RawStmt::Block(list) | RawStmt::Decls(list) => {
+            list.iter().for_each(|s| looped(s, names));
+        }
+        RawStmt::If(_, a, b) => {
+            looped(a, names);
+            b.iter().for_each(|b| looped(b, names));
+        }
+        RawStmt::Switch(_, items) => items.iter().for_each(|i| {
+            if let SwitchItem::Stmt(s) = i {
+                looped(s, names);
+            }
+        }),
+        _ => {}
     }
 }
 

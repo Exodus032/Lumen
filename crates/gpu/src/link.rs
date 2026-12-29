@@ -340,11 +340,21 @@ struct Answered {
     pixels: usize,
 }
 
+/// Whose fault it is that the helper is gone.
+fn ended(session: &Session) -> Loss {
+    if session.guilty() {
+        Loss::Guilty
+    } else {
+        Loss::Gone
+    }
+}
+
 impl Link {
     fn ask(&mut self, tag: u8, fields: &[u8], data: &[u8]) -> Result<Answered, Loss> {
         match self {
             Link::Remote(session) => {
-                let answer = session.ask(tag, fields, data).map_err(|_| Loss::Guilty)?;
+                let answer = session.ask(tag, fields, data);
+                let answer = answer.map_err(|_| ended(session))?;
                 Ok(Answered {
                     tag: answer.tag,
                     body: answer.body,
@@ -371,7 +381,7 @@ impl Link {
     /// All pixels of the last answer.
     fn pixels(&mut self, out: &mut [u8]) -> Result<(), Loss> {
         match self {
-            Link::Remote(session) => session.pixels_to(out).map_err(|_| Loss::Guilty),
+            Link::Remote(session) => session.pixels_to(out).map_err(|_| ended(session)),
             Link::Here(_, pixels) => {
                 out.copy_from_slice(pixels);
                 Ok(())

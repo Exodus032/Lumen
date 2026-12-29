@@ -224,9 +224,10 @@ mod kinds {
 
 // --- formats ----------------------------------------------------------------
 
-/// The page's format has no alpha, the card's has: it is always 1.
+/// The page's format has no alpha, the card's has: it is always 1. (Compressed
+/// formats do not say how many bits they have.)
 fn is_opaque(f: &Format) -> bool {
-    f.is_color() && (f.channels == 3 || f.channels == 4 && f.bits[3] == 0)
+    f.is_color() && (f.channels == 3 || f.channels == 4 && f.bits[3] == 0 && f.bits[0] > 0)
 }
 
 fn texel(f: &Format) -> Texel {

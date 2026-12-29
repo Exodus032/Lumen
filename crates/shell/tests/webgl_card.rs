@@ -36,8 +36,10 @@ fn webgl() -> &'static Broker {
     &lumen_shell::isolate::start(env!("CARGO_BIN_EXE_lumen").into()).webgl
 }
 
-/// As a fault in the driver would; `false`: no driver runs.
+/// As a fault in the driver would; `false`: no driver runs. (Not while it
+/// works for the page: that would be the page's fault.)
 fn end() -> bool {
+    std::thread::sleep(Duration::from_millis(500));
     let Some(id) = webgl().process_id() else {
         return false;
     };
@@ -47,6 +49,9 @@ fn end() -> bool {
         assert!(!process.is_null() && TerminateProcess(process, 1) != 0);
         CloseHandle(process);
     }
+    while webgl().process_id().is_some() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     true
 }
 
@@ -54,22 +59,24 @@ fn end() -> bool {
 fn a_page_outlives_the_driver() {
     let page = Page::open(PAGE);
     assert_eq!(page.run("return triangle('1, 0, 0')"), "255,0,0,255");
+    page.eval("window.keep = 1");
     if !end() {
         return;
     }
     // Who asks for it gets a new context.
     assert_eq!(
         page.run(
-            "keep = 1; await until(() => { g.clear(g.COLOR_BUFFER_BIT); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4)); return log.length > 4; });
+            "await until(() => { g.clear(g.COLOR_BUFFER_BIT); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4)); return log.length > 4; });
              return log + ';' + g.isContextLost() + ';' + triangle('0, 1, 0')"
         ),
         "lost,true,37442,restored,0;false;0,255,0,255"
     );
+    page.eval("window.keep = log.length = 0");
     // Who does not stays without; a new canvas works.
     assert!(end(), "the restored context is on the card again");
     assert_eq!(
         page.run(
-            "keep = 0; log.length = 0; await until(() => { g.flush(); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4)); return log.length > 2; });
+            "await until(() => { g.flush(); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4)); return log.length > 2; });
              await new Promise(r => setTimeout(r, 200));
              const other = document.createElement('canvas').getContext('webgl');
              other.clearColor(0, 0, 1, 1); other.clear(other.COLOR_BUFFER_BIT);
@@ -79,14 +86,7 @@ fn a_page_outlives_the_driver() {
         "lost,true,37442;true;0,0,255,255"
     );
     page.close();
-}
-
-/// The driver's memory goes with the last context.
-#[test]
-fn an_unused_driver_ends() {
-    let page = Page::open(PAGE);
-    assert_eq!(page.run("return triangle('1, 0, 0')"), "255,0,0,255");
-    page.close();
+    // The driver's memory goes with the last context.
     let ended = (0..300).any(|_| {
         std::thread::sleep(Duration::from_millis(100));
         webgl().process_id().is_none()

@@ -1652,7 +1652,8 @@ impl Page {
                 SlopeScaledDepthBias: if factor.is_finite() { factor } else { 0.0 },
                 DepthClipEnable: true.into(),
                 ScissorEnable: raster.scissor.into(),
-                MultisampleEnable: false.into(),
+                // (With several samples per pixel lines are rectangles.)
+                MultisampleEnable: true.into(),
                 AntialiasedLineEnable: false.into(),
             };
             let mut state = None;

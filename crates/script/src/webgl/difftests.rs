@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::card::{self, Gpu, Place};
 use super::lanes::from_i32;
 use super::raster::{self, ColorTarget, DrawCall, DrawRequest, DrawResult, TargetData, Targets};
 use super::reference;
-use super::card::{self, Gpu, Place};
 use super::state::{
     Attachment, AttribPointer, Buffer, ContextOptions, Framebuffer, GlContext, GlState, Program,
     SamplerSpec, TEXTURE_UNITS, Texture, VertexArray, compile_shader, g, link_program,
@@ -125,7 +125,11 @@ impl Scene {
         let id = self.buffers.len() as u32 + 1;
         self.buffers.insert(
             id,
-            Buffer::new(data.iter().flat_map(|v| v.to_le_bytes()).collect(), g::STATIC_DRAW, 0),
+            Buffer::new(
+                data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                g::STATIC_DRAW,
+                0,
+            ),
         );
         self.vao.enabled[loc] = true;
         self.vao.pointers[loc] = Some(AttribPointer {
@@ -147,7 +151,11 @@ impl Scene {
         let id = self.buffers.len() as u32 + 1;
         self.buffers.insert(
             id,
-            Buffer::new(list.iter().flat_map(|v| v.to_le_bytes()).collect(), g::STATIC_DRAW, 1),
+            Buffer::new(
+                list.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                g::STATIC_DRAW,
+                1,
+            ),
         );
         self.vao.element_buffer = id;
         self.call.elements = Some((e::UNSIGNED_INT, 0));
@@ -869,7 +877,9 @@ fn on_card(scenes: &[&Scene], frame: &Frame) -> Frame {
         let sizes: Vec<_> = levels.iter().map(|l| [l.w, l.h, l.d]).collect();
         let place = Place::of(ctx, Some(dim));
         let mut room = Room::new(&ctx.share, 0);
-        let made = place.levels(&mut room, levels[0].format, &sizes, 1).unwrap();
+        let made = place
+            .levels(&mut room, levels[0].format, &sizes, 1)
+            .unwrap();
         let mut texture = Texture::new();
         for (i, (mut to, from)) in made.into_iter().zip(levels).enumerate() {
             let all = [0, 0, 0, to.w, to.h, to.d];
@@ -1026,7 +1036,11 @@ fn assert_alike(scenes: &[&Scene], frame: &Frame) {
     if std::env::var_os("LUMEN_TEST_REPORT").is_some() {
         let caller = std::panic::Location::caller();
         let format = frame.colors[0].format.internal;
-        println!("{part:.4} {}:{} {format:x} {at}", caller.file(), caller.line());
+        println!(
+            "{part:.4} {}:{} {format:x} {at}",
+            caller.file(),
+            caller.line()
+        );
     } else {
         assert!(part < 0.06, "{part}: {at}");
     }
@@ -1261,6 +1275,41 @@ fn functions_arrays_and_structs_match() {
            default: r = r.yzx; } \
          o = vec4(r, w[3] + w[i] + v.x + v[h.id & 3]);",
     );
+}
+
+/// Structs next to samplers (three.js' materials).
+#[test]
+fn structs_and_samplers_match() {
+    let scene = fullscreen(
+        "precision highp float; varying vec2 uv; struct Light { vec3 color; float power; }; \
+         uniform Light light; uniform sampler2D map; void main() { Light l = light; \
+         gl_FragColor = vec4(texture2D(map, uv).rgb * l.color * l.power, 1.0); }",
+        64,
+        64,
+    )
+    .uniform("light.color", &[0.9, 0.5, 0.2])
+    .uniform("light.power", &[0.7])
+    .texture(0, pattern_texture(64, e::NEAREST, e::NEAREST));
+    assert_same(&[&scene], &Frame::new(64, 64));
+}
+
+/// A lookup in a function that a loop without a known end calls (volumes that
+/// rays pass through): Windows' compiler cannot unroll it.
+#[test]
+fn lookups_in_functions_loops_call_match() {
+    let scene = fullscreen(
+        "precision highp float; varying vec2 uv; uniform sampler2D map; uniform float step; \
+         float inner(vec2 p) { return texture2D(map, p).r; } \
+         float density(vec2 p) { return inner(p) * 0.1; } \
+         void main() { float sum = 0.0; float t = uv.x * 0.2; \
+         while (t < 0.9) { sum += density(vec2(uv.x, uv.y)); if (sum > 0.8) break; t += step; } \
+         gl_FragColor = vec4(sum, sum * 0.5, 0.0, 1.0); }",
+        64,
+        64,
+    )
+    .uniform("step", &[0.05])
+    .texture(0, pattern_texture(64, e::NEAREST, e::NEAREST));
+    assert_alike(&[&scene], &Frame::new(64, 64));
 }
 
 #[test]
