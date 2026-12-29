@@ -10,9 +10,10 @@ use lumen_gpu::command::Keep;
 use super::card::{self, Gpu, Place};
 use super::raster::{self, ColorTarget, DrawCall, TargetData, Targets, TfSpec};
 use super::state::{
-    ATTRIB_SLOTS, Attachment, AttribPointer, Berth, Buffer, ContextOptions, DRAW_BUFFERS, Framebuffer,
-    GlContext, IndexedBinding, Program, Query, Renderbuffer, SamplerObject, SamplerSpec,
-    TEXTURE_UNITS, Texture, TransformFeedback, UNIFORM_BINDINGS, dim_of_target, g, gl_type_of,
+    ATTRIB_SLOTS, Attachment, AttribPointer, Berth, Buffer, ContextOptions, DRAW_BUFFERS,
+    Framebuffer, GlContext, IndexedBinding, Program, Query, Renderbuffer, SamplerObject,
+    SamplerSpec, TEXTURE_UNITS, Texture, TransformFeedback, UNIFORM_BINDINGS, dim_of_target, g,
+    gl_type_of,
 };
 use super::tex::{self, Image, Texels, e};
 use super::vm::{Base, Dim, Sampler, Stage};
