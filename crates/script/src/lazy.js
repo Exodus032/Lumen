@@ -3611,20 +3611,10 @@ htmlClass('HTMLDialogElement', ['dialog'], p => {
   });
 });
 htmlClass('HTMLTableCellElement', ['td', 'th'], p => reflect(p, [['colSpan', 'colspan', 'int', 1], ['rowSpan', 'rowspan', 'int', 1], ['headers'], ['scope'], ['abbr']]));
-htmlClass('HTMLTableElement', ['table'], p => {
-  getters(p, {
-    rows() { const id = nid(this); return liveElements(() => N.byTag(id, 'tr')); },
-    tBodies() { const id = nid(this); return liveElements(() => N.elementChildIds(id).filter(c => N.name(c) === 'tbody')); },
-    tHead() { return this.querySelector(':scope > thead'); },
-    tFoot() { return this.querySelector(':scope > tfoot'); },
-    caption() { return this.querySelector(':scope > caption'); },
-  });
-});
-htmlClass('HTMLTableRowElement', ['tr'], p => getters(p, {
-  cells() { const id = nid(this); return liveElements(() => N.elementChildIds(id).filter(c => /^t[dh]$/.test(N.name(c)))); },
-  rowIndex() { const t = this.closest('table'); return t ? [...t.rows].indexOf(this) : -1; },
-}));
-htmlClass('HTMLTableSectionElement', ['thead', 'tbody', 'tfoot'], p => getters(p, { rows() { const id = nid(this); return liveElements(() => N.elementChildIds(id).filter(c => N.name(c) === 'tr')); } }));
+// (The members of tables, sections and rows: `elements.js`.)
+htmlClass('HTMLTableElement', ['table'], () => {});
+htmlClass('HTMLTableRowElement', ['tr'], () => {});
+htmlClass('HTMLTableSectionElement', ['thead', 'tbody', 'tfoot'], () => {});
 htmlClass('HTMLOListElement', ['ol'], p => reflect(p, [['start', 'start', 'int', 1], ['reversed', 'reversed', 'bool'], ['type']]));
 htmlClass('HTMLLIElement', ['li'], p => reflect(p, [['value', 'value', 'int', 0]]));
 htmlClass('HTMLProgressElement', ['progress'], p => reflect(p, [['value', 'value', 'int', 0], ['max', 'max', 'int', 1]]));
@@ -4153,7 +4143,7 @@ getters(Document.prototype, {
     const id = docScope(this);
     return memo(this, 'all', () => {
       I.loadChunk('forms');
-      const all = I.liveList(I.HTMLAllCollection.prototype, () => N.byTag(id, '*'));
+      const all = I.liveList(I.HTMLAllCollection.prototype, () => N.byTag(id, '*'), true);
       N.markHTMLDDA(all);
       return [all];
     })[0];
@@ -6916,7 +6906,7 @@ htmlClass('HTMLSelectElement', ['select'], p => {
   getters(p, {
     value: [function () { return F.value(this[ID]) ?? ''; }, function (v) { F.setValue(this[ID], nstr(v)); }],
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
-    options() { return memo(this, 'op', () => { const s = this, c = I.liveList(OPTIONS, () => optionIds(s[ID])); c[KEY] = s; return c; }); },
+    options() { return memo(this, 'op', () => { const s = this, c = I.liveList(OPTIONS, () => optionIds(s[ID]), true); c[KEY] = s; return c; }); },
     length: [function () { return optionIds(this[ID]).length; }, function (n) {
       n = Number(n) >>> 0;
       if (n > 100000) return;
