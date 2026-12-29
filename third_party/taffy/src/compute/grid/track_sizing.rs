@@ -669,18 +669,8 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                 };
                 let planned_increase = if max_track_sizing_function.is_fit_content() {
                     // Always increase the growth limit to at least the size of the *fit-content limited*
-                    // max-content contribution
-                    let max_content_contribution =
-                        f32_min(item_sizer.max_content_contribution(item, axis_tracks), fit_content_limit);
-
-                    // If item is not a scroll container, then increase the growth limit to at least the
-                    // size of the min-content contribution
-                    match min_content_contribution {
-                        Some(min_content_contribution) if !item.overflow.get(axis).is_scroll_container() => {
-                            Some(f32_max(min_content_contribution, max_content_contribution))
-                        }
-                        _ => Some(max_content_contribution),
-                    }
+                    // max-content contribution (the base size, from the minimum contributions, is its floor)
+                    Some(f32_min(item_sizer.max_content_contribution(item, axis_tracks), fit_content_limit))
                 } else if max_track_sizing_function.is_max_content_alike()
                     || max_track_sizing_function.uses_percentage() && axis_inner_node_size.is_none()
                 {
@@ -694,6 +684,10 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                 };
                 if let Some(planned_increase) = planned_increase {
                     let track = &mut axis_tracks[track_index as usize];
+                    // (A limit of zero, as for `fit-content(0px)`, is one too.)
+                    if planned_increase == 0.0 && track.growth_limit == f32::INFINITY {
+                        track.growth_limit = 0.0;
+                    }
                     track.growth_limit_planned_increase =
                         f32_max(track.growth_limit_planned_increase, planned_increase);
                 }
@@ -1131,15 +1125,19 @@ fn distribute_item_space_to_base_size(
                 filter = (|_| true) as fn(&GridTrack) -> bool;
             }
 
-            // When distributing beyond limits, growth limits are ignored, but the argument
-            // to any fit-content() max track sizing function still caps growth.
+            // When distributing beyond limits, growth limits are ignored; the argument to any
+            // fit-content() max track sizing function still caps growth by max-content contributions
+            // (minimum ones are shared by all such tracks, as Chromium does).
             distribute_space_up_to_limits(
                 extra_space,
                 tracks,
                 |track| track_is_affected(track) && filter(track),
                 &track_distribution_proportion,
                 get_base_size,
-                |track| track.fit_content_limit(),
+                |track| match intrinsic_contribution_type {
+                    IntrinsicContributionType::Minimum => f32::INFINITY,
+                    IntrinsicContributionType::Maximum => track.fit_content_limit(),
+                },
             );
         }
 

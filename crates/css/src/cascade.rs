@@ -223,30 +223,48 @@ impl RuleFacts {
     }
 }
 
-/// Document-wide author-origin layer ranks (`0` = unlayered, `1..n` in
-/// first-appearance order), from the sheets in cascade order: declared
-/// names first (`@layer a, b;` and block layers), then names only used by
-/// rules.
+/// Document-wide author-origin layer ranks (`0` = unlayered, `1..n`), from
+/// the sheets in cascade order. The layers within one follow each other as
+/// they first appear, declared names (`@layer a, b;` and block layers) before
+/// those only rules use; a layer's own rules come after all layers in it.
 fn layer_ranks(sheets: &[&Sheet]) -> HashMap<Box<str>, u32> {
-    let mut ranks: HashMap<Box<str>, u32> = HashMap::default();
-    let mut next = 1u32;
-    let put = |ranks: &mut HashMap<Box<str>, u32>, name: &str, next: &mut u32| {
-        if !ranks.contains_key(name) {
-            ranks.insert(name.into(), *next);
-            *next += 1;
+    #[derive(Default)]
+    struct Layer<'a> {
+        name: &'a str,
+        inner: Vec<usize>,
+    }
+    let mut layers = vec![Layer::default()];
+    let mut known: HashMap<&str, usize> = HashMap::default();
+    let declared = (sheets.iter()).flat_map(|s| s.layer_decls.iter().map(|d| &**d));
+    let used = (sheets.iter()).flat_map(|s| s.rules.iter().filter_map(|r| r.layer.as_deref()));
+    for name in declared.chain(used) {
+        if known.contains_key(name) {
+            continue;
         }
-    };
-    for s in sheets {
-        for d in &s.layer_decls {
-            put(&mut ranks, d, &mut next);
+        let mut around = 0;
+        let ends = name.match_indices('.').map(|(i, _)| i);
+        for end in ends.chain([name.len()]) {
+            around = *known.entry(&name[..end]).or_insert_with(|| {
+                layers.push(Layer {
+                    name: &name[..end],
+                    inner: Vec::new(),
+                });
+                let new = layers.len() - 1;
+                layers[around].inner.push(new);
+                new
+            });
         }
     }
-    for s in sheets {
-        for r in &s.rules {
-            if let Some(l) = r.layer.as_deref() {
-                put(&mut ranks, l, &mut next);
-            }
+    // From the last layer to the first, each before the ones in it.
+    let mut ranks = HashMap::with_capacity_and_hasher(layers.len(), Default::default());
+    let mut open = vec![0];
+    let mut rank = layers.len() as u32;
+    while let Some(i) = open.pop() {
+        rank -= 1;
+        if i != 0 {
+            ranks.insert(layers[i].name.into(), rank + 1);
         }
+        open.extend_from_slice(&layers[i].inner);
     }
     ranks
 }
@@ -3355,7 +3373,11 @@ impl<'a> Ctx<'a> {
         // `::slotted()` rules of the shadow trees it is assigned into: that
         // of its slot, and further in those the slot itself is handed on to
         // (a component that puts its slot into another component).
-        let slots = std::iter::successors(doc.assigned_slot(id), |&slot| doc.assigned_slot(slot));
+        // (Not the rules of a slot itself: what it passes on takes its place.)
+        let passed_on = tree.is_some() && el.namespace == Namespace::Html && el.is("slot");
+        let slots = std::iter::successors(doc.assigned_slot(id).filter(|_| !passed_on), |&slot| {
+            doc.assigned_slot(slot)
+        });
         for (depth, slot) in slots.enumerate() {
             let Some(root) = doc.containing_shadow_root(slot) else {
                 break;
