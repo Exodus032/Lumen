@@ -293,6 +293,188 @@ fn prints_have_the_lazy_images() {
     page.close();
 }
 
+/// A script that blocks the parser finds nothing of what comes after it:
+/// not by name (Speedtest asks for `window.zdconsent` before the script with
+/// that id), not in the tree, and what it adds at the end comes before that.
+/// Observers hear of what the parser adds, custom elements start then.
+/// (Values from Chromium.)
+#[test]
+fn scripts_see_what_the_parser_got_to() {
+    let web = Web::new(
+        "<!doctype html><script>
+         window.log = []; window.saw = []; window.made = [];
+         const now = () => log.push([typeof window.later, !!document.getElementById('later'), document.querySelectorAll('p').length,
+           document.getElementsByTagName('p').length, !!document.body, document.forms.length, document.scripts.length, frames.length,
+           !!document.currentScript.nextSibling, document.currentScript.childNodes.length].join());
+         now();
+         customElements.define('x-a', class extends HTMLElement { connectedCallback() { made.push(this.id, typeof window.between); } });
+         new MutationObserver(l => l.forEach(r => r.addedNodes.forEach(n => n.id && saw.push(n.id)))).observe(document, { childList: true, subtree: true });
+         </script><div id=box><p id=one>1</p><script>now();
+         box.append(Object.assign(document.createElement('b'), { id: 'added' })); box.insertAdjacentHTML('beforeend', '<i id=html></i>');
+         window.between = 1;</script><p id=later>2</p><x-a id=x></x-a></div><form id=f></form><iframe id=w></iframe>\
+         <script>now(); log.push([...box.childNodes].map(n => n.id || n.nodeName).join())</script><p id=end>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(
+        page.eval("log.join(' ')"),
+        "undefined,false,0,0,false,0,1,0,false,1 undefined,false,1,1,true,0,2,0,false,1 \
+         object,true,2,2,true,1,3,1,false,1 one,SCRIPT,added,html,later,x"
+    );
+    assert_eq!(
+        page.eval("saw.join()"),
+        "box,one,added,html,later,x,f,w,end"
+    );
+    assert_eq!(page.eval("made.join()"), "x,number");
+    assert_eq!(page.eval("document.querySelectorAll('p').length"), "3");
+    page.close();
+}
+
+/// What a page put on the prototypes of elements is not run by the browser's
+/// own members (Osano's `toggleAttribute` sets `async` itself).
+#[test]
+fn members_do_not_go_through_replaced_ones() {
+    let web = Web::new(
+        "<script>const calls = [], P = Element.prototype;
+         for (const k of ['toggleAttribute', 'setAttribute', 'removeAttribute', 'hasAttribute', 'getAttribute']) {
+           const own = P[k]; P[k] = function (...a) { calls.push(k); return own.apply(this, a); };
+         }
+         document.createElement = () => { calls.push('createElement'); return null; };
+         const s = new Image().ownerDocument.createElementNS('http://www.w3.org/1999/xhtml', 'script');
+         s.async = false; s.async = true; s.toggleAttribute('defer');
+         const d = document.createElementNS('http://www.w3.org/1999/xhtml', 'dialog'); document.head.append(d); d.show(); d.close();
+         new Audio(); d.innerText = 'a\\nb';
+         window.out = [s.outerHTML.slice(0, -1), d.innerHTML, calls].join();</script>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(
+        page.eval("out.replaceAll('\"', '')"),
+        "<script async= defer=></script,a<br>b,toggleAttribute"
+    );
+    page.close();
+}
+
+/// The first document of a frame takes over what script put on the window it
+/// had before, symbols included: it still gets its own scripts.
+#[test]
+fn frames_keep_symbols_of_their_window() {
+    let web = Web::new(
+        "<body><script>const k = Symbol('k'), f = document.createElement('iframe'); f.src = 'f.html'; document.body.append(f);\
+         f.contentWindow[k] = 1; f.contentWindow.plain = 2;\
+         f.onload = () => window.log = [f.contentWindow[k], f.contentWindow.plain, f.contentWindow.own].join();</script>",
+    )
+    .file("https://a.test/f.html", "<script>var own = 3</script>");
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(page.eval("log"), "1,2,3");
+    page.close();
+}
+
+/// Scripts whose `async` script turned off run in the order they were
+/// inserted in, however long each takes; the others when they are there.
+/// (Values from Chromium.)
+#[test]
+fn inserted_scripts_run_in_order_without_async() {
+    let web = Web::new(
+        "<script>window.log = []; window.is = [];
+         const add = (n, f) => { const s = document.createElement('script'); f(s); s.src = n + '.js'; is.push(s.async); document.head.append(s); };
+         add('slow', s => { s.async = false; }); add('b', s => { s.async = false; }); add('c', s => {});
+         add('d', s => { s.defer = true; }); add('gone', s => { s.async = false; }); add('e', s => { s.setAttribute('async', ''); s.removeAttribute('async'); });
+         const x = document.createElement('div'); x.innerHTML = '<script async><\\/script><script><\\/script>';
+         const c = document.createElement('script'); c.async = false;
+         is.push(x.firstChild.async, x.lastChild.async, c.async, c.cloneNode().async);</script>",
+    )
+    .file("https://a.test/slow.js", "log.push('slow')")
+    .file("https://a.test/b.js", "log.push('b')")
+    .file("https://a.test/c.js", "log.push('c')")
+    .file("https://a.test/d.js", "log.push('d')")
+    .file("https://a.test/e.js", "log.push('e')");
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(
+        page.eval("is.join()"),
+        "false,false,true,true,false,false,true,false,false,true"
+    );
+    assert_eq!(
+        page.eval("log.filter(n => !/[cd]/.test(n)).join()"),
+        "slow,b,e"
+    );
+    // (Each before the one inserted last, as Google's loader does.)
+    let order = page.run(
+        "log.length = 0; for (const n of ['slow', 'b', 'e']) { const s = document.createElement('script'); s.src = n + '.js'; s.async = false; document.head.prepend(s); }
+         while (log.length < 3) await new Promise(r => setTimeout(r, 10)); return log.join();",
+    );
+    assert_eq!(order, "slow,b,e");
+    page.close();
+}
+
+/// What a script in the head writes starts the body (Google's frames for
+/// advertisements write all of it from there).
+#[test]
+fn written_elements_open_the_body() {
+    let web = Web::new(
+        "<!doctype html><html><head><script>window.log = []; const now = () => log.push(!!document.body, document.body?.children.length);
+         document.write('<meta name=a><script>now()<\\/script>'); now();
+         document.write('<div id=ad><script>now()<\\/script></div><p id=q>'); now();</script></head><body><b>x</b><script>now()</script>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    // (Written scripts wait for the end of the one that writes them.)
+    assert_eq!(
+        page.eval("log.map(String).join()"),
+        "false,undefined,false,undefined,true,2,true,2,true,4"
+    );
+    page.close();
+}
+
+/// A document in a frame knows the origins around it, the nearest first.
+#[test]
+fn frames_know_the_origins_above_them() {
+    let web = Web::new(
+        "<iframe src='https://b.test/'></iframe><script>window.log = [location.ancestorOrigins.length];\
+         onmessage = e => log.push(e.data)</script>",
+    )
+    .file(
+        "https://b.test/",
+        "<iframe srcdoc='<script>top.postMessage([...location.ancestorOrigins].join(), `*`)</script>'></iframe>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    let told = page.run(
+        "while (log.length < 2) await new Promise(r => setTimeout(r, 20)); return log.join();",
+    );
+    assert_eq!(told, "0,https://b.test,https://a.test");
+    page.close();
+}
+
+/// Markup put beside the body is no document of its own (Thingiverse's
+/// advertisements left it with two bodies, `document.body` being theirs).
+#[test]
+fn markup_beside_the_body_is_parsed_as_in_a_body() {
+    let web = Web::new(
+        "<body class=own><p>x</p><script>document.body.insertAdjacentHTML('beforebegin', '<div id=a></div>t');
+         document.body.insertAdjacentHTML('afterend', '<i></i>');</script>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(
+        page.eval("[...document.documentElement.childNodes].map(n => n.nodeName).join() + document.body.className"),
+        "HEAD,DIV,#text,BODY,Iown"
+    );
+    page.close();
+}
+
+/// A blank frame of the source has loaded when the parser goes on: what
+/// listens to it later hears only of the next document.
+#[test]
+fn blank_frames_load_while_the_parser_makes_them() {
+    let web = Web::new(
+        "<script>window.log = []</script><iframe id=f onload=\"log.push('attribute')\"></iframe><script>log.push('script');\
+         f.onload = () => log.push(f.contentWindow.location.pathname); f.src = 'f.html'</script>",
+    )
+    .file("https://a.test/f.html", "<p>x");
+    let page = Page::visit(Arc::new(web), PAGE);
+    let told = page.run(
+        "while (log.length < 3) await new Promise(r => setTimeout(r, 20)); return log.join();",
+    );
+    assert_eq!(told, "attribute,script,/f.html");
+    page.close();
+}
+
 /// Scripts that script adds with `async = false` run in that order, whichever
 /// arrives first; one that fails holds nobody up (Shaka's demo loads itself
 /// like that). Those left alone do not wait.

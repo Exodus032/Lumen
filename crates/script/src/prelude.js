@@ -112,7 +112,11 @@ const getters = (proto, map) => {
 const illegal = name => { throw new TypeError(`${name ? `Failed to construct '${name}': ` : N.illegal()}Illegal constructor`); };
 // (Script may: with a definition for the custom element.)
 const undefinedElement = () => illegal();
-const domErr = (name, msg) => name === 'QuotaExceededError' ? (loadChunk('misc'), new I.QuotaExceededError(msg)) : new DOMException(msg || name, name);
+// (Exceptions of the browser say where script was; one that script makes does
+// not.)
+const captureStack = Error.captureStackTrace;
+const withStack = e => { captureStack(e, domErr); return e; };
+const domErr = (name, msg) => name === 'QuotaExceededError' ? (loadChunk('misc'), new I.QuotaExceededError(msg)) : withStack(new DOMException(msg || name, name));
 const str = v => (v === null ? 'null' : String(v));
 const nstr = v => (v == null ? '' : String(v));
 
@@ -210,7 +214,24 @@ function formNamed(k) { loadChunk('forms'); return I.formNamed(this, k); }
 const formHandler = {
   get(t, k, r) { if (typeof k === 'string') { const v = formNamed.call(t, k); if (v !== undefined) return v; } return readFrom(t, k, r); },
   has(t, k) { return (typeof k === 'string' && formNamed.call(t, k) !== undefined) || hasMember(t, k); },
+  ownKeys(t) { return Array.from({ length: t.length }, (_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+  getOwnPropertyDescriptor(t, k) {
+    const value = toIndex(k) >= 0 ? formNamed.call(t, k) : undefined;
+    return value === undefined ? describe(t, k) : { value, enumerable: true, configurable: true, writable: false };
+  },
 };
+// The traps of a list without names; `items(t)`: the array of what is in it.
+I.listTraps = items => ({
+  get(t, k, r) { const i = toIndex(k); return i >= 0 ? items(t)[i] : Reflect.get(t, k, r); },
+  has(t, k) { const i = toIndex(k); return i >= 0 ? i < items(t).length : k in t; },
+  ownKeys(t) { return Object.keys(items(t)).concat(Reflect.ownKeys(t)); },
+  getOwnPropertyDescriptor(t, k) {
+    const i = toIndex(k);
+    if (i < 0) return describe(t, k);
+    const list = items(t);
+    return i < list.length ? { value: list[i], enumerable: true, configurable: true, writable: false } : undefined;
+  },
+});
 const wrapAll = ids => ids.map(wrap);
 function idOf(n, parameter = 1) {
   if (n === null || typeof n !== 'object' || !(ID in n)) throw new TypeError(`${N.failed()}parameter ${parameter} is not of type 'Node'.`);
@@ -295,6 +316,20 @@ function childListRecord(parentId, added, removed, prev, next) {
   if (!regs) return;
   I.notify(regs, { type: 'childList', target: wrap(parentId), addedNodes: staticList(added.map(wrap)), removedNodes: staticList(removed.map(wrap)), previousSibling: wrap(prev), nextSibling: wrap(next) });
 }
+// The parser got further: nodes `from..to` came into view.
+I.parsed = (from, to) => {
+  epoch++;
+  if (observers.length) {
+    const runs = N.parsed(from, to);
+    for (let i = 0; i < runs.length;) {
+      const parent = runs[i], end = i + 2 + runs[i + 1], added = runs.slice(i + 2, end);
+      childListRecord(parent, added, [], N.prev(added[0]), null);
+      i = end;
+    }
+  }
+  if (I.ceParsed) I.ceParsed();
+  for (const id of N.parsedFrames(from, to)) frameLoaded(id);
+};
 // Tree mutation helpers (all mutation goes through these).
 // An `about:blank` frame the insertion started fires `load` (inside it).
 const frameLoaded = id => { I.dispatchTrusted(id, 'load', false, false, 'plain'); };
@@ -432,7 +467,10 @@ const liveHandler = {
   getOwnPropertyDescriptor(t, k) {
     const i = toIndex(k);
     if (i >= 0) { const ids = t[LIVE](); return i < ids.length ? { value: wrap(ids[i]), enumerable: true, configurable: true, writable: false } : undefined; }
-    return describe(t, k) || (typeof k === 'string' && t.namedItem && I.listNames(t).includes(k) ? { value: this.get(t, k, t), enumerable: false, configurable: true, writable: false } : undefined);
+    const own = describe(t, k);
+    if (own || typeof k !== 'string' || !t.namedItem || !I.listNames(t).includes(k)) return own;
+    // (The names of a form's controls are enumerable.)
+    return { value: new Proxy(t, liveHandler).namedItem(k), enumerable: protoOf(t) === I.formControls, configurable: true, writable: false };
   },
   set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); else return false; return true; },
 };
@@ -459,7 +497,7 @@ defineProps(HTMLCollection.prototype, {
   namedItem(name) {
     name = String(name);
     const n = this.length;
-    for (let i = 0; i < n; i++) { const e = this[i]; if (e.id === name || e.getAttribute('name') === name) return e; }
+    for (let i = 0; i < n; i++) { const e = this[i]; if (e.id === name || N.getAttr(e[ID], 'name') === name) return e; }
     return null;
   },
 });
@@ -1232,6 +1270,7 @@ defineProps(Element.prototype, Object.assign({
   getAttributeNames() { return N.attrs(nid(this)).filter((_, i) => i % 2 === 0); },
   toggleAttribute(n, force) {
     N.checkAttrName(n = String(n));
+    // (Not through the page's own `setAttribute`.)
     const id = nid(this), has = N.getAttr(id, n) !== null;
     if (has && force !== true) { removeAttr(id, n); return false; }
     if (!has && force !== false) { setAttr(id, n, ''); return true; }
@@ -1495,6 +1534,7 @@ const lazyObject = make => {
     set(t, k, v, r) { const o = make(); return writeTo(o, k, v, r === p ? o : r); },
     has(t, k) { return k in make(); },
     defineProperty(t, k, d) { return Reflect.defineProperty(make(), k, d); },
+    deleteProperty(t, k) { return Reflect.deleteProperty(make(), k); },
     getOwnPropertyDescriptor(t, k) { return Object.getOwnPropertyDescriptor(make(), k); },
     ownKeys() { return Reflect.ownKeys(make()); },
   });
@@ -1740,7 +1780,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
   + 'transition FragmentDirective ViewTransition ViewTransitionTypeSet PageSwapEvent PageRevealEvent;'
-  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
+  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher FeaturePolicy QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
   + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
   + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
   + 'named Image Audio Option;'
@@ -1852,6 +1892,22 @@ function loadChunk(name) {
     fresh = INTERFACES.slice();
   }
 }
+// The engine's own classes by name, whatever the page has put in their place
+// or removed (Shopify's workers have no `URL`): what loads on first use comes
+// through the proxy.
+const ours = I.ours = Object.create(new Proxy({ __proto__: null }, {
+  get(t, k) {
+    if (typeof k !== 'string') return undefined;
+    if (k.startsWith('HTML') && HTML_CLASS_ENTRIES.includes(k + ':')) {
+      loadChunk(FORM_CLASSES.includes(` ${k} `) ? 'forms' : 'dom');
+      return ours[k] = htmlClass(k);
+    }
+    const chunk = N.lazyOf(k);
+    if (chunk) loadChunk(chunk);
+    return hasOwn(ours, k) ? ours[k] : undefined;
+  },
+}));
+const isClass = (k, v) => typeof v === 'function' && /^[A-Z]/.test(k);
 function defineChunk(name) {
   const exports = N.chunk(name, I, N);
   // Chunks must never replace a global that already exists: the page may
@@ -1859,7 +1915,8 @@ function defineChunk(name) {
   // chunk may have defined the same name. Platform code keeps its own
   // references, and the lazy getters return whatever the page holds.
   for (const k of Object.keys(exports)) {
-    const v = exports[k], proto = typeof v === 'function' && /^[A-Z]/.test(k) ? v.prototype : null;
+    const v = exports[k], proto = isClass(k, v) ? v.prototype : null;
+    if (proto) ours[k] = v;
     // An interface's instances are `[object Name]`.
     if (proto) touched(v);
     else if (name !== 'util' && typeof v === 'function') { loadChunk('util'); I.fixShape(k, v); }
@@ -1984,7 +2041,10 @@ lateOwn(SVGElement.prototype, 'svg');
 N.markLateOwn(G, true);
 const INTERFACES = [Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent, EventTarget, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement, Document, HTMLDocument, NodeList, HTMLCollection, Window];
 fresh = INTERFACES.slice();
-for (const C of INTERFACES) fixInterface(C, true);
+ours.DOMException = DOMException;
+for (const C of INTERFACES) { fixInterface(C, true); ours[C.name] = C; }
+// An element of the engine's own (pages replace `document.createElement`).
+I.make = name => wrap(N.createElement(name, 0));
 Object.assign(I, {
   fixInterface, touched, arrayMethods,
   assign: Object.assign, addTimer, clearTimer, evaluate,

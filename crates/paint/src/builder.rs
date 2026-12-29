@@ -59,7 +59,9 @@
 //! [`DARK_CANVAS`] when the root's used `color-scheme` is dark.
 //!
 //! Opacity is approximated by multiplying the product of ancestor opacities
-//! into item colors and into `Image::opacity`.
+//! into item colors and into `Image::opacity`, unless the parts of a
+//! translucent subtree lie over each other: such a group is a layer
+//! ([`DisplayItem::PushFilter`]).
 //!
 //! Images: the first `background-image` layer paints after the background
 //! color (positioned in the padding box per `background-size/position/
@@ -515,8 +517,17 @@ impl<'a> Builder<'a> {
         };
         let is_box = !matches!(f.kind, FragmentKind::Text(_));
         let style = &f.style;
+        let own_opacity = style.opacity.clamp(0.0, 1.0);
+        // As one group where parts of it lie over each other: these do not
+        // show through. Else the opacity goes into the items' colors.
+        let grouped = is_box
+            && (0.0..1.0).contains(&own_opacity)
+            && own_opacity > 0.0
+            && parent_opacity > 0.0
+            && (!style.filter.is_empty() || overlaps_itself(tree, i));
+        let folded = if grouped { 1.0 } else { own_opacity };
         self.opacity[i] = if is_box {
-            parent_opacity * style.opacity.clamp(0.0, 1.0)
+            parent_opacity * folded
         } else {
             parent_opacity
         };
@@ -554,11 +565,7 @@ impl<'a> Builder<'a> {
             } else {
                 self.opacity[outer as usize]
             };
-            self.opacity[i] = if hidden {
-                0.0
-            } else {
-                around * style.opacity.clamp(0.0, 1.0)
-            };
+            self.opacity[i] = if hidden { 0.0 } else { around * folded };
         }
         let mask = match is_box.then(|| mask_layer(tree, f)) {
             Some(MaskLayer::Layer(image, tiling)) => Some(ClipKind::Mask {
@@ -588,7 +595,8 @@ impl<'a> Builder<'a> {
         // sits inside the mask node.
         let blend = style.mix_blend_mode != BlendMode::Normal;
         let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
-        let filter = (map.is_some() || is_box && (!style.filter.is_empty() || blend || isolate))
+        let filter = (map.is_some()
+            || is_box && (!style.filter.is_empty() || blend || isolate || grouped))
             .then(|| {
                 if !is_box {
                     // Vertical text; glyphs may reach out of their line.
@@ -601,9 +609,12 @@ impl<'a> Builder<'a> {
                 let reach = filter_reach(&style.filter);
                 let (placed, drawn) =
                     place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));
-                let ops = if blend || map.is_some() {
+                let ops = if blend || grouped || map.is_some() {
                     // The blend mode and the map ride on the layer as its last ops.
                     let mut ops = placed.to_vec();
+                    if grouped {
+                        ops.push(FilterOp::Opacity(own_opacity));
+                    }
                     if blend {
                         ops.push(FilterOp::Blend(style.mix_blend_mode));
                     }
@@ -1422,11 +1433,15 @@ impl<'a> Builder<'a> {
             }
             None => self.frag(i),
         };
-        if f.rect.is_empty() {
+        let style: &ComputedStyle = &f.style;
+        // (A box without a size still has its shadow.)
+        if f.rect.is_empty() && style.box_shadow.is_empty() {
             return;
         }
-        let style: &ComputedStyle = &f.style;
-        if style.mask_image == MaskImage::Unsupported {
+        if style.mask_image == MaskImage::Unsupported
+            // (Chrome: a native slider covers its box's background and border.)
+            || matches!(f.kind, FragmentKind::Control(Widget::Range { .. }, _))
+        {
             return;
         }
         let clip = self.self_clip[i as usize];
@@ -1454,6 +1469,9 @@ impl<'a> Builder<'a> {
                 }
                 None => self.emit_shadow(clip, f.rect, radii, shadow, op),
             }
+        }
+        if f.rect.is_empty() {
+            return;
         }
         if !style.backdrop_filter.is_empty() {
             self.emit(
@@ -1528,7 +1546,13 @@ impl<'a> Builder<'a> {
         if native {
             // Chrome's native control frame: a 1 px ring in the (UA) border
             // color; the CSS widths only reserve space.
-            let color = style.border_color.top.with_opacity(op);
+            let color = match style.border_color.top {
+                // (`ButtonBorder`, which only styled buttons show.)
+                Color::BLACK => Color::rgb(0x76, 0x76, 0x76),
+                Color::WHITE => Color::rgb(0x6B, 0x6B, 0x6B),
+                color => color,
+            }
+            .with_opacity(op);
             if !color.is_transparent() {
                 self.emit(
                     clip,
@@ -1685,17 +1709,7 @@ impl<'a> Builder<'a> {
                 let s = r.width.min(r.height);
                 let circle = Rect::new(r.x + (r.width - s) / 2.0, r.y + (r.height - s) / 2.0, s, s);
                 let round = CornerRadii::uniform(s / 2.0);
-                if disabled && !framed && f.style.color_scheme == ColorScheme::Light {
-                    let (line, field) =
-                        (Color::rgb(0xD1, 0xD1, 0xD1), Color::rgb(0xF8, 0xF8, 0xF8));
-                    self.fill(clip, circle, line.with_opacity(op), round);
-                    let inner = circle.deflate(&Edges::all(1.0));
-                    self.fill(clip, inner, field.with_opacity(op), round);
-                    if checked {
-                        let dot = circle.deflate(&Edges::all(s * (1.0 - RADIO_DOT) / 2.0));
-                        self.fill(clip, dot, line.with_opacity(op), round);
-                    }
-                } else if checked {
+                if checked {
                     let ring = (s * RADIO_RING).max(1.0);
                     let gap = circle.deflate(&Edges::all(ring));
                     let dot = circle.deflate(&Edges::all(s * (1.0 - RADIO_DOT) / 2.0));
@@ -1708,12 +1722,11 @@ impl<'a> Builder<'a> {
                 focus_shape = Some((circle, round));
             }
             Widget::Dropdown => {
-                // Layout keeps `arrow_area` px at the inline end of the
-                // content box free of text: the chevron is the largest
-                // square centred in that area.
+                // Layout keeps `ARROW_AREA` px at the inline end of the
+                // content box free of text: the chevron is centred there.
                 let c = f.content_box();
-                let area = arrow_area(f.style.font_size).min(c.width);
-                let side = area.min(c.height);
+                let area = ARROW_AREA.min(c.width);
+                let side = if c.height > 0.0 { area } else { 0.0 };
                 if side > 0.0 {
                     let start = if rtl { c.x } else { c.max_x() - area };
                     let x = start + (area - side) / 2.0;
@@ -3065,6 +3078,56 @@ fn around_box(f: &Fragment, image: &ImageRef) -> Option<Rect> {
     ))
 }
 
+/// Whether anything fragment `i` and its descendants paint may lie over
+/// something else of theirs (when in doubt: yes).
+fn overlaps_itself(tree: &LayoutTree, i: usize) -> bool {
+    /// More boxes than this are not compared with each other.
+    const COMPARED: usize = 48;
+    let end = subtree_end(tree, i as u32) as usize;
+    let first = tree.transforms.partition_point(|(id, _)| id.index() <= i);
+    let moved = (tree.transforms.get(first)).is_some_and(|(id, _)| id.index() < end);
+    let mut boxes: Vec<Rect> = Vec::new();
+    let mut text: Option<Rect> = None;
+    for f in &tree.fragments[i..end] {
+        let s = &f.style;
+        if s.visibility != Visibility::Visible || f.rect.is_empty() {
+            continue;
+        }
+        if let FragmentKind::Text(_) = f.kind {
+            if moved && text.is_some() || boxes.iter().any(|b| b.intersects(&f.rect)) {
+                return true;
+            }
+            text = Some(text.map_or(f.rect, |t| t.union(&f.rect)));
+            continue;
+        }
+        let background = !s.background_color.is_transparent()
+            || !s.background_gradients.is_empty()
+            || s.background_image.is_some()
+            || !s.background_layers.is_empty();
+        let border = painted_border(f, 1.0).is_some();
+        // (A widget has several parts.)
+        let content = match f.kind {
+            FragmentKind::Box | FragmentKind::Control(Widget::Plain, _) => 0,
+            FragmentKind::Control(..) => 2,
+            _ => 1,
+        };
+        let around = !s.box_shadow.is_empty() || s.outline_style != BorderStyle::None;
+        if !(background || border || content > 0 || around) {
+            continue;
+        }
+        if usize::from(background) + usize::from(border) + content > 1
+            || moved && (text.is_some() || !boxes.is_empty())
+            || text.is_some_and(|t| t.intersects(&f.rect))
+            || boxes.len() == COMPARED
+            || boxes.iter().any(|b| b.intersects(&f.rect))
+        {
+            return true;
+        }
+        boxes.push(f.rect);
+    }
+    false
+}
+
 /// What fragment `i` and its descendants cover, these where their
 /// transforms put them and with their outer shadows; `i`'s own transform is
 /// left out.
@@ -3278,13 +3341,6 @@ fn painted_border(f: &Fragment, opacity: f32) -> Option<(EdgeSizes, Edges<Color>
 pub const ACCENT_LIGHT: Color = Color::rgb(0x00, 0x75, 0xFF);
 /// Default `accent-color: auto` for a dark used color scheme.
 pub const ACCENT_DARK: Color = Color::rgb(0x99, 0xC8, 0xFF);
-/// `GrayText` per scheme (as resolved by the style engine): the accent of
-/// disabled controls.
-const GRAY_TEXT_LIGHT: Color = Color::rgb(0x6D, 0x6D, 0x6D);
-const GRAY_TEXT_DARK: Color = Color::rgb(0x8E, 0x8E, 0x8E);
-/// Opacity of a disabled control's native frame (the UA sheet's disabled
-/// border alpha).
-const DISABLED_FRAME: f32 = 0.3;
 /// Focus ring of checkboxes, radios and ranges (whose UA `:focus-visible`
 /// style has no border): width and gap outside the widget, px.
 const FOCUS_RING: f32 = 2.0;
@@ -3303,8 +3359,8 @@ const RANGE_TRACK: f32 = 0.5;
 /// Colors of a control's native parts, opacity already applied.
 struct ControlColors {
     /// Checked fill, radio ring/dot, range progress and thumb: the
-    /// `accent-color`, else [`ACCENT_LIGHT`]/[`ACCENT_DARK`]; `GrayText`
-    /// when the control is disabled.
+    /// `accent-color`, else [`ACCENT_LIGHT`]/[`ACCENT_DARK`]; gray when the
+    /// control is disabled.
     accent: Color,
     /// Check mark/dash on the accent: white or black, whichever contrasts.
     on_accent: Color,
@@ -3321,18 +3377,26 @@ struct ControlColors {
 impl ControlColors {
     fn new(style: &ComputedStyle, disabled: bool, opacity: f32) -> ControlColors {
         let dark = style.color_scheme == ColorScheme::Dark;
-        let gray = if dark {
-            GRAY_TEXT_DARK
-        } else {
-            GRAY_TEXT_LIGHT
-        };
-        let accent = if disabled {
-            gray
-        } else {
-            style
-                .accent_color
-                .unwrap_or(if dark { ACCENT_DARK } else { ACCENT_LIGHT })
-        };
+        let o = |c: Color| c.with_opacity(opacity);
+        if disabled {
+            let [accent, on_accent, field, frame, track] = match dark {
+                false => [0xD1, 0xED, 0xF8, 0xD1, 0xFA],
+                true => [0x75, 0x3B, 0x3B, 0x62, 0x3B],
+            }
+            .map(|v| o(Color::rgb(v, v, v)));
+            return ControlColors {
+                accent,
+                on_accent,
+                text: o(style.color),
+                field,
+                frame,
+                track,
+                track_frame: frame,
+            };
+        }
+        let accent = style
+            .accent_color
+            .unwrap_or(if dark { ACCENT_DARK } else { ACCENT_LIGHT });
         // Relative luminance (sRGB weights, no linearization) decides the
         // mark color, as `AccentColorText` does for the defaults.
         let luma = 0.2126 * f32::from(accent.r)
@@ -3359,26 +3423,21 @@ impl ControlColors {
                 Color::rgb(0xB2, 0xB2, 0xB2),
             )
         };
-        let o = |c: Color| c.with_opacity(opacity);
         ControlColors {
             accent: o(accent),
             on_accent: o(on_accent),
             text: o(style.color),
             field: o(field),
-            // Disabled frames fade like the UA sheet's disabled borders.
-            frame: o(frame).with_opacity(if disabled { DISABLED_FRAME } else { 1.0 }),
+            frame: o(frame),
             track: o(track),
-            track_frame: o(track_frame).with_opacity(if disabled { DISABLED_FRAME } else { 1.0 }),
+            track_frame: o(track_frame),
         }
     }
 }
 
 /// Width layout reserves for a drop-down `<select>`'s arrow at the inline
-/// end of its content box (`lumen-layout`'s `arrow_area`; 17 px at the UA
-/// 13.333 px font).
-fn arrow_area(font_size: f32) -> f32 {
-    (font_size * 1.25).max(12.0).round()
-}
+/// end of its content box (`lumen-layout`'s `ARROW_AREA`), whatever its font.
+const ARROW_AREA: f32 = 17.0;
 
 fn clips_overflow(style: &ComputedStyle) -> bool {
     style.clips_contents()

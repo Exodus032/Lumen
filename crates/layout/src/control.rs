@@ -35,8 +35,8 @@ use lumen_common::geom::{Edges, Point, Size};
 use lumen_common::layout::{BarFill, CaretLine, SCROLLBAR_WIDTH, Widget};
 use lumen_common::style::{
     Appearance, BorderStyle, Color, ColorScheme, ComputedStyle, Direction, Display, FontWeight,
-    LengthPercentage, LengthPercentageAuto, Overflow, PseudoElement, ScrollbarWidth, StyleMap,
-    TextAlign, Visibility, WhiteSpace,
+    LengthPercentage, LengthPercentageAuto, LineHeight, Overflow, PseudoElement, ScrollbarWidth,
+    StyleMap, TextAlign, Visibility, WhiteSpace,
 };
 use lumen_common::text::{ControlCharWidths, FontDescriptor, ShapedText, TextSystem};
 use taffy::{AvailableSpace, LayoutPartialTree, NodeId, ResolveOrZero, RunMode};
@@ -54,7 +54,9 @@ const ROW_PADDING: f32 = 2.0;
 /// Natural size of checkboxes and radio buttons.
 const CHECK_SIZE: f32 = 13.0;
 /// Natural size of range inputs.
-const RANGE_SIZE: (f32, f32) = (129.0, 16.0);
+pub(crate) const RANGE_SIZE: (f32, f32) = (129.0, 16.0);
+/// Width and height of the browser's own slider thumb.
+pub(crate) const SLIDER_THUMB: f32 = 16.0;
 
 /// What kind of control an element renders as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +475,42 @@ fn line_width(ic: &InlineContent) -> f32 {
         .sum()
 }
 
+fn finite(v: Option<&str>) -> Option<f32> {
+    v.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// The least and the greatest value of an `<input type=range>`.
+fn slider_limits(e: &ElementData) -> (f32, f32) {
+    let min = finite(e.attr("min")).unwrap_or(0.0);
+    (min, finite(e.attr("max")).unwrap_or(100.0).max(min))
+}
+
+/// Where the thumb of an `<input type=range>` is on its way.
+pub(crate) fn slider_fraction(doc: &Document, id: DomId, e: &ElementData) -> f32 {
+    let (min, max) = slider_limits(e);
+    let stored = doc.control(id).and_then(|s| s.value.as_deref());
+    let value = finite(stored.or(e.attr("value")))
+        .unwrap_or(min + (max - min) / 2.0)
+        .clamp(min, max);
+    if max > min {
+        (value - min) / (max - min)
+    } else {
+        0.0
+    }
+}
+
+/// The color of the browser's own slider thumb.
+pub(crate) fn slider_accent(doc: &Document, id: DomId, style: &ComputedStyle) -> Color {
+    if doc.element_state(id).contains(ElementState::DISABLED) {
+        return Color::rgb(0xC5, 0xC5, 0xC5);
+    }
+    style.accent_color.unwrap_or(match style.color_scheme {
+        ColorScheme::Light => Color::rgb(0x00, 0x75, 0xFF),
+        ColorScheme::Dark => Color::rgb(0x99, 0xC8, 0xFF),
+    })
+}
+
 /// Build the control box for element `id` (with taffy style `ts`).
 pub(crate) fn build(
     cx: &mut Ctx<'_, '_>,
@@ -520,27 +558,20 @@ pub(crate) fn build(
                 },
                 (true, _) => Widget::Radio { checked },
             };
-            cb.natural = (CHECK_SIZE, CHECK_SIZE);
+            cb.natural = if auto {
+                (CHECK_SIZE, CHECK_SIZE)
+            } else {
+                (0.0, 0.0)
+            };
             cb.baseline = false;
             cb.lift = Some(0.0);
         }
         ControlKind::Range => {
-            let num = |v: Option<&str>| {
-                v.and_then(|v| v.trim().parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-            };
-            let min = num(e.attr("min")).unwrap_or(0.0);
-            let max = num(e.attr("max")).unwrap_or(100.0).max(min);
-            let value = num(stored_value.or(e.attr("value")))
-                .unwrap_or(min + (max - min) / 2.0)
-                .clamp(min, max);
+            let num = finite;
+            let (min, max) = slider_limits(e);
             if auto {
                 cb.widget = Widget::Range {
-                    fraction: if max > min {
-                        (value - min) / (max - min)
-                    } else {
-                        0.0
-                    },
+                    fraction: slider_fraction(doc, id, e),
                 };
             }
             cb.natural = RANGE_SIZE;
@@ -769,29 +800,43 @@ pub(crate) fn build(
                 })
                 .or_else(|| options().next());
             let font = FontDescriptor::from_style(style);
+            let width_of = |o: DomId| {
+                let label = option_label(doc, o);
+                cx.text.shape(&label, &font).width
+                    + style.letter_spacing * label.chars().count() as f32
+            };
             // The widest label only matters without a fixed CSS width.
             let widest = if matches!(style.width, LengthPercentageAuto::Px(_)) {
                 0.0
             } else if fits {
                 // Only the label shown.
-                selected.map_or(0.0, |o| cx.text.shape(&option_label(doc, o), &font).width)
+                selected.map_or(0.0, width_of)
             } else {
-                options()
-                    .map(|o| cx.text.shape(&option_label(doc, o), &font).width)
-                    .fold(0.0, f32::max)
+                options().map(width_of).fold(0.0, f32::max)
             };
+            // Like Chrome: a native drop-down ignores `line-height`, and
+            // `normal` is the font's height without its line gap.
+            let height = if auto || style.line_height == LineHeight::Normal {
+                strut.ascent + strut.descent
+            } else {
+                line
+            };
+            cb.natural = (widest.ceil(), height);
             if auto {
                 // Chrome's `PopupInternalPadding*`: 4 px at the start, the
                 // arrow at the end, 1 px above and below the label.
                 cb.widget = Widget::Dropdown;
-                cb.end_reserve = arrow_area(style.font_size);
+                cb.end_reserve = ARROW_AREA;
                 cb.start_reserve = MENU_LIST_START;
-                cb.natural.1 += 2.0 * MENU_LIST_BLOCK;
+                cb.natural = (
+                    widest.floor() + cb.start_reserve + cb.end_reserve,
+                    height + 2.0 * MENU_LIST_BLOCK,
+                );
             }
-            cb.natural.0 = widest + cb.start_reserve + cb.end_reserve;
             if let Some(sel) = selected {
                 let label = option_label(doc, sel);
-                let vs = inner_style(style, WhiteSpace::Pre);
+                let mut vs = inner_style(style, WhiteSpace::Pre);
+                Arc::make_mut(&mut vs).line_height = LineHeight::Px(height);
                 let mut run = RunBuilder::new(cx.text, &vs);
                 if !label.is_empty() {
                     run.push_generated(id, &label, &vs);
@@ -1058,10 +1103,8 @@ const SPIN_BUTTON: f32 = 15.0;
 const MENU_LIST_START: f32 = 4.0;
 const MENU_LIST_BLOCK: f32 = 1.0;
 
-/// Width reserved for the drop-down arrow of a `<select>`.
-pub(crate) fn arrow_area(font_size: f32) -> f32 {
-    (font_size * 1.25).max(12.0).round()
-}
+/// Width reserved for the drop-down arrow of a `<select>`, whatever its font.
+pub(crate) const ARROW_AREA: f32 = 17.0;
 
 /// Inner text of a text field or textarea; fills `cb.text` and the natural size.
 fn build_text(

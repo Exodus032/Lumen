@@ -770,7 +770,7 @@ impl Engine {
                 event_path(&st.doc, element).find(|&n| {
                     st.doc
                         .element(n)
-                        .is_some_and(|e| is_focusable(e) || is_open_dialog(e))
+                        .is_some_and(|e| is_focusable(e) || is_dialog(e))
                 })
             });
             if self.base_picker_press(element) {
@@ -1594,10 +1594,10 @@ fn element_chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
 
 /// Focusable per PLAN.md §8.2: `a[href]`, `area[href]`, enabled form
 /// controls, `[tabindex]`, editing hosts.
-/// An open `<dialog>`: Chrome focuses it for a press on its own area or
-/// its backdrop (not a sequential focus stop).
-fn is_open_dialog(el: &ElementData) -> bool {
-    el.namespace == Namespace::Html && el.name == "dialog" && el.has_attr("open")
+/// A `<dialog>`: Chrome focuses it for a press on its own area or its
+/// backdrop, open or shown another way (not a sequential focus stop).
+fn is_dialog(el: &ElementData) -> bool {
+    el.namespace == Namespace::Html && el.name == "dialog"
 }
 
 /// A `tabindex` value (HTML's rules for parsing integers: `1a` is 1).

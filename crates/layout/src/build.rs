@@ -24,14 +24,15 @@ use lumen_common::dom::{
 use lumen_common::embed::Embedded;
 use lumen_common::flow::WritingMode;
 use lumen_common::forms::InputType;
+use lumen_common::geom::Edges;
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::{BarFill, CssImageMap, ImageMap};
 use lumen_common::media::VideoMap;
 use lumen_common::style::{
-    Appearance, BorderCollapse, BorderImageSource, BorderStyle, BoxSizing, Color, ComputedStyle,
-    Content, Direction, Display, Float, GradientLayer, LayerGeometry, LengthPercentage,
-    LengthPercentageAuto, LineHeight, ListStylePosition, ListStyleType, Overflow, Position,
-    PseudoElement, StyleMap, TableLayout, TextAlign, TextBoxTrim, WhiteSpace,
+    Appearance, BorderCollapse, BorderImageSource, BorderStyle, BoxSizing, CalcLength, Color,
+    ComputedStyle, Content, CornerRadius, Direction, Display, Float, GradientLayer, LayerGeometry,
+    LengthPercentage, LengthPercentageAuto, LineHeight, ListStylePosition, ListStyleType, Overflow,
+    Position, PseudoElement, StyleMap, TableLayout, TextAlign, TextBoxTrim, WhiteSpace,
 };
 use lumen_common::text::{FontDescriptor, FontMetrics, ShapedText, TextSystem};
 use taffy::NodeId;
@@ -42,7 +43,7 @@ use crate::convert::{self, Conv, Inner, Role};
 use crate::fallback::{self, Fallback};
 use crate::generated::{Generated, marker_text};
 use crate::inline_build::{RunBuilder, first_letter_range};
-use crate::keep::{Keeper, Kept, flags};
+use crate::keep::{Keeper, Kept, Outside, flags};
 use crate::subtree;
 use crate::table::{self, CellInfo, RowInfo, TableData};
 use lumen_common::media::ControlsBar;
@@ -437,12 +438,15 @@ impl<'a> Builder<'a> {
             return None;
         }
         self.counters.skip_content(record.ends);
+        let is_button = |e: &ElementData| e.namespace == Namespace::Html && e.name == "button";
         Some(self.tree.push(BoxNode::new(
             BoxKind::Kept(Kept {
                 el: id,
                 first: record.first,
                 flags: record.flags,
                 outside: record.outside,
+                button: record.outside == Outside::Block
+                    && self.doc.element(id).is_some_and(is_button),
             }),
             Some(id),
             style.clone(),
@@ -923,6 +927,102 @@ impl<'a> Builder<'a> {
         self.tree.push(node)
     }
 
+    /// An `<input type=range>` styled by the page: a thumb in a track,
+    /// which is centred in the control.
+    fn build_slider(
+        &mut self,
+        id: DomId,
+        e: &ElementData,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+    ) -> NodeId {
+        let value = control::slider_fraction(self.doc, id, e);
+        let part = |b: &Self, which: PseudoElement| match b.pseudo(id, which) {
+            Some(s) => (*s).clone(),
+            None => ComputedStyle {
+                display: Display::Block,
+                box_sizing: BoxSizing::BorderBox,
+                ..ComputedStyle::inherit_from(style)
+            },
+        };
+        let own = |b: &Self| b.pseudo(id, PseudoElement::SliderThumb);
+        let mut thumb = match own(self).filter(|s| s.appearance != Appearance::Auto) {
+            Some(s) => (*s).clone(),
+            // Chrome's own, at the size the page gives it.
+            None => {
+                let mut s = part(self, PseudoElement::SliderThumb);
+                if own(self).is_none() {
+                    s.width = LengthPercentageAuto::Px(control::SLIDER_THUMB);
+                    s.height = LengthPercentageAuto::Px(control::SLIDER_THUMB);
+                }
+                s.background_color = control::slider_accent(self.doc, id, style);
+                s.background_gradients = Arc::from([]);
+                s.background_layers = Arc::from([]);
+                s.background_image = None;
+                s.border_width = Edges::all(0.0);
+                let round = LengthPercentage::Percent(0.5);
+                s.border_radius = [CornerRadius { x: round, y: round }; 4];
+                s
+            }
+        };
+        // The thumb travels the track's width less its own.
+        let along = match style.direction {
+            Direction::Rtl => 1.0 - value,
+            Direction::Ltr => value,
+        };
+        let (px, percent) = match thumb.width {
+            LengthPercentageAuto::Px(w) => (w, 0.0),
+            LengthPercentageAuto::Percent(p) => (0.0, p),
+            _ => (0.0, 1.0),
+        };
+        let gone = |part: f32| {
+            LengthPercentageAuto::Calc(CalcLength::linear(-part * px, part * (1.0 - percent)))
+        };
+        thumb.margin.left = gone(along);
+        thumb.margin.right = gone(1.0 - along);
+        let track = part(self, PseudoElement::SliderTrack);
+        let role = Role {
+            in_flow_parent: true,
+            replaced: false,
+        };
+        let mut children = Vec::new();
+        for (s, stretched) in [(thumb, false), (track, true)] {
+            if s.display == Display::None {
+                continue;
+            }
+            let s = Arc::new(s);
+            let mut ts = self.taffy_style(&s, Inner::Flow, role);
+            if stretched {
+                ts.flex_grow = 1.0;
+                ts.flex_basis = taffy::Dimension::length(0.0);
+                ts.min_size.width = taffy::LengthPercentageAuto::length(0.0);
+                // (Margins of the thumb stay inside.)
+                ts.contain = taffy::Contain::LAYOUT;
+            }
+            let mut node = BoxNode::new(BoxKind::Block, None, s, ts);
+            node.children = std::mem::take(&mut children);
+            children.push(self.tree.push(node));
+        }
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: true,
+        };
+        let mut ts = self.taffy_style(style, Inner::Flex, role);
+        ts.flex_direction = taffy::FlexDirection::Row;
+        ts.flex_wrap = taffy::FlexWrap::NoWrap;
+        ts.align_items = taffy::AlignItems::CENTER;
+        if style.width.is_auto() {
+            let sides = match style.box_sizing {
+                BoxSizing::ContentBox => 0.0,
+                BoxSizing::BorderBox => style.border_width.left + style.border_width.right,
+            };
+            ts.size.width = taffy::Dimension::length(control::RANGE_SIZE.0 + sides);
+        }
+        let mut node = BoxNode::new(BoxKind::Flex, Some(id), style.clone(), ts);
+        node.children = children;
+        self.tree.push(node)
+    }
+
     /// What an image that did not load shows in its place.
     fn build_fallback(
         &mut self,
@@ -1378,6 +1478,13 @@ impl<'a> Builder<'a> {
             self.first_line = None;
             self.first_letter = None;
             return self.build_turned(id, e, style, parent, mode);
+        }
+        if e.is("input")
+            && InputType::of(e) == Some(InputType::Range)
+            && (style.appearance != Appearance::Auto
+                || self.pseudo(id, PseudoElement::SliderTrack).is_some())
+        {
+            return self.build_slider(id, e, style, parent);
         }
         if let Some(kind) = self.control(e, style) {
             self.first_line = None;
@@ -2285,6 +2392,13 @@ impl<'a> Builder<'a> {
     fn place_box(&mut self, b: NodeId, style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {
         let text = self.text;
         if is_out_of_flow(style) {
+            // An inline-level box stands on the line, though nothing may
+            // follow to make it one; a block-level one after such stays
+            // behind it (boxes are positioned in the order of the document,
+            // which anchors rely on).
+            let line = flow.run.as_ref();
+            let on_line = style.float == Float::None
+                && (!style.block_origin || line.is_some_and(|r| !r.out_of_flow.is_empty()));
             match flow.run.as_mut() {
                 Some(run) if run.significant => {
                     if style.float != Float::None
@@ -2295,9 +2409,7 @@ impl<'a> Builder<'a> {
                         run.push_abs(b);
                     }
                 }
-                // An inline-level box stands on the line, though nothing may
-                // follow to make it one.
-                _ if style.float == Float::None && !style.block_origin => flow
+                _ if on_line => flow
                     .run
                     .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
                     .push_abs(b),

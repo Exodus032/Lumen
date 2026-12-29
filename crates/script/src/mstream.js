@@ -266,7 +266,7 @@ const chooseAudio = (devices, cons) => {
   return { device: best, echo, gain: flag('autoGainControl', echo), noise: flag('noiseSuppression', echo), channels };
 };
 // --- errors --------------------------------------------------------------------
-class OverconstrainedError extends G.DOMException {
+class OverconstrainedError extends I.ours.DOMException {
   constructor(constraint, message = '') {
     needArgs(arguments.length, 1, 'OverconstrainedError');
     super(message, 'OverconstrainedError');
@@ -754,7 +754,7 @@ class BlobEvent extends Event {
   #data; #timecode;
   constructor(type, init) {
     needArgs(arguments.length, 2, 'BlobEvent');
-    if (init == null || !(init.data instanceof G.Blob)) throw new TypeError("Failed to construct 'BlobEvent': Failed to read the 'data' property from 'BlobEventInit': " + (init?.data === undefined ? 'Required member is undefined.' : "Failed to convert value to 'Blob'."));
+    if (init == null || !(init.data instanceof I.ours.Blob)) throw new TypeError("Failed to construct 'BlobEvent': Failed to read the 'data' property from 'BlobEventInit': " + (init?.data === undefined ? 'Required member is undefined.' : "Failed to convert value to 'Blob'."));
     super(type, init);
     this.#data = init.data;
     this.#timecode = Number(init.timecode ?? 0);
@@ -849,7 +849,7 @@ I.recorderEvent = (id, kind, value) => {
     dispatch(r, new Event('start'));
   } else if (kind === 'data') {
     const now = G.performance.now(), first = k.first ?? (k.first = now);
-    dispatch(r, new BlobEvent('dataavailable', { data: new G.Blob([value], { type: k.type }), timecode: now - first }));
+    dispatch(r, new BlobEvent('dataavailable', { data: new I.ours.Blob([value], { type: k.type }), timecode: now - first }));
   } else if (kind === 'error') {
     k.state = 'inactive';
     k.unwatch();
