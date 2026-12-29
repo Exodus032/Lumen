@@ -906,3 +906,25 @@ fn modules_wait_for_their_imports() {
         ]
     );
 }
+
+/// An address script makes while the page loads is no place to scroll to
+/// (PyPI's tabs).
+#[test]
+fn fragments_made_while_loading_do_not_scroll() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><div style=height:3000px></div><p id=there>x</p><img src=slow.png>
+                 <script>addEventListener('load', () => setTimeout(() => console.log('at ' + scrollY), 100));
+                 addEventListener('DOMContentLoaded', () => setTimeout(() => { history.replaceState(0, '', '#there'); console.log('moved'); }))</script>",
+            ),
+            ("slow.png", "image/png", ""),
+        ],
+        &["slow.png"],
+    );
+    tab.until("moved");
+    tab.answer("slow.png");
+    tab.until("at 0");
+}

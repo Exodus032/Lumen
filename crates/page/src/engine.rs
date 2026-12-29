@@ -622,6 +622,8 @@ pub(crate) struct Engine {
     /// The load in flight goes to its URL's fragment (it does not restore a
     /// session-history entry).
     pub(crate) load_fragment: bool,
+    /// That fragment. (Script may give the page another address meanwhile.)
+    pub(crate) loaded_fragment: Option<String>,
     /// The session-history entry of the next `Navigate`.
     pub(crate) next_entry: Option<SessionEntry>,
     /// A frame's next `Navigate` makes no entry of the tab's history.
@@ -864,6 +866,7 @@ impl Engine {
             frames_deadline: None,
             load_scrolled: None,
             load_fragment: true,
+            loaded_fragment: None,
             next_entry: None,
             replaces: false,
             push_from: None,
