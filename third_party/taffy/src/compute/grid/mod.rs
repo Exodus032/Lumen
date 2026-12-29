@@ -428,6 +428,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Determine if the grid has any baseline aligned items
     let has_baseline_aligned_item = items.iter().any(|item| item.participates_in_baseline_alignment());
 
+    // The only row of a container with a definite height will be stretched to that height: percentage heights
+    // resolve against it while columns are sized too, as after the re-run below, which a size request does not get to.
+    let only_row_height = inner_node_size.height.filter(|_| {
+        let mut tracks = rows.iter().filter(|track| track.kind == GridTrackKind::Track);
+        let is_auto = |track: &GridTrack| track.max_track_sizing_function.is_auto();
+        align_content == AlignContent::STRETCH && tracks.next().is_some_and(is_auto) && tracks.next().is_none()
+    });
+
     // Run track sizing algorithm for Inline axis
     track_sizing_algorithm(
         tree,
@@ -441,8 +449,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         &mut columns,
         &mut rows,
         &mut items,
-        |track: &GridTrack, parent_size: Option<f32>, tree: &Tree| {
-            track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis))
+        &|track: &GridTrack, parent_size: Option<f32>, tree: &Tree| {
+            track
+                .max_track_sizing_function
+                .definite_value(parent_size, |val, basis| tree.calc(val, basis))
+                .or(only_row_height.filter(|_| track.kind == GridTrackKind::Track))
         },
         has_baseline_aligned_item,
     );
@@ -474,7 +485,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         &mut rows,
         &mut columns,
         &mut items,
-        |track: &GridTrack, _, _| Some(track.base_size),
+        &|track: &GridTrack, _, _| Some(track.base_size),
         false, // TODO: Support baseline alignment in the vertical axis
     );
     let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
@@ -592,7 +603,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             &mut columns,
             &mut rows,
             &mut items,
-            |track: &GridTrack, _, _| Some(track.base_size),
+            &|track: &GridTrack, _, _| Some(track.base_size),
             has_baseline_aligned_item,
         );
 
@@ -641,7 +652,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             &mut rows,
             &mut columns,
             &mut items,
-            |track: &GridTrack, _, _| Some(track.base_size),
+            &|track: &GridTrack, _, _| Some(track.base_size),
             false, // TODO: Support baseline alignment in the vertical axis
         );
     }

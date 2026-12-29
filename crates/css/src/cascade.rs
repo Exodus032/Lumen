@@ -8414,8 +8414,20 @@ impl<'b, 'a> Builder<'b, 'a> {
         // `<select>`, `<textarea>`, …) is atomic: `inline` computes to
         // `inline-block`.
         let control = self.pseudo.is_none() && is_appearance_control(self.el);
-        if control && s.appearance == Appearance::Auto && s.display == Display::Inline {
-            s.display = Display::InlineBlock;
+        if control {
+            // (Nor is any the box of a table: GOV.UK's search field is a
+            // `table-cell`.)
+            s.display = match s.display {
+                Display::Inline if s.appearance == Appearance::Auto => Display::InlineBlock,
+                Display::Table => Display::Block,
+                Display::InlineTable
+                | Display::TableRowGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn => Display::InlineBlock,
+                other => other,
+            };
         }
         s.native_frame &= control;
         // The native check box and radio button have no frame of their own:

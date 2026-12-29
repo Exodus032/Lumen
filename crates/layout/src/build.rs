@@ -169,11 +169,13 @@ fn is_out_of_flow(style: &ComputedStyle) -> bool {
     matches!(style.position, Position::Absolute | Position::Fixed) || style.float != Float::None
 }
 
-fn is_table_part(display: Display) -> bool {
+/// Whether `id` is a part of a table (a replaced element never is: it stays
+/// the block it would be alone, as in Chrome).
+fn is_table_part(doc: &Document, id: DomId, display: Display) -> bool {
     matches!(
         display,
         Display::TableRowGroup | Display::TableRow | Display::TableCell | Display::TableCaption
-    )
+    ) && !doc.is_replaced(id)
 }
 
 fn is_whitespace(t: &str) -> bool {
@@ -268,6 +270,8 @@ fn svg_replaced(
         (None, None, Some(_)) => None,
         (w, h, None) => Some((w.unwrap_or(300.0), h.unwrap_or(150.0))),
     };
+    // (The size of one without a `viewBox` is no ratio, unless it is whole.)
+    let ratio = ratio.or((w.is_none() || h.is_none()).then_some(0.0));
     Replaced {
         image,
         natural,
@@ -1494,16 +1498,17 @@ impl<'a> Builder<'a> {
                 replaced: true,
             };
             let mut ts = self.taffy_style(style, Inner::Flow, role);
-            // An aspect ratio makes a positioned control as tall or wide as
-            // its insets say, but does not take its own width from it.
-            if style.aspect_ratio.is_some() {
-                if is_out_of_flow(style) {
-                    ts.item_is_replaced = false;
-                } else if style.width == LengthPercentageAuto::Auto
-                    && style.height != LengthPercentageAuto::Auto
-                {
-                    ts.aspect_ratio = None;
-                }
+            // A positioned control is as tall and wide as its insets say
+            // (since Chromium 150).
+            if matches!(style.position, Position::Absolute | Position::Fixed) {
+                ts.item_is_replaced = false;
+            }
+            // It does not take its own width from an aspect ratio.
+            if !is_out_of_flow(style)
+                && style.width == LengthPercentageAuto::Auto
+                && style.height != LengthPercentageAuto::Auto
+            {
+                ts.aspect_ratio = None;
             }
             let mut cx = control::Ctx {
                 doc: self.doc,
@@ -1652,8 +1657,7 @@ impl<'a> Builder<'a> {
         if button
             && role.in_flow_parent
             && style.width == LengthPercentageAuto::Auto
-            && (style.aspect_ratio.is_none()
-                || !matches!(style.position, Position::Absolute | Position::Fixed))
+            && !matches!(style.position, Position::Absolute | Position::Fixed)
         {
             // A block-level button is a widget: `width: auto` shrink-wraps
             // its content instead of filling the line (Photopea's
@@ -2342,7 +2346,7 @@ impl<'a> Builder<'a> {
         let mut parts: Vec<DomId> = Vec::new();
         for &child in children {
             match self.style(child) {
-                Some(s) if is_table_part(s.display) => {
+                Some(s) if is_table_part(doc, child, s.display) => {
                     parts.push(child);
                     continue;
                 }
@@ -3061,7 +3065,7 @@ impl<'a> Builder<'a> {
         let mut parts: Vec<DomId> = Vec::new();
         for child in doc.layout_children(parent) {
             if let Some(s) = self.style(child)
-                && is_table_part(s.display)
+                && is_table_part(doc, child, s.display)
             {
                 parts.push(child);
                 continue;
