@@ -32,7 +32,7 @@ use std::sync::{Mutex, PoisonError};
 
 use lumen_common::Result;
 use lumen_common::display::{
-    DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer, Repaint,
+    DisplayList, DisplayListBuilder, FrameBufferMut, Moving, RasterParams, Rasterizer, Repaint,
 };
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect};
@@ -153,6 +153,24 @@ impl Rasterizer for Painter {
     ) {
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         raster::rasterize(&mut scratch, list, text, target, params);
+    }
+
+    fn rasterize_moving(
+        &self,
+        list: &DisplayList,
+        text: &dyn TextSystem,
+        target: &mut FrameBufferMut<'_>,
+        page: &RasterParams,
+        regions: &[Rect],
+        moving: &Moving<'_>,
+    ) {
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        raster::rasterize_moving(&mut scratch, list, text, target, page, regions, moving);
+    }
+
+    fn rest(&self) {
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        scratch.rest();
     }
 }
 

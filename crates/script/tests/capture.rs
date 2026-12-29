@@ -446,6 +446,15 @@ fn a_canvas_capture_shows_what_is_drawn_until_it_is_tainted() {
     ] {
         assert_eq!(p.answer(&format!("c.captureStream({value})")), message);
     }
+    // While nothing is drawn it looks now and then, not all the time.
+    std::thread::sleep(Duration::from_millis(100));
+    let again = (0..40).filter(|_| {
+        let now = Instant::now();
+        p.f.ctx.run_pending(now);
+        p.f.ctx.next_wakeup().is_some_and(|t| t <= now)
+    });
+    let again = again.count();
+    assert!(again < 20, "at once again {again} times of 40");
     p.f.run("c.width = 100;");
     p.wait("v.videoWidth === 100");
 }
