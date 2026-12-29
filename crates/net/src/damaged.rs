@@ -415,8 +415,17 @@ lumen_damage::checks! {
         .quick(5000)
         .run(|bytes| {
             // Whatever is taken is what was written, up to unused bytes.
-            if let Some(entry) = disk::read_sample(bytes, CACHE_KEY) {
+            if let Some(entry) = disk::read_sample(bytes, CACHE_KEY, cache_entry().fresh_until) {
                 assert_eq!(entry, cache_entry());
+            }
+        });
+    http_cache_index => Check::new([disk::sample_index()])
+        .memory(4)
+        .quick(5000)
+        .run(|bytes| {
+            let written = disk::sample_index();
+            for record in disk::read_index(bytes) {
+                assert!(written.chunks(record.len()).any(|r| r == record));
             }
         });
     headers => Check::texts(COOKIES)

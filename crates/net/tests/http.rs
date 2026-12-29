@@ -1720,22 +1720,24 @@ fn the_disk_cache_keeps_to_its_owner() {
     let dir = std::env::temp_dir().join(format!("lumen-cache-owner-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let profile = || NetFetcher::new().with_cache_dir(dir.clone());
-    let files = || {
-        let folders = std::fs::read_dir(&dir).into_iter().flatten().flatten();
-        let files = folders.flat_map(|folder| std::fs::read_dir(folder.path()).unwrap());
-        let paths = files.flatten().map(|file| file.path());
-        let done = paths.filter(|path| path.extension().is_none());
-        done.map(|path| std::fs::read(path).unwrap_or_default())
+    let files = |kind: &str| {
+        let files = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        let paths = files.map(|file| file.path());
+        let of_kind = paths.filter(|path| path.extension().is_some_and(|e| e == kind));
+        of_kind
+            .map(|path| std::fs::read(path).unwrap_or_default())
             .collect::<Vec<_>>()
     };
+    // (An index has 60 bytes for each.)
+    let entries = || files("index").iter().map(|f| f.len() / 60).sum::<usize>();
     let wait_for = |n: usize| {
         for _ in 0..2000 {
-            if files().len() == n {
+            if entries() == n {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        panic!("{} files instead of {n}", files().len());
+        panic!("{} entries instead of {n}", entries());
     };
     let under = |top: &str| Request {
         top_level: Some(Url::parse(top).unwrap()),
@@ -1769,9 +1771,11 @@ fn the_disk_cache_keeps_to_its_owner() {
 
     later.fetch(&get(server.url("/cookie"))).unwrap();
     wait_for(3);
-    assert!(!files().iter().any(|f| f.windows(6).any(|w| w == b"secret")));
+    let packs = files("pack");
+    assert!(packs.iter().any(|f| f.windows(6).any(|w| w == b"cookie")));
+    assert!(!packs.iter().any(|f| f.windows(6).any(|w| w == b"secret")));
     later.clear_cache();
-    assert_eq!(files().len(), 0);
+    assert!(!dir.exists());
     profile().fetch(&under("https://one.test/")).unwrap();
     assert_eq!(server.hits("/a"), 6);
     let _ = std::fs::remove_dir_all(&dir);
