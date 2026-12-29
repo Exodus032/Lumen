@@ -4516,26 +4516,10 @@ impl ScriptHost for DocState {
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
         }
-
-        if self.layout.has_sticky()
-            && let Some(shifts) = self.layout.sticky_shifts()
-        {
-            let mut parent = vec![usize::MAX; shifts.len()];
-            for (i, f) in self.layout.fragments.iter().enumerate() {
-                for c in &f.children {
-                    if let Some(p) = parent.get_mut(c.index()) {
-                        *p = i;
-                    }
-                }
-            }
-            let mut i = first;
-            while let Some(shift) = shifts.get(i) {
-                for r in [&mut rect, &mut padding] {
-                    r.x += shift.x;
-                    r.y += shift.y;
-                }
-                i = parent[i];
-            }
+        let moved = self.layout.sticky_offset(first, &self.geometry);
+        for r in [&mut rect, &mut padding] {
+            r.x += moved.x;
+            r.y += moved.y;
         }
         Some((rect, padding))
     }
