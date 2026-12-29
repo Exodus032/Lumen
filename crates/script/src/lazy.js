@@ -8856,7 +8856,8 @@ const { ID } = I;
 // objects with getters (`id`, `stack`, `toString`) and treat a call as
 // "devtools open" (Cloudflare Turnstile then fails).
 const gopd = Object.getOwnPropertyDescriptor, gpo = Object.getPrototypeOf;
-const errorStack = gopd(new Error(), 'stack').get;
+// (An error of the engine: the page may have replaced `Error`.)
+const errorStack = (() => { try { return null.x; } catch (e) { return gopd(e, 'stack').get; } })();
 const isProxyFree = v => { try { return !N.isProxy(v); } catch (_) { return false; } };
 // The value of property `k` found on `o` or its prototypes if it is a data
 // property (the platform's own `stack` getter is called too); else undefined.

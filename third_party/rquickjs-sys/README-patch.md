@@ -10,6 +10,8 @@ passes `-mno-red-zone` on Windows (see "Interpreter speed"). Added in
 
 Do not add atoms to `quickjs-atom.h` or change opcodes: the bytecode in
 `builtin-*.h` and Lumen's code cache number them.
+The three `builtin-*.h` are made by `qjsc -C -ss` built from this directory; they
+have to be made again when `BC_VERSION` changes.
 
 ## Async module evaluation: hanging `import()` of an async cycle
 
