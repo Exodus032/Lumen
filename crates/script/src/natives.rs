@@ -5213,6 +5213,9 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         }
         host.set_session_entry(entry);
         host.document_mut().url = url.clone();
+        if let Some(client) = sh.sw_client.borrow().as_ref() {
+            client.moved(&url);
+        }
         host.emit(EngineEvent::HistoryUpdate {
             url,
             replace,

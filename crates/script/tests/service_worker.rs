@@ -442,6 +442,32 @@ self.addEventListener('fetch', e => {
     );
 }
 
+/// `clientId` names the document that asks, also after `pushState` and with a
+/// fragment in its address.
+#[test]
+fn a_request_names_its_client_wherever_the_page_went() {
+    const SW: &str = "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => e.respondWith((async () => new Response(String(!!(await clients.get(e.clientId)))))()));";
+    let engine = ScriptEngine::new();
+    let files = MapFetcher::new().with("https://example.com/sw.js", "text/javascript", SW);
+    let rec = Arc::new(Recorder::new(files));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run(
+        "var got = '';
+         navigator.serviceWorker.addEventListener('controllerchange', async () => {
+           const ask = async () => (await fetch('/x')).text(), out = [await ask()];
+           for (const url of ['#a', '/other?b#c']) { history.pushState(null, '', url); out.push(await ask()); }
+           got = out.join();
+         });
+         navigator.serviceWorker.register('/sw.js');",
+    );
+    assert!(
+        wait_until(&mut f, Duration::from_secs(15), "got", "true,true,true"),
+        "{}",
+        f.eval("got")
+    );
+}
+
 /// Blob values stored in service-worker-realm IndexedDB come back as real
 /// Blobs (`Response` in the fetch handler returns their text).
 #[test]

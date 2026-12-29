@@ -1028,8 +1028,10 @@ impl JsContext {
     fn meet_service_workers(&self) {
         let s = &self.shared;
         if let Some(client) = s.sw_client.borrow().as_ref() {
-            let view = s.host.borrow().viewport();
+            let host = s.host.borrow();
+            let view = host.viewport();
             client.set_view(view.visible, view.focused);
+            client.moved(&host.document().url);
             return;
         }
         if !s.sw_checked.replace(true)

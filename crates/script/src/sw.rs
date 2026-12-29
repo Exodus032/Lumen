@@ -434,6 +434,8 @@ pub(crate) struct SwClient {
     visible: AtomicBool,
     focused: AtomicBool,
     pub url: Url,
+    /// Its [`address`] now (`pushState`): its requests are known by it.
+    at: Mutex<String>,
     pub origin: String,
     queue: Mutex<Vec<ClientMsg>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -475,6 +477,14 @@ impl SwClient {
             flag(&self.visible),
             flag(&self.focused),
         ]
+    }
+
+    /// Its document is at `url`.
+    pub(crate) fn moved(&self, url: &Url) {
+        let mut at = self.at.lock().unwrap();
+        if *at != address(url) {
+            address(url).clone_into(&mut at);
+        }
     }
 
     pub(crate) fn set_view(&self, visible: bool, focused: bool) {
@@ -1025,7 +1035,9 @@ impl ServiceWorkers {
         };
         let reserved = {
             let mut reserved = self.reserved.lock().unwrap();
-            let at = reserved.iter().position(|(at, _)| *at == url);
+            let at = reserved
+                .iter()
+                .position(|(at, _)| address(at) == address(&url));
             at.map(|at| reserved.remove(at).1)
         };
         let client = Arc::new(SwClient {
@@ -1036,6 +1048,7 @@ impl ServiceWorkers {
             visible: AtomicBool::new(false),
             focused: AtomicBool::new(false),
             origin,
+            at: Mutex::new(address(&url).to_owned()),
             url,
             queue: Mutex::new(Vec::new()),
             waker,
@@ -1224,7 +1237,10 @@ impl ServiceWorkers {
             .filter(|_| !navigation)
             .and_then(|url| {
                 let clients = self.live_clients();
-                let client = clients.iter().rev().find(|c| c.url == *url);
+                let client = clients
+                    .iter()
+                    .rev()
+                    .find(|c| *c.at.lock().unwrap() == address(url));
                 client.map(|c| c.uuid.clone())
             });
         let resulting = navigation.then(|| {
@@ -1418,6 +1434,12 @@ fn controlled_client(request: &Request) -> Option<&Url> {
         .as_ref()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .or(request.top_level.as_ref())
+}
+
+/// `url` without its fragment.
+fn address(url: &Url) -> &str {
+    let s = url.as_str();
+    s.split_once('#').map_or(s, |(address, _)| address)
 }
 
 /// A random (version 4) UUID.
