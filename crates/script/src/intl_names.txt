@@ -1,0 +1,1644 @@
+=am
+cSLL የሴራሊዎን ሊዎን (1964—2022)
+las አሳሜዝ
+lbh ቦጅፑሪ
+lcy ዌልሽ
+lde ጀርመንኛ
+les ስፓኒሽ
+lfi ፊንላንድኛ
+lga አየርላንድኛ
+lgd የስኮትላንድ ጌይሊክ
+lgl ጋሊሺያንኛ
+lhe ዕብራይስጥ
+lhi ሕንድኛ
+lht ሃይትኛ ክሮሌ
+lhy አርሜንኛ
+lid ኢንዶኔዥያኛ
+lin ኢንዶኔዥያኛ
+liw ዕብራይስጥ
+ljv ጃቫኛ
+ljw ጃቫኛ
+lka ጆርጂያንኛ
+lkm ክመር
+lkn ካናዳ
+lku ኩርድሽ
+lky ክይርግይዝ
+llb ሉክሰምበርግኛ
+lln ሊንጋላ
+llt ሊቱዌንያኛ
+llv ላትቪያኛ
+lmg ማላጋስይ
+lmi ማኦሪ
+lmk ሜቄዶንኛ
+lml ማላያላም
+lmo ሮማኒያኛ
+lmr ማራቲ
+lms ማላይ
+lmt ማልቲዝኛ
+lno ኖርዌይኛ
+loc ኦሲታን
+lom ኦሮሚኛ
+lor ኦዲያ
+lpl ፖሊሽ
+lps ፓሽቶ
+lqu ኩዌቹዋ
+lro ሮማኒያኛ
+lrw ኪንያርዋንዳ
+lsa ሳንስክሪት
+lsd ሲንዲ
+lsh ሰርብያኛ (ላቲን)
+lsi ሲንሃላ
+lsl ስሎቬንኛ
+lsm ሳሞኣን
+lsn ሾና
+lta ታሚል
+lte ተሉጉ
+ltg ታጂክ
+lth ታይ
+ltk ቱርክሜን
+ltl ፊሊፒንኛ
+ltn ጽዋና
+lto ቶንጋን
+lts ጾንጋ
+ltt ታታር
+ltw አካንኛ
+lug ኡይግሁር
+rAG አንቲጓ እና ባርቡዳ
+rBG ቡልጋሪያ
+rBL ሴንት ባርቴሌሚ
+rCI ኮትዲቯር
+rCQ ሳርክ
+rCV ኬፕቨርዴ
+rDG ዲዬጎ ጋርሲያ
+rEA ሴኡታና ሜሊላ
+rEH ምዕራባዊ ሳህራ
+rEZ የዩሮ ዞን
+rFK ፎክላንድ ደሴቶች (ኢስላስ ማልቪናስ)
+rFM ማይክሮኔዢያ
+rGW ጊኒ-ቢሳው
+rHK ሆንግ ኮንግ
+rHM ኽርድ ኣና ማክዶናልድ ደሴቶች
+rIC የካናሪ ደሴቶች
+rJE ጀርዚ
+rKW ኩዌት
+rMH ማርሻል ደሴቶች
+rMO ማካኦ
+rNU ኒዌ
+rPM ሴንት ፒዬር እና ሚኩኤሎን
+rPR ፑዌርቶ ሪኮ
+rPS ፍልስጥኤም
+rQO የኦሺያንያ ዳርቻ
+rSB ሰለሞን ደሴቶች
+rSO ሶማሊያ
+rSY ሶሪያ
+rSZ ኤስዋቲኒ
+rTA ትሪስታን ዳ ኩንሃ
+rVC ሴንት ቪንሴንት እና ግሬናዲንስ
+rXA የሀሰት ትእምርት
+rXB የሀሰት ባለሁለት አቅጣጫ
+=ar
+cSLL ليون سيراليوني - 1964-2022
+lbh البهوجبورية
+lmo الرومانية
+lqu كيشوا
+lsh الصربية (اللاتينية)
+ltl الفلبينية
+ltw الأكانية
+rCQ سارك
+rDG دييغو غارسيا
+rEA سيوتا وميليلا
+rEH الصحراء الغربية
+rFK جزر فوكلاند - جزر مالفيناس
+rHK هونغ كونغ
+rIC جزر الكناري
+rMO مكاو
+rPS فلسطين
+rTK توكيلاو
+rVI جزر فيرجن الأمريكية
+rXA لكنات تجريبية غير أصلية
+rXB لكنات تجريبية ثنائية الاتجاه
+=bg
+cSLL Сиералеонско леоне (1964 – 2022)
+lbh боджпури
+lmo румънски
+lsh сръбски (латиница)
+ltl филипински
+ltw акан
+rCQ Сарк
+rDG Диего Гарсия
+rEA Сеута и Мелия
+rEH Западна Сахара
+rFK Фолкландски острови (Малвински острови)
+rHK Хонконг
+rIC Канарски острови
+rMO Макао
+rPS Палестина
+rXA Псевдоакценти
+rXB Псевдодвупосочни
+=bn
+cILS ইসরায়েলি নতুন শেকেল
+cSLL সিয়েরা লিয়নের লিয়ন (1964—2022)
+lar আরবি
+lbe বেলারুশীয়
+lbh ভোজপুরি
+lbs বসনীয়
+lfo ফেরোইস
+lgd স্কটিশ-গ্যেলিক
+lgl গ্যালিশীয়
+lig ইগবো
+lit ইতালীয়
+lji ইদ্দিশ
+lky কিরগিজ
+llt লিথুয়ানীয়
+llv লাটভিয়
+lmk ম্যাসেডোনিয়া
+lml মালয়ালম
+lmn মোঙ্গোলীয়
+lmo রোমানীয়
+lmt মল্টীয়
+lne নেপালি
+lom ওরোমো
+lpa পাঞ্জাবি
+lps পাশতু
+lpt পর্তুগিজ
+lsh সার্বীয় (ল্যাটিন)
+lsi সিংহলি
+ltl ফিলিপিনো
+ltr তুর্কি
+ltw আকান
+luz উজবেক
+lwo ওলোফ
+lxh খোসা
+lyi ইদ্দিশ
+rAC অ্যাসেনশন দ্বীপপুঞ্জ
+rAI অ্যাঙ্গুইলা
+rAX অলান্ড দ্বীপপুঞ্জ
+rBB বার্বাডোজ
+rBH বাহারিন
+rBL সেন্ট বার্থেলেমি
+rCF মধ্য আফ্রিকান প্রজাতন্ত্র
+rCI কোট ডি‘আইভোর
+rCP ক্লিপারটন দ্বীপপুঞ্জ
+rCQ সার্ক দ্বীপ
+rCV কেপ ভার্দে
+rCZ চেকিয়া
+rDG দিয়েগো গার্সিয়া
+rEA কুউটা এবং মেলিলা
+rEH পশ্চিম সাহারা
+rFK ফকল্যান্ড আইল্যান্ড ( ইসল্যাস মাসভেনিস)
+rFO ফ্যারো দ্বীপপুঞ্জ
+rGG গার্নসি
+rHK হংকং
+rIC ক্যানারি দ্বীপপুঞ্জ
+rLV লাটভিয়া
+rMA মরক্কো
+rMO ম্যাকাও
+rPS ফিলিস্তিন
+rTT ত্রিনিদাদ ও টোবাগো
+rVI মার্কিন যুক্তরাষ্ট্রীয় ভার্জিন দ্বীপপুঞ্জ
+rXA সিউডো-অ্যাকসেন্ট
+rXB সিউডো-বিডি
+=ca
+cAED dírham dels Emirats Àrabs Units
+cBGN lev
+cCNY iuan
+cGBP lliura esterlina
+cHRK kuna
+cHUF fòrint
+cJPY ien
+cMYR ringgit
+cPLN zloty
+cRUB ruble
+cSLL leone de Sierra Leone (1964—2022)
+cTHB baht
+cUAH hrívnia
+lbh bhojpuri
+lmo romanès
+lsh serbi (llatí)
+ltl filipí
+ltw àkan
+rAS Samoa Americana
+rBL Saint-Barthélemy
+rBV Illa Bouvet
+rCC Illes Cocos (Keeling)
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta i Melilla
+rEH Sàhara Occidental
+rFK Illes Falkland (Illes Malvines)
+rHK Hong Kong
+rHM Illes Heard i McDonald
+rIC Illes Canàries
+rKG Kirguizstan
+rKN Saint Kitts i Nevis
+rLA Lao
+rMO Macau
+rMP Illes Marianes del Nord
+rNF Illa Norfolk
+rPS Palestina
+rSA Aràbia Saudí
+rSH Santa Helena
+rSZ Eswatini
+rTF Terres Australs Antàrtiques Franceses
+rTL Timor-Leste
+rTP Timor-Leste
+rTT Trinidad i Tobago
+rUM Illes Menors Allunyades dels Estats Units
+rVI Illes Verges dels Estats Units
+rXA pseudoaccents
+rXB pseudobidi
+rZA Sud-àfrica
+=cs
+cSLL sierraleonský leone (1964—2022)
+lbh bhódžpurština
+lmo rumunština
+lsh srbština (latinka)
+ltl filipínština
+ltw akanština
+rCQ Sark
+rDG Diego García
+rEA Ceuta a Melilla
+rEH Západní Sahara
+rFK Falklandské ostrovy (Malvíny)
+rHK Hongkong
+rIC Kanárské ostrovy
+rMO Macao
+rPS Palestina
+rXA simulovaná diakritika
+rXB simulovaný obousměrný zápis
+=da
+cSLL sierraleonsk leone (1964—2022)
+lan aragonsk
+lbe belarusisk
+lbh bhojpuri
+lmo rumænsk
+lmr marathi
+lnl nederlandsk
+lpa punjabi
+lsh serbisk (latinsk)
+ltl filippinsk
+ltw akan
+rBY Belarus
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta og Melilla
+rEH Vestsahara
+rFK Falklandsøerne (Islas Malvinas)
+rHK Hongkong
+rIC Kanariske øer
+rMO Macao
+rNL Nederlandene
+rPS Palæstina
+rXA pseudo-accenter
+rXB pseudo-bidi
+=de
+cSLL Sierra-leonischer Leone (1964–2022)
+lbh Bhodschpuri
+lmi Māori
+lmo Rumänisch
+lsh Serbisch (Lateinisch)
+ltl Filipino
+ltw Akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta und Melilla
+rEH Westsahara
+rFK Falklandinseln (Malwinen)
+rHK Hongkong
+rIC Kanarische Inseln
+rMO Macau
+rPS Palästina
+rXA Pseudo-Akzente
+rXB Pseudo-Bidi
+=el
+cSLL Λεόνε Σιέρα Λεόνε (1964—2022)
+lbh Μπότζπουρι
+lgu Γκουτζαρατικά
+lmo Ρουμανικά
+lsh Σερβικά (Λατινικό)
+ltl Φιλιππινικά
+ltw Ακάν
+lur Ούρντου
+rCQ Σαρκ
+rDG Ντιέγκο Γκαρσία
+rEA Θέουτα και Μελίγια
+rEH Δυτική Σαχάρα
+rFK Νήσοι Φόκλαντ (Νήσοι Μαλβίνας)
+rHK Χονγκ Κονγκ
+rIC Κανάριοι Νήσοι
+rMO Μακάο
+rNL Κάτω Χώρες
+rPS Παλαιστίνη
+rXA Ψευδο-προφορές
+rXB Ψευδο-αμφικατευθυντικό
+=en
+cKGS Kyrgyz Som
+cPHP Philippine Peso
+cQAR Qatari Riyal
+cSLL Sierra Leonean Leone (1964—2022)
+cZWL Zimbabwean Dollar (2009–2024)
+lbh Bhojpuri
+lbm Bambara
+lmi Māori
+lmo Romanian
+lsh Serbian (Latin)
+lst Southern Sotho
+lsw Swahili
+ltl Filipino
+ltn Tswana
+lts Tsonga
+ltw Akan
+lxh Xhosa
+lzu Zulu
+rBQ Caribbean Netherlands
+rBU Myanmar (Burma)
+rCD Congo - Kinshasa
+rCG Congo - Brazzaville
+rCQ Sark
+rCV Cape Verde
+rDG Diego Garcia
+rEA Ceuta & Melilla
+rEH Western Sahara
+rFK Falkland Islands (Islas Malvinas)
+rHK Hong Kong
+rIC Canary Islands
+rKR South Korea
+rMM Myanmar (Burma)
+rMO Macao
+rPS Palestine
+rSH St. Helena
+rTR Türkiye
+rXA Pseudo-Accents
+rXB Pseudo-Bidi
+rZR Congo - Kinshasa
+=en-GB
+cKGS Kyrgyz Som
+cQAR Qatari Riyal
+cSLL Sierra Leonean Leone (1964—2022)
+cZWL Zimbabwean Dollar (2009–2024)
+lbh Bhojpuri
+lmi Māori
+lmo Romanian
+lsh Serbian (Latin)
+ltl Filipino
+ltw Akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta & Melilla
+rEH Western Sahara
+rFK Falkland Islands (Islas Malvinas)
+rHK Hong Kong
+rIC Canary Islands
+rMO Macao
+rPS Palestine
+rTR Türkiye
+rXA Pseudo-Accents
+rXB Pseudo-Bidi
+=es
+cBGN leva búlgara
+cCNY yuan renminbi
+cHRK kuna croata
+cJPY yen japonés
+cKGS som kirguís
+cMYR ringit malasio
+cPLN esloti polaco
+cSLL leona sierraleonesa (1964–2022)
+cTHB bat tailandés
+cUAH grivna ucraniana
+cVND dong vietnamita
+cZAR rand sudafricano
+lbh bhoyapurí
+lml malayálam
+lmo rumano
+lsd sindi
+lsh serbio (latino)
+ltl filipino
+ltw akan
+rCQ Sark
+rDG Diego García
+rEA Ceuta y Melilla
+rEH Sáhara Occidental
+rFK Islas Malvinas (Islas Falkland)
+rHK Hong Kong
+rIC Canarias
+rMO Macao
+rPS Palestina
+rXA Pseudoacentos
+rXB Pseudobidi
+=es-419
+cBGN leva búlgara
+cCNY yuan renminbi
+cHRK kuna croata
+cJPY yen japonés
+cKGS som kirguís
+cMYR ringit malasio
+cPLN esloti polaco
+cSLL leones (1964—2022)
+cUAH grivna ucraniana
+cVND dong vietnamita
+cZAR rand sudafricano
+lbh bhoyapurí
+lgu guyaratí
+llo lao
+lml malabar
+lmo rumano
+lpa punyabí
+lsh serbio (latín)
+lsw suajili
+ltl filipino
+ltw akan
+rCQ Sark
+rDG Diego García
+rEA Ceuta y Melilla
+rEH Sáhara Occidental
+rFK Islas Malvinas (Islas Falkland)
+rGS Islas Georgia del Sur y Sándwich del Sur
+rHK Hong Kong
+rIC Islas Canarias
+rMO Macao
+rPS Palestina
+rRO Rumania
+rSA Arabia Saudita
+rTA Tristán de Acuña
+rTL Timor Oriental
+rTP Timor Oriental
+rXA Pseudoacentos
+rXB Pseudobidi
+=es-MX
+cBGN leva búlgara
+cCNY yuan renminbi
+cHRK kuna croata
+cJPY yen japonés
+cMYR ringit malasio
+cPLN esloti polaco
+cSLL leones (1964—2022)
+cUAH grivna ucraniana
+cZAR rand sudafricano
+lbh bhoshpuri
+lgu guyaratí
+lml malabar
+lmo rumano
+lsh serbio (latín)
+ltl filipino
+ltn setsuana
+ltw akan
+rCQ Sark
+rDG Diego García
+rEA Ceuta y Melilla
+rEH Sáhara Occidental
+rEZ Eurozona
+rFK Islas Malvinas (Islas Falkland)
+rGS Islas Georgia del Sur y Sándwich del Sur
+rHK Hong Kong
+rIC Islas Canarias
+rMO Macao
+rPS Palestina
+rTL Timor Oriental
+rTP Timor Oriental
+rUN Naciones Unidas
+rXA Pseudoacentos
+rXB Pseudobidi
+=et
+cSLL Sierra Leone leoone (1964–2022)
+lbh bhodžpuri
+lmo rumeenia
+lsh serbia (ladina)
+ltl filipiini
+ltw akani
+rBQ Kariibi Madalmaad
+rCI Elevandiluurannik
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta ja Melilla
+rEH Lääne-Sahara
+rFK Falklandi saared (Malviini saared)
+rHK Hongkong
+rIC Kanaari saared
+rMO Macau
+rPS Palestiina
+rXA pseudo-aktsent
+rXB pseudobidi
+=fa
+cBGN لو بلغارستان
+cILS شِکِل جدید اسرائیل
+cPLN زلوتی لهستان
+cSLL لئون سیرالئون - 1964-2022
+cUSD دلار آمریکا
+lbh بوجپوری
+lmo رومانیایی
+lsh صربی (لاتین)
+ltl فیلیپینی
+ltw آکان
+rCQ سارک
+rDG دیه‌گو گارسیا
+rEA سبته و ملیله
+rEH صحرای غربی
+rFK جزایر فالکلند (ایسلاس مالویناس)
+rHK هنگ‌کنگ
+rIC جزایر قناری
+rMO ماکائو
+rPS فلسطین
+rTF سرزمین‌های جنوبی فرانسه
+rXA انگلیسی با لهجه خارجی
+rXB مجازی - دوجهته
+=fi
+cSLL Sierra Leonen leone (1964–2022)
+lbh bhodžpuri
+lmo romania
+lsh serbia (latinalainen)
+ltl filipino
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta ja Melilla
+rEH Länsi-Sahara
+rFK Falklandinsaaret (Malvinassaaret)
+rGB Iso-Britannia
+rHK Hongkong
+rIC Kanariansaaret
+rMO Macao
+rPS Palestiina
+rSJ Huippuvuoret ja Jan Mayen
+rUK Iso-Britannia
+rXA pseudoaksentit
+rXB kaksisuuntainen pseudo
+=fil
+cCZK Koruna ng Czech Republic
+cEGP Pound ng Egypt
+cHRK Kuna ng Croatia
+cHUF Forint ng Hungary
+cILS New Shekel ng Israel
+cPLN Zloty ng Poland
+cRON Leu ng Romania
+cRUB Ruble ng Russia
+cSLL Sierra Leonean Leone (1964—2022)
+cUAH Hryvnia ng Ukraine
+lbh Bhojpuri
+lfy Western Frisian
+lky Kyrgyz
+lmi Māori
+lmo Romanian
+lsh Serbian (Latin)
+ltl Filipino
+ltw Akan
+luk Ukrainian
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta & Melilla
+rEH Kanlurang Sahara
+rFK Falkland Islands (Islas Malvinas)
+rHK Hong Kong
+rIC Canary Islands
+rMO Macau
+rPS Palestine
+rTR Türkiye
+rXA Mga Pseudo-Accent
+rXB Pseudo-Bidi
+=fr
+cSLL leone sierra-léonais (1964—2022)
+lbh bhodjpouri
+lmo roumain
+lsh serbe (latin)
+ltl filipino
+ltw akan
+rCD Congo-Kinshasa
+rCG Congo-Brazzaville
+rCQ Sercq
+rDG Diego Garcia
+rEA Ceuta et Melilla
+rEH Sahara occidental
+rFK Îles Malouines (Îles Falkland)
+rHK Hong Kong
+rIC Îles Canaries
+rMO Macao
+rPS Palestine
+rXA pseudo-accents
+rXB pseudo-bidi
+rZR Congo-Kinshasa
+rZZ région inconnue
+=fr-CA
+cSLL leone sierra-léonais (1964—2022)
+lbh bhodjpouri
+lmo roumain
+lmr marathi
+lsh serbe (latin)
+ltl filipino
+ltw akan
+rBN Brunéi
+rBZ Bélize
+rCP île Clipperton
+rCQ Sercq
+rDG Diego Garcia
+rEA Ceuta et Melilla
+rEH Sahara occidental
+rFK îles Falkland (Malouines)
+rHK Hong Kong
+rIC îles Canaries
+rIO Territoire britannique de l’océan Indien
+rKN Saint‑Kitts‑et‑Nevis
+rMO Macao
+rPS Palestine
+rVE Vénézuéla
+rXA pseudo-accents
+rXB pseudo-bidi
+rZZ région inconnue
+=gu
+cSLL સિએરા લિઓનિઅન લિઓન (1964—2022)
+cUSD યુઍસ ડૉલર
+lbh ભોજપુરી
+lfy પશ્ચિમિ ફ્રિશિયન
+lmo રોમાનિયન
+lsh સર્બિયન (લેટિન)
+ltl ફિલિપિનો
+ltw અકાન
+rAD એન્ડોરા
+rAX ઑલૅન્ડ આઇલૅન્ડ્સ
+rBV બૌવેત આઇલૅન્ડ
+rCC કોકોઝ (કીલીંગ) આઇલૅન્ડ્સ
+rCO કોલંબિયા
+rCQ સાર્ક
+rCX ક્રિસમસ આઇલૅન્ડ
+rDG ડિએગો ગારસિઆ
+rEA સ્યુટા અને મેલિલા
+rEH પશ્ચિમી સહારા
+rFK ફૉકલૅન્ડ આઇલૅન્ડ્સ (આઇલાસ માલવિનાસ)
+rFO ફેરો આઇલૅન્ડ્સ
+rHK હોંગકોંગ
+rHM હર્ડ અને મેકડોનાલ્ડ આઇલૅન્ડ્સ
+rIC કૅનેરી આઇલેન્ડ્સ
+rIE આયરલૅન્ડ
+rIS આઇસલૅન્ડ
+rMO મકાઉ
+rNZ ન્યુઝીલૅન્ડ
+rPS પેલેસ્ટાઇન
+rTR તુર્કિયે
+rXA સ્યુડો-ઍક્સન્ટ
+rXB સ્યુડો-દ્વિદિશ
+=he
+cMXN פסו מקסיקני
+cPHP פסו פיליפיני
+cSLL ליאון סיירה לאוני - 1964-2022
+lbh בוג׳פורי
+lmo רומנית
+lmr מראטהית
+lsh סרבית (לטיני)
+ltl פיליפינית
+ltw אקאן
+lug אויגורית
+rBW בוטסואנה
+rCQ סרק
+rDG דייגו גרסיה
+rEA סאוטה ומלייה
+rEH סהרה המערבית
+rFK איי פוקלנד (איי מלווינס)
+rHK הונג קונג
+rIC האיים הקנריים
+rMO מקאו
+rPS פלסטין
+rSL סיירה לאון
+rXA מבטאים חלקיים
+rXB דו-כיווני חלקי
+=hi
+cSLL सिएरा लियोनियन लियोन (1964—2022)
+lan अरागोनी
+lbh भोजपुरी
+les स्पेनिश
+lmo रोमानियाई
+lor ओड़िया
+lsh सर्बियाई (लैटिन)
+ltl फ़िलिपीनो
+ltw अकन
+lug उईग़ूर
+rAN कुरासाओ
+rCI कोत दिवुआर
+rCQ सार्क
+rCW कुरासाओ
+rDG डिएगो गार्सिया
+rEA सेउटा और मेलिला
+rEH पश्चिमी सहारा
+rFK फ़ॉकलैंड द्वीपसमूह (इज़्लास माल्विनास)
+rHK हाँग काँग
+rIC कैनेरी द्वीपसमूह
+rMO मकाऊ
+rPS फ़िलिस्तीन
+rSZ एस्वाटिनी
+rTJ ताजिकिस्तान
+rTR तुर्किये
+rXA सूडो-एक्सेंट
+rXB सूडो-बायडायरेक्शनल
+=hr
+cSLL sijeraleonski leone (1964—2022)
+lbh bhojpuri
+lmo rumunjski
+lsh srpski (latinica)
+ltl filipinski
+ltw akanski
+rAC Otok Uzašašća
+rCC Kokosovi (Keelingovi) Otoci
+rCQ Sark
+rCX Božićni Otok
+rDG Diego Garcia
+rEA Ceuta i Melilla
+rEH Zapadna Sahara
+rFK Falklandski Otoci (Malvini)
+rFO Farski Otoci
+rGS Južna Georgia i Otoci Južni Sandwich
+rHK Hong Kong
+rIC Kanari
+rIO Britanski Indijskooceanski Teritorij
+rKY Kajmanski Otoci
+rMO Makao
+rMP Sjevernomarijanski Otoci
+rMQ Martinik
+rPM Sveti Petar i Mikelon
+rPN Pitcairnovi Otoci
+rPS Palestina
+rSB Salomonovi Otoci
+rTF Francuski Južni Teritoriji
+rVA Vatikan
+rVG Britanski Djevičanski Otoci
+rVI Američki Djevičanski Otoci
+rXA pseudo naglasci
+rXB pseudo bidi
+=hu
+cQAR katari riál
+cSAR szaúdi riál
+cSLL Sierra Leone-i leone (1964–2022)
+lbh bodzspuri
+lmo román
+lsh szerb (Latin)
+ltl filippínó
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta és Melilla
+rEH Nyugat-Szahara
+rFK Falkland-szigetek (Malvin-szigetek)
+rHK Hongkong
+rIC Kanári-szigetek
+rMO Makaó
+rPS Palesztina
+rXA Pszeudo-nyelvjárások
+rXB Pszeudo-kétirányú
+=id
+cSLL Leone Sierra Leone (1964—2022)
+lbh Bhojpuri
+lcs Ceko
+let Estonia
+llt Lituania
+llv Latvia
+lmo Rumania
+lsh Serbia (Latin)
+lsl Slovenia
+ltl Filipino
+ltw Akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta dan Melilla
+rEH Sahara Barat
+rFK Kepulauan Falkland (Malvinas)
+rHK Hong Kong
+rIC Kepulauan Canaria
+rMO Makau
+rPS Palestina
+rXA Aksen Asing
+rXB Pseudo-Bidi
+=it
+cCNY yuan cinese
+cPLN zloty polacco
+cSLL leone della Sierra Leone (1964–2022)
+lbh bhojpuri
+lmo rumeno
+lsh serbo (latino)
+lth thailandese
+ltl filippino
+ltw akan
+rAS Samoa Americane
+rBQ Caraibi Olandesi
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta e Melilla
+rEH Sahara Occidentale
+rFK Isole Falkland (Isole Malvine)
+rGF Guyana Francese
+rGS Georgia del Sud e Sandwich Australi
+rHK Hong Kong
+rIC Isole Canarie
+rIO Territorio Britannico dell’Oceano Indiano
+rMO Macao
+rMP Isole Marianne Settentrionali
+rPA Panama
+rPF Polinesia Francese
+rPS Palestina
+rSZ Eswatini
+rTF Terre Australi Francesi
+rUM Isole Minori Esterne degli Stati Uniti
+rXA Pseudo-accenti
+rXB Pseudo-bidi
+=ja
+cSLL シエラレオネ レオン (1964—2022)
+cTRY トルコ リラ
+cUAH ウクライナ フリヴニャ
+lbh ボージュプリー語
+lmo ルーマニア語
+lsh セルビア語 (ラテン文字)
+ltl フィリピノ語
+ltw アカン語
+rCQ サーク島
+rDG ディエゴガルシア島
+rEA セウタ・メリリャ
+rEH 西サハラ
+rFK フォークランド諸島 (マルビーナス諸島)
+rHK 香港
+rIC カナリア諸島
+rMO マカオ
+rPS パレスチナ
+rXA 疑似アクセント
+rXB 疑似 BIDI
+=kn
+cGBP ಬ್ರಿಟಿಷ್ ಪೌಂಡ್
+cSLL ಸಿಯೆರಾ ಲಿಯೋನಿಯನ್ ಲಿಯೋನ್ (1964—2022)
+lbh ಭೋಜಪುರಿ
+lmo ರೊಮೇನಿಯನ್
+lsh ಸೆರ್ಬಿಯನ್ (ಲ್ಯಾಟಿನ್)
+ltl ಫಿಲಿಪಿನೊ
+ltw ಅಕಾನ್
+rCQ ಸಾರ್ಕ್
+rDG ಡೈಗೋ ಗಾರ್ಸಿಯ
+rEA ಸೆಯುಟಾ ಹಾಗೂ ಮೆಲಿಲ್ಲಾ
+rEH ಪಶ್ಚಿಮ ಸಹಾರಾ
+rFK ಫಾಕ್‌ಲ್ಯಾಂಡ್ ದ್ವೀಪಗಳು (ಇಸ್ಲಾಸ್ ಮಾಲ್ವಿನಸ್)
+rHK ಹಾಂಗ್ ಕಾಂಗ್
+rIC ಕ್ಯಾನರಿ ದ್ವೀಪಗಳು
+rMO ಮಕಾವು
+rPS ಪ್ಯಾಲೆಸ್ಟೈನ್
+rSZ ಎಸ್ವಾಟಿನಿ
+rTL ಟಿಮೋರ್ ಲೆಸ್ಟೆ
+rTP ಟಿಮೋರ್ ಲೆಸ್ಟೆ
+rTR ತುರ್ಕಿಯೆ
+rXA ಸ್ಯುಡೊ ಉಚ್ಛಾರಣೆಗಳು
+rXB ಸ್ಯುಡೊ-ಬಿಡಿ
+=ko
+cCZK 체코 코루나
+cPLN 폴란드 즈워티
+cSGD 싱가포르 달러
+cSLL 시에라리온 리온(1964~2022)
+cTRY 튀르키예 리라
+lbh 호즈푸리어
+lmo 루마니아어
+lpa 펀자브어
+lsh 세르비아어(로마자)
+ltl 필리핀어
+ltr 튀르키예어
+ltw 아칸어
+rAC 어센션섬
+rCQ 사크
+rDG 디에고 가르시아
+rEA 세우타 및 멜리야
+rEH 서사하라
+rFK 포클랜드 제도(말비나스 군도)
+rHK 홍콩
+rIC 카나리아 제도
+rIO 영국령 인도양 지역
+rMO 마카오
+rPS 팔레스타인
+rTF 프랑스령 남방 지역
+rTR 튀르키예
+rXA 유사 억양
+rXB 유사 양방향
+=lt
+cSLL Siera Leonės leonė (1964—2022)
+lbh baučpuri
+lmo rumunų
+lsh serbų (lotynų)
+ltl filipiniečių
+ltw akanų
+rCQ Sarkas
+rDG Diego Garsija
+rEA Seuta ir Melila
+rEH Vakarų Sachara
+rFK Folklando (Malvinų) salos
+rHK Honkongas
+rIC Kanarų salos
+rMO Makao
+rPS Palestina
+rXA pseudo A
+rXB pseudo B
+=lv
+cSLL Sjerraleones leone (1964—2022)
+lbh bhodžpūru
+lmo rumāņu
+lsh serbu (latīņu)
+ltl filipīniešu
+ltw akanu
+rCQ Sarka
+rDG Djego Garsijas atols
+rEA Seūta un Melilja
+rEH Rietumsahāra
+rFK Folklenda (Malvinu) salas
+rHK Honkonga
+rIC Kanāriju salas
+rMO Makao
+rPS Palestīna
+rXA pseidoakcenti
+rXB pseidodivvirzienu
+=ml
+cARS അർജന്റീൻ പെസോ
+cSLL സിയെറ ലിയോണിയൻ ലിയോൺ (1964—2022)
+lbh ഭോജ്‌പുരി
+lbn ബംഗ്ലാ
+lee യൂ
+lgn ഗ്വരനി
+lmo റൊമാനിയൻ
+lsh സെർബിയൻ (ലാറ്റിൻ)
+ltl ഫിലിപ്പിനോ
+ltw അകാൻ‌
+rCQ സാർക്ക്
+rDG ഡീഗോ ഗ്രാഷ്യ
+rEA സെയൂത്ത ആൻഡ് മെലിയ
+rEH പശ്ചിമ സഹാറ
+rFK ഫോക്ക്‌ലൻഡ് ദ്വീപുകൾ (ഇസ്‌ലാസ് മാൽവീനാസ്)
+rGL ഗ്രീൻലൻഡ്
+rHK ഹോങ്കോങ്
+rHM ഹേർഡ്, മക്ഡോണൾഡ് ദ്വീപുകൾ
+rIC കാനറി ദ്വീപുകൾ
+rIO ബ്രിട്ടീഷ് ഇന്ത്യൻ ഓഷ്യൻ ടെറിട്ടറി
+rMO മക്കാവു
+rNZ ന്യൂസിലൻഡ്
+rPS പലസ്‌തീൻ
+rTR തുർക്കിയെ
+rXA കൃത്രിമ ഉച്ചാരണം
+rXB സ്യൂഡോ-ബൈഡി
+=mr
+cSLL सिएरा लिऑनचा लिऑन (1964—2022)
+lbh भोजपुरी
+lfi फिनिश
+lhy अर्मेनियन
+lmo रोमानियन
+lno नॉर्वेजियन
+lsh सर्बियन (लॅटिन)
+ltl फिलिपिनो
+ltw अकान
+rAE संयुक्त अरब अमिराती
+rCI कोत द’ईवोआर
+rCQ सार्क
+rDG दिएगो गार्सिया
+rEA स्यूटा आणि मेलिला
+rEH पश्चिम सहारा
+rFK फॉकलंड बेटे (इस्लास मालविनास)
+rHK हाँगकाँग
+rIC कॅनरी बेटे
+rMO मकाओ
+rPS पॅलेस्टाईन
+rTR तुर्किये
+rXA नकली-उच्चारणे
+rXB नकली-बीडी
+=ms
+cSLL Leone Sierra Leone (1964—2022)
+lbh Bhojpuri
+lgu Gujarat
+lht Kreol Haiti
+lmo Romania
+lnb Bokmal Norway
+lsh Serbia (Latin)
+ltl Filipina
+ltw Akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta dan Melilla
+rEH Sahara Barat
+rFK Kepulauan Falkland (Islas Malvinas)
+rHK Hong Kong
+rIC Kepulauan Canary
+rMO Macau
+rPS Palestin
+rSZ Eswatini
+rTR Turkiye
+rXA Aksen Pseudo
+rXB Bidi Pseudo
+=nb
+cSLL sierraleonsk leone (1964–2022)
+lbe belarusisk
+lbh bhojpuri
+lmo rumensk
+lsh serbisk (latinsk)
+ltl filipino
+ltw akan
+rBY Belarus
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta og Melilla
+rEH Vest-Sahara
+rFK Falklandsøyene (Islas Malvinas)
+rHK Hongkong
+rIC Kanariøyene
+rMO Macao
+rPS Palestina
+rXA pseudospråk – aksenter
+rXB pseudospråk – tekst begge veier
+=nl
+cGBP Britse pond
+cSLL Sierra Leoonse leone (1964–2022)
+lbh Bhojpuri
+lmo Roemeens
+lsh Servisch (Latijns)
+ltl Filipijns
+ltw Akan
+rBQ Caribisch Nederland
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta en Melilla
+rEH Westelijke Sahara
+rFK Falklandeilanden (Islas Malvinas)
+rHK Hongkong
+rIC Canarische Eilanden
+rMO Macau
+rPS Palestina
+rXA Pseudo-Accenten
+rXB Pseudo-Bidi
+=pl
+cSLL leone sierraleoński (1964–2022)
+lbh bhodżpuri
+lmo rumuński
+lsh serbski (łacińskie)
+ltl filipiński
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta i Melilla
+rEH Sahara Zachodnia
+rFK Falklandy (Malwiny)
+rHK Hongkong
+rIC Wyspy Kanaryjskie
+rMO Makau
+rPS Palestyna
+rXA Pseudoakcenty
+rXB Pseudodwukierunkowe
+=pt
+cSLL Leone de Serra Leoa (1964—2022)
+lbh bhojpuri
+lhi hindi
+lmo romeno
+lsh sérvio (latim)
+ltl filipino
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta e Melilla
+rEH Saara Ocidental
+rFK Ilhas Malvinas (Ilhas Falkland)
+rHK Hong Kong
+rIC Ilhas Canárias
+rMO Macau
+rPS Palestina
+rXA Pseudossotaques
+rXB Pseudobidirecional
+=pt-BR
+cSLL Leone de Serra Leoa (1964—2022)
+lbh bhojpuri
+lhi hindi
+lmo romeno
+lsh sérvio (latim)
+ltl filipino
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta e Melilla
+rEH Saara Ocidental
+rFK Ilhas Malvinas (Ilhas Falkland)
+rHK Hong Kong
+rIC Ilhas Canárias
+rMO Macau
+rPS Palestina
+rXA Pseudossotaques
+rXB Pseudobidirecional
+=pt-PT
+cSLL leone de Serra Leoa (1964—2022)
+lbh bhojpuri
+lmo romeno
+lsh sérvio (latim)
+ltl filipino
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta e Melilha
+rEH Sara Ocidental
+rFK Ilhas Falkland (Malvinas)
+rHK Hong Kong
+rIC Ilhas Canárias
+rMF São Martinho (Saint-Martin)
+rMO Macau
+rPS Palestina
+rXA Pseudoacentos
+rXB Pseudobidirecional
+=ro
+cILS shekel israelian nou
+cSLL leone din Sierra Leone (1964—2022)
+lbh bhojpuri
+lmo română
+lsh sârbă (latină)
+ltl filipineză
+ltw akan
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta și Melilla
+rEH Sahara Occidentală
+rFK Insulele Falkland (Insulele Malvine)
+rHK Hong Kong
+rIC Insulele Canare
+rMO Macao
+rPS Palestina
+rXA Pseudo-accente
+rXB Pseudo-Bidi
+=ru
+cSLL леоне (1964—2022)
+lbh бходжпури
+lmo румынский
+lsh сербский (латиница)
+ltl филиппинский
+ltw акан
+rBN Бруней
+rCK о-ва Кука
+rCQ Сарк
+rDG Диего-Гарсия
+rEA Сеута и Мелилья
+rEH Западная Сахара
+rFK Фолклендские (Мальвинские) о-ва
+rHK Гонконг
+rIC Канарские о-ва
+rKY о-ва Кайман
+rMH Маршалловы о-ва
+rMO Макао
+rPS Палестина
+rSB Соломоновы о-ва
+rSC Сейшельские о-ва
+rTC Тёркс и Кайкос
+rXA псевдоакценты
+rXB псевдо-Bidi
+=sk
+cSLL sierraleonský leone (1964 – 2022)
+lbh bhódžpurčina
+lmo rumunčina
+lsh srbčina (latinka)
+ltl filipínčina
+ltw akančina
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta a Melilla
+rEH Západná Sahara
+rFK Falklandy (Malvíny)
+rHK Hongkong
+rIC Kanárske ostrovy
+rMO Macao
+rXA falošná diakritika
+rXB obrátenie sprava doľava
+=sl
+cPLN poljski zlot
+cRON romunski lev
+cSLL sierraleonski leone (1964—2022)
+cTRY turška lira
+cVND vietnamski dong
+lbh bodžpuri
+lmo romunščina
+lsh srbščina (latinica)
+ltl filipinščina
+ltw akanščina
+rAX Alandski otoki
+rBL Sveti Bartolomej
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta in Melilla
+rEH Zahodna Sahara
+rFK Falklandski otoki (Malvini)
+rGP Gvadelup
+rGU Gvam
+rHK Hongkong
+rIC Kanarski otoki
+rKN Sveti Krištof in Nevis
+rKY Kajmanji otoki
+rLC Sveta Lucija
+rMF Francoski Sveti Martin
+rMO Makav
+rMU Mavricij
+rPM Sveta Peter in Mihael
+rPS Palestina
+rPW Palav
+rST Sveti Tomaž in Princ
+rSX Nizozemski Sveti Martin
+rTK Tokelav
+rVC Sveti Vincencij in Grenadine
+rXA psevdonaglasi
+rXB psevdobidi
+=sr
+cAED дирхам УАЕ
+cARS аргентински пезос
+cAUD аустралијски долар
+cBGN бугарски лев
+cBRL бразилски реал
+cCAD канадски долар
+cCHF швајцарски франак
+cCNY кинески јуан
+cCZK чешка круна
+cDKK данска круна
+cEGP египатска фунта
+cEUR евро
+cGBP британска фунта
+cHKD хонгконшки долар
+cHRK хрватска куна
+cHUF мађарска форинта
+cIDR индонежанска рупија
+cILS израелски нови шекел
+cINR индијска рупија
+cJPY јапански јен
+cKGS киргистански сом
+cKRW јужнокорејски вон
+cMXN мексички пезос
+cMYR малезијски рингит
+cNOK норвешка круна
+cNZD новозеландски долар
+cPHP филипински пезос
+cPLN пољски злот
+cQAR катарски ријал
+cRON румунски леј
+cRUB руска рубља
+cSAR саудијски ријал
+cSEK шведска круна
+cSGD сингапурски долар
+cSLL сијералеонски леоне (1964—2022)
+cTHB тајландски бат
+cTRY турска лира
+cTWD нови тајвански долар
+cUAH украјинска гривна
+cUSD амерички долар
+cVND вијетнамски донг
+cZAR јужноафрички ранд
+lbh боџпури
+lmo румунски
+lsh српски (латиница)
+lsu сундски
+ltl филипински
+ltw акански
+rBM Бермуди
+rCQ Сарк
+rDG Дијего Гарсија
+rEA Сеута и Мелиља
+rEH Западна Сахара
+rFK Фокландска (Малвинска) острва
+rHK Хонгконг
+rIC Канарска Острва
+rMO Макао
+rPS Палестина
+rQO удаљена острва Океаније
+rXA симулиране дијакритике
+rXB Псеудобиди
+rZZ непознат регион
+=sv
+cSLL sierraleonsk leone (1964—2022)
+lbe belarusiska
+lbh bhojpuri
+lgd skotsk gaeliska
+lmo rumänska
+lsh serbiska (latinska)
+ltl filippinska
+ltw akan
+rBY Belarus
+rCI Elfenbenskusten
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta och Melilla
+rEH Västsahara
+rHK Hongkong
+rIC Kanarieöarna
+rMO Macao
+rPS Palestina
+rSZ Eswatini
+rXA fejkade accenter (för test)
+rXB fejkad bidi (för test)
+=sw
+cSLL Leone ya Siera Leoni (1964—2022)
+lbh Kibhojpuri
+lmo Kiromania
+lsh Kiserbia (Kilatini)
+ltl Kifilipino
+ltw Kiakani
+rCD Kongo - Kinshasa
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta na Melilla
+rEH Sahara Magharibi
+rFK Visiwa vya Falkland (Islas Malvinas)
+rHK Hong Kong
+rIC Visiwa vya Kanari
+rMO Makau
+rPS Palestina
+rXA Lafudhi Bandia
+rXB Lafudhi Bidi
+rZR Kongo - Kinshasa
+=ta
+cSLL சியாரா லியோனியன் லியோன் (1964—2022)
+lbh போஜ்பூரி
+lja ஜாப்பனீஸ்
+lmo ரோமேனியன்
+lpt போர்ச்சுகீஸ்
+lsh செர்பியன் (லத்தின்)
+ltl ஃபிலிபினோ
+ltw அகான்
+rAE ஐக்கிய அரபு அமீரகம்
+rBU மியான்மர் (பர்மா)
+rCQ சார்க்
+rDG டியகோ கார்ஷியா
+rEA சியூடா & மெலில்லா
+rEH மேற்கு சஹாரா
+rFK ஃபாக்லாந்து தீவுகள் (இஸ்லாஸ் மால்வினஸ்)
+rHK ஹாங்காங்
+rIC கேனரி தீவுகள்
+rJM ஜமைக்கா
+rMM மியான்மர் (பர்மா)
+rMO மகாவ்
+rPS பாலஸ்தீனம்
+rSA சவுதி அரேபியா
+rTR துருக்கியே
+rXA போலி உச்சரிப்புகள்
+rXB போலி பீடி
+=te
+cCNY చైనీస్ యువాన్
+cEUR యూరో
+cINR భారతదేశ రూపాయి
+cJPY జపనీస్ యెన్
+cNOK నార్వేజియన్ క్రోన్
+cQAR ఖతారి రియాల్
+cRON రొమేనియన్ లెయు
+cSLL సీయిరు లియోనియన్ లీయోన్ (1964—2022)
+cTRY టర్కిష్ లీరా
+cUAH ఉక్రేనియన్ హ్రివ్నియా
+lbh భోజ్‌పురి
+lgu గుజరాతీ
+lhe హీబ్రూ
+lhy ఆర్మీనియన్
+liw హీబ్రూ
+lmo రొమేనియన్
+lne నేపాలీ
+lro రొమేనియన్
+lsh సెర్బియన్ (లాటిన్)
+lta తమిళం
+ltl ఫిలిపినో
+ltw అకాన్
+rAG ఆంటిగ్వా & బార్బుడా
+rBA బోస్నియా & హెర్జిగోవినా
+rCQ సార్క్
+rDG డియాగో గార్సియా
+rEA స్యూటా & మెలిల్లా
+rEH పడమటి సహారా
+rFK ఫాక్‌ల్యాండ్ దీవులు (ఇస్లాస్ మాల్వినాస్)
+rHK హాంకాంగ్
+rHT హైతీ
+rIC కేనరీ దీవులు
+rKN సెయింట్ కిట్స్ & నెవిస్
+rMO మకావ్
+rMR మారిటేనియా
+rNC కొత్త కాలెడోనియా
+rPS పాలస్తీనా
+rTC టర్క్స్ & కైకోస్ దీవులు
+rTR తుర్కియె
+rUM U.S. బయట ఉన్న దీవులు
+rXA సూడో యాక్సెంట్స్
+rXB సూడో-బిడి
+=th
+cSLL ลีโอนเซียร์ราลีโอน (1964—2022)
+lbh โภชปุรี
+lmo โรมาเนีย
+lsh เซอร์เบีย (ละติน)
+ltl ฟิลิปปินส์
+ltn สวานา
+lts ซองกา
+ltw อาคาน
+lwa วอลลูน
+rCQ ซาร์ก
+rDG ดิเอโกการ์เซีย
+rEA เซวตาและเมลียา
+rEH ซาฮาราตะวันตก
+rFK หมู่เกาะฟอล์กแลนด์ (อิสลาส มาลวินาส)
+rHK ฮ่องกง
+rIC หมู่เกาะคานารี
+rMO มาเก๊า
+rPS ปาเลสไตน์
+rXA สำเนียงไม่จริง
+rXB Bidi ไม่จริง
+=tr
+cAED Birleşik Arap Emirlikleri dirhemi
+cARS Arjantin pesosu
+cAUD Avustralya doları
+cBGN Bulgar levası
+cBRL Brezilya reali
+cCAD Kanada doları
+cCHF İsviçre frangı
+cCNY Çin yuanı
+cCZK Çek korunası
+cDKK Danimarka kronu
+cEGP Mısır lirası
+cGBP İngiliz sterlini
+cHKD Hong Kong doları
+cHRK Hırvatistan kunası
+cHUF Macar forinti
+cIDR Endonezya rupisi
+cILS Yeni İsrail şekeli
+cINR Hindistan rupisi
+cJPY Japon yeni
+cKGS Kırgızistan somu
+cKRW Güney Kore wonu
+cMXN Meksika pesosu
+cMYR Malezya ringgiti
+cNOK Norveç kronu
+cNZD Yeni Zelanda doları
+cPHP Filipinler pesosu
+cPLN Polonya zlotisi
+cQAR Katar riyali
+cRON Romen leyi
+cRUB Rus rublesi
+cSAR Suudi Arabistan riyali
+cSEK İsveç kronu
+cSGD Singapur doları
+cSLL Sierra Leone leonesi (1964–2022)
+cTHB Tayland bahtı
+cTRY Türk lirası
+cTWD Yeni Tayvan doları
+cUAH Ukrayna grivnası
+cUSD ABD doları
+cVND Vietnam dongu
+cZAR Güney Afrika randı
+lbh Arayanice
+lmo Rumence
+lsh Sırpça (Latin)
+ltl Filipince
+ltw Akan
+rCQ Sark
+rCV Cabo Verde
+rDG Diego Garcia
+rEA Ceuta ve Melilla
+rEH Batı Sahra
+rFK Falkland Adaları (Malvinas Adaları)
+rHK Hong Kong
+rIC Kanarya Adaları
+rMO Makao
+rPS Filistin
+rXA Psödo Aksanlar
+rXB Psödo Bidi
+=uk
+cSLL леоне Сьєрра-Леоне (1964—2022)
+las ассамська
+lbh бходжпурі
+ldv дивехі
+lmo румунська
+lsh сербська (латиниця)
+ltl філіппінська
+ltw акан
+rCQ Сарк
+rDG Дієго-Гарсія
+rEA Сеута і Мелілья
+rEH Західна Сахара
+rFK Фолклендські (Мальвінські) Острови
+rHK Гонконг
+rIC Канарські Острови
+rIO Британська територія в Індійському океані
+rMO Макао
+rPS Палестина
+rTL Тимор-Лешті
+rTP Тимор-Лешті
+rXA Псевдоакценти
+rXB Псевдобіді
+=ur
+cARS ارجنٹائن پیسو
+cMXN میکسیکی پیسو
+cPHP فلپائنی پیسو
+cSLL سیئرا لیونین لیون - 1964-2022
+lbh بھوجپوری
+lku کردی
+lml ملیالم
+lmo رومینین
+lmr مراٹھی
+lsh سربین (لاطینی)
+ltl فلیپینو
+ltw اکان
+rCQ سارک
+rDG ڈائجو گارسیا
+rEA سیئوٹا اور میلیلا
+rEH مغربی صحارا
+rFK فاکلینڈ جزائر (مالویناس)
+rHK ہانگ کانگ
+rIC کینری آئلینڈز
+rMO مکاؤ
+rPS فلسطین
+rTR ترکیہ
+rXA بناوٹی لہجے
+rXB بناوٹی دو سمتی
+=vi
+cSLL Leone Sierra Leone (1964—2022)
+laf Tiếng Hà Lan (Nam Phi)
+lbh Tiếng Bhojpuri
+lmi Tiếng Māori
+lmo Tiếng Romania
+lsh Tiếng Serbia (Chữ La tinh)
+lst Tiếng Nam Sotho
+ltl Tiếng Philippines
+ltw Tiếng Akan
+rAU Úc
+rCQ Sark
+rDG Diego Garcia
+rEA Ceuta và Melilla
+rEH Tây Sahara
+rFK Quần đảo Falkland (Islas Malvinas)
+rHK Hồng Kông
+rIC Quần đảo Canary
+rMO Macao
+rPS Palestine
+rUN Liên hợp quốc
+rXA Pseudo-Accents
+rXB Pseudo-Bidi
+=zh
+cIDR 印度尼西亚卢比
+lbh 博杰普尔语
+lky 吉尔吉斯语
+lmo 罗马尼亚语
+lsh 塞尔维亚语（拉丁文）
+ltl 菲律宾语
+ltw 阿肯语
+rCQ 萨克岛
+rDG 迪戈加西亚岛
+rEA 休达及梅利利亚
+rEH 西撒哈拉
+rFK 福克兰群岛（马尔维纳斯群岛）
+rHK 香港
+rIC 加纳利群岛
+rMO 澳门
+rPS 巴勒斯坦
+rXA 伪地区
+rXB 伪双向语言地区
+=zh-CN
+cIDR 印度尼西亚卢比
+lbh 博杰普尔语
+lky 吉尔吉斯语
+lmo 罗马尼亚语
+lsh 塞尔维亚语（拉丁文）
+ltl 菲律宾语
+ltw 阿肯语
+rCQ 萨克岛
+rDG 迪戈加西亚岛
+rEA 休达及梅利利亚
+rEH 西撒哈拉
+rFK 福克兰群岛（马尔维纳斯群岛）
+rHK 香港
+rIC 加纳利群岛
+rMO 澳门
+rPS 巴勒斯坦
+rXA 伪地区
+rXB 伪双向语言地区
+=zh-HK
+cBRL 巴西雷亞爾
+cSLL 塞拉利昂利昂 (1964—2022)
+cTRY 土耳其里拉
+lam 岩哈拉語
+lbh 博傑普爾文
+lha 豪薩文
+lig 伊博文
+lmo 羅馬尼亞文
+lnb 書面挪威文
+lnn 新挪威文
+lsh 塞爾維亞文（拉丁字母）
+ltl 菲律賓文
+ltw 阿坎文
+rCQ 薩克島
+rDG 迪亞哥加西亞島
+rEA 休達與梅利利亞
+rEH 西撒哈拉
+rFK 福克蘭群島（馬爾維納斯群島）
+rHK 香港
+rIC 加那利群島
+rMO 澳門
+rPG 巴布亞新畿內亞
+rPS 巴勒斯坦
+rSM 聖馬力諾
+rXA 偽區域
+rXB 偽比迪
+=zh-TW
+cBRL 巴西雷亞爾
+cSLL 獅子山利昂 (1964—2022)
+cTRY 土耳其里拉
+lbh 博傑普爾文
+lha 豪薩文
+lmo 羅馬尼亞文
+lnb 書面挪威文
+lnn 新挪威文
+lsh 塞爾維亞文（拉丁字母）
+ltl 菲律賓文
+ltw 阿坎文
+rCQ 薩克島
+rDG 迪亞哥加西亞島
+rEA 休達與梅利利亞
+rEH 西撒哈拉
+rFK 福克蘭群島（馬爾維納斯群島）
+rHK 香港
+rIC 加那利群島
+rMO 澳門
+rPS 巴勒斯坦
+rXA 偽區域
+rXB 偽比迪

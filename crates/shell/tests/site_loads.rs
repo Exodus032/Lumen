@@ -396,6 +396,12 @@ fn inserted_scripts_run_in_order_without_async() {
         page.eval("log.filter(n => !/[cd]/.test(n)).join()"),
         "slow,b,e"
     );
+    // (Each before the one inserted last, as Google's loader does.)
+    let order = page.run(
+        "log.length = 0; for (const n of ['slow', 'b', 'e']) { const s = document.createElement('script'); s.src = n + '.js'; s.async = false; document.head.prepend(s); }
+         while (log.length < 3) await new Promise(r => setTimeout(r, 10)); return log.join();",
+    );
+    assert_eq!(order, "slow,b,e");
     page.close();
 }
 

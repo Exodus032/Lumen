@@ -2066,6 +2066,15 @@ impl DocState {
         if roots.is_empty() {
             return;
         }
+        // Scripts start in the order they were inserted in, which is not
+        // that of the document (loaders put each before the last one).
+        for change in &log.changes {
+            if let DomChange::Inserted { node } = change
+                && self.doc.element(*node).is_some_and(|e| e.is_script())
+            {
+                self.script_candidate(*node);
+            }
+        }
         let gone = |f: &FillsScreen| !self.doc.is_connected(f.node);
         if self.full.as_ref().is_some_and(gone) {
             self.full = None;

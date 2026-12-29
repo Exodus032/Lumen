@@ -12129,6 +12129,8 @@ class DisplayNames {
     else if (s.type === 'region') key = code.toUpperCase();
     else if (s.type === 'script') key = code.length === 4 ? code[0].toUpperCase() + code.slice(1).toLowerCase() : code;
     else if (s.type === 'currency') key = code.toUpperCase();
+    const form = { region: /^(?:[A-Z]{2}|\d{3})$/, script: /^[A-Z][a-z]{3}$/, currency: /^[A-Z]{3}$/, language: /^[a-z]{2,8}$/ }[s.type];
+    if (form && !form.test(key)) throw new RangeError('Invalid argument to Intl.DisplayNames.prototype.of');
     const r = B.display(s.locale, s.opts, key);
     return r === null || r === undefined ? (s.fallback === 'none' ? undefined : code) : r;
   }
