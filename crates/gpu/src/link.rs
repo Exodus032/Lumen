@@ -3,7 +3,7 @@
 //! waits for neither.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,9 @@ const SWITCH: &str = "LUMEN_WEBGL_HARDWARE";
 const LOOK: Duration = Duration::from_secs(2);
 /// Pictures on their way to the page: with more than this it waits.
 const AHEAD: usize = 2;
+/// A canvas that draws nothing for so long gives the memory back that only
+/// drawing takes.
+const REST_AFTER: Duration = Duration::from_secs(3);
 /// So often may contexts bring the card down (a draw without an end resets it
 /// after two seconds, for every program) before Lumen leaves it alone.
 const FORGIVEN: usize = 3;
@@ -31,6 +34,7 @@ const SHOW: u8 = 3;
 const READ: u8 = 4;
 const CHECK: u8 = 5;
 const COUNT: u8 = 6;
+const REST: u8 = 7;
 
 // Answers.
 const DONE: u8 = 0;
@@ -144,6 +148,15 @@ impl Server {
             return Ok(self.gone());
         };
         let mut failure = None;
+        if tag != REST
+            && let Err(e) = page.wake()
+        {
+            self.failed(&e);
+            return Ok(self.gone());
+        }
+        let Some(page) = self.page.as_mut() else {
+            return Ok(self.gone());
+        };
         let reply = match tag {
             OPEN => {
                 let mut w = Writer::new();
@@ -199,6 +212,14 @@ impl Server {
                     Ok(()) => Reply::done(Vec::new()),
                     Err(why) => refused(&why),
                 }
+            }
+            REST => {
+                let mut spent = Vec::new();
+                for _ in 0..r.u32()? {
+                    spent.push(r.u32()?);
+                }
+                page.rest(&spent);
+                Reply::done(Vec::new())
             }
             COUNT => match page.count(r.u32()?, r.bool()?) {
                 Ok(count) => {
@@ -302,9 +323,12 @@ pub type Fill<'a> = &'a mut dyn FnMut(&mut [u8]) -> bool;
 /// Takes a finished picture and its size.
 type Shown = Box<dyn FnOnce((u32, u32), Fill<'_>) + Send>;
 
+/// The images whose contents nobody needs any more once a picture was seen.
+pub type Spent = Box<dyn Fn() -> Vec<Id> + Send>;
+
 enum Task {
     Run(Vec<u8>),
-    Show(Id, u32, Shown),
+    Show(Id, u32, Shown, Spent),
     Read(Layer, [u32; 4], Sender<(Format, Vec<u8>)>),
     Check(Vec<Id>, Sender<Result<(), String>>),
     Count(Id, bool, Sender<Option<u64>>),
@@ -418,7 +442,7 @@ fn work(link: &mut Link, task: Task) -> Result<(), (Loss, String)> {
         Task::Run(batch) => {
             sound(link.ask(RUN, &batch, &[]).map_err(stopped)?)?;
         }
-        Task::Show(id, way, shown) => {
+        Task::Show(id, way, shown, _) => {
             let mut w = Writer::new();
             w.u32(id).u32(way);
             let answer = sound(link.ask(SHOW, &w.finish(), &[]).map_err(stopped)?)?;
@@ -495,6 +519,16 @@ fn work(link: &mut Link, task: Task) -> Result<(), (Loss, String)> {
     Ok(())
 }
 
+fn rest(link: &mut Link, spent: &[Id]) -> Result<(), (Loss, String)> {
+    let mut w = Writer::new();
+    w.u32(spent.len() as u32);
+    for id in spent {
+        w.u32(*id);
+    }
+    let answer = link.ask(REST, &w.finish(), &[]);
+    sound(answer.map_err(|loss| (loss, "the helper process stopped".to_owned()))?).map(drop)
+}
+
 fn open(software: bool) -> Result<(Link, [u32; 3]), (Loss, String)> {
     let mut link = match PROCESS.get().filter(|_| !software) {
         Some(broker) => {
@@ -549,9 +583,25 @@ fn run(
             return;
         }
     };
-    while let Ok(task) = tasks.recv() {
-        let picture = matches!(task, Task::Show(..));
-        let result = work(&mut link, task);
+    // What is spent when the page draws nothing more for a while.
+    let mut spent: Option<Spent> = None;
+    loop {
+        let next = match &spent {
+            Some(_) => tasks.recv_timeout(REST_AFTER),
+            None => tasks.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let mut picture = false;
+        let result = match (next, spent.take()) {
+            (Ok(mut task), _) => {
+                if let Task::Show(.., known) = &mut task {
+                    picture = true;
+                    spent = Some(std::mem::replace(known, Box::new(Vec::new)));
+                }
+                work(&mut link, task)
+            }
+            (Err(RecvTimeoutError::Timeout), Some(spent)) => rest(&mut link, &spent()),
+            _ => return,
+        };
         if picture {
             lock(&shared.0).ahead -= 1;
             shared.1.notify_all();
@@ -605,12 +655,14 @@ impl Card {
     }
 
     /// Have the picture of image `id` made; `shown` gets it on another
-    /// thread, and is dropped if there is none.
+    /// thread, and is dropped if there is none. `spent` is asked when nothing
+    /// follows for a while.
     pub fn show(
         &self,
         id: Id,
         way: u32,
         shown: impl FnOnce((u32, u32), Fill<'_>) + Send + 'static,
+        spent: Spent,
     ) {
         let (state, changed) = &*self.shared;
         let mut state = lock(state);
@@ -619,7 +671,7 @@ impl Card {
         }
         state.ahead += 1;
         drop(state);
-        let _ = self.tasks.send(Task::Show(id, way, Box::new(shown)));
+        let _ = self.tasks.send(Task::Show(id, way, Box::new(shown), spent));
     }
 
     /// Wait until every picture arrived.
