@@ -1449,6 +1449,9 @@ struct Card {
     pace: Pace,
 }
 
+/// A silent film shorter than this is part of the page.
+const BRIEF_SECONDS: f64 = 60.0;
+
 /// A card that failed so often is left alone…
 const CARD_FAILURES: u32 = 3;
 /// …and until then for this long.
@@ -1474,6 +1477,8 @@ impl Card {
             shown: shared.surface.0.shown(),
             late: self.pace.late,
             rate: self.pace.rate,
+            brief: (shared.silent() || !shared.has_audio.load(Ordering::Acquire))
+                && shared.duration_opt().is_some_and(|d| d < BRIEF_SECONDS),
             heavy: matches!(codec, Codec::Hevc { .. }),
         })
     }

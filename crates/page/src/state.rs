@@ -4473,7 +4473,7 @@ impl ScriptHost for DocState {
         if !self.doc.is_connected(element) {
             return None;
         }
-        match pseudo {
+        let style = match pseudo {
             None => self.styles.get(element).cloned().or_else(|| {
                 // Inside `display: none`: computed on demand, like Chrome.
                 if !self.doc.node(element).is_element() {
@@ -4492,7 +4492,9 @@ impl ScriptHost for DocState {
                     .undisplayed_style(&input, &mut self.styles, element)
             }),
             Some(which) => self.styles.pseudo(element, which).cloned(),
-        }
+        }?;
+        // (Not which links were visited.)
+        Some(style.unvisited.clone().unwrap_or(style))
     }
 
     fn view_transition(

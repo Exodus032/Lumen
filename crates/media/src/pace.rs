@@ -10,13 +10,17 @@ pub struct Pace {
     /// Bad spans in a row.
     bad: u32,
     pub late: bool,
-    /// Pictures a second in the last span; 0 = not known yet.
+    /// Spans it was seen in without a break.
+    spans: u32,
+    /// Pictures a second in the last span, once it goes on; 0 = not yet.
     pub rate: u32,
 }
 
 impl Pace {
     /// Looked at in spans this long.
     const SPAN: Duration = Duration::from_secs(2);
+    /// A film that was seen for this many goes on.
+    const LASTING: u32 = 5;
     /// So many bad ones are no hiccup of the computer.
     const BAD: u32 = 3;
 
@@ -24,7 +28,7 @@ impl Pace {
     /// so far.
     pub fn look(&mut self, now: Instant, seen: bool, shown: u32, dropped: u32) {
         if !seen {
-            (self.from, self.bad) = (None, 0);
+            (self.from, self.bad, self.spans, self.rate) = (None, 0, 0, 0);
             return;
         }
         let Some((since, all, lost)) = self.from else {
@@ -37,7 +41,10 @@ impl Pace {
         self.from = Some((now, shown, dropped));
         let (all, lost) = (shown.wrapping_sub(all), dropped.wrapping_sub(lost));
         let millis = now.duration_since(since).as_millis() as u64;
-        self.rate = (u64::from(all.wrapping_add(lost)) * 1000 / millis) as u32;
+        self.spans += 1;
+        if self.spans >= Pace::LASTING {
+            self.rate = (u64::from(all.wrapping_add(lost)) * 1000 / millis) as u32;
+        }
         // (A tenth of the pictures.)
         self.bad = if lost >= 3 && u64::from(lost) * 10 > u64::from(all) + u64::from(lost) {
             self.bad + 1
@@ -67,6 +74,14 @@ mod tests {
         };
         let mut pace = Pace::default();
         assert!(!run(&mut pace, true, &|_| 2));
+        assert_eq!(pace.rate, 60);
+        // One that was seen for eight seconds may be over soon.
+        let mut pace = Pace::default();
+        for i in 0..5 {
+            pace.look(start + Duration::from_secs(2 * i), true, 120 * i as u32, 0);
+        }
+        assert_eq!(pace.rate, 0);
+        pace.look(start + Duration::from_secs(10), true, 600, 0);
         assert_eq!(pace.rate, 60);
         // The computer was busy for a moment.
         assert!(!run(&mut Pace::default(), true, &|i| [0, 30]
