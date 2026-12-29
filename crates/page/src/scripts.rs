@@ -19,6 +19,7 @@ use lumen_common::dom::{Document, ElementData, HtmlParser, NodeId};
 use lumen_common::net::{Credentials, Destination, Mode};
 use lumen_common::script::{DomEvent, EventTarget, ImportFetcher, ScriptContext};
 
+use crate::css;
 use crate::engine::Engine;
 use crate::load::{FIRST_FRAME_DELAY, Jobs, Load, SCRIPT_BUDGET};
 use crate::loader::{Asker, FetchCx, InsertedBy};
@@ -482,6 +483,8 @@ pub(crate) struct ParserRun {
     /// The page had its chance to show before the scripts that do not keep it
     /// from that.
     pub(crate) shown: bool,
+    /// `document.readyState` is `interactive`.
+    interactive: bool,
     /// `DOMContentLoaded` was dispatched (or there was nothing to run).
     pub(crate) content_loaded: bool,
     pub(crate) started: Instant,
@@ -538,7 +541,7 @@ impl ParserRun {
                 && let (Some(imports), Some(source), Some(Some(url))) =
                     (self.imports.get(), &script.source, &script.src)
             {
-                imports(&source.text, url, script.fetch.asker.nonce());
+                imports(Some(&source.text), url, script.fetch.asker.nonce());
             }
             if script.runs_async() {
                 self.awaited -= 1;
@@ -658,7 +661,7 @@ impl Engine {
                         service.precompile_classic(&source.text, &url, true, false);
                     }
                     if !classic && let (Some(source), Some(imports)) = (&source, fetcher.get()) {
-                        imports(&source.text, &url, fetch.asker.nonce());
+                        imports(Some(&source.text), &url, fetch.asker.nonce());
                     }
                     source
                 }
@@ -674,6 +677,7 @@ impl Engine {
             hinted: false,
             awaits_sheet: false,
             shown: false,
+            interactive: false,
             content_loaded: false,
             started: Instant::now(),
         };
@@ -768,6 +772,9 @@ impl Engine {
                 run.awaited += 1;
             }
         }
+        if !run.awaits_map() {
+            self.fetch_imports(&run);
+        }
         run
     }
 
@@ -784,6 +791,11 @@ impl Engine {
                 self.fetch_imports(&run);
             }
             self.new_task();
+            if run.runs && !run.blocked() && !std::mem::replace(&mut run.interactive, true) {
+                // The parser is through; what is deferred runs next.
+                let root = EventTarget::Node(NodeId::ROOT);
+                self.dispatch(root, DomEvent::simple("readystatechange", false, false));
+            }
             if run.runs && !run.content_loaded && !run.blocked() {
                 run.awaits_sheet = self.hinted_sheets_load(&mut run);
             }
@@ -805,7 +817,6 @@ impl Engine {
                 (None, None) if !run.content_loaded => {
                     if run.runs {
                         let root = EventTarget::Node(NodeId::ROOT);
-                        self.dispatch(root, DomEvent::simple("readystatechange", false, false));
                         self.dispatch(root, DomEvent::simple("DOMContentLoaded", true, false));
                     }
                     self.document_ready();
@@ -844,8 +855,9 @@ impl Engine {
         false
     }
 
-    /// Fetch what the module scripts of `run` import while others run: one
-    /// after the other, each would wait for its own.
+    /// Fetch what the module scripts of `run` import while others run, and
+    /// what the document says they will: one after the other, each would wait
+    /// for its own.
     fn fetch_imports(&mut self, run: &ParserRun) {
         let Some(state) = self.state() else { return };
         let Some(imports) = self.with_script(|ctx| ctx.import_fetcher()).flatten() else {
@@ -859,7 +871,21 @@ impl Engine {
             {
                 let url = script.src.as_ref().and_then(Option::as_ref);
                 let nonce = script.fetch.asker.nonce();
-                imports(&source.text, url.unwrap_or(&document), nonce);
+                imports(Some(&source.text), url.unwrap_or(&document), nonce);
+            }
+        }
+        // (The page's own module scripts are on their way already.)
+        let own = |url: &Url| {
+            let mut all = run.scripts.iter().filter_map(|s| s.src.as_ref()?.as_ref());
+            all.any(|src| src == url)
+        };
+        let st = state.borrow();
+        for node in st.doc.descendants(NodeId::ROOT) {
+            if let Some(link) = st.doc.element(node)
+                && let Some(url) = css::preloaded_module(&st.doc, link)
+                && !own(&url)
+            {
+                imports(None, &url, st.doc.usable_nonce(node));
             }
         }
     }

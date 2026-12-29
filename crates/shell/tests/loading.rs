@@ -862,3 +862,32 @@ fn blank_frames_do_not_delay_load() {
     tab.answer("late.js");
     tab.until("page load true");
 }
+
+/// While a deferred script is on its way the parser is through: the document
+/// is `interactive`, and the modules it says it will need are asked for.
+#[test]
+fn a_parsed_document_waits_for_deferred_scripts_only() {
+    let page = "<script>document.addEventListener('readystatechange', \
+         () => console.log('state ' + document.readyState)); \
+         document.addEventListener('DOMContentLoaded', () => console.log('ready'));</script>\
+         <link rel=modulepreload href=part.js><link rel=modulepreload as=worker href=no.js>\
+         <script defer src=slow.js></script><script type=module src=main.js></script>";
+    let pages = [
+        ("", "text/html", page),
+        ("slow.js", "text/javascript", "console.log('slow ' + document.readyState)"),
+        ("main.js", "text/javascript", "setTimeout(() => import('./part.js'))"),
+        ("part.js", "text/javascript", "console.log('part')"),
+    ];
+    let mut tab = Tab::open(&pages, &["slow.js"]);
+    tab.until("state interactive");
+    tab.until_asked("/part.js");
+    tab.answer("slow.js");
+    tab.until("slow interactive");
+    tab.until("ready");
+    tab.until("part");
+    let asked = tab.gates.asked.lock().unwrap().clone();
+    let of = |path: &str| asked.iter().filter(|p| *p == path).count();
+    assert_eq!((of("/part.js"), of("/no.js"), of("/main.js")), (1, 0, 1));
+    let states = |what: &str| tab.log.iter().filter(|l| *l == what).count();
+    assert_eq!(states("state interactive"), 1);
+}

@@ -1756,8 +1756,9 @@ impl ScriptContext for JsContext {
     fn import_fetcher(&self) -> Option<lumen_common::script::ImportFetcher> {
         let cx = module_fetch_context(&self.shared);
         let modules = self.shared.module_prefetch.clone();
-        Some(Arc::new(move |source, url, nonce| {
-            modules.prefetch_imports(&cx, url.as_str(), source, nonce);
+        Some(Arc::new(move |source, url, nonce| match source {
+            Some(source) => modules.prefetch_imports(&cx, url.as_str(), source, nonce),
+            None => drop(modules.prefetch(&cx, url.as_str(), nonce, None)),
         }))
     }
 
