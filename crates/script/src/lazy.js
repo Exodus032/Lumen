@@ -1510,6 +1510,9 @@ class MutationObserver {
 I.watchChildren = (el, f) => { new MutationObserver(f).observe(el, { childList: true }); };
 class MutationRecord { constructor() { illegal(); } }
 I.getters(MutationRecord.prototype, Object.fromEntries(['type', 'target', 'addedNodes', 'removedNodes', 'previousSibling', 'nextSibling', 'attributeName', 'attributeNamespace', 'oldValue'].map(k => [k, function () { return this[KEY][k]; }])));
+// (The lists are made when they are read.)
+const nodeList = (k, from) => function () { const f = this[KEY]; return f[k] ??= I.staticList(f[from] || []); };
+I.getters(MutationRecord.prototype, { addedNodes: nodeList('addedNodes', 'added'), removedNodes: nodeList('removedNodes', 'removed') });
 let moQueued = false;
 const pendingMOs = new Set();
 I.notify = (regs, rec) => {
@@ -1518,10 +1521,11 @@ I.notify = (regs, rec) => {
   for (const { mo, opts: o } of regs) wants.set(mo, wants.get(mo) || (rec.type === 'attributes' && o.attributeOldValue) || (rec.type === 'characterData' && o.characterDataOldValue));
   for (const [mo, old] of wants) {
     const copy = Object.create(MutationRecord.prototype);
-    const fields = copy[KEY] = Object.assign({ __proto__: null, previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null }, rec);
-    fields.addedNodes ||= I.staticList([]);
-    fields.removedNodes ||= I.staticList([]);
-    if (!old) fields.oldValue = null;
+    copy[KEY] = {
+      __proto__: null, type: rec.type, target: rec.target, added: rec.added, removed: rec.removed, addedNodes: null, removedNodes: null,
+      previousSibling: rec.previousSibling ?? null, nextSibling: rec.nextSibling ?? null,
+      attributeName: rec.attributeName ?? null, attributeNamespace: rec.attributeNamespace ?? null, oldValue: old ? rec.oldValue ?? null : null,
+    };
     mo[KEY].records.push(copy);
     pendingMOs.add(mo);
   }

@@ -474,7 +474,6 @@ const { I } = this;
 const { document, htmlClassOf } = I;
 const named = {
   Image: function Image(w, h) { const i = I.make('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
-  Audio: function Audio(src) { const a = I.make('audio'); I.setAttr(I.nid(a), 'preload', 'auto'); if (src !== undefined) a.src = src; return a; },
   Option: function Option(text, value, defaultSelected, selected) {
     const o = I.make('option');
     if (text !== undefined) o.text = text;
@@ -487,6 +486,20 @@ const named = {
 // They share the prototype of the interface.
 for (const k in named) {
   Object.defineProperty(named[k], 'prototype', { value: htmlClassOf('HTML' + k + 'Element').prototype, writable: false });
+  Object.defineProperty(named[k], 'length', { value: 0, configurable: true });
+}
+(named);
+}
+//# chunk namedaudio
+'use strict';
+{
+// (Its interface brings all of `media`.)
+const { I } = this;
+const named = {
+  Audio: function Audio(src) { const a = I.make('audio'); I.setAttr(I.nid(a), 'preload', 'auto'); if (src !== undefined) a.src = src; return a; },
+};
+for (const k in named) {
+  Object.defineProperty(named[k], 'prototype', { value: I.htmlClassOf('HTML' + k + 'Element').prototype, writable: false });
   Object.defineProperty(named[k], 'length', { value: 0, configurable: true });
 }
 (named);
