@@ -2141,18 +2141,6 @@ impl Ctx<'_> {
         region: IRect,
         mode: Option<BlendMode>,
     ) {
-        let texel = |x: i64, y: i64| -> [u32; 4] {
-            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                return [0; 4];
-            }
-            let i = (y as usize * w + x as usize) * 4;
-            [
-                u32::from(buf[i]),
-                u32::from(buf[i + 1]),
-                u32::from(buf[i + 2]),
-                u32::from(buf[i + 3]),
-            ]
-        };
         let clip = self.clip();
         let rounded = clip.shapes > 0;
         let mut coverage = vec![255u8; if rounded { region.x1 as usize } else { 0 }];
@@ -2185,21 +2173,7 @@ impl Ctx<'_> {
                 if !(sx > -1.0 && sy > -1.0 && sx < w as f32 && sy < h as f32) {
                     continue;
                 }
-                let (fx, fy) = (sx.floor(), sy.floor());
-                let (tx, ty) = (((sx - fx) * 256.0) as u32, ((sy - fy) * 256.0) as u32);
-                let (ix, iy) = (fx as i64, fy as i64);
-                let (p00, p10, p01, p11) = (
-                    texel(ix, iy),
-                    texel(ix + 1, iy),
-                    texel(ix, iy + 1),
-                    texel(ix + 1, iy + 1),
-                );
-                let mut px = [0u8; 4];
-                for k in 0..4 {
-                    let top = p00[k] * (256 - tx) + p10[k] * tx;
-                    let bottom = p01[k] * (256 - tx) + p11[k] * tx;
-                    px[k] = ((top * (256 - ty) + bottom * ty + (1 << 15)) >> 16) as u8;
-                }
+                let mut px = sample(buf, (w, h), sx, sy);
                 if rounded {
                     let c = u32::from(coverage[x as usize]);
                     px = px.map(|v| div255(u32::from(v) * c) as u8);
@@ -2210,6 +2184,7 @@ impl Ctx<'_> {
                 let at = y as usize * stride + x as usize * 4;
                 let under = &mut data[at..at + 4];
                 match mode {
+                    None if px[3] == 255 => under.copy_from_slice(&px),
                     Some(BlendMode::PlusLighter) => {
                         for k in 0..4 {
                             under[k] = under[k].saturating_add(px[k]);
@@ -5940,41 +5915,98 @@ pub(crate) fn blur_coverage(data: &mut [u8], w: usize, h: usize, sigma: f32) {
     }
 }
 
+/// Division by the odd `win` ≥ 3 of what [`box_blur_h`] adds up: exact for
+/// sums up to `255 * win` (`win` < 2^14) with `(sum * factor) >> shift`.
+fn mean_of(win: u32) -> (u64, u32) {
+    let shift = 32 + win.ilog2();
+    ((1u64 << shift).div_ceil(u64::from(win)), shift)
+}
+
 fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
-    let ri = r as isize;
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let mut acc = 0u32;
-        for i in -ri..=ri {
-            acc += u32::from(row[i.clamp(0, w as isize - 1) as usize]);
-        }
-        for x in 0..w {
-            dst[y * w + x] = (acc / win) as u8;
-            let add = row[(x as isize + ri + 1).clamp(0, w as isize - 1) as usize];
-            let sub = row[(x as isize - ri).clamp(0, w as isize - 1) as usize];
-            acc += u32::from(add);
-            acc -= u32::from(sub);
+    let (factor, shift) = mean_of((2 * r + 1) as u32);
+    // The row with its ends repeated.
+    let mut wide = vec![0u8; w + 2 * r + 1];
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)).take(h) {
+        wide[..r].fill(row[0]);
+        wide[r..r + w].copy_from_slice(row);
+        wide[r + w..].fill(row[w - 1]);
+        let mut sum: u32 = wide[..2 * r + 1].iter().map(|&v| u32::from(v)).sum();
+        let ends = wide[2 * r + 1..].iter().zip(&wide);
+        for (out, (&add, &sub)) in out.iter_mut().zip(ends) {
+            *out = ((u64::from(sum) * factor) >> shift) as u8;
+            sum = sum + u32::from(add) - u32::from(sub);
         }
     }
 }
 
 fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
-    let ri = r as isize;
-    for x in 0..w {
-        let mut acc = 0u32;
-        for i in -ri..=ri {
-            acc += u32::from(src[i.clamp(0, h as isize - 1) as usize * w + x]);
-        }
-        for y in 0..h {
-            dst[y * w + x] = (acc / win) as u8;
-            let add = src[(y as isize + ri + 1).clamp(0, h as isize - 1) as usize * w + x];
-            let sub = src[(y as isize - ri).clamp(0, h as isize - 1) as usize * w + x];
-            acc += u32::from(add);
-            acc -= u32::from(sub);
+    let (factor, shift) = mean_of((2 * r + 1) as u32);
+    let row = |y: usize| &src[y.min(h - 1) * w..][..w];
+    // All columns at once, row by row.
+    let mut sums = vec![0u32; w];
+    for y in 0..=2 * r {
+        for (sum, &v) in sums.iter_mut().zip(row(y.saturating_sub(r))) {
+            *sum += u32::from(v);
         }
     }
+    for (y, out) in dst.chunks_exact_mut(w).take(h).enumerate() {
+        let ends = row(y + r + 1).iter().zip(row(y.saturating_sub(r)));
+        for ((out, sum), (&add, &sub)) in out.iter_mut().zip(&mut sums).zip(ends) {
+            *out = ((u64::from(*sum) * factor) >> shift) as u8;
+            *sum = *sum + u32::from(add) - u32::from(sub);
+        }
+    }
+}
+
+/// The premultiplied `buf` (`w`×`h`, nothing around it) at `(x, y)`, more
+/// than −1 each and below its size, between the four pixels there.
+fn sample(buf: &[u8], (w, h): (usize, usize), x: f32, y: f32) -> [u8; 4] {
+    // (Rounded down, without a call.)
+    let low = |v: f32| v as i32 - i32::from(v < 0.0);
+    let (ix, iy) = (low(x), low(y));
+    let tx = ((x - ix as f32) * 256.0) as u64;
+    let ty = ((y - iy as f32) * 256.0) as u64;
+    let pixel = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let [p00, p10, p01, p11] =
+        if ix >= 0 && iy >= 0 && (ix as usize) + 1 < w && (iy as usize) + 1 < h {
+            let at = (iy as usize * w + ix as usize) * 4;
+            let (top, bottom) = (&buf[at..at + 8], &buf[at + w * 4..at + w * 4 + 8]);
+            let four = [
+                pixel(top),
+                pixel(&top[4..]),
+                pixel(bottom),
+                pixel(&bottom[4..]),
+            ];
+            // Most of a layer is one color.
+            if four.iter().all(|p| *p == four[0]) {
+                return four[0].to_le_bytes();
+            }
+            four
+        } else {
+            [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| {
+                let (x, y) = (ix + dx, iy + dy);
+                let inside = x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h;
+                if inside {
+                    pixel(&buf[(y as usize * w + x as usize) * 4..])
+                } else {
+                    0
+                }
+            })
+        };
+    // Two channels at a time, 32 bits each: at most 255 << 16 and a half.
+    const TWO: u64 = 0x0000_00FF_0000_00FF;
+    let pair = |p: u32, shift: u32| {
+        let p = u64::from(p >> shift);
+        (p | p << 16) & TWO
+    };
+    let mix = |shift: u32| {
+        let top = pair(p00, shift) * (256 - tx) + pair(p10, shift) * tx;
+        let bottom = pair(p01, shift) * (256 - tx) + pair(p11, shift) * tx;
+        ((top * (256 - ty) + bottom * ty + 0x0000_8000_0000_8000) >> 16) & TWO
+    };
+    // Channels 0 and 2, 1 and 3.
+    let (even, odd) = (mix(0), mix(8));
+    [even as u8, odd as u8, (even >> 32) as u8, (odd >> 32) as u8]
 }
 
 /// Outline of `icon` in the `side`-px square at `(x0, y0)` (device px), as a
@@ -6290,6 +6322,91 @@ mod tests {
 
         fn byte_size(&self) -> usize {
             0
+        }
+    }
+
+    /// [`blur_coverage`] is three times the mean of the pixels around, ends
+    /// repeated, rounded down.
+    #[test]
+    fn blurs_are_means() {
+        let naive = |src: &[u8], w: usize, h: usize, r: isize, (dx, dy): (isize, isize)| {
+            let at = |x: isize, y: isize| {
+                let (x, y) = (x.clamp(0, w as isize - 1), y.clamp(0, h as isize - 1));
+                u32::from(src[y as usize * w + x as usize])
+            };
+            let mut out = Vec::new();
+            for y in 0..h as isize {
+                for x in 0..w as isize {
+                    let sum: u32 = (-r..=r).map(|d| at(x + d * dx, y + d * dy)).sum();
+                    out.push((sum / (2 * r as u32 + 1)) as u8);
+                }
+            }
+            out
+        };
+        let mut seed = 7u32;
+        for (w, h, r) in [(1, 1, 1), (5, 3, 4), (40, 33, 1), (33, 40, 9), (64, 7, 31)] {
+            let src: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // (Often full.)
+                    (seed >> 23).min(255) as u8
+                })
+                .collect();
+            let mut out = vec![0; w * h];
+            box_blur_h(&src, &mut out, w, h, r);
+            assert_eq!(out, naive(&src, w, h, r as isize, (1, 0)), "{w}x{h} {r}");
+            box_blur_v(&src, &mut out, w, h, r);
+            assert_eq!(out, naive(&src, w, h, r as isize, (0, 1)), "{w}x{h} {r}");
+        }
+        for win in (3..16384u32).step_by(2) {
+            let (factor, shift) = mean_of(win);
+            for sum in [
+                0,
+                1,
+                win - 1,
+                win,
+                128 * win - 1,
+                128 * win,
+                255 * win - 1,
+                255 * win,
+            ] {
+                assert_eq!((u64::from(sum) * factor) >> shift, u64::from(sum / win));
+            }
+        }
+    }
+
+    /// [`sample`] weighs the four pixels around, those outside being nothing.
+    #[test]
+    fn samples_lie_between_four_pixels() {
+        let (w, h) = (4usize, 3usize);
+        let buf: Vec<u8> = (0..w * h * 4)
+            .map(|i| if i < 24 { 200 } else { (i * 37 % 256) as u8 })
+            .collect();
+        let texel = |x: i64, y: i64, k: usize| {
+            let inside = x >= 0 && y >= 0 && x < w as i64 && y < h as i64;
+            let at = |i: i64| i as usize;
+            u32::from(
+                inside
+                    .then(|| buf[(at(y) * w + at(x)) * 4 + k])
+                    .unwrap_or(0),
+            )
+        };
+        for i in 0..160 {
+            for j in 0..130 {
+                let (x, y) = (i as f32 * 0.031 - 0.999, j as f32 * 0.03 - 0.98);
+                if x >= w as f32 || y >= h as f32 {
+                    continue;
+                }
+                let (fx, fy) = (x.floor(), y.floor());
+                let (tx, ty) = (((x - fx) * 256.0) as u32, ((y - fy) * 256.0) as u32);
+                let (ix, iy) = (fx as i64, fy as i64);
+                let expected: [u8; 4] = std::array::from_fn(|k| {
+                    let top = texel(ix, iy, k) * (256 - tx) + texel(ix + 1, iy, k) * tx;
+                    let bottom = texel(ix, iy + 1, k) * (256 - tx) + texel(ix + 1, iy + 1, k) * tx;
+                    ((top * (256 - ty) + bottom * ty + (1 << 15)) >> 16) as u8
+                });
+                assert_eq!(sample(&buf, (w, h), x, y), expected, "{x} {y}");
+            }
         }
     }
 
