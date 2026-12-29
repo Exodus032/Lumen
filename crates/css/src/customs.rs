@@ -88,7 +88,10 @@ impl std::ops::BitOrAssign for NameSet {
 /// in one pass: when a design system's root changes, that of all elements
 /// below it is the same.
 #[derive(Default)]
-pub(crate) struct SharedPairs(Vec<(Option<Arc<Shared>>, Option<Arc<Shared>>, NameSet)>);
+pub(crate) struct SharedPairs(Vec<(Side, Side, NameSet)>);
+
+/// The shared part of one of the two maps compared.
+type Side = Option<Arc<Shared>>;
 
 impl SharedPairs {
     const MAX: usize = 32;

@@ -451,7 +451,9 @@ impl Engine {
         // URL's fragment.
         let restored = match kind {
             LoadKind::Normal => false,
-            LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => !entry.manual_scroll,
+            LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => {
+                !entry.manual_scroll
+            }
             LoadKind::Traverse => true,
         };
         // `cache` is for the subresources.
@@ -1026,6 +1028,8 @@ impl Engine {
         }
 
         self.load_fragment = !restored;
+        let state = self.state();
+        self.loaded_fragment = state.and_then(|s| s.borrow().doc.url.fragment().map(str::to_owned));
         // Steps 3–6, first frame, step 7.
         let run = self.parser_scripts(*scripts);
         self.load = Some(Load::Scripts(Box::new(run)));
@@ -1074,7 +1078,10 @@ impl Engine {
             if st.doc.has_changes() {
                 st.collect_changes();
             }
-            if st.loader.delays_load() || st.tasks.iter().any(|t| matches!(t, Task::Script(_))) {
+            if st.loader.delays_load()
+                || !st.waiting_modules.is_empty()
+                || st.tasks.iter().any(|t| matches!(t, Task::Script(_)))
+            {
                 return;
             }
         }
@@ -1632,8 +1639,8 @@ impl Engine {
     }
 
     /// After a load: scroll to the committed URL's fragment target, unless
-    /// it is where we already scrolled (`previous`) or the load restores a
-    /// session-history entry.
+    /// it is where we already scrolled (`previous`), the load restores a
+    /// session-history entry or script went on to another address.
     fn scroll_to_fragment(&mut self, previous: Option<Point>) -> Option<Point> {
         if !self.load_fragment {
             return None;
@@ -1641,6 +1648,9 @@ impl Engine {
         let state = self.state()?;
         let target = {
             let mut st = state.borrow_mut();
+            if st.doc.url.fragment() != self.loaded_fragment.as_deref() {
+                return None;
+            }
             if st.text_directives.is_empty() {
                 fragment_element(&st.doc)?;
             }

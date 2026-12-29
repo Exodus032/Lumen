@@ -676,7 +676,9 @@ class EventTarget {
     const s = evs(ev);
     if (s.dispatching || s.uninitialized) throw domErr('InvalidStateError', s.dispatching ? 'The event is already being dispatched.' : 'The event provided is uninitialized.');
     s.trusted = false;
-    return dispatch(this == null ? G : this, ev);
+    const t = this == null ? G : this;
+    if (s.type === 'click' && ID in t && ev instanceof MouseEvent) { loadChunk('dom'); return I.dispatchClick(t, ev); }
+    return dispatch(t, ev);
   }
 }
 
@@ -903,7 +905,7 @@ function rootScrollListener(t, type) {
 }
 // Trusted events from the page. `d` carries the payload built by Rust.
 // The page runs the default actions of trusted clicks (links, form
-// controls, labels, <summary>); script runs none.
+// controls, labels, <summary>), `I.dispatchClick` those of script's.
 const POINTER_OF = { mousedown: 'pointerdown', mouseup: 'pointerup', mousemove: 'pointermove', mouseover: 'pointerover', mouseout: 'pointerout', mouseenter: 'pointerenter', mouseleave: 'pointerleave' };
 function makeTrusted(C, type, bubbles, cancelable, init) {
   const ev = new C(type, Object.assign({ bubbles, cancelable, view: G }, init));

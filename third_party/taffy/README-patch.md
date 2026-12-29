@@ -85,3 +85,8 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   below what `aspect-ratio` makes of its cross size.
 - `Style::item_static_align`: where `text-align` starts the empty line an
   absolutely positioned inline-level box is alone on.
+- `src/compute/grid/track_sizing.rs`: `fit-content()` tracks as in Chromium.
+  A limit of zero is a growth limit too (it stayed infinite), an item's
+  min-content size does not raise it, and space beyond the limits for minimum
+  contributions is shared with the other intrinsic tracks (lichess.org's
+  lobby).

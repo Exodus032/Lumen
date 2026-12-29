@@ -270,8 +270,8 @@ pub(crate) struct InlineContent {
     pub text_align: TextAlign,
     pub text_indent: LengthPercentage,
     pub white_space: WhiteSpace,
-    /// `text-wrap-style: balance` of the container.
-    pub balance: bool,
+    /// `text-wrap-style` of the container.
+    pub wrap_style: TextWrapStyle,
     /// The container's `direction` (paragraph base direction).
     pub direction: Direction,
     /// Whether this IFC holds the container's first formatted line.
@@ -326,7 +326,7 @@ impl InlineContent {
             text_align: container.text_align,
             text_indent: container.text_indent,
             white_space: container.white_space,
-            balance: container.text_wrap_style == TextWrapStyle::Balance,
+            wrap_style: container.text_wrap_style,
             direction: container.direction,
             indent_applies: true,
             levels: Vec::new(),
@@ -1149,83 +1149,168 @@ fn find_slot(
 /// paragraphs wrap normally.
 const BALANCE_MAX_LINES: usize = 6;
 
-/// The width `text-wrap: balance` breaks lines at: the narrowest that keeps
-/// the line count of normal wrapping at `content_w` (so the lines come out
-/// nearly equal), or infinity when balancing does not apply (one line, too
-/// many lines, floats reaching beside the lines, `::first-line`,
-/// `line-clamp`).
-fn balanced_width(
+/// The last lines of a paragraph `text-wrap: pretty` looks at.
+const PRETTY_LINES: usize = 4;
+
+/// The pieces `text-wrap: balance` and `pretty` begin lines at, other than
+/// where the width asks for it (ascending; empty: lines break normally).
+/// Neither applies with floats beside the lines, `::first-line` and
+/// `line-clamp`.
+///
+/// Both keep the number of lines and take the breaks with the least sum of
+/// the squares of what the lines leave free, as Chrome does (measured):
+/// `balance` over all lines of the first paragraph (up to a `<br>`), `pretty`
+/// over the last lines of each that would end in a short single word, the
+/// last one not counted but of two words at least.
+fn planned_breaks(
     ic: &InlineContent,
     pieces: &[Piece],
     content_w: f32,
     first_indent: f32,
     floats: bool,
-) -> f32 {
-    if !ic.balance
-        || !ic.white_space.wraps()
+) -> Vec<usize> {
+    let mut plan = Vec::new();
+    let balance = match ic.wrap_style {
+        TextWrapStyle::Balance => true,
+        TextWrapStyle::Pretty => false,
+        TextWrapStyle::Auto | TextWrapStyle::Stable => return plan,
+    };
+    if !ic.white_space.wraps()
         || floats
         || ic.first_line.is_some()
         || ic.line_clamp > 0
         || pieces.iter().any(|p| matches!(p.kind, PieceKind::Float(_)))
     {
-        return f32::INFINITY;
+        return plan;
     }
-    let lines = count_lines(pieces, content_w, first_indent);
-    if !(2..=BALANCE_MAX_LINES).contains(&lines) {
-        return f32::INFINITY;
-    }
-    // Binary search to 1/4 px for the narrowest width with as many lines.
-    let (mut lo, mut hi) = (0.0f32, content_w);
-    while hi - lo > 0.25 {
-        let mid = (lo + hi) * 0.5;
-        if count_lines(pieces, mid, first_indent) > lines {
-            lo = mid;
-        } else {
-            hi = mid;
+    let mut from = 0;
+    while from < pieces.len() {
+        let end = pieces[from..]
+            .iter()
+            .position(|p| matches!(p.kind, PieceKind::Break(_)))
+            .map_or(pieces.len(), |i| from + i + 1);
+        let indent = if from == 0 { first_indent } else { 0.0 };
+        plan_paragraph(pieces, (from, end), (content_w, indent), balance, &mut plan);
+        if balance {
+            break;
         }
+        from = end;
     }
-    hi
+    plan
 }
 
-/// Lines normal wrapping makes from `pieces` at `width` (floats ignored;
-/// stops counting past [`BALANCE_MAX_LINES`]).
-fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
-    let n = pieces.len();
-    let mut lines = 0;
-    let mut i = 0;
-    while i < n && lines <= BALANCE_MAX_LINES {
-        let avail = width - if lines == 0 { first_indent } else { 0.0 };
-        lines += 1;
-        let mut w = 0.0f32;
-        let mut hang = 0.0f32;
-        let mut last_bp: Option<usize> = None;
-        let mut last_wrap: Option<usize> = None;
-        let mut j = i;
-        i = loop {
-            if j == n {
-                break n;
-            }
-            if j > i && (pieces[j - 1].break_after || pieces[j].break_before) {
-                last_bp = Some(j);
-            } else if j > i && pieces[j - 1].wrap_after != Wrap::None {
-                last_wrap = Some(j);
-            }
-            let p = pieces[j];
+/// [`planned_breaks`] of the paragraph `from..end`.
+fn plan_paragraph(
+    pieces: &[Piece],
+    (from, end): (usize, usize),
+    (content_w, indent): (f32, f32),
+    balance: bool,
+    plan: &mut Vec<usize>,
+) {
+    let opportunity =
+        |j: usize| j > from && j < end && (pieces[j - 1].break_after || pieces[j].break_before);
+    // The width of a line of these pieces, without the spaces at its end.
+    let width = |a: usize, b: usize| {
+        let (mut w, mut hang) = (0.0f32, 0.0f32);
+        for p in &pieces[a..b] {
             hang = p.hang(hang);
-            if let Some(bp) = last_bp.or(last_wrap)
-                && p.width > 0.0
-                && w + p.width - hang > avail + EPS
-            {
-                break bp;
+            w += p.width;
+        }
+        w - hang
+    };
+    let room = |a: usize| content_w - if a == from { indent } else { 0.0 };
+    // Where a line from `a` ends normally.
+    let greedy = |a: usize| {
+        let (mut w, mut hang, mut last) = (0.0f32, 0.0f32, None);
+        for (j, p) in pieces.iter().enumerate().take(end).skip(a) {
+            if j > a && opportunity(j) {
+                last = Some(j);
             }
-            if matches!(p.kind, PieceKind::Break(_)) {
-                break j + 1;
+            hang = p.hang(hang);
+            if p.width - p.trail > 0.0 && w + p.width - hang > room(a) + EPS {
+                // (`None`: a word wider than the line.)
+                return last;
             }
             w += p.width;
-            j += 1;
-        };
+        }
+        Some(end)
+    };
+    let mut starts = vec![from];
+    while let Some(next) = greedy(starts[starts.len() - 1])
+        && next < end
+    {
+        starts.push(next);
+        if balance && starts.len() > BALANCE_MAX_LINES {
+            return;
+        }
     }
-    lines
+    let last = starts[starts.len() - 1];
+    if starts.len() < 2 || greedy(last).is_none() {
+        return;
+    }
+    let words = |a: usize| 1 + (a + 1..end).filter(|&j| opportunity(j)).count();
+    let lines = if balance {
+        starts.len()
+    } else if words(last) == 1 && width(last, end) < content_w / 3.0 {
+        starts.len().min(PRETTY_LINES)
+    } else {
+        return;
+    };
+    let first = starts[starts.len() - lines];
+    let places: Vec<usize> = std::iter::once(first)
+        .chain((first + 1..end).filter(|&j| opportunity(j)))
+        .collect();
+    // From the last line up: the least cost of the lines from each place on,
+    // and where the first of them ends. Of equal ones that is the furthest.
+    let mut best: Vec<(f32, usize)> = places
+        .iter()
+        .map(|&a| {
+            let free = room(a) - width(a, end);
+            let cost = if free < -EPS || !balance && words(a) < 2 {
+                f32::INFINITY
+            } else if balance {
+                free * free
+            } else {
+                0.0
+            };
+            (cost, end)
+        })
+        .collect();
+    let mut ends: Vec<Vec<usize>> = Vec::with_capacity(lines);
+    for _ in 1..lines {
+        ends.push(best.iter().map(|b| b.1).collect());
+        let below = best;
+        best = (0..places.len())
+            .map(|i| {
+                let mut found = (f32::INFINITY, end);
+                for (k, &b) in places.iter().enumerate().skip(i + 1) {
+                    let free = room(places[i]) - width(places[i], b);
+                    if free < -EPS {
+                        break;
+                    }
+                    let cost = free * free + below[k].0;
+                    // (Rounding: widths are sums.)
+                    if cost.is_finite() && cost <= found.0 * (1.0 + 1e-5) {
+                        found = (cost, b);
+                    }
+                }
+                found
+            })
+            .collect();
+    }
+    if !best[0].0.is_finite() {
+        return;
+    }
+    ends.push(best.iter().map(|b| b.1).collect());
+    let mut at = 0;
+    for ends in ends.iter().rev() {
+        let next = ends[at];
+        let Some(k) = places.iter().position(|&p| p == next) else {
+            break;
+        };
+        plan.push(next);
+        at = k;
+    }
 }
 
 /// Everything `place_float` needs besides the float itself.
@@ -1610,8 +1695,7 @@ fn layout_lines(
     let rtl = ic.direction == Direction::Rtl;
     let bidi = !ic.levels.is_empty();
     let first_indent = indent(ic, Some(content_w));
-    // Width lines break at (alignment still uses the full slot).
-    let wrap_width = balanced_width(
+    let planned = planned_breaks(
         ic,
         &pieces,
         content_w,
@@ -1681,6 +1765,9 @@ fn layout_lines(
                 if j == n {
                     break n;
                 }
+                if j > i && !planned.is_empty() && planned.contains(&j) {
+                    break j;
+                }
                 if j > i && (pieces[j - 1].break_after || pieces[j].break_before) {
                     last_bp = Some(j);
                 } else if j > i && pieces[j - 1].wrap_after != Wrap::None {
@@ -1694,7 +1781,7 @@ fn layout_lines(
                 // empty line (Steam's cookie buttons sat 14 px apart).
                 if let Some(bp) = last_bp.or(last_wrap)
                     && p.width - p.trail > 0.0
-                    && w + p.width - hang > avail.min(wrap_width) + EPS
+                    && w + p.width - hang > avail + EPS
                 {
                     break bp;
                 }
