@@ -2612,6 +2612,8 @@ struct Straight {
     /// Its last `draw` was in the order of the window.
     window: std::sync::atomic::AtomicBool,
     drawn: std::sync::atomic::AtomicU64,
+    /// Images it had to make.
+    images: std::sync::atomic::AtomicU64,
 }
 
 impl Straight {
@@ -2620,6 +2622,7 @@ impl Straight {
             size: (width, height),
             window: Default::default(),
             drawn: Default::default(),
+            images: Default::default(),
         })
     }
 
@@ -2641,6 +2644,7 @@ impl Straight {
 
 impl lumen_common::media::VideoSurface for Straight {
     fn current_frame(&self) -> Option<lumen_common::image::ImageRef> {
+        (self.images).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (w, h) = self.size;
         let at = |i: u32| self.color((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
         let pixels = (0..w * h).flat_map(|i| {
@@ -2708,6 +2712,9 @@ fn both_ways(
             assert!(near, "{a:?} for {b:?} at {x}, {y}");
         }
     }
+    // (One was asked for above.)
+    let images = &straight.images;
+    assert_eq!(images.load(std::sync::atomic::Ordering::Relaxed), 1);
     straight.take()
 }
 

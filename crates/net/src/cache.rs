@@ -160,7 +160,7 @@ impl HttpCache {
         let entry = match kept {
             Some(entry) => entry,
             None => {
-                let entry = Arc::new(self.disk.as_ref()?.read(key)?);
+                let entry = self.disk.as_ref()?.read(key)?;
                 self.memory().insert(key, entry.clone());
                 entry
             }
@@ -699,26 +699,26 @@ mod tests {
         let later = now + Duration::from_secs(61);
         assert_eq!(found(&again, later), Some(Found::Stale(r.clone())));
         again.renew("l site http://a/x", Cow::Borrowed(&r), &sent(), later);
-        assert_eq!(found(&cache, later), Some(Found::Fresh(r)));
-        let mut files = Vec::new();
-        for folder in std::fs::read_dir(&dir).unwrap().flatten() {
-            files.extend(std::fs::read_dir(folder.path()).unwrap().flatten());
-        }
-        let data = std::fs::read(files[0].path()).unwrap();
-        assert_eq!(files.len(), 1);
+        drop((cache, again));
+        let again = HttpCache::on_disk(dir.clone());
+        assert_eq!(found(&again, later), Some(Found::Fresh(r)));
+        drop(again);
+        let pack = dir.join("1.pack");
+        let data = std::fs::read(&pack).unwrap();
         assert!(!data.windows(6).any(|w| w == b"secret"));
-        // Damaged files are none.
-        for at in [3, 8, 20, 30, 40, 60, data.len() - 1] {
+        // Damaged entries are none.
+        for at in [3, 8, 15, 17, 30, 40, 60, data.len() - 1] {
             let mut bad = data.clone();
             bad[at] ^= 1;
-            std::fs::write(files[0].path(), bad).unwrap();
-            assert_eq!(found(&HttpCache::on_disk(dir.clone()), now), None);
+            std::fs::write(&pack, bad).unwrap();
+            assert_eq!(found(&HttpCache::on_disk(dir.clone()), now), None, "{at}");
         }
-        std::fs::write(files[0].path(), &data).unwrap();
+        std::fs::write(&pack, &data).unwrap();
+        let again = HttpCache::on_disk(dir.clone());
         assert!(found(&again, now).is_some());
         again.remove_url("http://a/x");
         assert_eq!(found(&again, now), None);
-        assert!(!files[0].path().exists());
+        assert_eq!(found(&HttpCache::on_disk(dir.clone()), now), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -23,6 +23,26 @@ pub(crate) struct Area {
     pub width: usize,
 }
 
+/// How much of each pixel a clip shows: rows as wide as the destination, from
+/// row `top` of it.
+pub(crate) struct Cover<'a> {
+    pub mask: &'a [u8],
+    pub top: usize,
+}
+
+/// `row` times what `cover` leaves of it.
+fn cut(row: &mut [[u8; 4]], cover: &[u8]) {
+    for (pixel, &c) in row.iter_mut().zip(cover) {
+        // (Mostly all or nothing.)
+        if c < 255 {
+            *pixel = pixel.map(|v| {
+                let v = u16::from(v) * u16::from(c) + 128;
+                ((v + (v >> 8)) >> 8) as u8
+            });
+        }
+    }
+}
+
 /// Bits of a weight; colors take 8 more, which leaves the sign of 16.
 const BITS: u32 = 7;
 const ONE: u32 = 1 << BITS;
@@ -78,7 +98,8 @@ fn sample_some<const N: usize>(
 }
 
 /// Draw the premultiplied RGBA pixels `src` (`size` of them) over those of
-/// `dst` in `area`, times `opacity`.
+/// `dst` in `area`, times `opacity`, as far as `cover` shows them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     dst: &mut [u8],
     area: &Area,
@@ -86,6 +107,7 @@ pub(crate) fn draw(
     size: (usize, usize),
     placed: Placed,
     opacity: f32,
+    cover: Option<Cover<'_>>,
 ) {
     let (src, _) = src.as_chunks::<4>();
     let (width, height) = size;
@@ -103,6 +125,12 @@ pub(crate) fn draw(
         .collect();
     let fade = (opacity.clamp(0.0, 1.0) * 32767.0 + 0.5) as i16;
     let mut mixed = vec![[0u8; 4]; n];
+    // What `cover` hides of row `y`.
+    let covered = |y: usize, row: &mut [[u8; 4]]| {
+        if let Some(Cover { mask, top }) = &cover {
+            cut(row, &mask[(y - top) * area.width + area.x.start..][..n]);
+        }
+    };
     if placed.nearest {
         // Neighbours that are neighbours in the picture too go at once.
         let runs: Vec<&[(u32, u32, u32)]> = columns.chunk_by(|a, b| a.0 + 1 == b.0).collect();
@@ -114,7 +142,7 @@ pub(crate) fn draw(
                 over(&mut dst[from..from + 4 * run.len()], run.as_flattened());
                 from += 4 * run.len();
             };
-            if fade == i16::MAX && runs.len() * 8 <= n {
+            if fade == i16::MAX && cover.is_none() && runs.len() * 8 <= n {
                 for run in &runs {
                     let start = run[0].0 as usize;
                     put(&row[start..start + run.len()]);
@@ -125,6 +153,7 @@ pub(crate) fn draw(
                 *out = row[x as usize];
             }
             faded(&mut mixed, fade);
+            covered(y, &mut mixed);
             put(&mixed);
         }
         return;
@@ -148,6 +177,7 @@ pub(crate) fn draw(
         let [first, second] = &rows;
         mix(first, second, weight, &mut mixed);
         faded(&mut mixed, fade);
+        covered(y, &mut mixed);
         let from = (y * area.width + area.x.start) * 4;
         over(&mut dst[from..from + 4 * n], mixed.as_flattened());
     }
@@ -238,7 +268,7 @@ fn blend<const N: usize>(dst: &mut [[u8; 4]; N], src: &[[u8; 4]; N]) {
 #[cfg(test)]
 mod tests {
     use tiny_skia::{
-        FilterQuality, Paint, Pattern, PixmapMut, PixmapRef, Rect, SpreadMode, Transform,
+        FilterQuality, Mask, Paint, Pattern, PixmapMut, PixmapRef, Rect, SpreadMode, Transform,
     };
 
     use super::*;
@@ -294,7 +324,17 @@ mod tests {
                 nearest: sx == 1.0,
                 repeat,
             };
-            draw(&mut ours, &area, &src, (w, h), placed, opacity);
+            // (Half of them through a clip.)
+            let cut = x0 > 5.0 || opacity < 1.0;
+            let shown = |i: usize| [0, 255, 255, 90, 200][i / 7 % 5];
+            let mut mask = Mask::new(dw as u32, dh as u32).unwrap();
+            let covers = mask.data_mut().iter_mut().enumerate();
+            covers.for_each(|(i, m)| *m = shown(i));
+            let cover = cut.then(|| Cover {
+                mask: &mask.data()[2 * dw..],
+                top: 2,
+            });
+            draw(&mut ours, &area, &src, (w, h), placed, opacity, cover);
             let mut theirs = back.clone();
             let paint = Paint {
                 shader: Pattern::new(
@@ -317,7 +357,7 @@ mod tests {
                     Rect::from_ltrb(11.0, 2.0, 117.0, 83.0).unwrap(),
                     &paint,
                     Transform::identity(),
-                    None,
+                    cut.then_some(&mask),
                 );
             let far = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b)).max();
             assert!(far.unwrap() <= 3, "{far:?} with {opaque} {opacity} {sx}");
@@ -352,6 +392,7 @@ mod tests {
                 (50, 40),
                 placed,
                 1.0,
+                None,
             );
             dst
         };
@@ -384,7 +425,7 @@ mod tests {
         for _ in 0..3 {
             let t = std::time::Instant::now();
             for _ in 0..20 {
-                draw(&mut dst, &area, &src, (w, h), placed, 1.0);
+                draw(&mut dst, &area, &src, (w, h), placed, 1.0, None);
             }
             eprintln!(
                 "{:.2} ns per pixel",
