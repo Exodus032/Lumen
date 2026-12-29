@@ -3954,8 +3954,8 @@ impl Ctx<'_> {
         }
     }
 
-    /// Have the surface of a video draw its picture into the pixmap itself.
-    /// `false`: it does not.
+    /// Have the surface of a video draw what shows of its picture into the
+    /// pixmap itself. `false`: it does not.
     #[allow(clippy::too_many_arguments)]
     fn moving_picture(
         &mut self,
@@ -3976,13 +3976,12 @@ impl Ctx<'_> {
             depth: 0,
         };
         let (picture, shown) = here.picture(rect, size, fit, position);
-        if shown.width() <= 0.0 || shown.height() <= 0.0 {
-            return false;
-        }
         let shown = shown.snap();
         let area = shown.intersect(clip.rect);
         if area.is_empty() {
-            return false;
+            // Beside the picture nothing of it is needed, least of all an
+            // image: a frame is drawn in parts, and these are its bars.
+            return surface.has_frame();
         }
         let straight = match opacity >= 1.0 {
             true => self.uncut_rows(clip, shown).intersect(area),
@@ -4322,7 +4321,7 @@ impl Ctx<'_> {
         };
         let (x0, y0) = (r.x0 + part_x as f32 * sx, r.y0 + part_y as f32 * sy);
         if sx > 0.0 && sy > 0.0 {
-            // Where no rounded clip cuts it: at once.
+            // Rounded clips cut few of its rows.
             let nearest = aligned || (sx, sy) == (1.0, 1.0);
             let placed = crate::scale::Placed {
                 x0,
@@ -4333,38 +4332,53 @@ impl Ctx<'_> {
                 repeat: spread == SpreadMode::Repeat,
             };
             let straight = self.uncut_rows(clip, fill.snap()).intersect(area);
-            if !straight.is_empty() {
-                let stride = self.pixmap.width() as usize;
-                let part = crate::scale::Area {
-                    x: straight.x0 as usize..straight.x1 as usize,
-                    y: straight.y0 as usize..straight.y1 as usize,
-                    width: stride,
-                };
-                let size = (pixels.width as usize, pixels.height as usize);
-                let dst = self.pixmap.data_mut();
-                crate::scale::draw(dst, &part, pixels.bytes(), size, placed, opacity);
-                let (above, below) = (
-                    IRect {
-                        y1: straight.y0,
-                        ..area
-                    },
-                    IRect {
-                        y0: straight.y1,
-                        ..area
-                    },
-                );
-                for part in [above, below] {
-                    let Some(rect) = part.to_rect().filter(|_| !part.is_empty()) else {
-                        continue;
-                    };
-                    let paint = image_paint(src, spread, quality, opacity, [sx, sy, x0, y0]);
-                    self.fill_rect(clip, part, rect, &paint);
-                }
-                return;
-            }
+            let size = (pixels.width as usize, pixels.height as usize);
+            self.upright(clip, area, straight, pixels.bytes(), size, placed, opacity);
+            return;
         }
         let paint = image_paint(src, spread, quality, opacity, [sx, sy, x0, y0]);
         self.fill_rect(clip, area, area_rect, &paint);
+    }
+
+    /// Draw the premultiplied `pixels` into `area`, of whose rows no clip cuts
+    /// `straight`.
+    #[allow(clippy::too_many_arguments)]
+    fn upright(
+        &mut self,
+        clip: Clip,
+        area: IRect,
+        straight: IRect,
+        pixels: &[u8],
+        size: (usize, usize),
+        placed: crate::scale::Placed,
+        opacity: f32,
+    ) {
+        let (y0, y1) = match straight.is_empty() {
+            true => (area.y1, area.y1),
+            false => (straight.y0, straight.y1),
+        };
+        for (part, cut) in [
+            (IRect { y1: y0, ..area }, true),
+            (straight, false),
+            (IRect { y0: y1, ..area }, true),
+        ] {
+            if part.is_empty() || (cut && !self.ensure_mask(clip)) {
+                continue;
+            }
+            // (It covers the rows of the clip, which `part` lies in.)
+            let cover = self.mask.as_ref().filter(|_| cut);
+            let cover = cover.map(|mask| crate::scale::Cover {
+                mask: mask.data(),
+                top: self.mask_y0,
+            });
+            let part = crate::scale::Area {
+                x: part.x0 as usize..part.x1 as usize,
+                y: part.y0 as usize..part.y1 as usize,
+                width: self.pixmap.width() as usize,
+            };
+            let dst = self.pixmap.data_mut();
+            crate::scale::draw(dst, &part, pixels, size, placed, opacity, cover);
+        }
     }
 
     /// The rows of `area` that no rounded clip cuts: most of a picture with
@@ -4437,7 +4451,58 @@ impl Ctx<'_> {
             anti_alias: false,
             ..Paint::default()
         };
+        if self.along_an_axis(clip, area, r, layer, &paint) {
+            return;
+        }
         self.fill_rect(clip, area, area_rect, &paint);
+    }
+
+    /// Draw a gradient straight down or across: one column or row of it says
+    /// everything. `false`: it is none.
+    fn along_an_axis(
+        &mut self,
+        clip: Clip,
+        area: IRect,
+        tile: FRect,
+        layer: &GradientLayer,
+        paint: &Paint<'_>,
+    ) -> bool {
+        let GradientKind::Linear(direction) = &layer.gradient.kind else {
+            return false;
+        };
+        let angle = linear_angle(direction, tile.width(), tile.height());
+        let down = angle % 180.0 == 0.0;
+        if !down && angle != 90.0 && angle != 270.0 {
+            return false;
+        }
+        // (In the pixels of the window, so that every part of it gives the
+        // same.)
+        let (len, from, to) = match down {
+            true => (self.pixmap.height(), area.y0, area.y1),
+            false => (self.pixmap.width(), area.x0, area.x1),
+        };
+        let (w, h) = if down { (1, len) } else { (len, 1) };
+        let strip = match down {
+            true => tiny_skia::Rect::from_ltrb(0.0, from as f32, 1.0, to as f32),
+            false => tiny_skia::Rect::from_ltrb(from as f32, 0.0, to as f32, 1.0),
+        };
+        let (Some(mut line), Some(strip)) = (tiny_skia::Pixmap::new(w, h), strip) else {
+            return false;
+        };
+        line.fill_rect(strip, paint, Transform::identity(), None);
+        let wide = (self.pixmap.width().max(self.pixmap.height()) + 1) as f32;
+        let placed = crate::scale::Placed {
+            x0: 0.0,
+            y0: 0.0,
+            sx: if down { wide } else { 1.0 },
+            sy: if down { 1.0 } else { wide },
+            nearest: true,
+            repeat: false,
+        };
+        let straight = self.uncut_rows(clip, area);
+        let size = (w as usize, h as usize);
+        self.upright(clip, area, straight, line.data(), size, placed, 1.0);
+        true
     }
 
     /// Fill `area` with tiles of the gradient `layer` the size of `tile`.

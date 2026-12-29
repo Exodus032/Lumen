@@ -4,6 +4,8 @@
 //! The tab thread only reads [`Shared`] atomics and mutates them; all decoding
 //! happens on worker threads. Frames are published through [`SharedSurface`].
 
+mod hls;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -2975,6 +2977,7 @@ fn fetch_loop(
     video: bool,
 ) -> lumen_common::Result<()> {
     let mut woken = 0;
+    let whole = (request.clone(), fetcher.clone());
     let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone(), {
         let shared = shared.clone();
         move || shared.stop()
@@ -2984,6 +2987,10 @@ fn fetch_loop(
     let magic = loader.read(0, 4)?;
     if magic.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return fetch_webm(shared, tracks, signal, loader, video);
+    }
+    if magic == b"#EXT" || magic == b"\xef\xbb\xbf#" {
+        drop(loader);
+        return hls::fetch(shared, tracks, signal, whole.0, whole.1, video);
     }
     if let Some(file) = crate::audio::open(&mut loader)? {
         return fetch_audio(shared, tracks, signal, loader, file);
