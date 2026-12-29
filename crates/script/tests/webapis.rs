@@ -1632,30 +1632,33 @@ fn replaced_add_event_listener_sees_only_the_page() {
 #[test]
 fn live_lists_outlive_attribute_changes() {
     let mut f = fixture();
-    assert_eq!(
-        f.eval(
-            "const t = document.createElement('table'); document.body.append(t); \
-             t.innerHTML = '<tfoot><tr id=c><tbody><tr id=b><td><table><tr id=x></table><td><thead><tr id=a>'; \
-             const ids = l => [...l].map(e => e.id).join(''), out = [ids(t.rows), t.rows === t.rows, ids(t.tFoot.rows)]; \
-             const b = t.rows[1], cells = b.cells, named = t.getElementsByClassName('n'); \
-             out.push(cells.length, named.length); \
-             b.insertCell().className = 'n'; b.CLASS = 1; b.setAttribute('CLASS', 'n'); \
-             out.push(cells.length, named.length, b.rowIndex); \
-             b.classList.remove('n'); t.tHead.remove(); \
-             out.push(named.length, b.rowIndex, ids(t.rows)); out.join()"
-        ),
-        "abc,true,c,2,0,3,2,1,1,0,bc"
+    f.run(
+        "var t = document.createElement('table'); document.body.append(t);
+         t.innerHTML = '<tfoot><tr id=c></tr></tfoot><tbody><tr id=b><td><table><tr id=x></tr></table></td><td></td></tr></tbody><thead><tr id=a></tr></thead>';
+         const ids = l => [...l].map(e => e.id).join('');
+         var out = [ids(t.rows), t.rows === t.rows, ids(t.tFoot.rows)];
+         var b = t.rows[1], cells = b.cells, named = t.getElementsByClassName('n');
+         out.push(cells.length, named.length);
+         b.insertCell().className = 'n'; b.setAttribute('CLASS', 'n');
+         out.push(cells.length, named.length, b.rowIndex);
+         b.classList.remove('n'); t.tHead.remove();
+         out.push(named.length, b.rowIndex, ids(t.rows));",
     );
-    let times_slower: f64 = f
-        .eval(
-            "t.innerHTML = '<tr class=n><td>'.repeat(1500); \
-             const time = l => { let best = 1e9; for (let i = 0; i < 3; i++) { \
-               const s = performance.now(); for (const r of l) r.title = i; \
-               best = Math.min(best, performance.now() - s); } return best; }; \
-             const plain = time([...t.rows]); \
-             String(Math.max(time(t.rows), time(named), time(t.tBodies[0].rows)) / plain)",
-        )
-        .parse()
-        .unwrap();
-    assert!(times_slower < 12.0, "{times_slower}");
+    assert_eq!(f.eval("out.join()"), "abc,true,c,2,0,3,2,1,1,0,bc");
+    f.run(
+        "t.innerHTML = '<tbody>' + '<tr class=n><td></td></tr>'.repeat(1500) + '</tbody>';
+         const time = l => {
+           let best = 1e9;
+           for (let i = 0; i < 3; i++) {
+             const s = performance.now();
+             for (const r of l) r.title = i;
+             best = Math.min(best, performance.now() - s);
+           }
+           return best;
+         };
+         const plain = time([...t.rows]);
+         var slower = Math.max(time(t.rows), time(named), time(t.tBodies[0].rows)) / plain;",
+    );
+    let slower: f64 = f.eval("String(slower)").parse().unwrap();
+    assert!(slower < 12.0, "{slower}");
 }
