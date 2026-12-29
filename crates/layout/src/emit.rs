@@ -154,8 +154,21 @@ pub(crate) fn content_shift(tree: &BoxTree, id: NodeId) -> f32 {
         return layout_unit(-trim);
     }
     let l = &node.layout;
-    let top = l.border.top + l.padding.top;
-    let avail = l.size.height - top - l.border.bottom - l.padding.bottom;
+    layout_unit(centering(tree, id, l.size.height, l.border, l.padding) - trim)
+}
+
+/// [`content_shift`] of a `<button>` of `height` with its border and padding,
+/// whose content is laid out.
+pub(crate) fn centering(
+    tree: &BoxTree,
+    id: NodeId,
+    height: f32,
+    border: taffy::Rect<f32>,
+    padding: taffy::Rect<f32>,
+) -> f32 {
+    let node = tree.node(id);
+    let top = border.top + padding.top;
+    let avail = height - top - border.bottom - padding.bottom;
     let used = match &node.kind {
         BoxKind::Inline(ic) => ic
             .result
@@ -170,7 +183,7 @@ pub(crate) fn content_shift(tree: &BoxTree, id: NodeId) -> f32 {
             .map(|c| c.layout.location.y + c.layout.size.height + c.layout.margin.bottom - top)
             .fold(0.0, f32::max),
     };
-    layout_unit(((avail - used) / 2.0).max(0.0) - trim)
+    ((avail - used) / 2.0).max(0.0)
 }
 
 /// What a box tree becomes.

@@ -173,3 +173,50 @@ fn aac_decodes_one_second_of_440_hz() {
         "zero-crossing estimate {frequency} Hz"
     );
 }
+
+/// A video shown small comes small from the decoder, and one of its last
+/// pictures whole to who wants that.
+#[test]
+fn pictures_come_as_large_as_they_are_shown() {
+    use lumen_media::decode::VideoDecoder;
+    for name in ["tiny.mp4", "av1-8.mp4"] {
+        let data = fixture_bytes(name);
+        let movie = mp4::Movie::parse(&data).expect("demuxes");
+        let track = movie.video_track().expect("video track");
+        let codec = track.codec.clone().expect("codec");
+        let frames = |shrink: u32| {
+            let mut decoder = VideoDecoder::new(&codec).expect("decoder");
+            decoder.show_at(shrink);
+            let mut frames = Vec::new();
+            for index in 0..track.samples.len().min(3) {
+                let sample = &track.samples[index];
+                let (_, pts) = track.sample_time(sample);
+                let data = video_sample(&data, track, index);
+                decoder
+                    .push(data, pts, 0.03, sample.keyframe)
+                    .expect("push");
+            }
+            decoder.signal_eos().expect("eos");
+            while let Some(frame) = decoder.pull().expect("pull") {
+                frames.push(frame);
+            }
+            (decoder, frames)
+        };
+        let (_, whole) = frames(1);
+        let (mut decoder, small) = frames(2);
+        assert!(!small.is_empty() && small.len() == whole.len(), "{name}");
+        for (small, whole) in small.iter().zip(&whole) {
+            assert_eq!(small.pts, whole.pts, "{name}");
+            assert_eq!(small.size(), whole.size(), "{name}");
+            let size = (whole.crop.width / 2, whole.crop.height / 2);
+            assert_eq!((small.crop.width, small.crop.height), size, "{name}");
+            assert!(small.data.len() * 3 < whole.data.len(), "{name}");
+        }
+        if matches!(codec, Codec::Avc { .. }) {
+            let (small, whole) = (small.last().unwrap(), whole.last().unwrap());
+            let again = decoder.whole(small.pts).expect("kept");
+            assert_eq!(again.crop, whole.crop);
+            assert!(*again.data == *whole.data);
+        }
+    }
+}

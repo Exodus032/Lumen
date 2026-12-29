@@ -4217,19 +4217,19 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let mut ids = vec![0];
         let mut iframes = sh.frame_names.borrow().contains(&name);
         sh.with_doc(|d| {
-            for n in d.descendants(NodeId::ROOT) {
-                let Some(e) = d.element(n) else { continue };
+            const NAMED: [&str; 6] = ["embed", "form", "iframe", "frame", "img", "object"];
+            let mut keys = vec![ElementKey::Id(&name)];
+            keys.extend(NAMED.map(ElementKey::Tag));
+            d.find_elements(NodeId::ROOT, &keys, |n, e| {
                 let by_name = e.namespace == Namespace::Html
-                    && matches!(
-                        e.name.as_str(),
-                        "embed" | "form" | "iframe" | "frame" | "img" | "object"
-                    )
+                    && NAMED.contains(&e.name.as_str())
                     && e.attr("name") == Some(&name);
                 if (by_name || e.id() == Some(&name)) && !d.unseen(n) {
                     iframes |= by_name && e.is_frame();
                     ids.push(n.index() as u32);
                 }
-            }
+                true
+            });
         });
         // The frame of that name goes before elements. (One may have renamed
         // itself; those in shadow trees do not count.)

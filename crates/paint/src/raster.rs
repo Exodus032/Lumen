@@ -1915,13 +1915,7 @@ impl Ctx<'_> {
                         },
                         y,
                     );
-                    let cov = &cov[region.x0 as usize..];
-                    for ((d, s), &c) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)).zip(cov) {
-                        let c = u32::from(c);
-                        for k in 0..4 {
-                            d[k] = div255(u32::from(s[k]) * c + u32::from(d[k]) * (255 - c)) as u8;
-                        }
-                    }
+                    crate::scale::fade_to(dst, row, &cov[region.x0 as usize..]);
                 }
             }
         }
@@ -2668,14 +2662,7 @@ impl Ctx<'_> {
                 to.copy_from_slice(from);
                 continue;
             }
-            let pixels = to.as_chunks_mut::<4>().0.iter_mut();
-            for ((to, from), &c) in pixels.zip(from.as_chunks::<4>().0).zip(&cover) {
-                let (c, rest) = (u16::from(c), 255 - u16::from(c));
-                *to = std::array::from_fn(|k| {
-                    let v = u16::from(from[k]) * c + u16::from(to[k]) * rest + 128;
-                    ((v + (v >> 8)) >> 8) as u8
-                });
-            }
+            crate::scale::fade_to(to, from, &cover);
         }
     }
 

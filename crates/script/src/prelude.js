@@ -135,8 +135,9 @@ let sweepDirty = false, sweepAll = false;
 // Detached nodes whose wrappers something holds until the next sweep.
 let held = [];
 let epoch = 0;
-// How many of them changed attributes or text only.
-let labels = 0;
+// How many of them changed attributes or text only, and how often a class
+// changed.
+let labels = 0, classed = 0;
 // (An entry: its node's number, the wrapper while it is held, and a weak
 // reference to it, made when it is no longer.)
 const wrapperIn = e => e.s || e.r.deref();
@@ -466,6 +467,10 @@ function keepLoading(id) {
   const w = e && (e.s || e.r.deref());
   if (w) loadingImgs.set(id, w);
 }
+function written(name) {
+  epoch++; labels++;
+  if (String(name).toLowerCase() === 'class') classed++;
+}
 function setAttr(id, name, value, cssom = false, ns = '') {
   value = String(value);
   if (observers.length) I.attributeRecord(id, String(name), ns);
@@ -474,7 +479,7 @@ function setAttr(id, name, value, cssom = false, ns = '') {
   if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
   if (ce) ce(value, ns);
   if (media) media(value);
-  epoch++; labels++;
+  written(name);
 }
 function removeAttr(id, name, ns = '') {
   if (N.getAttr(id, String(name)) === null) return;
@@ -484,7 +489,7 @@ function removeAttr(id, name, ns = '') {
   if (N.removeAttr(id, String(name))) keepLoading(id);
   if (ce) ce(null, ns);
   if (media) media(null);
-  epoch++; labels++;
+  written(name);
 }
 function setData(id, value, at = 0, gone = Infinity, put = 0) {
   if (observers.length) {
@@ -521,11 +526,12 @@ const liveHandler = {
   },
   set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); else return false; return true; },
 };
-// `tree`: the list depends on which nodes there are, not on attributes.
-function liveList(proto, query, tree) {
+// `by`: the list depends on which nodes there are, not on attributes; `'class'`:
+// on classes too.
+function liveList(proto, query, by) {
   const st = { e: -1, ids: null };
   const t = Object.create(proto);
-  t[LIVE] = () => { const e = tree ? epoch - labels : epoch; if (st.e !== e) { st.ids = query(); st.e = e; } return st.ids; };
+  t[LIVE] = () => { const e = by ? epoch - labels + (by === 'class' ? classed : 0) : epoch; if (st.e !== e) { st.ids = query(); st.e = e; } return st.ids; };
   return new Proxy(t, liveHandler);
 }
 const listMethods = {
@@ -559,8 +565,8 @@ function staticList(wrappers) {
   Object.defineProperty(list, LIVE, { value: wrappers.length });
   return setProto(list, NodeList.prototype);
 }
-const liveNodes = (query, tree) => liveList(NodeList.prototype, query, tree);
-const liveElements = (query, tree) => liveList(HTMLCollection.prototype, query, tree);
+const liveNodes = (query, by) => liveList(NodeList.prototype, query, by);
+const liveElements = (query, by) => liveList(HTMLCollection.prototype, query, by);
 
 // ---------------------------------------------------------------------------
 // Events.
@@ -1201,8 +1207,8 @@ const parentNodeMixin = {
   querySelector(sel) { const r = N.select(nid(this), String(sel), true); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(sel) { return staticList(wrapAll(N.select(nid(this), String(sel), false))); },
   getElementsByTagName(name) { const id = nid(this); name = String(name); return liveElements(() => N.byTag(id, name), true); },
-  getElementsByTagNameNS(ns, name) { const id = nid(this); ns = ns === '*' ? null : nstr(ns); name = String(name); return liveElements(() => N.byTagNS(id, ns, name)); },
-  getElementsByClassName(names) { const id = nid(this); names = String(names); return liveElements(() => N.byClass(id, names)); },
+  getElementsByTagNameNS(ns, name) { const id = nid(this); ns = ns === '*' ? null : nstr(ns); name = String(name); return liveElements(() => N.byTagNS(id, ns, name), true); },
+  getElementsByClassName(names) { const id = nid(this); names = String(names); return liveElements(() => N.byClass(id, names), 'class'); },
 };
 const parentNodeGetters = {
   children() { const id = nid(this); return memo(this, 'ch', () => liveElements(() => N.elementChildIds(id), true)); },

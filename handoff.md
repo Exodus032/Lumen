@@ -1,4 +1,4 @@
-# Lumen site-compat handoff (2026-12-26, session 14)
+# Lumen site-compat handoff (2026-12-29, session 15)
 
 ## Goal
 Make Lumen (low-RAM Chromium-style browser in Rust, Windows 11 x64) load and run real websites like Chrome. User requests:
@@ -354,13 +354,24 @@ Session 10 ("keep going till the browser is running perfectly"; headless, Lumen 
 - **Working beside a user:** `target/agent-tools/lc.py` is the gate for cargo (slots, priority), `quiet.py` holds everything on few processors.
 - **Lessons:** merged branches that are each green can be slower together (script +13 %, layout +7 %): `target/agent-Harden/tmp/bench.py` against the shipped build before every release. A smaller memory number can be content that is late: look at the picture.
 
+### Session 15 ("fix it and make it work, check every site, make sure videos load, usage below chrome/firefox", eight agents)
+- **Measure like this:** `tests/sites/survey.py` visits a site alike in Lumen, Chromium and Firefox (load, consent, scroll, start a film, ten seconds alone) and records text, pictures, films, errors, private memory of the process tree and processor cycles; `survey-sites.txt` has 236 sites. Memory and contents are good on a busy computer, processor numbers ONLY without builds: `target/agent-tools/calm.py <command>` takes every slot of the build gate first. Never start Chromium with `--autoplay-policy=no-user-gesture-required`: it plays what real Chrome does not.
+- **Process:** green batches still break each other: merge, look for conflicts, only then `suite.sh <tag>` (repeats alone what failed under load; exit code counts) and `build.sh <n>`, then the survey and `tests/media/smoke.py --sites`, then `ship.sh <n> <commit>`. Compilers and Lumen die without a message when Windows has no memory to hand out (`E0786`, "could not compile", 0xc0000409): check `commit free` before looking for a bug.
+- **Names** (`net.rs`, `BOT_WALLED_DOMAINS`): bing, bilibili, instagram, facebook and netflix send full pages only to Chrome's name. Not duckduckgo: `html.duckduckgo.com`, the default search, answers that name without results. Zalando refuses Lumen: the user's decision. YouTube stops at 60 s behind a VPN exit, in real Chromium as well.
+- **WebGL on the card** (`crates/gpu`, helper `webgl`, `LUMEN_WEBGL_HARDWARE=0` turns it off): opens at the first draw, gives buffers back after 3 s at rest; software stays the fallback. Shaders are translated from the checked tree, never passed through. `tests/webgl/run.py`.
+- **Films:** `avc3`, files read in ranges as they arrive, HLS played by the engine (`.m3u8` on the element), transparency in WebM, loops fire `seeking`. A film gets the card only after 10 s of watching, from 720p and shown large. Media fed by script keeps up to 24 MB. Direct NV12 path into the window: `media/src/blit.rs`, `paint/src/raster/kept.rs`.
+- **Net:** HTTP cache in pack files (RFC 9111, by top-level site), one HTTP/3 connection per server, 32 loads at once (6 per HTTP/1.1 server).
+- **Script engine:** property caches at each instruction, fewer checks for `let`; the answer to "is a baseline compiler worth it": not now (1.1-1.4x at best on page code, the interpreter is a fifth of a page's work). DOM calls and inline styles are native (`inline_style.rs`); the heap limit is 2 GB (duolingo needs it).
+- **CSS:** a layer's own rules rank after the layers in it, `text-wrap: balance/pretty`, `fit-content()` tracks, `:host::part()`, `getComputedStyle` tells scripts unvisited colours only; `animation: auto …` is valid, otherwise `style.animation = 'none'` has no effect.
+- **Using pages:** keys go to the next scroller with room, scroll anchoring for the document, script clicks act, Escape empties search fields.
+
 ## Open issues (by priority)
 1. Security: a review of the parsers and decoders listed as "Not reviewed" above has not been done; robustness runs, process protection and the restricted helpers lower the risk, they do not replace it. Page engines still run in the browser's process. Cookies planted by a page before session 11 stay in old profiles (clear cookies once).
 2. Never run for real: camera, microphone, capture of a real screen, a call across networks, TURN over TLS, starting another program from a link, PDF and printer dialogs, a visible window with the new protection (input methods, screen readers, printer drivers). Two Lumen processes cannot resolve each other's mDNS names (no responder: port 5353 raises a firewall prompt).
 3. Bot walls decide by IP and score: Cloudflare's managed challenge passes only sometimes, DataDome (nytimes, reuters, etsy), Akamai (ebay, sometimes microsoft), PerimeterX (walmart).
 4. Protected video (Widevine, PlayReady): not available, see session 14.
-5. Loading big sites: single long JavaScript tasks (hydration of BBC, IMDb, YouTube) still block for 0.6-1.3 s; QuickJS has no JIT.
-6. Software WebGL: vercel.com's hero runs at 1.6 fps while idle by design (`webgl/pace.rs`); MapLibre's world map ~0.2 s per redraw; no `filter: url()` on canvases.
+5. Processor use above Chromium: at rest or playing on crates.io, krillion, github, discord, twitch, kick; long script tasks on premierleague (12 s, an advert) and samsung; input latency on github, airbnb, pypi, diagrams.net. Event dispatch and node creation cost ten times Chromium's. An advert document needs 3 MB of script heap; duolingo needs more memory than Chromium.
+6. WebGL: MapLibre, aquarium and stripe.com use more processor time than Chromium (at 60 instead of 240 pictures per second); Godot 649 MB; about 660 of 2071 pages of the Khronos suite fail, mostly missing error checks; no `filter: url()` on canvases.
 7. Missing features: WebGPU, Temporal, Permissions/FontFace in workers, sending VP9/AV1 in calls, HEVC/AV1/VP9 encoders, picture-in-picture, back/forward cache, `margin-trim`, `ruby-overhang`, gap rules (`rule-*`), scroll- and event-triggered animations, `text-fit`, `border-shape`; device and experimental interfaces of Chrome are absent on purpose.
 8. Twitch player: the local DNS blocker returns 0.0.0.0 for some of its HLS hosts.
 9. PDF: annotation tools, form scripts, OS-fullscreen presentation. Hit testing and carets ignore CSS rotation of controls.

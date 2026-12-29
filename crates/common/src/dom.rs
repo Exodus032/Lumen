@@ -1405,6 +1405,9 @@ impl Document {
             DomChange::Attribute { element, name, .. } if matches!(&**name, "id" | "class") => {
                 self.lookup.changed(*element);
             }
+            DomChange::Attribute {
+                element, old: None, ..
+            } => self.lookup.attribute_added(*element),
             _ => {}
         }
         if self.changes.is_none() {

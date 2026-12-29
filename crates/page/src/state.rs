@@ -4023,7 +4023,7 @@ impl DocState {
     pub fn set_scroll_offset(&mut self, element: NodeId, to: Point) -> Option<Point> {
         self.update_style_query();
         self.flush_layout();
-        let range = self.layout.scroll_range(element)?;
+        let range = self.layout.scroll_range_in(element, &self.geometry)?;
         let to = Point::new(to.x.clamp(0.0, range.x), to.y.clamp(0.0, range.y));
         let current = self.layout.scroll.offset(element);
         if to == current {
@@ -4092,7 +4092,7 @@ impl DocState {
             if !self.layout.scroll_overflow.contains_key(&el) {
                 continue;
             }
-            let Some(range) = self.layout.scroll_range(el) else {
+            let Some(range) = self.layout.scroll_range_in(el, &self.geometry) else {
                 continue;
             };
             // `overflow: hidden` scrolls only programmatically (CSS Overflow
@@ -4115,7 +4115,8 @@ impl DocState {
                 });
             // A non-user-scrollable axis consumes nothing: the delta passes
             // on to the outer scrollers and the document.
-            let height = self.layout.scroll_extent(el).map(|(_, c)| c.height);
+            let height = self.layout.scroll_extent_in(el, &self.geometry);
+            let height = height.map(|(_, c)| c.height);
             let (dx, dy) = masked(step(height), stopped_x, stopped_y);
             let offset = self.layout.scroll.offset(el);
             let nx = if user_x {
@@ -4226,8 +4227,8 @@ impl DocState {
         let (scrollers, document) = self.containing_scrollers(element)?;
         for el in scrollers {
             let (Some((_, client)), Some(range), Some(port), Some(rect)) = (
-                self.layout.scroll_extent(el),
-                self.layout.scroll_range(el),
+                self.layout.scroll_extent_in(el, &self.geometry),
+                self.layout.scroll_range_in(el, &self.geometry),
                 self.layout.visual_rect(el),
                 painted(self),
             ) else {
@@ -4457,7 +4458,7 @@ impl ScriptHost for DocState {
         .map(|(source, _)| source.url.to_string())
     }
 
-    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::ElementImage> {
         self.pictures_used = true;
         DocState::image_pixels(self, element)
     }

@@ -1626,3 +1626,105 @@ fn replaced_add_event_listener_sees_only_the_page() {
     );
     assert_eq!(f.eval("seen.join()"), "click");
 }
+
+/// Live lists follow the nodes (and classes, where they ask for them), and a
+/// loop over one that writes attributes does not search the tree each time.
+#[test]
+fn live_lists_outlive_attribute_changes() {
+    let mut f = fixture();
+    f.run(
+        "var t = document.createElement('table'); document.body.append(t);
+         t.innerHTML = '<tfoot><tr id=c></tr></tfoot><tbody><tr id=b><td><table><tr id=x></tr></table></td><td></td></tr></tbody><thead><tr id=a></tr></thead>';
+         const ids = l => [...l].map(e => e.id).join('');
+         var out = [ids(t.rows), t.rows === t.rows, ids(t.tFoot.rows)];
+         var b = t.rows[1], cells = b.cells, named = t.getElementsByClassName('n');
+         out.push(cells.length, named.length);
+         b.insertCell().className = 'n'; b.setAttribute('CLASS', 'n');
+         out.push(cells.length, named.length, b.rowIndex);
+         b.classList.remove('n'); t.tHead.remove();
+         out.push(named.length, b.rowIndex, ids(t.rows));",
+    );
+    assert_eq!(f.eval("out.join()"), "abc,true,c,2,0,3,2,1,1,0,bc");
+    f.run(
+        "t.innerHTML = '<tbody>' + '<tr class=n><td></td></tr>'.repeat(1500) + '</tbody>';
+         const time = l => {
+           let best = 1e9;
+           for (let i = 0; i < 3; i++) {
+             const s = performance.now();
+             for (const r of l) r.title = i;
+             best = Math.min(best, performance.now() - s);
+           }
+           return best;
+         };
+         const plain = time([...t.rows]);
+         var slower = Math.max(time(t.rows), time(named), time(t.tBodies[0].rows)) / plain;",
+    );
+    let slower: f64 = f.eval("String(slower)").parse().unwrap();
+    assert!(slower < 12.0, "{slower}");
+}
+
+/// What leaves an observed tree is watched until the observers are told, also
+/// what leaves it in turn; a task that takes thousands of nodes out does not
+/// look through all of them at each change.
+#[test]
+fn observers_of_many_removed_nodes() {
+    let mut f = fixture();
+    f.run(
+        "var box = document.createElement('div'), told = []; document.body.append(box);
+         box.innerHTML = '<p><b><i></i></b></p><p id=q></p>';
+         const p = box.firstChild, b = p.firstChild, i = b.firstChild;
+         new MutationObserver(l => told.push(l.map(r => r.target.localName + ':' + (r.attributeName || r.addedNodes.length + '-' + r.removedNodes.length)).join()))
+           .observe(box, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
+         p.remove(); b.title = 1; b.lang = 1; b.remove(); i.title = 1; box.append(b); i.title = 2; b.remove();
+         document.createElement('u').title = 1;",
+    );
+    f.run("i.title = 3;");
+    assert_eq!(
+        f.eval("told.join('|')"),
+        "div:0-1,b:title,p:0-1,i:title,div:1-0,i:title,div:0-1"
+    );
+    f.run(
+        "const time = n => { const s = performance.now();
+           for (let k = 0; k < n; k++) { const e = document.createElement('p'); box.append(e); e.title = k; e.remove(); }
+           return performance.now() - s; };
+         time(300); var few = Math.min(time(300), time(300), time(300)), many = time(6000);",
+    );
+    // (Twenty times as many: with a search through all it was four hundred.)
+    let times: f64 = f.eval("String(many / few)").parse().unwrap();
+    assert!(times < 120.0, "{times}");
+}
+
+/// Pages have an observer for each of hundreds of buttons: a change asks only
+/// those that watch its node or one around it.
+#[test]
+fn many_observers_on_nodes_of_their_own() {
+    let mut f = fixture();
+    f.run(
+        "var told = [], box = document.createElement('div'); document.body.append(box);
+         const a = document.createElement('a'), c = document.createElement('b'); box.append(a); a.append(c);
+         const make = n => new MutationObserver(l => told.push(n + l.length));
+         const one = make('one'), two = make('two');
+         one.observe(a, { attributes: true }); one.observe(c, { attributes: true }); two.observe(box, { attributes: true, subtree: true });
+         a.title = 1; c.title = 1; box.title = 1;",
+    );
+    // (Another `observe` of the same node replaces its options.)
+    f.run("told.push('|'); two.observe(box, { attributes: true }); one.observe(a, { attributes: true, subtree: true }); a.title = 2; c.title = 2; box.title = 2;");
+    f.run("told.push('|'); one.disconnect(); a.title = 3; c.title = 3; box.title = 3;");
+    f.run("told.push('|'); one.observe(a, { attributes: true, subtree: true }); two.disconnect(); c.title = 4; box.title = 4;");
+    f.run("told.push('|'); one.disconnect(); a.title = 5; c.title = 5; box.title = 5;");
+    assert_eq!(
+        f.eval("told.join()"),
+        "one2,two3,|,one2,two1,|,two1,|,one1,|"
+    );
+    f.run(
+        "const time = () => { let best = 1e9;
+           for (let i = 0; i < 5; i++) { const s = performance.now(); for (let k = 0; k < 300; k++) box.title = k; best = Math.min(best, performance.now() - s); }
+           return best; };
+         new MutationObserver(() => {}).observe(a, { attributes: true });
+         const alone = time();
+         for (let k = 0; k < 1500; k++) new MutationObserver(() => {}).observe(document.createElement('i'), { attributes: true });
+         var slower = time() / alone;",
+    );
+    let slower: f64 = f.eval("String(slower)").parse().unwrap();
+    assert!(slower < 5.0, "{slower}");
+}

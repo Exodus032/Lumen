@@ -17,6 +17,7 @@ pub(crate) struct Placed {
 }
 
 /// Rows and columns `x0..x1`, `y0..y1` of a destination of `width` pixels.
+#[derive(Clone)]
 pub(crate) struct Area {
     pub x: std::ops::Range<usize>,
     pub y: std::ops::Range<usize>,
@@ -43,9 +44,35 @@ fn cut(row: &mut [[u8; 4]], cover: &[u8]) {
     }
 }
 
-/// Bits of a weight; colors take 8 more, which leaves the sign of 16.
-const BITS: u32 = 7;
-const ONE: u32 = 1 << BITS;
+/// What colors between two pixels have beyond their 8 bits. (Differences take
+/// one bit more to be multiplied, which leaves the sign of 16.)
+const BITS: u32 = 6;
+/// Weights are parts of 2¹⁵, at most one less.
+const ONE: f32 = 32768.0;
+
+/// Each pixel of `to` becomes that of `new` as far as `cover` says.
+pub(crate) fn fade_to(to: &mut [u8], new: &[u8], cover: &[u8]) {
+    // Most masks are set or empty but for a few corners.
+    const RUN: usize = 32;
+    let runs = to.chunks_mut(RUN * 4).zip(new.chunks(RUN * 4));
+    for ((to, new), cover) in runs.zip(cover.chunks(RUN)) {
+        if cover.iter().fold(255, |all, &c| all & c) == 255 {
+            to.copy_from_slice(new);
+            continue;
+        }
+        if cover.iter().fold(0, |any, &c| any | c) == 0 {
+            continue;
+        }
+        let to = to.as_chunks_mut::<4>().0.iter_mut();
+        for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
+            let (c, rest) = (u16::from(c), 255 - u16::from(c));
+            *to = std::array::from_fn(|k| {
+                let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
+                ((v + (v >> 8)) >> 8) as u8
+            });
+        }
+    }
+}
 
 /// The two source pixels and the weight of the second for destination pixel
 /// `at`.
@@ -61,7 +88,7 @@ fn sample(at: usize, (origin, scale): (f32, f32), len: usize, how: Placed) -> (u
         return (clamp(p), clamp(p), 0);
     }
     let first = (p - 0.5).floor();
-    let weight = ((p - 0.5 - first) * ONE as f32 + 0.5) as u32;
+    let weight = ((p - 0.5 - first) * ONE + 0.5).min(ONE - 1.0) as u32;
     (clamp(first), clamp(first + 1.0), weight)
 }
 
@@ -93,7 +120,8 @@ fn sample_some<const N: usize>(
     let out = out.as_flattened_mut().iter_mut();
     for ((out, (&a, &b)), &w) in out.zip(pairs).zip(weight.as_flattened()) {
         let (a, b) = (i16::from(a), i16::from(b));
-        *out = (a << BITS).wrapping_add((b - a).wrapping_mul(w));
+        // (The product of 2¹⁵ keeps its upper 16 bits: twice the difference.)
+        *out = (a << BITS) + high((b - a) << (BITS + 1), w);
     }
 }
 
@@ -173,9 +201,8 @@ pub(crate) fn draw(
                 held[k] = row;
             }
         }
-        let weight = (w << (15 - BITS)).min(32767) as i16;
         let [first, second] = &rows;
-        mix(first, second, weight, &mut mixed);
+        mix(first, second, w as i16, &mut mixed);
         faded(&mut mixed, fade);
         covered(y, &mut mixed);
         let from = (y * area.width + area.x.start) * 4;
@@ -219,9 +246,8 @@ fn mix(first: &[[i16; 4]], second: &[[i16; 4]], weight: i16, out: &mut [[u8; 4]]
 fn mix_some(first: &[i16], second: &[i16], weights: &[i16; 16], out: &mut [u8]) {
     let pairs = first.iter().zip(second);
     for ((out, (&a, &b)), &weight) in out.iter_mut().zip(pairs).zip(weights) {
-        // (Half of it all: the product of 2¹⁵ keeps its upper 16 bits.)
-        let half = (a >> 1) + high(b - a, weight);
-        *out = ((half + (1 << (BITS - 2))) >> (BITS - 1)) as u8;
+        let color = a + high((b - a) << 1, weight);
+        *out = ((color + (1 << (BITS - 1))) >> BITS) as u8;
     }
 }
 
@@ -248,7 +274,10 @@ pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     let (many, few) = src.as_chunks::<8>();
     let (many_dst, few_dst) = dst.as_chunks_mut::<8>();
     for (d, s) in many_dst.iter_mut().zip(many) {
-        blend(d, s);
+        // (Snow, a canvas over a page: most of it is nothing.)
+        if s.as_flattened() != [0; 32] {
+            blend(d, s);
+        }
     }
     for (d, s) in few_dst.iter_mut().zip(few) {
         blend(std::array::from_mut(d), &[*s]);
@@ -360,7 +389,7 @@ mod tests {
                     cut.then_some(&mask),
                 );
             let far = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b)).max();
-            assert!(far.unwrap() <= 3, "{far:?} with {opaque} {opacity} {sx}");
+            assert!(far.unwrap() <= 2, "{far:?} with {opaque} {opacity} {sx}");
             let sum: u64 = ours
                 .iter()
                 .zip(&theirs)

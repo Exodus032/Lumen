@@ -210,8 +210,8 @@ const atEnd = () => null;
 const PARTS = { caption: ['caption', 'HTMLTableCaptionElement', atStart], tHead: ['thead', 'HTMLTableSectionElement', afterCaption], tFoot: ['tfoot', 'HTMLTableSectionElement', atEnd] };
 EXTRA.HTMLTableElement = p => {
   getters(p, {
-    rows() { const id = nid(this); return memo(this, 'rows', () => liveElements(() => rowIds(id))); },
-    tBodies() { const id = nid(this); return memo(this, 'bodies', () => liveElements(() => childrenNamed(id, 'tbody'))); },
+    rows() { const id = nid(this); return memo(this, 'rows', () => liveElements(() => rowIds(id), true)); },
+    tBodies() { const id = nid(this); return memo(this, 'bodies', () => liveElements(() => childrenNamed(id, 'tbody'), true)); },
     ...Object.fromEntries(Object.entries(PARTS).map(([k, a]) => [k, part(k, ...a)])),
   });
   const maker = (member, key) => ({ [member]() {
@@ -252,6 +252,7 @@ EXTRA.HTMLTableElement = p => {
   I.fixLengths(p, 'insertRow:0');
 };
 EXTRA.HTMLTableSectionElement = p => {
+  getters(p, { rows() { const id = nid(this); return memo(this, 'rows', () => liveElements(() => childrenNamed(id, 'tr'), true)); } });
   defineProps(p, {
     insertRow(index = -1) { return inserted('HTMLTableSectionElement', 'insertRow', this, childrenNamed(nid(this), 'tr'), index, 'tr'); },
     deleteRow(index) { I.needArgs(arguments.length, 1, 'deleteRow', 'HTMLTableSectionElement'); removed('HTMLTableSectionElement', 'deleteRow', childrenNamed(nid(this), 'tr'), index); },
@@ -260,7 +261,7 @@ EXTRA.HTMLTableSectionElement = p => {
 };
 EXTRA.HTMLTableRowElement = p => {
   getters(p, {
-    cells() { const id = nid(this); return memo(this, 'cells', () => liveElements(() => childrenNamed(id, 'td', 'th'))); },
+    cells() { const id = nid(this); return memo(this, 'cells', () => liveElements(() => childrenNamed(id, 'td', 'th'), true)); },
     rowIndex() {
       const id = nid(this);
       let t = N.parent(id);
@@ -336,14 +337,14 @@ EXTRA.HTMLScriptElement = p => {
   getters(p, { textContent: [function () { return N.text(nid(this)); }, set], innerText: [function () { return N.text(nid(this)); }, set] });
 };
 EXTRA.HTMLObjectElement = p => { I.frameMembers(p); defineProps(p, I.svgDocument); };
-EXTRA.HTMLDataListElement = p => getters(p, { options() { const id = nid(this); return memo(this, 'options', () => liveElements(() => N.byTag(id, 'option'))); } });
+EXTRA.HTMLDataListElement = p => getters(p, { options() { const id = nid(this); return memo(this, 'options', () => liveElements(() => N.byTag(id, 'option'), true)); } });
 EXTRA.HTMLMediaElement = p => {
   constants(I.ours.HTMLMediaElement, 'NETWORK_', 'EMPTY IDLE LOADING NO_SOURCE');
   constants(I.ours.HTMLMediaElement, 'HAVE_', 'NOTHING METADATA CURRENT_DATA FUTURE_DATA ENOUGH_DATA');
   const { get, set } = Object.getOwnPropertyDescriptor(p, 'preload');
   getters(p, { preload: [function () { return attrOf(this, 'preload') === '' ? 'auto' : get.call(this); }, set] });
 };
-EXTRA.HTMLMapElement = p => getters(p, { areas() { const id = nid(this); return memo(this, 'areas', () => liveElements(() => N.byTag(id, 'area'))); } });
+EXTRA.HTMLMapElement = p => getters(p, { areas() { const id = nid(this); return memo(this, 'areas', () => liveElements(() => N.byTag(id, 'area'), true)); } });
 EXTRA.HTMLLegendElement = p => getters(p, { form() { const f = this.parentNode; return f && f.localName === 'fieldset' ? f.form : null; } });
 const loadingOf = el => (/^(lazy|eager)$/i.exec(attrOf(el, 'loading') ?? '')?.[1] ?? 'auto').toLowerCase();
 EXTRA.HTMLImageElement = p => {

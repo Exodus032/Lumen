@@ -519,15 +519,16 @@ fn scenes() -> Vec<(&'static str, u64)> {
 /// Chromium 150 for 3D borders: with the ones before in their place the
 /// scenes had stayed the same. And when images in rounded clips were scaled
 /// that way too, and gradients along an axis drawn from one line: 38 of the
-/// 3.4 million channels moved, by 1.)
+/// 3.4 million channels moved, by 1. And when the weights between two pixels
+/// got 15 bits instead of 7: 570 channels moved, by 1.)
 const EXPECTED: &[u64] = &[
-    0x645d_95bb_f55f_527b,
-    0xd138_11fb_9ca1_b87a,
-    0x5092_03cb_d433_f5fb,
-    0xc001_7d81_9a33_34b5,
+    0x6b1c_13c7_8df9_7a3b,
+    0xa3a8_e878_025a_a0c0,
+    0x750e_1af0_b741_8dbb,
+    0xb056_823c_758a_5965,
     0xb889_068e_e759_0248,
     0x8491_4387_5d74_1cab,
-    0x78be_6474_1ac7_85f1,
+    0xc738_7808_8ed0_38f9,
 ];
 
 #[test]

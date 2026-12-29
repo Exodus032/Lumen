@@ -1181,11 +1181,13 @@ impl<'a> Builder<'a> {
         let Some(node) = self.tree.scroll_container(i as usize) else {
             return;
         };
-        let (Some((scroll, client)), Some(range)) =
-            (self.tree.scroll_extent(node), self.tree.scroll_range(node))
-        else {
+        let Some((scroll, client)) = self.tree.scroll_extent_at(i as usize) else {
             return;
         };
+        let range = Point::new(
+            (scroll.width - client.width).max(0.0),
+            (scroll.height - client.height).max(0.0),
+        );
         let f = self.frag(i);
         let pad = f.padding_box();
         // A `visibility: hidden` scroller paints no scrollbars either

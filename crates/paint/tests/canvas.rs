@@ -6,7 +6,7 @@
 //! `stroke` and `clip`.
 
 use lumen_common::canvas::{
-    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+    CanvasService, CanvasSources, ElementImage, ElementPixels, HitTest, PictureFormat, TextPlace,
 };
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::image::ImageDecoder;
@@ -158,11 +158,11 @@ struct Sources {
 }
 
 impl CanvasSources for Sources {
-    fn element(&mut self, node: u32) -> Option<CanvasImage> {
-        (node == 7).then(|| CanvasImage {
+    fn element(&mut self, node: u32) -> Option<ElementImage> {
+        (node == 7).then(|| ElementImage {
             width: 4,
             height: 4,
-            pixels: [9, 8, 7, 255].repeat(16),
+            pixels: ElementPixels::Own([9, 8, 7, 255].repeat(16)),
             origin_clean: false,
         })
     }
