@@ -1549,18 +1549,10 @@ function tellSoon() {
 I.keepWatching = (parent, ids) => {
   let above = null;
   const regs = I.observers.filter(r => r.opts.subtree && (r.target === parent || (above ||= N.ancestors(parent)).includes(r.target)));
-  for (const [id, more] of I.left) if (id === parent || (above ||= N.ancestors(parent)).includes(id)) regs.push(...more);
+  if (I.left.size) for (const id of [parent, ...above || N.ancestors(parent)]) regs.push(...I.left.get(id) || []);
   if (!regs.length) return;
   for (const id of ids) I.left.set(id, [...I.left.get(id) || [], ...regs]);
   tellSoon();
-};
-I.interestedStill = (type, id, attr, out) => {
-  const above = N.ancestors(id);
-  for (const [root, regs] of I.left) {
-    if (root !== id && !above.includes(root)) continue;
-    for (const r of regs) if (r.opts[type] && (type !== 'attributes' || !r.opts.attributeFilter || r.opts.attributeFilter.includes(attr))) (out ||= []).push(r);
-  }
-  return out;
 };
 I.attributeRecord = (id, name, ns) => {
   if (!N.ns(id)) name = name.toLowerCase();
@@ -1572,12 +1564,13 @@ I.attributeRecord = (id, name, ns) => {
 };
 I.observe = (mo, target, opts) => {
   const existing = I.observers.find(r => r.mo === mo && r.target === target);
-  if (existing) { existing.opts = opts; stopWatching(r => r === existing); } else I.observers.push({ mo, target, opts });
+  if (existing) { stopWatching(r => r === existing); I.dropObservers(r => r === existing); }
+  I.addObserver({ mo, target, opts });
 };
 const stopWatching = f => { for (const [id, regs] of I.left) { const rest = regs.filter(r => !f(r)); if (rest.length) I.left.set(id, rest); else I.left.delete(id); } };
 I.disconnect = mo => {
   stopWatching(r => r.mo === mo);
-  for (let i = I.observers.length - 1; i >= 0; i--) if (I.observers[i].mo === mo) I.observers.splice(i, 1);
+  I.dropObservers(r => r.mo === mo);
 };
 
 
@@ -14029,7 +14022,13 @@ const { I, N } = this;
 const G = globalThis;
 const { KEY, Event, getters, defineProps, illegal, domErr, dispatch, evClass, getHandler, setHandler } = I;
 const schedule = fn => setTimeout(fn, 0);
-const cloneValue = v => { I.loadChunk('win'); return I.structuredCloneLite(v); };
+const cloneValue = v => {
+  if (!I.plainClone) I.loadChunk('worker');
+  const copy = I.plainClone(v);
+  if (copy !== undefined) return copy;
+  I.loadChunk('win');
+  return I.structuredCloneLite(v);
+};
 const err = (name, m) => domErr(name, m);
 // Persistence (Rust `idb_store.rs`): each committed transaction appends its
 // operations, as one structured-clone string, before `complete`; a database

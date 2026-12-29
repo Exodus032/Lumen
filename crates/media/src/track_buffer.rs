@@ -15,7 +15,7 @@ pub const VIDEO_QUOTA: usize = 24 << 20;
 /// Coded-frame quota for an audio `SourceBuffer`.
 pub const AUDIO_QUOTA: usize = 3 << 20;
 /// Samples older than this (behind the playhead) are evicted under pressure.
-pub const RETAIN_SECONDS: f64 = 10.0;
+const RETAIN_SECONDS: f64 = 10.0;
 /// Played coded video kept, to continue from its keyframe with a new decoder.
 /// A longer group of pictures is not kept (and its decoder stays).
 pub const REPLAY_BYTES: usize = 4 << 20;

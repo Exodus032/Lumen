@@ -408,10 +408,15 @@ fn keyframes_ease_one_by_one() {
 /// `style` count.
 #[test]
 fn inline_animations_change_again() {
-    let page = page("", "<div id=a></div>");
+    let page = page(".spins { animation: k 9s }", "<div id=a></div>");
     check(
         &page,
         &[
+            // (Script stops what a rule started.)
+            (
+                "a.className = 'spins'; const before = getComputedStyle(a).animationName; a.style.animation = 'none'; const after = getComputedStyle(a).animationName; a.className = ''; before + ' ' + after",
+                "k none",
+            ),
             (
                 "a.setAttribute('style', 'animation: 0.4s ease 0s 1 normal none running k; width: 1px'); a.style.animation = 'none'; a.style.length + ' ' + getComputedStyle(a).animationName",
                 "12 none",

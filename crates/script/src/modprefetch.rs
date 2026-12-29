@@ -18,7 +18,7 @@ use lumen_common::net::{CacheMode, Client, Credentials, Destination, Fetcher, Mo
 use crate::net::{self, ScriptRequest};
 use crate::shared::MAX_PARALLEL_FETCHES;
 
-/// Prefetched modules per document at most (sources held until the loader
+/// Prefetched modules per realm at most (sources held until the loader
 /// takes them).
 const MAX_ENTRIES: usize = 1024;
 
@@ -31,10 +31,17 @@ pub(crate) struct FetchContext {
     pub map: Arc<crate::importmap::ImportMap>,
 }
 
+/// A fetched module script.
+pub(crate) struct Fetched {
+    pub source: String,
+    /// The essence of its `Content-Type`, lower case.
+    pub mime: String,
+}
+
 enum Entry {
     Queued,
     Running,
-    Done(Result<String, String>),
+    Done(Result<Fetched, String>),
     /// Handed to the loader (or fetched by it): not fetched again.
     Taken,
 }
@@ -190,7 +197,7 @@ impl ModulePrefetch {
     /// The prefetched source of `url`: waits for a running fetch; `None`
     /// when the caller must fetch it (unknown, or still queued: taken off
     /// the queue so it is not fetched twice).
-    pub(crate) fn take(&self, url: &str) -> Option<Result<String, String>> {
+    pub(crate) fn take(&self, url: &str) -> Option<Result<Fetched, String>> {
         let mut state = self.state();
         loop {
             match state.entries.get_mut(url) {
@@ -235,8 +242,8 @@ impl ModulePrefetch {
                 (url, nonce)
             };
             let result = fetch(cx, &url, &nonce);
-            if let Ok(source) = &result {
-                self.prefetch_imports(cx, &url, source, &nonce);
+            if let Ok(module) = &result {
+                self.prefetch_imports(cx, &url, &module.source, &nonce);
             }
             let mut state = self.state();
             state.entries.insert(url, Entry::Done(result));
@@ -253,7 +260,7 @@ impl ModulePrefetch {
 
 /// Fetch the module script at `url` (status checked, BOM stripped); `nonce`
 /// is that of the script that imports it.
-pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String, String> {
+pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<Fetched, String> {
     let req = ScriptRequest {
         url: url.to_owned(),
         method: "GET".to_owned(),
@@ -279,7 +286,15 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String,
         .body
         .strip_prefix(b"\xEF\xBB\xBF")
         .unwrap_or(&resp.body);
-    Ok(String::from_utf8_lossy(body).into_owned())
+    let mime = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or_else(String::new, |(_, v)| crate::worker::essence(v));
+    Ok(Fetched {
+        source: String::from_utf8_lossy(body).into_owned(),
+        mime,
+    })
 }
 
 /// The specifiers of `import … from "x"`, `import "x"` and

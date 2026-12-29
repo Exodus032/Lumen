@@ -397,6 +397,11 @@ pub(crate) fn parse_shorthand(input: &mut Parser<'_>) -> PResult<Expanded> {
                 Part::Fill("none") if name.is_none() => name = Some("none".into()),
                 Part::Timing(t) if timing.is_none() => timing = Some(t),
                 Part::Ignored => {}
+                // `auto` is the duration (0s without a scroll timeline): so
+                // `style.animation = 'none'` is written.
+                Part::Name(n) if times.is_empty() && n.eq_ignore_ascii_case("auto") => {
+                    times.push(0.0)
+                }
                 Part::Name(n) if name.is_none() => name = Some(n),
                 _ => return fail(),
             }
@@ -686,6 +691,10 @@ mod tests {
         );
         assert_eq!(list_of(&d, Prop::AnimationDirection), ["normal", "reverse"]);
         assert_eq!(list_of(&d, Prop::AnimationFillMode), ["both", "none"]);
+        // As the shorthand is serialized.
+        let d = lists(".a{animation: auto ease 0s 1 normal none running none}");
+        assert_eq!(list_of(&d, Prop::AnimationName), ["none"]);
+        assert_eq!(list_of(&d, Prop::AnimationDuration), ["0"]);
     }
 
     #[test]

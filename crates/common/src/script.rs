@@ -1800,8 +1800,9 @@ impl DomEvent {
 }
 
 /// Starts fetching what the module script with this source, URL and nonce
-/// imports (once, however often it is asked), from any thread.
-pub type ImportFetcher = Arc<dyn Fn(&str, &Url, &str) + Send + Sync>;
+/// imports (once, however often it is asked), from any thread; without a
+/// source also the module itself.
+pub type ImportFetcher = Arc<dyn Fn(Option<&str>, &Url, &str) + Send + Sync>;
 
 /// One JS realm bound to one document. Implemented by `lumen-script`.
 ///

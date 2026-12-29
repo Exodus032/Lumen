@@ -1083,6 +1083,7 @@ impl Engine {
                 }
                 if animates
                     && (self.scroll_pending
+                        || self.hover_is_old(&st)
                         || !st.scroll_events.is_empty()
                         || !st.scroll_ended.is_empty()
                         || !st.snap_events.is_empty()
@@ -2267,8 +2268,10 @@ impl Engine {
             )
         };
         let autoscroll = self.selection_autoscroll_wanted();
+        let uncovered = self.hover_is_old(&state.borrow());
         if !wants
             && !self.scroll_pending
+            && !uncovered
             && pending.is_empty()
             && ended.is_empty()
             && autoscroll.is_none()
@@ -2282,8 +2285,8 @@ impl Engine {
         }
         // Content moved under a still pointer: hover follows (boundary
         // events, no `mousemove`), as Chrome's fake mouse move does.
-        if self.scroll_pending || !pending.is_empty() {
-            self.hover_after_scroll();
+        if self.scroll_pending || uncovered || !pending.is_empty() {
+            self.hover_again();
         }
         let root = state.borrow().doc.document_element();
         for node in pending

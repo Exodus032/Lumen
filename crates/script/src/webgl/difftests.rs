@@ -870,7 +870,9 @@ fn on_card(scenes: &[&Scene], frame: &Frame) -> Frame {
         preserve: true,
     };
     let canvas = Arc::new(lumen_common::fakes::NoCanvas);
-    let mut ctx = GlContext::new(share, canvas, 0, 1, 1, &options, Some(gpu));
+    let berth = Box::new(move || Some(gpu));
+    let mut ctx = GlContext::new(share, canvas, 0, 1, 1, &options, Some(berth));
+    assert!(ctx.gpu.is_none() && ctx.board() && ctx.gpu.is_some());
     ctx.extensions.insert("EXT_color_buffer_float".to_string());
     let upload = |ctx: &GlContext, dim: Dim, levels: &[Arc<Image>]| -> Texture {
         let sizes: Vec<_> = levels.iter().map(|l| [l.w, l.h, l.d]).collect();
