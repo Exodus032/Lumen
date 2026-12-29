@@ -19,7 +19,6 @@ use rquickjs::context::EvalOptions;
 use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
-use rquickjs::qjs;
 use rquickjs::{Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::ScriptLimits;
@@ -463,21 +462,11 @@ impl JsContext {
             },
             _ => Context::full(&runtime).expect("cannot allocate a QuickJS context"),
         };
-        if !has_shared_runtime {
-            // SAFETY: the runtime is live; the registry is that of its module
-            // loader above, which keeps it as long as the runtime runs.
-            unsafe {
-                qjs::JS_SetDynamicImportFunc(
-                    qjs::JS_GetRuntime(context.as_raw().as_ptr()),
-                    Some(import_module),
-                    Rc::as_ptr(&shared.realms).cast_mut().cast(),
-                );
-            }
-        }
         shared
             .realms
             .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
         let internals = enter(&shared, &context, |ctx| {
+            crate::imports::install(&ctx, &shared);
             let built = (|| {
                 let mut last = None;
                 if let Some(window) = window {
@@ -799,24 +788,6 @@ impl JsContext {
         });
     }
 
-    /// Run the `import()`s whose modules are there.
-    fn deliver_imports<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
-        let s = &self.shared;
-        let waiting = std::mem::take(&mut *s.imports.borrow_mut());
-        for import in waiting {
-            let late = Instant::now() >= until;
-            if late || s.interrupted.get() || !import_ready(s, &import.url) {
-                if late {
-                    s.wake();
-                }
-                s.imports.borrow_mut().push(import);
-                continue;
-            }
-            finish_import(ctx, import);
-            self.drain(ctx, i);
-        }
-    }
-
     /// Deliver finished buffered requests and streaming response heads, each
     /// as a task of the page's event loop; those left after `until` wait for
     /// the next turn.
@@ -982,6 +953,8 @@ impl JsContext {
             }
             // (The page asks for the next frame's time again.)
             HubEvent::WebGlPace => s.gl_pace.borrow_mut().woken(),
+            // (The rendering update after this event finds it.)
+            HubEvent::WebGlShown => {}
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
@@ -1083,6 +1056,21 @@ impl JsContext {
     /// Deliver WebSocket/EventSource events produced by their threads. Each
     /// event is dispatched as a task of the page's event loop, like a
     /// finished fetch.
+    /// Go on with the `import()`s whose modules are here.
+    fn deliver_imports<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
+        let s = &self.shared;
+        while crate::imports::proceed(ctx, s) {
+            self.drain(ctx, i);
+            if s.interrupted.get() {
+                break;
+            }
+            if Instant::now() >= until {
+                s.wake();
+                break;
+            }
+        }
+    }
+
     fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
         let started = Instant::now();
@@ -1769,23 +1757,28 @@ impl ScriptContext for JsContext {
         let s = &self.shared;
         let external = element
             .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
+        // (Inline scripts share the document's URL.)
         let mut name = url.clone();
         if !external {
             let element = element.map_or(0, NodeId::index);
             name.set_fragment(Some(&format!("lumen-script-{element}")));
         }
-        let imported = s.imported.borrow();
-        if s.waker.borrow().is_none() || imported.contains(name.as_str()) {
+        let Some(wake) = s.waker.borrow().clone() else {
             return true;
-        }
+        };
         remember_nonce(s, element, name.as_str());
-        s.module_prefetch.imports_ready(
-            &module_fetch_context(s),
-            name.as_str(),
-            source,
-            &nonce_of(s, name.as_str()),
-            |url| imported.contains(url),
-        )
+        let (cx, nonce) = (module_fetch_context(s), nonce_of(s, name.as_str()));
+        let modules = &s.module_prefetch;
+        modules.prefetch_imports(&cx, name.as_str(), source, &nonce);
+        modules.await_module(name.as_str(), wake)
+    }
+
+    fn import_fetcher(&self) -> Option<lumen_common::script::ImportFetcher> {
+        let cx = module_fetch_context(&self.shared);
+        let modules = self.shared.module_prefetch.clone();
+        Some(Arc::new(move |source, url, nonce| {
+            modules.prefetch_imports(&cx, url.as_str(), source, nonce);
+        }))
     }
 
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
@@ -2008,6 +2001,7 @@ impl ScriptContext for JsContext {
             let sockets = s.sockets.borrow();
             net.in_flight()
                 || !net.streams.is_empty()
+                || !s.imports.borrow().is_empty()
                 || !s.workers.borrow().is_empty()
                 || s.events_waiting()
                 || crate::audio::live(s)
@@ -2462,7 +2456,7 @@ impl ScriptContext for JsContext {
 
     fn collect_load_garbage(&mut self) {
         // QuickJS sets the threshold to 1.5 times what its last own
-        // collection left. (Measuring the heap costs as much as collecting.)
+        // collection left.
         // SAFETY: the context and its runtime are alive.
         #[allow(unsafe_code)]
         let threshold = unsafe {
@@ -2475,7 +2469,7 @@ impl ScriptContext for JsContext {
     }
 
     fn heap_bytes(&self) -> usize {
-        let own = usize::try_from(self.runtime.memory_usage().malloc_size).unwrap_or(0);
+        let own = self.context.with(|ctx| crate::realm::heap_size(&ctx));
         // (The realms of one runtime have a share each: they are added up.)
         own / self.shared.realms.living().max(1) + self.shared.workers.borrow().heap_bytes()
     }
@@ -2636,7 +2630,16 @@ impl Resolver for ModuleResolver {
                 "Unknown realm",
             ));
         };
-        if let Some(url) = resolve_module(&shared, base, name) {
+        let base_url = Url::parse(base)
+            .ok()
+            .filter(|u| u.scheme() != "lumen")
+            .unwrap_or_else(|| shared.with_doc(|d| d.base_url()));
+        if let Some(url) = shared.import_map.borrow().resolve(name, &base_url) {
+            let url = String::from(url);
+            let nonce = nonce_of(&shared, base);
+            if !nonce.is_empty() {
+                shared.module_nonces.borrow_mut().insert(url.clone(), nonce);
+            }
             return Ok(url);
         }
         let msg = format!(
@@ -2648,125 +2651,19 @@ impl Resolver for ModuleResolver {
     }
 }
 
-/// The URL of the module that `base` calls `name`; it has the nonce of
-/// `base`.
-fn resolve_module(s: &Shared, base: &str, name: &str) -> Option<String> {
-    let base_url = Url::parse(base)
-        .ok()
-        .filter(|u| u.scheme() != "lumen")
-        .unwrap_or_else(|| s.with_doc(|d| d.base_url()));
-    let url = String::from(s.import_map.borrow().resolve(name, &base_url)?);
-    let nonce = nonce_of(s, base);
-    if !nonce.is_empty() {
-        s.module_nonces.borrow_mut().insert(url.clone(), nonce);
-    }
-    Some(url)
-}
-
-/// An `import()` that waits for its modules.
-pub(crate) struct Import {
-    /// What QuickJS settles the promise by.
-    token: Persistent<Value<'static>>,
-    attributes: Persistent<Value<'static>>,
-    base: std::ffi::CString,
-    name: std::ffi::CString,
-    url: String,
-}
-
-fn import_ready(s: &Shared, url: &str) -> bool {
-    let imported = s.imported.borrow();
-    s.module_prefetch.ready(
-        &module_fetch_context(s),
-        url,
-        &nonce_of(s, url),
-        |url: &str| imported.contains(url),
-    )
-}
-
-/// QuickJS's hook for `import()`: the page goes on while the modules load.
-///
-/// # Safety
-/// Called by QuickJS with a live context and strings; `opaque` is the
-/// registry of the runtime's realms, which its module loader keeps.
-#[allow(unsafe_code)]
-unsafe extern "C" fn import_module(
-    raw: *mut qjs::JSContext,
-    base: *const std::ffi::c_char,
-    name: *const std::ffi::c_char,
-    token: qjs::JSValue,
-    attributes: qjs::JSValue,
-    opaque: *mut std::ffi::c_void,
-) {
-    // SAFETY: see above; the token is ours, the attributes are borrowed.
-    let (ctx, realms, import) = unsafe {
-        let Some(live) = std::ptr::NonNull::new(raw) else {
-            return;
-        };
-        let ctx = Ctx::from_raw(live);
-        let token = Value::from_raw(ctx.clone(), token);
-        let attributes = Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw, attributes));
-        let import = Import {
-            token: Persistent::save(&ctx, token),
-            attributes: Persistent::save(&ctx, attributes),
-            base: std::ffi::CStr::from_ptr(base).to_owned(),
-            name: std::ffi::CStr::from_ptr(name).to_owned(),
-            url: String::new(),
-        };
-        (ctx, &*opaque.cast::<crate::shared::RealmRegistry>(), import)
-    };
-    let text = |s: &std::ffi::CStr| s.to_string_lossy().into_owned();
-    if let Some(s) = realms.shared_for(raw as usize)
-        && s.waker.borrow().is_some()
-        && let Some(url) = resolve_module(&s, &text(&import.base), &text(&import.name))
-        && !import_ready(&s, &url)
-    {
-        s.imports.borrow_mut().push(Import { url, ..import });
-        return;
-    }
-    finish_import(&ctx, import);
-}
-
-/// Load and run what an `import()` asked for.
-#[allow(unsafe_code)]
-fn finish_import(ctx: &Ctx<'_>, import: Import) {
-    let (Ok(token), Ok(attributes)) = (import.token.restore(ctx), import.attributes.restore(ctx))
-    else {
-        return;
-    };
-    let raw = ctx.as_raw().as_ptr();
-    // SAFETY: `ctx` is live and its runtime lock held; the strings live to
-    // the end of the call, and QuickJS takes over the token and what came of
-    // loading.
-    unsafe {
-        let token = qjs::JS_DupValue(raw, token.as_raw());
-        let promise = qjs::JS_LoadModule(
-            raw,
-            import.base.as_ptr(),
-            import.name.as_ptr(),
-            attributes.as_raw(),
-        );
-        let error = match qjs::JS_IsException(promise) {
-            true => qjs::JS_GetException(raw),
-            false => qjs::JS_UNDEFINED,
-        };
-        qjs::JS_FinishDynamicImport(raw, token, promise, error);
-    }
-}
-
 /// Module loading through the fetcher (blocking; the entry deadline is
 /// paused meanwhile).
 struct ModuleLoader {
     realms: Rc<crate::shared::RealmRegistry>,
 }
 
-fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
+pub(crate) fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
     let (client, base) = (s.client(), s.with_doc(|d| d.base_url()));
     crate::modprefetch::FetchContext {
         client,
         base,
         fetcher: s.services.fetcher.clone(),
         map: s.import_map.borrow().clone(),
-        waker: s.waker.borrow().clone(),
     }
 }
 
@@ -2785,7 +2682,7 @@ fn remember_nonce(s: &Shared, element: Option<NodeId>, url: &str) {
 }
 
 /// The nonce of the script `url` (`""`: none).
-fn nonce_of(s: &Shared, url: &str) -> String {
+pub(crate) fn nonce_of(s: &Shared, url: &str) -> String {
     let nonces = s.module_nonces.borrow();
     nonces.get(url).cloned().unwrap_or_default()
 }

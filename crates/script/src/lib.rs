@@ -71,7 +71,7 @@
 //!   beyond) through the shared `Fetcher`, with CORS (preflight, credentials,
 //!   response tainting/filtering), `no-cors` opaque responses and mixed-content
 //!   blocking; results are delivered by `run_pending`. Synchronous XHR and
-//!   module loading (static imports and dynamic `import()`) fetch on the tab
+//!   static imports not there yet fetch on the tab
 //!   thread; the entry deadline is paused while blocked.
 //!
 //! RAM (measured; `empty_context_heap`, `library_script_heap`,
@@ -102,7 +102,8 @@
 //! is matched by [`ScriptContext::pattern_matches`] with QuickJS `RegExp`
 //! (`v` flag; ≤ 16 compiled patterns cached per context).
 //!
-//! Known limitations: no CSSOM, Range/Selection, Shadow DOM or custom elements; CORS
+//! Known limitations: static imports are fetched synchronously (mostly ahead of
+//! time, `modprefetch.rs`; dynamic `import()` waits for nothing); no CSSOM, Range/Selection, Shadow DOM or custom elements; CORS
 //! checks apply to the final response of a redirect chain only;
 //! `RadioNodeList`s are static snapshots; `valueAsNumber` covers
 //! `number range date month time datetime-local`.
@@ -135,6 +136,7 @@ mod hub;
 mod idb_store;
 mod importmap;
 mod inner_text;
+mod imports;
 mod intl;
 mod leave;
 mod media;

@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use rquickjs::{Array, Ctx, Result, Value};
 
+use lumen_gpu::command::Keep;
+
+use super::card::{self, Gpu, Place};
 use super::raster::{self, ColorTarget, DrawCall, TargetData, Targets, TfSpec};
 use super::state::{
     ATTRIB_SLOTS, Attachment, AttribPointer, Buffer, ContextOptions, DRAW_BUFFERS, Framebuffer,
@@ -256,7 +259,16 @@ pub fn create(sh: &Realm, surface: u32, width: u32, height: u32, flags: u32) -> 
             .warn("WARNING: Too many active WebGL contexts. Oldest context will be lost.");
     }
     let surface = usable(sh, surface);
-    let context = GlContext::new(share, sh.canvas.clone(), surface, width, height, &opts);
+    let wanted = lumen_gpu::allowed() && tab.may_use_card();
+    let gpu = wanted
+        .then(|| Gpu::open(false, sh.host.eviction_notice()))
+        .flatten();
+    let canvas = sh.canvas.clone();
+    let mut context = GlContext::new(share, canvas, surface, width, height, &opts, gpu);
+    if context.gpu.is_some() {
+        sh.pace.borrow_mut().on_card();
+        context.arrival = Some(sh.host.arrival_notice());
+    }
     store.insert(context)
 }
 
@@ -362,6 +374,7 @@ pub fn buffer_data(
     if let Some(buffer) = ctx.buffers.get_mut(&id) {
         buffer.data = bytes;
         buffer.usage = usage;
+        buffer.touch(0..buffer.data.len());
         true
     } else {
         false
@@ -385,6 +398,7 @@ pub fn buffer_sub_data(sh: &Realm, handle: u32, target: u32, offset: f64, data: 
             return false;
         }
         buffer.data[at..at + bytes.len()].copy_from_slice(&bytes);
+        buffer.touch(at..at + bytes.len());
         true
     });
     if !ok {
@@ -500,15 +514,29 @@ pub fn tex_data(
     } else {
         ctx.state.unpack
     };
+    let as_is = flags & 4 != 0;
+    let flips = ctx.state.unpack_flip_y && !as_is;
+    let (sw, sh) = (u(13), u(14));
+    let (bytes, flips) = match bytes {
+        Some(all) if dom && (w, h, d) != (sw, sh, 1) => {
+            let Some(part) = part_of_picture(&all, [sw, sh], [w, h, d], flips, &ctx.state.unpack)
+            else {
+                ctx.set_error(g::INVALID_OPERATION);
+                return false;
+            };
+            (Some(part), false)
+        }
+        other => (other, flips),
+    };
     let want_premul = ctx.state.unpack_premultiply;
     let src_premul = flags & 1 != 0;
-    let as_is = flags & 4 != 0;
     let upload_flags = tex::UploadFlags {
-        flip_y: ctx.state.unpack_flip_y && !is_3d && !as_is,
+        flip_y: flips && (dom || !is_3d),
         premultiply: want_premul && !src_premul && format_has_alpha(src_format) && !as_is,
         unpremultiply: src_premul && !want_premul,
     };
     let mut room = ctx.room();
+    let place = Place::of(&ctx, dim_of_face(target));
     let Some(texture) = ctx.textures.get_mut(&id) else {
         return false;
     };
@@ -544,15 +572,9 @@ pub fn tex_data(
             return false;
         }
         match &bytes {
-            Some(b) => tex::unpack_into(
-                img,
-                [x, y, zz, w, h, d],
-                b,
-                src_format,
-                src_type,
-                &store,
-                upload_flags,
-            ),
+            Some(b) => card::write(img, [x, y, zz, w, h, d], |img, part| {
+                tex::unpack_into(img, part, b, src_format, src_type, &store, upload_flags)
+            }),
             None => {
                 ctx.set_error(g::INVALID_VALUE);
                 return false;
@@ -599,7 +621,7 @@ pub fn tex_data(
             {
                 (**existing).clone()
             }
-            _ => match Image::new_within(&mut room, fmt, w, h, depth) {
+            _ => match place.image(&mut room, fmt, [w, h, depth]) {
                 Some(img) => img,
                 None => {
                     ctx.set_error(g::OUT_OF_MEMORY);
@@ -608,15 +630,9 @@ pub fn tex_data(
             },
         };
         let ok = match &bytes {
-            Some(b) => tex::unpack_into(
-                &mut img,
-                [0, 0, layer, w, h, d],
-                b,
-                src_format,
-                src_type,
-                &store,
-                upload_flags,
-            ),
+            Some(b) => card::write(&mut img, [0, 0, layer, w, h, d], |img, part| {
+                tex::unpack_into(img, part, b, src_format, src_type, &store, upload_flags)
+            }),
             None => true,
         };
         if ok {
@@ -628,6 +644,46 @@ pub fn tex_data(
         ctx.set_error(g::INVALID_OPERATION);
     }
     result
+}
+
+/// The part `size` of an RGBA picture `whole` that the `UNPACK_*` parameters
+/// choose; `flips`: of the picture upside down.
+fn part_of_picture(
+    all: &[u8],
+    [sw, sh]: [u32; 2],
+    [w, h, d]: [u32; 3],
+    flips: bool,
+    store: &tex::Store,
+) -> Option<Vec<u8>> {
+    let slice = match store.image_height {
+        0 => h as usize,
+        n => n as usize,
+    };
+    let (x, w) = (store.skip_pixels as usize, w as usize);
+    let (sw, sh) = (sw as usize, sh as usize);
+    let first = store.skip_rows as usize + store.skip_images as usize * slice;
+    if x + w > sw {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h as usize * 4);
+    for z in 0..d as usize {
+        for y in 0..h as usize {
+            let row = first + z * slice + y;
+            let row = if flips { sh.checked_sub(row + 1)? } else { row };
+            let at = (row * sw + x) * 4;
+            out.extend_from_slice(all.get(at..at + w * 4)?);
+        }
+    }
+    Some(out)
+}
+
+/// The kind of texture a `texImage*` target belongs to.
+fn dim_of_face(target: u32) -> Option<Dim> {
+    let faces = g::TEXTURE_CUBE_MAP_POSITIVE_X..=g::TEXTURE_CUBE_MAP_NEGATIVE_Z;
+    if faces.contains(&target) {
+        return Some(Dim::Cube);
+    }
+    dim_of_target(target)
 }
 
 fn inside(at: u32, n: u32, size: u32) -> bool {
@@ -715,6 +771,7 @@ fn upload_compressed(
     };
     let id = ctx.bound_texture(target);
     let mut room = ctx.room();
+    let place = Place::of(ctx, dim_of_face(target));
     let texture = ctx.textures.get_mut(&id).ok_or(g::INVALID_OPERATION)?;
     let whole = |side: u32| side.is_multiple_of(bc::SIDE);
     if sub {
@@ -736,7 +793,14 @@ fn upload_compressed(
         if bc::size(format.internal, w, h, d) != Some(bytes.len()) {
             return Err(g::INVALID_VALUE);
         }
-        bc::decode(Arc::make_mut(slot), [x, y, layer, w, h, d], &bytes);
+        card::write(
+            Arc::make_mut(slot),
+            [x, y, layer, w, h, d],
+            |image, part| {
+                bc::decode(image, part, &bytes);
+                true
+            },
+        );
         return Ok(());
     }
     if texture.immutable_levels.is_some() {
@@ -754,9 +818,15 @@ fn upload_compressed(
     let mut image = match texture.level(level).filter(same) {
         // (The other faces stay.)
         Some(existing) if face.is_some() => (**existing).clone(),
-        _ => Image::new_within(&mut room, format, w, h, layers).ok_or(g::OUT_OF_MEMORY)?,
+        _ => place
+            .image(&mut room, format, [w, h, layers])
+            .ok_or(g::OUT_OF_MEMORY)?,
     };
-    bc::decode(&mut image, [0, 0, face.unwrap_or(0), w, h, d], &bytes);
+    let part = [0, 0, face.unwrap_or(0), w, h, d];
+    card::write(&mut image, part, |image, part| {
+        bc::decode(image, part, &bytes);
+        true
+    });
     texture.set_level(level, image);
     Ok(())
 }
@@ -829,6 +899,24 @@ fn read_source(ctx: &mut GlContext) -> Option<ReadSource> {
 }
 
 impl ReadSource {
+    /// The pixels x, y, width, height of an image on the card, brought here,
+    /// and how far they moved.
+    fn bring(&mut self, gpu: &Gpu, [x, y, w, h]: [i32; 4]) -> (i32, i32) {
+        let image = &self.image;
+        let side = |at: i32, n: i32, size: u32| {
+            let end = at.saturating_add(n).clamp(0, size as i32);
+            let start = at.clamp(0, end);
+            (start as u32, (end - start) as u32)
+        };
+        let ((left, w), (bottom, h)) = (side(x, w, image.w), side(y, h, image.h));
+        let part = (w > 0 && h > 0)
+            .then(|| card::read(gpu, image, self.layer, [left, bottom, w, h]))
+            .flatten();
+        self.image = Arc::new(part.unwrap_or_else(|| Image::empty(e::RGBA8)));
+        self.layer = 0;
+        (left as i32, bottom as i32)
+    }
+
     /// Texel at framebuffer pixel `(x, y)` (None outside).
     fn get(&self, x: i32, y: i32) -> Option<[f32; 4]> {
         let img = &self.image;
@@ -873,7 +961,7 @@ pub fn read_pixels(sh: &Realm, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
         ctx.set_error(g::INVALID_VALUE);
         return None;
     }
-    let src = read_source(&mut ctx)?;
+    let mut src = read_source(&mut ctx)?;
     if src.image.samples > 1 {
         ctx.set_error(g::INVALID_OPERATION);
         return None;
@@ -903,6 +991,11 @@ pub fn read_pixels(sh: &Realm, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
         return None;
     }
     let pack = ctx.state.pack;
+    let (left, bottom) = match &ctx.gpu {
+        Some(gpu) => src.bring(gpu, [x, y, w, h]),
+        None => (0, 0),
+    };
+    let (x, y) = (x - left, y - bottom);
     let packed = tex::pack(w as u32, h as u32, format, ty, &pack, |col, row| {
         src.get(x + col as i32, y + row as i32).unwrap_or([0.0; 4])
     });
@@ -918,6 +1011,7 @@ pub fn read_pixels(sh: &Realm, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
                 return false;
             }
             b.data[at..at + bytes.len()].copy_from_slice(&bytes);
+            b.touch(at..at + bytes.len());
             true
         });
         if !ok {
@@ -988,12 +1082,13 @@ pub fn uniform(
     let Some(program) = ctx.programs.get_mut(&program_id) else {
         return false;
     };
-    let Some(info) = program.uniform_at(offset).cloned() else {
+    let Some(info) = program.uniform_at(offset) else {
         return false;
     };
+    let base = info.base;
     let at = offset as usize;
     let end = (info.offset + info.slots()) as usize;
-    if info.base.slots() != slots && !(info.base.is_sampler() && slots == 1) {
+    if base.slots() != slots && !(base.is_sampler() && slots == 1) {
         ctx.set_error(g::INVALID_OPERATION);
         return false;
     }
@@ -1007,9 +1102,9 @@ pub fn uniform(
         slots
     };
     // A setter of the declared type; `bool` takes any, samplers `1i`.
-    let scalar = info.base.scalar();
+    let scalar = base.scalar();
     let fits = match k {
-        5..=8 => scalar == Base::Int || info.base.is_sampler(),
+        5..=8 => scalar == Base::Int || base.is_sampler(),
         9..=12 => scalar == Base::UInt,
         _ => scalar == Base::Float,
     };
@@ -1062,14 +1157,8 @@ pub fn call<'js>(
             let id = ctx.next_id();
             match nu(0) {
                 kind::BUFFER => {
-                    ctx.buffers.insert(
-                        id,
-                        Buffer {
-                            data: Vec::new(),
-                            usage: g::STATIC_DRAW,
-                            kind: 0,
-                        },
-                    );
+                    ctx.buffers
+                        .insert(id, Buffer::new(Vec::new(), g::STATIC_DRAW, 0));
                 }
                 kind::TEXTURE => {
                     ctx.textures.insert(id, Texture::new());
@@ -1238,7 +1327,16 @@ pub fn call<'js>(
                     too_large = true;
                     return true;
                 }
-                tex::generate_mipmaps(&mut levels, base, target == g::TEXTURE_3D, max_levels);
+                let is_3d = target == g::TEXTURE_3D;
+                if img.card.is_some() {
+                    let depth = if is_3d { img.d } else { 1 };
+                    let smaller = img.w.max(img.h).max(depth).max(1).ilog2() as usize;
+                    let count = smaller.min(max_levels.saturating_sub(base + 1));
+                    t.levels.truncate(base + 1 + count);
+                    card::mips(t, base, count, is_3d);
+                    return true;
+                }
+                tex::generate_mipmaps(&mut levels, base, is_3d, max_levels);
                 t.levels = levels.into_iter().map(Some).collect();
                 true
             });
@@ -1367,6 +1465,9 @@ pub fn call<'js>(
                     };
                 } else {
                     super::state::link_program(p);
+                    if let Some(gpu) = ctx.gpu.as_ref().filter(|_| p.linked) {
+                        p.card = Some(card::link(gpu, p));
+                    }
                 }
             }
             undef(js)
@@ -1563,9 +1664,10 @@ pub fn call<'js>(
             };
             let texels = u64::from(w) * u64::from(h) * u64::from(samples.max(1));
             let mut room = ctx.room();
+            let place = Place::of(ctx, None);
             let image = room
                 .claim(texels * fmt.texel_bytes())
-                .then(|| Image::multisampled(fmt, w, h, samples.max(1)))
+                .then(|| place.target(fmt, w, h, samples.max(1), false))
                 .flatten();
             let Some(image) = image else {
                 ctx.set_error(g::OUT_OF_MEMORY);
@@ -2330,6 +2432,9 @@ pub fn call<'js>(
                     q.result = 0;
                     q.active = true;
                     ctx.active_queries.insert(target, id);
+                    if target != g::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN {
+                        card::query(ctx, id, true);
+                    }
                 }
                 _ => ctx.set_error(g::INVALID_OPERATION),
             }
@@ -2341,6 +2446,9 @@ pub fn call<'js>(
                     if let Some(q) = ctx.queries.get_mut(&id) {
                         q.active = false;
                     }
+                    if nu(0) != g::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN {
+                        card::query(ctx, id, false);
+                    }
                 }
                 None => ctx.set_error(g::INVALID_OPERATION),
             }
@@ -2350,7 +2458,13 @@ pub fn call<'js>(
             Some(q) if q.target == g::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN => {
                 num(js, q.result as f64)
             }
-            Some(q) => boolean(js, q.result > 0),
+            Some(q) => {
+                let counted = ctx.gpu.as_ref().map(|gpu| {
+                    gpu.flush();
+                    gpu.card.count(nu(0), true).unwrap_or(0)
+                });
+                num(js, f64::from(u8::from(counted.unwrap_or(q.result) > 0)))
+            }
             None => null(js),
         },
         op::GET_QUERY => match ctx.active_queries.get(&nu(0)) {
@@ -2378,6 +2492,7 @@ pub fn call<'js>(
                     .is_some_and(|b| match b.data.get_mut(wo..wo + size) {
                         Some(d) => {
                             d.copy_from_slice(&data);
+                            b.touch(wo..wo + size);
                             true
                         }
                         None => false,
@@ -2911,6 +3026,7 @@ fn tex_storage(
     }
     let id = ctx.bound_texture(target);
     let mut room = ctx.room();
+    let place = Place::of(ctx, dim_of_target(target));
     let Some(t) = ctx
         .textures
         .get_mut(&id)
@@ -2919,26 +3035,18 @@ fn tex_storage(
         ctx.set_error(g::INVALID_OPERATION);
         return;
     };
-    let mut images = Vec::with_capacity(levels as usize);
-    let (mut lw, mut lh, mut ld) = (w, h, depth);
-    for _ in 0..levels {
-        let Some(mut img) = Image::new_within(&mut room, fmt, lw, lh, ld) else {
-            ctx.set_error(g::OUT_OF_MEMORY);
-            return;
-        };
-        if fmt.is_depth()
-            && let Texels::F32(v) = &mut img.data
-        {
-            v.fill(0.0);
-        }
-        images.push(Some(Arc::new(img)));
-        lw = (lw / 2).max(1);
-        lh = (lh / 2).max(1);
-        if is_3d {
-            ld = (ld / 2).max(1);
-        }
-    }
-    t.levels = images;
+    let half = |side: u32, level: u32| (side >> level).max(1);
+    let sizes: Vec<[u32; 3]> = (0..levels)
+        .map(|l| {
+            let layers = if is_3d { half(depth, l) } else { depth };
+            [half(w, l), half(h, l), layers]
+        })
+        .collect();
+    let Some(images) = place.levels(&mut room, fmt, &sizes, 1) else {
+        ctx.set_error(g::OUT_OF_MEMORY);
+        return;
+    };
+    t.levels = images.into_iter().map(|i| Some(Arc::new(i))).collect();
     t.immutable_levels = Some(levels);
 }
 
@@ -2966,6 +3074,7 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
     let layer = face.unwrap_or(zo);
     let id = ctx.bound_texture(target);
     let mut room = ctx.room();
+    let place = Place::of(ctx, dim_of_face(target));
     let Some(t) = ctx.textures.get_mut(&id) else {
         ctx.set_error(g::INVALID_OPERATION);
         return;
@@ -2993,7 +3102,7 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
             (Some(_), Some(img)) if img.w == w as u32 && img.h == h as u32 && img.format == fmt => {
                 (**img).clone()
             }
-            _ => match Image::new_within(&mut room, fmt, w as u32, h as u32, depth) {
+            _ => match place.image(&mut room, fmt, [w as u32, h as u32, depth]) {
                 Some(img) => img,
                 None => {
                     ctx.set_error(g::OUT_OF_MEMORY);
@@ -3019,6 +3128,14 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
     let (ox, oy) = if sub { (xo, yo) } else { (0, 0) };
     if ox < 0 || oy < 0 || ox + w > img.w as i32 || oy + h > img.h as i32 || layer >= img.d {
         ctx.set_error(g::INVALID_VALUE);
+        return;
+    }
+    if img.card.is_some() {
+        let source = [x, y, x.saturating_add(w), y.saturating_add(h)];
+        let target = [ox, oy, ox + w, oy + h];
+        let clip = [0, 0, img.w as i32, img.h as i32];
+        let (from, to) = ((&*src.image, src.layer), (&*img, layer));
+        card::copy(from, to, [source, target, clip], false, Keep::All);
         return;
     }
     for row in 0..h {
@@ -3055,22 +3172,22 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
 }
 
 /// A taken render target image (put back after the draw).
-struct Taken {
+pub(super) struct Taken {
     attachment: Option<Attachment>,
-    image: Arc<Image>,
+    pub image: Arc<Image>,
 }
 
 /// Mutable planes of the draw framebuffer for one operation.
-struct DrawTargets {
+pub(super) struct DrawTargets {
     /// Per draw buffer index: index into `taken` and the layer.
-    colors: Vec<Option<(usize, u32)>>,
-    depth: Option<(usize, u32)>,
-    stencil: Option<(usize, u32)>,
-    taken: Vec<Taken>,
+    pub colors: Vec<Option<(usize, u32)>>,
+    pub depth: Option<(usize, u32)>,
+    pub stencil: Option<(usize, u32)>,
+    pub taken: Vec<Taken>,
     width: u32,
     height: u32,
     /// Texels per pixel.
-    samples: u32,
+    pub samples: u32,
     /// Default framebuffer (canvas pixel → internal scale applies).
     default: bool,
 }
@@ -3248,8 +3365,9 @@ fn raster_targets(dt: &mut DrawTargets) -> Targets<'_> {
     }
 }
 
-/// Copy the bound uniform buffers into the program's uniform values.
-fn load_uniform_blocks(ctx: &mut GlContext, program_id: u32) -> bool {
+/// Whether the bound uniform buffers are large enough; `copy` them into the
+/// program's uniform values. (The card reads the buffers.)
+fn load_uniform_blocks(ctx: &mut GlContext, program_id: u32, copy: bool) -> bool {
     let GlContext {
         programs,
         buffers,
@@ -3272,6 +3390,9 @@ fn load_uniform_blocks(ctx: &mut GlContext, program_id: u32) -> bool {
         };
         if avail < b.size as usize {
             return false;
+        }
+        if !copy {
+            continue;
         }
         let data = &buffer.data[start..start + avail];
         for leaf in &b.leaves {
@@ -3319,7 +3440,7 @@ fn collect_samplers(ctx: &GlContext, program: &Program) -> Vec<Option<SamplerSpe
 }
 
 /// Validate and run one draw call.
-fn draw(ctx: &mut GlContext, call: DrawCall) {
+pub(super) fn draw(ctx: &mut GlContext, call: DrawCall) {
     let program_id = ctx.state.program;
     if !ctx.programs.get(&program_id).is_some_and(|p| p.linked) {
         ctx.set_error(g::INVALID_OPERATION);
@@ -3329,7 +3450,8 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
         ctx.set_error(g::INVALID_OPERATION);
         return;
     }
-    if !load_uniform_blocks(ctx, program_id) {
+    let copied = ctx.gpu.is_none();
+    if !load_uniform_blocks(ctx, program_id, copied) {
         ctx.set_error(g::INVALID_OPERATION);
         return;
     }
@@ -3339,7 +3461,12 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
         .transform_feedbacks
         .get(&tf_id)
         .is_some_and(|t| t.active && !t.paused);
-    if ctx.programs[&program_id].lanes().is_err() {
+    let needs_lanes = ctx.gpu.is_none() || tf_active;
+    if needs_lanes && ctx.programs[&program_id].lanes().is_err() {
+        ctx.set_error(g::INVALID_OPERATION);
+        return;
+    }
+    if card::reads_target(ctx, &ctx.programs[&program_id]) {
         ctx.set_error(g::INVALID_OPERATION);
         return;
     }
@@ -3350,6 +3477,10 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
     let tf_spec = tf_active.then(|| TfSpec {
         items: ctx.programs[&program_id].tf_items.clone(),
     });
+    if ctx.gpu.is_some() {
+        draw_on_card(ctx, program_id, &call, tf_spec);
+        return;
+    }
     let Some(mut dt) = take_draw_targets(ctx) else {
         return;
     };
@@ -3399,6 +3530,71 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
         }
     }
     if tf_active && !result.captured.is_empty() {
+        write_transform_feedback(ctx, program_id, &result);
+    }
+}
+
+/// The rest of [`draw`] with the graphics card. What transform feedback
+/// captures the software computes: the page may read it at once.
+fn draw_on_card(ctx: &mut GlContext, program_id: u32, call: &DrawCall, tf: Option<TfSpec>) {
+    let mut refused = None;
+    if !ctx.state.rasterizer_discard {
+        let Some(dt) = take_draw_targets(ctx) else {
+            return;
+        };
+        refused = card::draw(ctx, &dt, program_id, call).err();
+        put_draw_targets(ctx, dt);
+    }
+    let program = &ctx.programs[&program_id];
+    let reads = |stage: &Option<Arc<super::vm::Compiled>>| {
+        stage.as_ref().is_some_and(|s| {
+            let samples = |ty: &super::vm::Ty| ty.base.is_sampler();
+            s.uniforms.iter().any(|u| samples(&u.ty))
+        })
+    };
+    if tf.is_some() && reads(&program.vs) {
+        refused.get_or_insert_with(|| "transform feedback of textures".to_owned());
+    }
+    if let Some(why) = refused {
+        card::leave(ctx, &why);
+        draw(ctx, call.clone());
+        return;
+    }
+    let Some(tf) = tf else {
+        return;
+    };
+    let mut state = ctx.state.clone();
+    state.rasterizer_discard = true;
+    if !load_uniform_blocks(ctx, program_id, true) {
+        return;
+    }
+    let mut nothing = Targets {
+        colors: Vec::new(),
+        depth: None,
+        stencil: None,
+        width: 0,
+        height: 0,
+        samples: 1,
+    };
+    let result = raster::draw(
+        &raster::DrawRequest {
+            program: &ctx.programs[&program_id],
+            buffers: &ctx.buffers,
+            state: &state,
+            vao: ctx.vao(),
+            samplers: &[],
+            scale_x: 1.0,
+            scale_y: 1.0,
+            restart: ctx.webgl2,
+            quads: false,
+            tf: Some(&tf),
+        },
+        &mut nothing,
+        call,
+    );
+    if result.out_of_memory {
+        ctx.set_error(g::OUT_OF_MEMORY);
+    } else if !result.captured.is_empty() {
         write_transform_feedback(ctx, program_id, &result);
     }
 }
@@ -3472,6 +3668,7 @@ fn write_transform_feedback(ctx: &mut GlContext, program_id: u32, result: &raste
                 out.copy_from_slice(&v.to_le_bytes());
             }
         }
+        buffer.touch(at..at + result.captured.len() / per_vertex * stride);
         tf.written[i] += (result.captured.len() / per_vertex * stride) as u64;
         from += stride / 4;
     }
@@ -3489,7 +3686,7 @@ fn write_transform_feedback(ctx: &mut GlContext, program_id: u32, result: &raste
 
 /// Region of a clear in target pixels: scissor (canvas pixels → internal)
 /// ∩ target.
-fn clear_region(ctx: &GlContext, dt: &DrawTargets) -> (u32, u32, u32, u32) {
+pub(super) fn clear_region(ctx: &GlContext, dt: &DrawTargets) -> (u32, u32, u32, u32) {
     let (w, h) = (dt.width as i32, dt.height as i32);
     if !ctx.state.scissor_test {
         return (0, 0, w as u32, h as u32);
@@ -3544,6 +3741,10 @@ fn fill_targets(
     depth: Option<f32>,
     stencil: Option<u8>,
 ) {
+    if ctx.gpu.is_some() {
+        card::fill(ctx, dt, colors, depth, stencil);
+        return;
+    }
     let (x0, y0, x1, y1) = clear_region(ctx, dt);
     let (x0, x1) = (x0 * dt.samples, x1 * dt.samples);
     let width = dt.width as usize * dt.samples as usize;
@@ -3707,7 +3908,11 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
         let Some(mut source) = read_source(ctx) else {
             return;
         };
-        source.image = Image::resolved(source.image);
+        source.image = if ctx.gpu.is_some() {
+            card::resolved(ctx, source.image)
+        } else {
+            Image::resolved(source.image)
+        };
         Some(source)
     } else {
         None
@@ -3740,11 +3945,44 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
         } else {
             None
         }
-        .map(|(image, layer)| (Image::resolved(image), layer));
+        .map(|(image, layer)| match &image.card {
+            Some(_) => (image, layer),
+            None => (Image::resolved(image), layer),
+        });
     let Some(mut dt) = take_draw_targets(ctx) else {
         return;
     };
     let (x0, y0, x1, y1) = clear_region(ctx, &dt);
+    if ctx.gpu.is_some() {
+        let rects = [src, dst, [x0, y0, x1, y1].map(|v| v as i32)];
+        for (i, at) in dt.colors.iter().flatten() {
+            if let Some(cs) = &color_src {
+                let to = (&*dt.taken[*i].image, *at);
+                card::copy(
+                    (&cs.image, cs.layer),
+                    to,
+                    rects,
+                    filter == e::LINEAR,
+                    Keep::All,
+                );
+            }
+        }
+        let depths = mask & g::DEPTH_BUFFER_BIT != 0 && dt.depth.is_some();
+        let stencils = mask & g::STENCIL_BUFFER_BIT != 0 && dt.stencil.is_some();
+        if let (Some((image, layer)), Some((i, at))) = (&ds_src, dt.depth.or(dt.stencil))
+            && (depths || stencils)
+        {
+            let to = (&*dt.taken[i].image, at);
+            let keep = match (depths, stencils) {
+                (true, true) => Keep::All,
+                (true, false) => Keep::Depth,
+                _ => Keep::Stencil,
+            };
+            card::copy((image, *layer), to, rects, false, keep);
+        }
+        put_draw_targets(ctx, dt);
+        return;
+    }
     let (dsx, dsy) = if dt.default {
         (ctx.sx, ctx.sy)
     } else {

@@ -190,6 +190,7 @@ impl DocState {
                             own: true,
                         });
                     } else {
+                        self.fill_canvas_fragments(node, &image);
                         dirty = true;
                     }
                 }
@@ -221,6 +222,15 @@ impl DocState {
             }
         }
         any
+    }
+
+    /// The first picture of a canvas that was laid out without one.
+    fn fill_canvas_fragments(&mut self, node: NodeId, image: &Arc<DecodedImage>) {
+        for fragment in &mut self.layout.fragments {
+            if fragment.node == Some(node) && matches!(fragment.kind, FragmentKind::Box) {
+                fragment.kind = FragmentKind::Image(Arc::clone(image));
+            }
+        }
     }
 
     fn clear_canvas_fragments(&mut self, node: NodeId) {

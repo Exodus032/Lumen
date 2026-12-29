@@ -7,12 +7,10 @@
 //! fetches start on a few background threads (recursively), so the loader
 //! mostly takes finished sources.
 //!
-//! A specifier the scan got wrong costs one unused fetch. `import()` waits
-//! here until its whole graph is there ([`ModulePrefetch::ready`]) instead of
-//! holding the page up.
+//! A specifier the scan got wrong costs one unused fetch.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::Url;
 use lumen_common::net::{CacheMode, Client, Credentials, Destination, Fetcher, Mode};
@@ -31,8 +29,6 @@ pub(crate) struct FetchContext {
     pub base: Url,
     pub fetcher: Arc<dyn Fetcher>,
     pub map: Arc<crate::importmap::ImportMap>,
-    /// Called when a module that is waited for is there.
-    pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum Entry {
@@ -48,38 +44,55 @@ struct State {
     entries: HashMap<String, Entry>,
     /// URLs and the nonce of whoever imports them.
     queue: VecDeque<(String, String)>,
-    /// What each module imports statically.
-    imports: HashMap<String, Vec<String>>,
-    /// Someone waits for a graph.
-    waited: bool,
     workers: usize,
+    /// How many of them are fetching.
+    busy: usize,
+    /// What the modules seen so far import.
+    imports: HashMap<String, Vec<String>>,
+    /// Modules somebody waits for, with all they import, and whom to tell.
+    awaited: Vec<(String, Wake)>,
 }
 
+/// Wakes the realm's thread.
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
+
 impl State {
-    fn enqueue(&mut self, url: &str, nonce: &str) {
-        self.entries.insert(url.to_owned(), Entry::Queued);
-        self.queue.push_back((url.to_owned(), nonce.to_owned()));
+    /// Have the module at `url` fetched, unless it is known.
+    fn queue(&mut self, url: &str, nonce: &str) {
+        if self.entries.len() < MAX_ENTRIES && !self.entries.contains_key(url) {
+            self.entries.insert(url.to_owned(), Entry::Queued);
+            self.queue.push_back((url.to_owned(), nonce.to_owned()));
+        }
     }
 
-    /// Whether nothing `url` imports, by itself or through others, is still
-    /// on its way.
-    fn imports_there(&mut self, url: &str, loaded: impl Fn(&str) -> bool) -> bool {
-        let (mut left, mut seen) = (vec![url], std::collections::HashSet::from([url]));
-        while let Some(module) = left.pop() {
-            for import in self.imports.get(module).into_iter().flatten() {
-                if loaded(import) || !seen.insert(import) {
-                    continue;
-                }
-                match self.entries.get(import) {
-                    Some(Entry::Queued | Entry::Running) if self.workers > 0 => {
-                        self.waited = true;
-                        return false;
-                    }
-                    // (The import fails, with this one.)
-                    Some(Entry::Done(Err(_))) => return true,
-                    _ => left.push(import),
-                }
+    /// Whom to tell that what they waited for is here.
+    fn arrived(&mut self) -> Vec<Wake> {
+        let awaited = std::mem::take(&mut self.awaited);
+        let mut here = Vec::new();
+        for (url, wake) in awaited {
+            if self.is_complete(&url) {
+                here.push(wake);
+            } else {
+                self.awaited.push((url, wake));
             }
+        }
+        here
+    }
+
+    /// Whether nothing `url` needs, directly or not, is on its way. (What
+    /// failed or was never asked for is the loader's to deal with.)
+    fn is_complete(&self, url: &str) -> bool {
+        let mut seen = HashSet::from([url]);
+        let mut next = vec![url];
+        while let Some(url) = next.pop() {
+            match self.entries.get(url) {
+                Some(Entry::Running) => return false,
+                // (Without workers nobody would ever fetch it.)
+                Some(Entry::Queued) if self.workers > 0 => return false,
+                _ => {}
+            }
+            let imports = self.imports.get(url).into_iter().flatten();
+            next.extend(imports.map(String::as_str).filter(|url| seen.insert(url)));
         }
         true
     }
@@ -104,34 +117,63 @@ impl ModulePrefetch {
         let Ok(base) = Url::parse(url) else {
             return;
         };
-        // (Asked again for a graph that is on its way.)
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.imports.contains_key(url) {
+        let mut state = self.state();
+        if state.imports.contains_key(url) || state.imports.len() >= MAX_ENTRIES {
             return;
         }
-        drop(state);
-        let mut deps: Vec<String> = Vec::new();
-        for spec in static_imports(source) {
-            if let Some(dep) = cx.map.resolve(spec, &base) {
-                deps.push(dep.into());
-            }
+        let imports: Vec<String> = static_imports(source)
+            .into_iter()
+            .filter_map(|spec| Some(cx.map.resolve(spec, &base)?.into()))
+            .collect();
+        for import in &imports {
+            state.queue(import, nonce);
         }
-        state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for dep in &deps {
-            if state.entries.len() >= MAX_ENTRIES {
-                break;
-            }
-            if !state.entries.contains_key(dep) {
-                state.enqueue(dep, nonce);
-            }
-        }
-        state.imports.insert(url.to_owned(), deps);
-        self.start(&mut state, cx);
+        state.imports.insert(url.to_owned(), imports);
+        self.start_workers(&mut state, cx);
     }
 
-    /// Threads for what is queued.
-    fn start(self: &Arc<Self>, state: &mut State, cx: &FetchContext) {
-        while state.workers < MAX_PARALLEL_FETCHES && state.workers < state.queue.len() {
+    /// Start fetching the module at `url` and all it imports; `true`: there
+    /// is nothing to wait for (any more). Else `wake` is called then.
+    pub(crate) fn prefetch(
+        self: &Arc<Self>,
+        cx: &FetchContext,
+        url: &str,
+        nonce: &str,
+        wake: Option<Wake>,
+    ) -> bool {
+        let mut state = self.state();
+        state.queue(url, nonce);
+        self.start_workers(&mut state, cx);
+        let complete = state.is_complete(url);
+        if !complete && let Some(wake) = wake {
+            state.awaited.push((url.to_owned(), wake));
+        }
+        complete
+    }
+
+    /// Whether nothing the known module `url` imports is on its way; else
+    /// `wake` is called when that is so.
+    pub(crate) fn await_module(&self, url: &str, wake: Wake) -> bool {
+        let mut state = self.state();
+        let complete = state.is_complete(url);
+        if !complete && !state.awaited.iter().any(|(u, _)| u == url) {
+            state.awaited.push((url.to_owned(), wake));
+        }
+        complete
+    }
+
+    /// Whether the module at `url` and all it imports is here.
+    pub(crate) fn is_complete(&self, url: &str) -> bool {
+        self.state().is_complete(url)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start_workers(self: &Arc<Self>, state: &mut State, cx: &FetchContext) {
+        while state.workers < MAX_PARALLEL_FETCHES && state.workers - state.busy < state.queue.len()
+        {
             state.workers += 1;
             let this = Arc::clone(self);
             let cx = cx.clone();
@@ -145,58 +187,11 @@ impl ModulePrefetch {
         }
     }
 
-    /// Whether the loader finds the module at `url` and all it imports
-    /// statically without waiting; what is missing is fetched. `loaded`: in
-    /// the realm already.
-    pub(crate) fn ready(
-        self: &Arc<Self>,
-        cx: &FetchContext,
-        url: &str,
-        nonce: &str,
-        loaded: impl Fn(&str) -> bool,
-    ) -> bool {
-        if !url.starts_with("http") || loaded(url) {
-            return true;
-        }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *state;
-        // (Taken and not there: it failed before, and is tried again.)
-        if matches!(state.entries.get(url), None | Some(Entry::Taken))
-            && state.entries.len() < MAX_ENTRIES
-        {
-            state.enqueue(url, nonce);
-            state.imports.remove(url);
-        }
-        self.start(state, cx);
-        match state.entries.get(url) {
-            Some(Entry::Queued | Entry::Running) if state.workers > 0 => {
-                state.waited = true;
-                false
-            }
-            Some(Entry::Done(Err(_))) => true,
-            _ => state.imports_there(url, loaded),
-        }
-    }
-
-    /// [`Self::ready`] for what the module script `source` of `url` imports.
-    pub(crate) fn imports_ready(
-        self: &Arc<Self>,
-        cx: &FetchContext,
-        url: &str,
-        source: &str,
-        nonce: &str,
-        loaded: impl Fn(&str) -> bool,
-    ) -> bool {
-        self.prefetch_imports(cx, url, source, nonce);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.imports_there(url, loaded)
-    }
-
     /// The prefetched source of `url`: waits for a running fetch; `None`
     /// when the caller must fetch it (unknown, or still queued: taken off
     /// the queue so it is not fetched twice).
     pub(crate) fn take(&self, url: &str) -> Option<Result<String, String>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         loop {
             match state.entries.get_mut(url) {
                 None => {
@@ -230,24 +225,26 @@ impl ModulePrefetch {
     fn work(self: &Arc<Self>, cx: &FetchContext) {
         loop {
             let (url, nonce) = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = self.state();
                 let Some((url, nonce)) = state.queue.pop_front() else {
                     state.workers -= 1;
                     return;
                 };
                 state.entries.insert(url.clone(), Entry::Running);
+                state.busy += 1;
                 (url, nonce)
             };
             let result = fetch(cx, &url, &nonce);
             if let Ok(source) = &result {
                 self.prefetch_imports(cx, &url, source, &nonce);
             }
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state();
             state.entries.insert(url, Entry::Done(result));
-            self.done.notify_all();
-            let waited = std::mem::take(&mut state.waited);
+            state.busy -= 1;
+            let arrived = state.arrived();
             drop(state);
-            if waited && let Some(wake) = &cx.waker {
+            self.done.notify_all();
+            for wake in arrived {
                 wake();
             }
         }

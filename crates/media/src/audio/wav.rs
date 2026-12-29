@@ -215,6 +215,7 @@ impl Demuxer for WavDemuxer {
             data,
             codec: Some(self.codec.clone()),
             crypt: None,
+            alpha: None,
             span: Some(Span {
                 frames: frames as u32,
                 skip: 0,

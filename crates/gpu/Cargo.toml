@@ -1,0 +1,14 @@
+[package]
+name = "lumen-gpu"
+description = "WebGL on the graphics card: commands of a page for Direct3D 11, run in a process without rights."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-sandbox.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

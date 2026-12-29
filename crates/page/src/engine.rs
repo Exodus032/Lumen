@@ -37,8 +37,10 @@ use crate::scripts::{FragmentMarks, MarkingParser};
 use crate::state::{DocState, Task};
 use crate::vitals::LONG_TASK;
 
-/// Most subresource fetches running at once per tab (PLAN.md §1.3).
-pub(crate) const MAX_PARALLEL: usize = 6;
+/// Most subresource fetches running at once per document, each on a thread of
+/// its own that mostly waits. (Servers without HTTP/2 get no more than six
+/// connections: the fetcher sees to that.)
+pub(crate) const MAX_PARALLEL: usize = 32;
 
 /// The frame shows text, an image or an embedded frame: the first such frame
 /// is `first-contentful-paint` (backgrounds alone are only first paint).
@@ -54,10 +56,6 @@ fn has_paint_content(list: &DisplayList) -> bool {
         _ => false,
     })
 }
-
-/// How often the tab thread checks its command channel and its fetch helpers
-/// while fetches are in flight.
-pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Shortest interval between two frames and between two animation frames
 /// (≤ 60 Hz).
@@ -1054,9 +1052,6 @@ impl Engine {
                 let st = page.state.borrow();
                 if !st.tasks.is_empty() {
                     next.at(now);
-                }
-                if st.loader.busy() {
-                    next.at(now + POLL_INTERVAL);
                 }
                 if !self.parser_blocked() && st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
                     next.at(now);

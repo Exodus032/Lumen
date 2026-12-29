@@ -1,31 +1,27 @@
 //! Which videos are decoded on the graphics card.
 //!
-//! It is for the few largest ones: small ones cost less than the way to the
-//! card and back, and many at once would wait for each other. The first one
-//! brings the driver along, some 80 MB whatever its size: it has to be large,
-//! or more than the processor manages; others may join it. While a game has
-//! the screen the card is its alone. Whoever loses the card moves to an
-//! ordinary decoder at the next keyframe, so that nobody sees it.
+//! It is for the few that keep the processor busy: small ones cost less than
+//! the way to the card and back, and many at once would wait for each other.
+//! The first one brings the driver along, some 70 MB whatever its size: it has
+//! to be large, or to have played for a while; others may join it. While a
+//! game has the screen the card is its alone. Whoever loses the card moves to
+//! an ordinary decoder at the next keyframe, so that nobody sees it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
 
 /// Videos on the card at the same time.
 const MOST: usize = 4;
 /// Pixels of the smallest one, also as it is shown.
 const LEAST: u64 = 640 * 360;
-/// Of the smallest one that starts the driver: up to 1440p our own decoders
-/// need 60 MB less than the card, from there on the picture counts more.
+/// Of the smallest one that starts the driver at once.
 const FIRST: u64 = 3840 * 2160;
-/// Of the smallest one that joins others, or whose decoder is as costly.
-const JOINS: u64 = 1920 * 1080;
-/// Pixels a second that make one of [`JOINS`] worth the driver: 1080p with 60
-/// pictures a second takes most of a processor core, on the card a sixth.
-const BUSY: u64 = 1920 * 1080 * 45;
-/// How often to look whether a game runs.
-const LOOK: Duration = Duration::from_secs(2);
-
+/// The same if its decoder needs as much memory as the driver.
+const HEAVY: u64 = 1920 * 1080;
+/// Pixels a second that are worth the driver, once the film goes on: 720p with
+/// 30 pictures a second takes a quarter of a processor core, 1080p a half; on
+/// the card it is 7 and 12 percent.
+const BUSY: u64 = 1280 * 720 * 20;
 /// `0`: never, `1`: always, whatever the settings say.
 pub const SWITCH: &str = "LUMEN_VIDEO_HARDWARE";
 
@@ -55,29 +51,7 @@ fn switch() -> Option<bool> {
 }
 
 fn allowed() -> bool {
-    switch().unwrap_or_else(|| ENABLED.load(Ordering::Relaxed)) && !game_runs()
-}
-
-/// Whether a program has the whole screen to itself. (Asking costs a few
-/// microseconds, but some hundred times a second would be too much.)
-#[cfg(windows)]
-fn game_runs() -> bool {
-    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    match *seen {
-        Some((when, runs)) if when.elapsed() < LOOK => runs,
-        _ => {
-            let runs = crate::sys::full_screen_game();
-            *seen = Some((Instant::now(), runs));
-            runs
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn game_runs() -> bool {
-    let _ = (LOOK, Instant::now, None::<Mutex<()>>);
-    false
+    switch().unwrap_or_else(|| ENABLED.load(Ordering::Relaxed)) && !lumen_gpu::game_runs()
 }
 
 /// A video that would like to use the card.
@@ -102,10 +76,10 @@ impl Wish {
         if any_size() {
             return (all >= LEAST).then_some(all);
         }
-        let least = if self.late {
+        let least = if self.late || others || all * u64::from(self.rate) >= BUSY {
             LEAST
-        } else if others || self.heavy || all * u64::from(self.rate) >= BUSY {
-            JOINS
+        } else if self.heavy {
+            HEAVY
         } else {
             FIRST
         };
@@ -251,7 +225,8 @@ mod tests {
         let first = places.claim(late(720)).unwrap();
         // The driver is there: large ones join.
         assert!(places.claim(wish(1080)).is_some());
-        assert!(places.claim(wish(720)).is_none());
+        assert!(places.claim(wish(360)).is_some());
+        assert!(places.claim(wish(240)).is_none());
         // Shown as a stamp nobody needs it.
         let stamp = Wish {
             shown: Some((320, 180)),
@@ -265,16 +240,26 @@ mod tests {
             ..wish(1080)
         };
         assert!(places.claim(heavy).is_some());
-        // So is one with many pictures a second.
+        drop(places);
+        // So is one that goes on and has many pixels a second.
+        let mut places = Places::default();
         let fast = |height, rate| Wish {
             rate,
             ..wish(height)
         };
-        assert!(places.claim(fast(1080, 30)).is_none());
-        assert!(places.claim(fast(720, 60)).is_none());
-        assert!(places.claim(fast(1080, 60)).is_some());
-        assert!(places.claim(fast(1440, 30)).is_some());
-        assert!(places.claim(wish(1440)).is_none());
-        assert!(places.claim(wish(2160)).is_some());
+        for (height, rate, card) in [
+            (1080, 0, false),
+            (1080, 24, true),
+            (720, 24, true),
+            (720, 15, false),
+            (480, 30, false),
+            (480, 60, true),
+        ] {
+            assert_eq!(
+                places.claim(fast(height, rate)).is_some(),
+                card,
+                "{height}p{rate}"
+            );
+        }
     }
 }
