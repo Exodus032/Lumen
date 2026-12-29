@@ -1518,16 +1518,16 @@ function tellSoon() {
 I.keepWatching = (parent, ids) => {
   let above = null;
   const regs = I.observers.filter(r => r.opts.subtree && (r.target === parent || (above ||= N.ancestors(parent)).includes(r.target)));
-  for (const [id, more] of I.left) if (id === parent || (above ||= N.ancestors(parent)).includes(id)) regs.push(...more);
+  if (I.left.size) for (const id of [parent, ...above ||= N.ancestors(parent)]) { const more = I.left.get(id); if (more) regs.push(...more); }
   if (!regs.length) return;
-  for (const id of ids) I.left.set(id, [...I.left.get(id) || [], ...regs]);
+  for (const id of ids) I.left.set(id, [...new Set([...I.left.get(id) || [], ...regs])]);
   tellSoon();
 };
 I.interestedStill = (type, id, attr, out) => {
-  const above = N.ancestors(id);
-  for (const [root, regs] of I.left) {
-    if (root !== id && !above.includes(root)) continue;
-    for (const r of regs) if (r.opts[type] && (type !== 'attributes' || !r.opts.attributeFilter || r.opts.attributeFilter.includes(attr))) (out ||= []).push(r);
+  // (A task may take thousands of nodes out: looked up, not gone through.)
+  for (const root of [id, ...N.ancestors(id)]) {
+    const regs = I.left.get(root);
+    if (regs) for (const r of regs) if (r.opts[type] && (type !== 'attributes' || !r.opts.attributeFilter || r.opts.attributeFilter.includes(attr))) (out ||= []).push(r);
   }
   return out;
 };
@@ -3998,7 +3998,7 @@ I.cloneDocument = (doc, deep) => {
 I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, 'application/xml')), Document.prototype);
 // CSSOM and timeline of the document (`wc` chunk).
 defineProps(Document.prototype, {
-  getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
+  getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.select(s, '[name]', false).filter(id => N.getAttr(id, 'name') === name)); },
   hasFocus() { return I.hasFocus(); },
   // (The chunk with the animations puts its own here.)
   getAnimations() { wc(); return this.getAnimations(); },
@@ -4080,8 +4080,8 @@ getters(Document.prototype, {
   scripts() { return this.getElementsByTagName('script'); },
   embeds() { return this.getElementsByTagName('embed'); },
   plugins() { return this.getElementsByTagName('embed'); },
-  links() { const s = docScope(this); return liveElements(() => N.byTag(s, '*').filter(id => /^(a|area)$/.test(N.name(id)) && N.getAttr(id, 'href') !== null)); },
-  anchors() { const s = docScope(this); return liveElements(() => N.byTag(s, 'a').filter(id => N.getAttr(id, 'name') !== null)); },
+  links() { const s = docScope(this); return liveElements(() => N.select(s, 'a[href],area[href]', false)); },
+  anchors() { const s = docScope(this); return liveElements(() => N.select(s, 'a[name]', false)); },
   dir: [function () { const h = this.documentElement; return h ? h.dir : ''; }, function (v) { const h = this.documentElement; if (h) h.dir = v; }],
   lastModified() { const d = new Date(); const p = n => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; },
   designMode: [function () { return 'off'; }, function () {}],

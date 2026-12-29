@@ -1662,3 +1662,34 @@ fn live_lists_outlive_attribute_changes() {
     let slower: f64 = f.eval("String(slower)").parse().unwrap();
     assert!(slower < 12.0, "{slower}");
 }
+
+/// What leaves an observed tree is watched until the observers are told, also
+/// what leaves it in turn; a task that takes thousands of nodes out does not
+/// look through all of them at each change.
+#[test]
+fn observers_of_many_removed_nodes() {
+    let mut f = fixture();
+    f.run(
+        "var box = document.createElement('div'), told = []; document.body.append(box);
+         box.innerHTML = '<p><b><i></i></b></p><p id=q></p>';
+         const p = box.firstChild, b = p.firstChild, i = b.firstChild;
+         new MutationObserver(l => told.push(l.map(r => r.target.localName + ':' + (r.attributeName || r.addedNodes.length + '-' + r.removedNodes.length)).join()))
+           .observe(box, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
+         p.remove(); b.title = 1; b.lang = 1; b.remove(); i.title = 1; box.append(b); i.title = 2; b.remove();
+         document.createElement('u').title = 1;",
+    );
+    f.run("i.title = 3;");
+    assert_eq!(
+        f.eval("told.join('|')"),
+        "div:0-1,b:title,p:0-1,i:title,div:1-0,i:title,div:0-1"
+    );
+    f.run(
+        "const time = n => { const s = performance.now();
+           for (let k = 0; k < n; k++) { const e = document.createElement('p'); box.append(e); e.title = k; e.remove(); }
+           return performance.now() - s; };
+         time(300); var few = Math.min(time(300), time(300), time(300)), many = time(6000);",
+    );
+    // (Twenty times as many: with a search through all it was four hundred.)
+    let times: f64 = f.eval("String(many / few)").parse().unwrap();
+    assert!(times < 120.0, "{times}");
+}
