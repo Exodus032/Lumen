@@ -14,6 +14,9 @@ unsafe extern "C" {
     ) -> i32;
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
     fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
+    fn JS_PlainWire(ctx: *mut qjs::JSContext, v: qjs::JSValueConst) -> qjs::JSValue;
+    fn JS_PlainClone(ctx: *mut qjs::JSContext, v: qjs::JSValueConst) -> qjs::JSValue;
+    fn JS_PlainRead(ctx: *mut qjs::JSContext, wire: qjs::JSValueConst) -> qjs::JSValue;
     fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
     fn JS_FixInterface(
         ctx: *mut qjs::JSContext,
@@ -30,7 +33,7 @@ unsafe extern "C" {
     ) -> i32;
     fn JS_CallPrefix(ctx: *mut qjs::JSContext) -> qjs::JSValue;
     fn JS_IllegalConstructor(ctx: *mut qjs::JSContext) -> qjs::JSValue;
-    fn JS_MarkLink(obj: qjs::JSValueConst);
+    fn JS_MarkLink(obj: qjs::JSValueConst, kind: u32);
     fn JS_GetHeapSize(ctx: *mut qjs::JSContext) -> usize;
     fn JS_GetCallerRealm(ctx: *mut qjs::JSContext) -> *mut qjs::JSContext;
     fn JS_GetRealmOf(ctx: *mut qjs::JSContext, func: qjs::JSValueConst) -> *mut qjs::JSContext;
@@ -157,6 +160,39 @@ pub(crate) fn call_prefix<'js>(ctx: &Ctx<'js>) -> Value<'js> {
     unsafe { Value::from_raw(ctx.clone(), JS_CallPrefix(ctx.as_raw().as_ptr())) }
 }
 
+/// Structured clones of plain data, made by the engine (`plain-clone.h`).
+/// Each gives `undefined` for a value holding anything else, which
+/// `messaging.js` then clones itself.
+#[derive(Clone, Copy)]
+pub(crate) enum Plain {
+    /// The wire form of a value.
+    Wire,
+    /// A copy of a value.
+    Clone,
+    /// The value of a parsed wire form.
+    Read,
+}
+
+impl Plain {
+    pub(crate) fn run<'js>(self, value: &Value<'js>) -> Result<Value<'js>> {
+        let run = match self {
+            Plain::Wire => JS_PlainWire,
+            Plain::Clone => JS_PlainClone,
+            Plain::Read => JS_PlainRead,
+        };
+        let ctx = value.ctx().clone();
+        // SAFETY: a live context and a value of its runtime, borrowed for the
+        // call, which runs no script; the result is an owned value of `ctx`.
+        unsafe {
+            let out = run(ctx.as_raw().as_ptr(), value.as_raw());
+            if qjs::JS_IsException(out) {
+                return Err(Error::Exception);
+            }
+            Ok(Value::from_raw(ctx, out))
+        }
+    }
+}
+
 /// Whether own properties of `object` are still to be defined.
 pub(crate) fn mark_late_own(object: &Value<'_>, late: bool) {
     // SAFETY: a live value; the call only sets a flag.
@@ -191,10 +227,13 @@ pub(crate) fn heap_size(ctx: &Ctx<'_>) -> usize {
 }
 
 /// Script sees the target of the proxy `object` in its place in prototype
-/// chains; the prototype of any other `object` is fixed.
-pub(crate) fn mark_link(object: &Value<'_>) {
-    // SAFETY: a live value; the call only sets a flag.
-    unsafe { JS_MarkLink(object.as_raw()) };
+/// chains; the prototype of any other `object` is fixed. `kind` says what the
+/// proxy's traps only pass on, which the engine then does without calling
+/// them: 1: symbols and names that start with neither `on` nor a digit; 2:
+/// symbols and what is found behind the proxy; 0: nothing.
+pub(crate) fn mark_link(object: &Value<'_>, kind: u32) {
+    // SAFETY: a live value; the call only sets flags.
+    unsafe { JS_MarkLink(object.as_raw(), kind) };
 }
 
 /// The first answer of the other realms' hooks to `question` that is not
@@ -260,5 +299,51 @@ mod tests {
         };
         assert_eq!(ask(), "asked held");
         assert_eq!(ask(), "new");
+    }
+}
+
+#[cfg(test)]
+mod links {
+    use super::mark_link;
+    use rquickjs::function::Func;
+    use rquickjs::{Context, Runtime, Value};
+
+    /// A link's traps see only what they may change: every other lookup that
+    /// passes it goes on behind it, with the receiver it had.
+    #[test]
+    fn links_pass_on_what_their_traps_would() {
+        let context = Context::full(&Runtime::new().unwrap()).unwrap();
+        context.with(|ctx| {
+            let mark = |object: Value<'_>, kind: u32| mark_link(&object, kind);
+            ctx.globals().set("mark", Func::from(mark)).unwrap();
+            let seen: String = ctx
+                .eval(
+                    "const s = Symbol(), out = [];
+                     for (const kind of [0, 1, 2]) {
+                       const asked = [];
+                       const lower = { a: 1, onclick: 2, 7: 3, [s]: 4, get self() { return this.own; }, set put(v) { this.got = v; } };
+                       const link = new Proxy(lower, {
+                         __proto__: null,
+                         get(t, k, r) { asked.push('get ' + String(k)); return k in t ? Reflect.get(t, k, r) : 'late'; },
+                         has(t, k) { asked.push('has ' + String(k)); return k in t; },
+                         set(t, k, v, r) { asked.push('set ' + String(k)); return Reflect.set(t, k, v, r); },
+                       });
+                       mark(link, kind);
+                       const o = Object.create(link, { own: { value: 9 } });
+                       const got = [o.a, o.onclick, o[7], o[s], o.self, o.none, 'a' in o, 'none' in o];
+                       o.put = 5; o.new = 6;
+                       got.push(o.got, Object.hasOwn(o, 'new'), Object.hasOwn(lower, 'got'));
+                       out.push(got.join() + ' | ' + asked.join());
+                     }
+                     out.join('\\n')",
+                )
+                .unwrap();
+            assert_eq!(
+                seen,
+                "1,2,3,4,9,late,true,false,5,true,false | get a,get onclick,get 7,get Symbol(),get self,get none,has a,has none,set put,set got,set new\n\
+                 1,2,3,4,9,,true,false,5,true,false | get onclick,get 7\n\
+                 1,2,3,4,9,late,true,false,5,true,false | get none,has none,set got,set new"
+            );
+        });
     }
 }

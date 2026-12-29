@@ -15,7 +15,7 @@
 //! The keyframes of any other property mix as specified and join the
 //! cascade (`crate::mix`); what cannot mix changes half way.
 
-use std::collections::HashMap;
+use lumen_common::hash::KeyedMap as HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1009,11 +1009,11 @@ pub(crate) struct Motion {
 impl Default for Motion {
     fn default() -> Motion {
         Motion {
-            anims: HashMap::new(),
-            trans: HashMap::new(),
-            scripted: HashMap::new(),
-            ended: HashMap::new(),
-            animated: HashMap::new(),
+            anims: HashMap::default(),
+            trans: HashMap::default(),
+            scripted: HashMap::default(),
+            ended: HashMap::default(),
+            animated: HashMap::default(),
             guard: None,
             events: Vec::new(),
             finished: Vec::new(),

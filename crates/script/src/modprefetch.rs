@@ -7,9 +7,7 @@
 //! fetches start on a few background threads (recursively), so the loader
 //! mostly takes finished sources.
 //!
-//! Only relative and absolute URL specifiers are prefetched (bare ones need
-//! the import map, which lives on the realm's thread); a specifier the scan
-//! got wrong costs one unused fetch.
+//! A specifier the scan got wrong costs one unused fetch.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -20,7 +18,7 @@ use lumen_common::net::{CacheMode, Client, Credentials, Destination, Fetcher, Mo
 use crate::net::{self, ScriptRequest};
 use crate::shared::MAX_PARALLEL_FETCHES;
 
-/// Prefetched modules per document at most (sources held until the loader
+/// Prefetched modules per realm at most (sources held until the loader
 /// takes them).
 const MAX_ENTRIES: usize = 1024;
 
@@ -30,14 +28,20 @@ pub(crate) struct FetchContext {
     pub client: Client,
     pub base: Url,
     pub fetcher: Arc<dyn Fetcher>,
-    /// The import maps' `integrity` by URL.
-    pub integrity: Arc<HashMap<String, String>>,
+    pub map: Arc<crate::importmap::ImportMap>,
+}
+
+/// A fetched module script.
+pub(crate) struct Fetched {
+    pub source: String,
+    /// The essence of its `Content-Type`, lower case.
+    pub mime: String,
 }
 
 enum Entry {
     Queued,
     Running,
-    Done(Result<String, String>),
+    Done(Result<Fetched, String>),
     /// Handed to the loader (or fetched by it): not fetched again.
     Taken,
 }
@@ -126,7 +130,7 @@ impl ModulePrefetch {
         }
         let imports: Vec<String> = static_imports(source)
             .into_iter()
-            .filter_map(|spec| Some(base.join(spec).ok()?.into()))
+            .filter_map(|spec| Some(cx.map.resolve(spec, &base)?.into()))
             .collect();
         for import in &imports {
             state.queue(import, nonce);
@@ -149,6 +153,17 @@ impl ModulePrefetch {
         self.start_workers(&mut state, cx);
         let complete = state.is_complete(url);
         if !complete && let Some(wake) = wake {
+            state.awaited.push((url.to_owned(), wake));
+        }
+        complete
+    }
+
+    /// Whether nothing the known module `url` imports is on its way; else
+    /// `wake` is called when that is so.
+    pub(crate) fn await_module(&self, url: &str, wake: Wake) -> bool {
+        let mut state = self.state();
+        let complete = state.is_complete(url);
+        if !complete && !state.awaited.iter().any(|(u, _)| u == url) {
             state.awaited.push((url.to_owned(), wake));
         }
         complete
@@ -182,7 +197,7 @@ impl ModulePrefetch {
     /// The prefetched source of `url`: waits for a running fetch; `None`
     /// when the caller must fetch it (unknown, or still queued: taken off
     /// the queue so it is not fetched twice).
-    pub(crate) fn take(&self, url: &str) -> Option<Result<String, String>> {
+    pub(crate) fn take(&self, url: &str) -> Option<Result<Fetched, String>> {
         let mut state = self.state();
         loop {
             match state.entries.get_mut(url) {
@@ -227,8 +242,8 @@ impl ModulePrefetch {
                 (url, nonce)
             };
             let result = fetch(cx, &url, &nonce);
-            if let Ok(source) = &result {
-                self.prefetch_imports(cx, &url, source, &nonce);
+            if let Ok(module) = &result {
+                self.prefetch_imports(cx, &url, &module.source, &nonce);
             }
             let mut state = self.state();
             state.entries.insert(url, Entry::Done(result));
@@ -245,7 +260,7 @@ impl ModulePrefetch {
 
 /// Fetch the module script at `url` (status checked, BOM stripped); `nonce`
 /// is that of the script that imports it.
-pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String, String> {
+pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<Fetched, String> {
     let req = ScriptRequest {
         url: url.to_owned(),
         method: "GET".to_owned(),
@@ -256,7 +271,7 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String,
         destination: Destination::Script,
         cache: CacheMode::Default,
         redirect: lumen_common::net::Redirect::Follow,
-        integrity: cx.integrity.get(url).cloned().unwrap_or_default(),
+        integrity: cx.map.integrity.get(url).cloned().unwrap_or_default(),
         referrer_policy: None,
         referrer: None,
         keepalive: false,
@@ -271,12 +286,19 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String,
         .body
         .strip_prefix(b"\xEF\xBB\xBF")
         .unwrap_or(&resp.body);
-    Ok(String::from_utf8_lossy(body).into_owned())
+    let mime = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or_else(String::new, |(_, v)| crate::worker::essence(v));
+    Ok(Fetched {
+        source: String::from_utf8_lossy(body).into_owned(),
+        mime,
+    })
 }
 
 /// The specifiers of `import … from "x"`, `import "x"` and
-/// `export … from "x"` in `source` that are URLs (`./`, `../`, `/`,
-/// `http(s):`). A textual scan: keywords must not follow an identifier
+/// `export … from "x"` in `source`. A textual scan: keywords must not follow an identifier
 /// character or `.` (`Array.from("x")`); strings that merely look like an
 /// import are prefetched in vain.
 fn static_imports(source: &str) -> Vec<&str> {
@@ -299,12 +321,7 @@ fn static_imports(source: &str) -> Vec<&str> {
                 continue;
             };
             let spec = &body[..end];
-            if body[end..].starts_with(quote)
-                && ["./", "../", "/", "http://", "https://"]
-                    .iter()
-                    .any(|p| spec.starts_with(p))
-                && !spec.starts_with("//")
-            {
+            if body[end..].starts_with(quote) && !spec.starts_with("//") {
                 out.push(spec);
             }
         }
@@ -330,6 +347,7 @@ myfrom"./no.js"; import z from "//proto-relative.js";"#;
                 "../side.js",
                 "./c.js",
                 "./chunk-A.js",
+                "bare",
                 "https://cdn.example/d.mjs"
             ]
         );

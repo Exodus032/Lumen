@@ -291,3 +291,49 @@ fn dialogs_focus_what_a_click_could() {
     assert_eq!(got, "x,o,y,o,c,o,d,e");
     page.close();
 }
+
+/// Links around blocks (the cards of news sites) have no line of their own.
+#[test]
+fn links_around_blocks_scroll_into_view() {
+    let page = Page::open(
+        "<!doctype html><style>body{margin:0}.s{height:1500px}</style><div class=s></div>\
+         <div id=box style=height:100px;overflow:auto><div style=height:400px></div><a id=a href=#><span><div style=height:20px>b</div></span></a><div style=height:400px></div></div>\
+         <a id=c href=#><div style=height:20px>c</div></a><div class=s></div>",
+    );
+    for (id, call, want) in [
+        ("a", "scrollIntoView()", "1500,400"),
+        ("a", "scrollIntoView({block: 'nearest'})", "876,320"),
+        ("c", "scrollIntoView()", "1600,0"),
+    ] {
+        let got = page.eval(&format!(
+            "scrollTo(0, 0); box.scrollTop = 0; {id}.{call}; scrollY + ',' + box.scrollTop"
+        ));
+        assert_eq!(got, want, "{id}.{call}");
+    }
+    assert_eq!(
+        page.eval("scrollTo(0, 0); c.focus(); String(scrollY > 1000 && scrollY < 1500)"),
+        "true"
+    );
+    page.close();
+}
+
+/// What loads above the visible part does not push it away.
+#[test]
+fn the_page_scrolls_along_with_what_grows_above() {
+    let page = Page::open(
+        r#"<!doctype html><style>body{margin:0}p{height:100px;margin:0}#top{height:50px}.none{overflow-anchor:none}#w{padding-top:10px}</style><div id=w><div id=top></div><main id=m></main></div>
+<script>for(let i=0;i<60;i++)m.append(Object.assign(document.createElement('p'),{textContent:i}));
+const frame=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,20))));
+const at=async(y,f)=>{w.style.cssText='';m.className='';top_.style.height='50px';m.firstChild.style.height='100px';scrollTo(0,0);await frame();scrollTo(0,y);await frame();await frame();const h=[];const l=()=>h.push('s');addEventListener('scroll',l);f();const now=scrollY;await frame();await frame();removeEventListener('scroll',l);return [now,scrollY,...h].join()};const top_=document.getElementById('top');
+window.all=async()=>{const o=[];o.push(await at(1000,()=>top_.style.height='350px'),await at(1000,()=>top_.style.height='0px'),await at(1000,()=>m.children[2].style.height='400px'),await at(0,()=>top_.style.height='350px'),
+await at(1000,()=>m.children[20].style.height='400px'),await at(1000,()=>{top_.style.height='350px';scrollBy(0,300)}),await at(1000,()=>{w.style.paddingTop='200px'}),await at(1000,()=>{top_.style.position='absolute'}));
+document.documentElement.className='none';o.push(await at(1000,()=>top_.style.height='350px'));document.documentElement.className='';
+o.push(await at(99999,()=>top_.style.height='350px'),await at(1000,()=>m.children[9].remove()),await at(1000,()=>{const e=m.children[10];e.remove()}));return o.join(' ')}</script>"#,
+    );
+    let got = page.run("return await all();");
+    assert_eq!(
+        got,
+        "1300,1300,s 950,950,s 1300,1300,s 0,0 1000,1000 1600,1600,s 1000,1000 1000,1000 1000,1000 5886,5886 1000,1000 1000,1000"
+    );
+    page.close();
+}

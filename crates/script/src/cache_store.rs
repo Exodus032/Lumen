@@ -4,8 +4,7 @@
 //! In memory (no profile directory) entries hold their bodies. With a
 //! directory, an origin's caches load on first use from
 //! `CacheStorage/<origin key>/index` and bodies stay on disk
-//! (`<id>.body`, written atomically when the entry is put; read back for
-//! each match), so memory holds only the index. The index is rewritten by
+//! (`<id>.body`, written when the entry is put; read back for each match), so memory holds only the index. The index is rewritten by
 //! the storage writer thread after changes (debounced, flushed on
 //! shutdown); body files the index does not name (a crash before the index
 //! was written) are removed when the origin loads, and entries whose body
@@ -14,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_file, write_atomic};
+use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_file};
 
 /// CacheStorage budget of the loaded origins and per stored response.
 const MAX_CACHE_BYTES: usize = 64 << 20;
@@ -196,6 +195,24 @@ fn same_key(a: &str, b: &str, ignore_search: bool) -> bool {
     }
 }
 
+/// Writes a body to a file of its own. Nothing names the file before it is
+/// whole: a crash leaves one the index does not know, which goes when the
+/// origin loads. (Sites store hundreds of files at once, and `write_atomic`
+/// costs three times as much.)
+fn write_body(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let written = match std::fs::write(path, body) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+            std::fs::write(path, body)
+        }
+        other => other,
+    };
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
 fn body_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.body"))
 }
@@ -337,7 +354,7 @@ impl CacheStore {
                 let oc = self.origin(origin);
                 let id = oc.next_id;
                 oc.next_id += 1;
-                if let Err(e) = write_atomic(&body_path(&dir, id), &body) {
+                if let Err(e) = write_body(&body_path(&dir, id), &body) {
                     eprintln!("lumen: CacheStorage: cannot write a body: {e}");
                     return false;
                 }
@@ -503,7 +520,7 @@ mod tests {
             remove_file(&p);
         }
         for (p, b) in writes {
-            write_atomic(&p, &b).unwrap();
+            crate::storage::write_atomic(&p, &b).unwrap();
         }
     }
 

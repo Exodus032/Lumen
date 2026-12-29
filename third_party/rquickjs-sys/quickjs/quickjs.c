@@ -1076,6 +1076,7 @@ typedef struct JSProxyData {
     JSValue handler;
     uint8_t is_func;
     uint8_t is_revoked;
+    uint8_t link_kind; /* Lumen patch: see lumen_through_link() */
 } JSProxyData;
 
 typedef struct JSArrayBuffer {
@@ -11245,6 +11246,61 @@ static JSObject *lumen_shown_proto(JSObject *p)
     return p;
 }
 
+static inline bool is_plain_array_miss(JSObject *p, JSAtom atom);
+
+/* The object where the lookup of `prop` goes on that has arrived at the link
+   `p`, or NULL if the traps of `p` have to be asked. A link says at
+   JS_MarkLink() when its traps only pass the lookup on:
+   1: for symbols and for names that start with neither "on" nor a digit;
+   2: for symbols and for what is found behind it. */
+static no_inline JSObject *lumen_through_link(JSContext *ctx, JSObject *p, JSAtom prop)
+{
+    JSProxyData *s = p->u.proxy_data;
+    JSObject *target, *q;
+    JSProperty *pr;
+
+    if (s->link_kind == 0 || s->is_revoked)
+        return NULL;
+    target = JS_VALUE_GET_OBJ(s->target);
+    if (s->link_kind == 1) {
+        JSAtomStruct *name;
+        uint32_t c;
+        if (__JS_AtomIsTaggedInt(prop))
+            return NULL;
+        name = ctx->rt->atom_array[prop];
+        if (name->atom_type != JS_ATOM_TYPE_STRING)
+            return target;
+        if (name->len == 0)
+            return target;
+        c = string_get(name, 0);
+        if (c >= '0' && c <= '9')
+            return NULL;
+        return c == 'o' && name->len > 1 && string_get(name, 1) == 'n' ? NULL : target;
+    }
+    if (!__JS_AtomIsTaggedInt(prop) &&
+        ctx->rt->atom_array[prop]->atom_type != JS_ATOM_TYPE_STRING)
+        return target;
+    for (q = target; q; q = q->shape->proto) {
+        while (q->is_link) {
+            if (q->u.proxy_data->link_kind == 2) {
+                /* (its own search would look at the same objects) */
+                if (q->u.proxy_data->is_revoked)
+                    return NULL;
+                q = JS_VALUE_GET_OBJ(q->u.proxy_data->target);
+            } else {
+                q = lumen_through_link(ctx, q, prop);
+                if (!q)
+                    return NULL;
+            }
+        }
+        if (find_own_property(&pr, q, prop))
+            return target;
+        if (q->is_exotic && !is_plain_array_miss(q, prop))
+            return NULL;
+    }
+    return NULL;
+}
+
 /* return -1 (exception) or true/false */
 static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
@@ -11328,6 +11384,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                 return -1;
             proto = JS_VALUE_GET_OBJ(link);
             proto->is_link = 1;
+            proto->u.proxy_data->link_kind = sh->proto->u.proxy_data->link_kind;
         } else {
             js_dup(proto_val);
         }
@@ -11794,6 +11851,13 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     }
 
     for(;;) {
+        if (unlikely(p->is_link)) {
+            JSObject *next = lumen_through_link(ctx, p, prop);
+            if (next) {
+                p = next;
+                continue;
+            }
+        }
         prs = find_own_property(&pr, p, prop);
         if (prs) {
             /* found */
@@ -12532,6 +12596,13 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
         return false;
     p = JS_VALUE_GET_OBJ(obj);
     for(;;) {
+        if (unlikely(p->is_link)) {
+            JSObject *next = lumen_through_link(ctx, p, prop);
+            if (next) {
+                p = next;
+                continue;
+            }
+        }
         if (p->is_exotic) {
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
             if (em && em->has_property) {
@@ -13261,6 +13332,13 @@ retry:
     }
 
     for(;;) {
+        if (unlikely(p1->is_link)) {
+            JSObject *next = lumen_through_link(ctx, p1, prop);
+            if (next) {
+                p1 = next;
+                goto retry2;
+            }
+        }
         if (p1->is_exotic) {
             if (p1->fast_array) {
                 if (__JS_AtomIsTaggedInt(prop)) {
@@ -21665,14 +21743,15 @@ static bool lumen_is_script_member(JSProperty *pr, int flags)
 
 /* Lumen patch: a proxy becomes a link (see lumen_shown_proto()), another
    object keeps its prototype for good, as the window does. */
-JS_EXTERN void JS_MarkLink(JSValueConst obj);
-void JS_MarkLink(JSValueConst obj)
+JS_EXTERN void JS_MarkLink(JSValueConst obj, uint32_t kind);
+void JS_MarkLink(JSValueConst obj, uint32_t kind)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
-        if (p->class_id == JS_CLASS_PROXY)
+        if (p->class_id == JS_CLASS_PROXY) {
             p->is_link = 1;
-        else
+            p->u.proxy_data->link_kind = kind;
+        } else
             p->has_fixed_proto = 1;
     }
 }
@@ -58296,6 +58375,8 @@ static JSValue js_json_stringify(JSContext *ctx, JSValueConst this_val,
     return JS_JSONStringify(ctx, argv[0], argv[1], argv[2]);
 }
 
+#include "plain-clone.h" // Lumen patch
+
 static const JSCFunctionListEntry js_json_funcs[] = {
     JS_CFUNC_DEF("parse", 2, js_json_parse ),
     JS_CFUNC_DEF("stringify", 3, js_json_stringify ),
@@ -59500,6 +59581,7 @@ JSValue JS_NewProxy(JSContext *ctx, JSValueConst target, JSValueConst handler)
     s->handler = js_dup(handler);
     s->is_func = JS_IsFunction(ctx, target);
     s->is_revoked = false;
+    s->link_kind = 0;
     JS_SetOpaqueInternal(obj, s);
     JS_SetConstructorBit(ctx, obj, JS_IsConstructor(ctx, target));
     return obj;

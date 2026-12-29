@@ -413,6 +413,61 @@ fn document_cookie_is_forwarded_through_the_service_worker_fetcher() {
     assert_eq!(host.borrow().logs(), ["a=1"]);
 }
 
+/// A worker sees what kind of answer a request accepts, whoever made it.
+#[test]
+fn intercepted_requests_have_an_accept_header() {
+    const SW: &str = "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.headers.get('accept').includes('text/html')) return;
+  e.respondWith(new Response([...e.request.headers].join(';')));
+});";
+    let engine = ScriptEngine::new();
+    let files = MapFetcher::new().with("https://example.com/sw.js", "text/javascript", SW);
+    let rec = Arc::new(Recorder::new(files));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run(
+        "var got = '';
+         navigator.serviceWorker.addEventListener('controllerchange', async () => {
+           const text = async (...a) => (await fetch(...a)).text();
+           got = await text('/a') + '|' + await text('/b', { headers: { Accept: 'x/y', 'X-A': '1' } });
+         });
+         navigator.serviceWorker.register('/sw.js');",
+    );
+    let want = "accept,*/*|accept,x/y;x-a,1";
+    assert!(
+        wait_until(&mut f, Duration::from_secs(15), "got", want),
+        "{}",
+        f.eval("got")
+    );
+}
+
+/// `clientId` names the document that asks, also after `pushState` and with a
+/// fragment in its address.
+#[test]
+fn a_request_names_its_client_wherever_the_page_went() {
+    const SW: &str = "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => e.respondWith((async () => new Response(String(!!(await clients.get(e.clientId)))))()));";
+    let engine = ScriptEngine::new();
+    let files = MapFetcher::new().with("https://example.com/sw.js", "text/javascript", SW);
+    let rec = Arc::new(Recorder::new(files));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run(
+        "var got = '';
+         navigator.serviceWorker.addEventListener('controllerchange', async () => {
+           const ask = async () => (await fetch('/x')).text(), out = [await ask()];
+           for (const url of ['#a', '/other?b#c']) { history.pushState(null, '', url); out.push(await ask()); }
+           got = out.join();
+         });
+         navigator.serviceWorker.register('/sw.js');",
+    );
+    assert!(
+        wait_until(&mut f, Duration::from_secs(15), "got", "true,true,true"),
+        "{}",
+        f.eval("got")
+    );
+}
+
 /// Blob values stored in service-worker-realm IndexedDB come back as real
 /// Blobs (`Response` in the fetch handler returns their text).
 #[test]

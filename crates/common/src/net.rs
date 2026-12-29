@@ -103,6 +103,25 @@ fn is_extra_chrome_host(host: &str) -> bool {
     EXTRA.iter().any(|d| host_in_domain(host, d))
 }
 
+/// Chrome's `Accept` for navigations (documents and frames).
+const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,\
+     image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+
+/// `Accept` header value per destination: Chrome's values, except Lumen's
+/// own (shorter) document list for non-Chrome-UA hosts and no JPEG XL in
+/// image requests (Lumen cannot decode it, and CDNs negotiate on it).
+pub fn accept_for(destination: Destination, url: &Url) -> &'static str {
+    match destination {
+        Destination::Document | Destination::Frame if uses_chrome_ua(url) => CHROME_DOCUMENT_ACCEPT,
+        Destination::Document | Destination::Frame => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        }
+        Destination::Style => "text/css,*/*;q=0.1",
+        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        Destination::Script | Destination::Font | Destination::Track | Destination::Other => "*/*",
+    }
+}
+
 /// The `User-Agent` for a request to (or a document at) `url`: the single
 /// source of both the HTTP header and `navigator.userAgent`. Lumen's UA
 /// everywhere except site interventions: Google (`google.<tld>` and its
@@ -130,7 +149,8 @@ pub fn user_agent_for(url: &Url) -> &'static str {
 /// US page with its economy charts: two 11 MB gas-price JSON files
 /// processed in script, ~2.3 s each), ebay, hm.com (and its consent banner
 /// host hmgroup.com) and tesco.com (Akamai "Access Denied"), itv.com, asos.com and its asos-media.com images (the connection stalls),
-/// expedia.co.uk (bot check), bing.com (no feed) and bilibili.com (whoever
+/// expedia.co.uk (bot check), instagram.com, facebook.com and netflix.com (a
+/// plainer page), bing.com (no feed) and bilibili.com (whoever
 /// names WebKit but none of its browsers is told to get a newer one). Not
 /// duckduckgo.com: html.duckduckgo.com, the default search, answers the Chrome
 /// name without results. Not a default: Cloudflare challenges a
@@ -158,6 +178,9 @@ const BOT_WALLED_DOMAINS: &[&str] = &[
     "expedia.co.uk",
     "bing.com",
     "bilibili.com",
+    "instagram.com",
+    "facebook.com",
+    "netflix.com",
 ];
 
 fn is_bot_walled_host(host: &str) -> bool {
@@ -1368,6 +1391,9 @@ mod tests {
             "https://www.cnn.com/",
             "https://edition.cnn.com/",
             "https://www.bing.com/",
+            "https://www.instagram.com/",
+            "https://www.facebook.com/",
+            "https://www.netflix.com/",
             "https://www.bilibili.com/",
         ] {
             assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");

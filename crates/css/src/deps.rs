@@ -23,8 +23,7 @@
 //! other children of the parent are marked only as far as structural
 //! selectors (`:nth-*`, sibling combinators) need.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
+use lumen_common::hash::{KeyedMap as HashMap, KeyedSet as HashSet};
 
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, NAME_ATTRIBUTE as F_ATTR,
@@ -35,7 +34,7 @@ use lumen_common::style::{PseudoElement, StyleMap};
 
 use crate::grid::{GridLineSpec, TrackList};
 use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
-use crate::index::PreHashed;
+use crate::index::ByHash;
 use crate::properties::Value;
 use crate::selectors::{
     AttrSel, Combinator, MatchCtx, Selector, ShadowPseudo, Simple, attr_value_matches, mentions_has,
@@ -329,7 +328,7 @@ pub(crate) struct Targets {
     /// Featureless subjects with an exact check.
     anywhere: Vec<SelRef>,
     /// Selectors by a necessary [`feature`] of their subject.
-    keys: HashMap<u64, Vec<SelRef>, BuildHasherDefault<PreHashed>>,
+    keys: ByHash<Vec<SelRef>>,
     /// Some key is an attribute name (elements' attributes must be checked).
     attrs: bool,
 }
@@ -1372,8 +1371,8 @@ impl<'a> Marker<'a> {
             changed,
             changed_at: None,
             cache: RelaxCache::default(),
-            expanded: HashSet::new(),
-            has_ancs: HashMap::new(),
+            expanded: HashSet::default(),
+            has_ancs: HashMap::default(),
             answers,
             marks: vec![0; doc.len()],
             any: false,
@@ -1670,7 +1669,7 @@ impl<'a> Marker<'a> {
     fn mark_below(&mut self) {
         let doc = self.doc;
         let sels: Vec<HasAncSel> = std::mem::take(&mut self.has_ancs).into_values().collect();
-        let mut roots: HashMap<NodeId, Vec<&[Simple]>> = HashMap::new();
+        let mut roots: HashMap<NodeId, Vec<&[Simple]>> = HashMap::default();
         for sel in &sels {
             let all: HashSet<NodeId> = sel.below.iter().copied().collect();
             for &root in &all {
@@ -1681,8 +1680,7 @@ impl<'a> Marker<'a> {
         }
         for (root, subjects) in roots {
             // By a feature the subjects need.
-            let mut keys: HashMap<u64, Vec<&[Simple]>, BuildHasherDefault<PreHashed>> =
-                HashMap::default();
+            let mut keys: ByHash<Vec<&[Simple]>> = ByHash::default();
             let mut anywhere: Vec<&[Simple]> = Vec::new();
             let mut attrs = false;
             for subject in subjects {
@@ -1917,8 +1915,8 @@ pub(crate) fn invalidate(
             refs: &s.deps.structural_has_anc,
         })
         .collect();
-    let mut parents_done: HashSet<NodeId> = HashSet::new();
-    let mut emptied: HashSet<NodeId> = HashSet::new();
+    let mut parents_done: HashSet<NodeId> = HashSet::default();
+    let mut emptied: HashSet<NodeId> = HashSet::default();
     // The tree shape changed: removed or recycled nodes must be swept.
     let mut sweep = false;
     let steady = steady(doc, changes);
@@ -1933,13 +1931,10 @@ pub(crate) fn invalidate(
                     Some(DomChange::Removed { names, .. }) if steady => Some(names.clone()),
                     _ => None,
                 };
-                // The document's own children (comments, the doctype, the
-                // root element) restyle like any parent's; a shadow root's
-                // restyle everything.
+                // The children of the document (comments, the doctype, the
+                // root element) and of a shadow root restyle like any
+                // parent's (`mark_shadow` sees to the slots).
                 let pe = doc.element(p);
-                if pe.is_none() && p != doc.root() {
-                    return full(head);
-                }
                 // `<meta name=color-scheme>`, `<base href>` live in the head.
                 head |= pe.is_some_and(|e| e.is("head"));
                 if empty && emptied.insert(p) {

@@ -20,8 +20,8 @@
 //! visited-mode matches differ, a second style is computed and only its
 //! colors are used.
 
+use lumen_common::hash::{KeyedMap as HashMap, KeyedSet as HashSet};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use cssparser::Parser;
@@ -57,7 +57,7 @@ use crate::motion::{
 };
 
 use crate::color_fns::Interpolation;
-use crate::customs::{CustomMap, NameSet};
+use crate::customs::{CustomMap, NameSet, SharedPairs};
 use crate::deps::{D_SELF, D_SUBTREE, HasAnswers, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
@@ -234,7 +234,7 @@ fn layer_ranks(sheets: &[&Sheet]) -> HashMap<Box<str>, u32> {
         inner: Vec<usize>,
     }
     let mut layers = vec![Layer::default()];
-    let mut known: HashMap<&str, usize> = HashMap::new();
+    let mut known: HashMap<&str, usize> = HashMap::default();
     let declared = (sheets.iter()).flat_map(|s| s.layer_decls.iter().map(|d| &**d));
     let used = (sheets.iter()).flat_map(|s| s.rules.iter().filter_map(|r| r.layer.as_deref()));
     for name in declared.chain(used) {
@@ -256,7 +256,7 @@ fn layer_ranks(sheets: &[&Sheet]) -> HashMap<Box<str>, u32> {
         }
     }
     // From the last layer to the first, each before the ones in it.
-    let mut ranks = HashMap::with_capacity(layers.len());
+    let mut ranks = HashMap::with_capacity_and_hasher(layers.len(), Default::default());
     let mut open = vec![0];
     let mut rank = layers.len() as u32;
     while let Some(i) = open.pop() {
@@ -286,6 +286,8 @@ struct Aux {
     customs: Arc<CustomMap>,
     grid: Option<Arc<GridNames>>,
 }
+
+type ContainerSizes = std::collections::HashMap<NodeId, ContainerSize>;
 
 /// The [`Aux`] of the elements a pass visits: all of them, or, for a
 /// restyle, a few.
@@ -350,7 +352,7 @@ fn scope_groups(
     old: &mut [ScopeGroup],
 ) -> (Vec<ScopeGroup>, HashMap<NodeId, usize>) {
     let mut groups: Vec<ScopeGroup> = Vec::new();
-    let mut scopes = HashMap::new();
+    let mut scopes = HashMap::default();
     for s in input.scoped_sheets {
         let keep: Vec<Arc<dyn Stylesheet>> = s
             .sheets
@@ -420,16 +422,21 @@ struct DocCache {
     /// Running CSS animations and transitions (see [`crate::motion`]).
     motion: Motion,
     /// [`StyleInput::container_sizes`] the styles were computed with: a
-    /// restyle recomputes the subtrees of containers whose size changed.
-    container_sizes: HashMap<NodeId, ContainerSize>,
+    /// restyle recomputes what depends on those whose size changed.
+    container_sizes: ContainerSizes,
     /// Elements with a `filter: url()`.
     svg_filters: Vec<NodeId>,
     /// Elements whose style reads their attributes or their place among
     /// their siblings (`attr()`, `sibling-index()`).
     tree_deps: HashSet<NodeId>,
+    /// Elements whose style depends on the size of a container around them
+    /// (`@container`, `cqw`).
+    size_deps: HashSet<NodeId>,
     has_answers: HasAnswers,
     known: KnownStyles,
     facts: RuleFacts,
+    /// Of the elements that animations style with every frame.
+    matches: QuickMap<NodeId, Matches>,
     /// Styles found for elements that are not displayed ([`Mode::Probe`])
     /// since the last change of anything.
     probed: HashMap<NodeId, Arc<ComputedStyle>>,
@@ -454,11 +461,13 @@ impl DocCache {
             motion: Motion::default(),
             container_sizes: input.container_sizes.clone(),
             svg_filters: Vec::new(),
-            tree_deps: HashSet::new(),
+            tree_deps: HashSet::default(),
+            size_deps: HashSet::default(),
             has_answers: HasAnswers::default(),
             known: KnownStyles::default(),
             facts: RuleFacts::default(),
-            probed: HashMap::new(),
+            matches: QuickMap::default(),
+            probed: HashMap::default(),
         }
     }
 
@@ -489,6 +498,23 @@ impl DocCache {
     }
 }
 
+/// What an element matched when an animation styled it, for the next frame:
+/// that moves on the values of an animation, not what selectors ask for. An
+/// element that is styled for another reason loses it.
+#[derive(Clone)]
+struct Matches {
+    /// [`Ctx::match_rules`], also as a visited link.
+    rules: Vec<(u32, u32)>,
+    visited: Option<Vec<(u32, u32)>>,
+    /// The rules of its pseudo-elements, once asked for.
+    pseudos: Option<Vec<(PseudoElement, u32, u32)>>,
+    /// [`Ctx::has_starting`].
+    starting: bool,
+    /// The parent's custom properties and what the rules make of them,
+    /// unless they read attributes or siblings.
+    customs: Option<(Arc<CustomMap>, Arc<CustomMap>)>,
+}
+
 fn sheet_key(sheets: &[&Sheet]) -> Vec<usize> {
     sheets
         .iter()
@@ -499,7 +525,7 @@ fn sheet_key(sheets: &[&Sheet]) -> Vec<usize> {
 /// Content hash of what children see of an element's [`Aux`].
 fn aux_fingerprint(customs: u64, grid: Option<&GridNames>) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = lumen_common::hash::KeyedHasher::default();
     customs.hash(&mut h);
     if let Some(g) = grid {
         g.rows.hash(&mut h);
@@ -626,7 +652,7 @@ pub(crate) fn run(
     };
     let old = old.map(|mut old| {
         if probe.is_none() {
-            old.probed = HashMap::new();
+            old.probed = HashMap::default();
         }
         old
     });
@@ -680,7 +706,7 @@ pub(crate) fn run(
                             *any |= mark_sheet_diff(doc, styles, &added, &removed, input.media, m);
                         }
                         *any |= mark_shadow(doc, ch, &old, (sheets, &groups, &scopes), m);
-                        *any |= mark_containers(doc, &old.container_sizes, input, m);
+                        *any |= mark_containers(doc, &old, input, m);
                         *any |= mark_svg_filters(doc, styles, &old.svg_filters, m);
                         *any |= mark_tree_deps(doc, ch, &old.tree_deps, m);
                     }
@@ -733,7 +759,7 @@ pub(crate) fn run(
                     *m |= D_SELF;
                 }
             }
-            mark_containers(doc, &old.container_sizes, input, &mut marks);
+            mark_containers(doc, &old, input, &mut marks);
             let base = if old.url == doc.url {
                 old.base.clone()
             } else {
@@ -778,15 +804,19 @@ pub(crate) fn run(
         container_sizes,
         mut svg_filters,
         mut tree_deps,
+        mut size_deps,
         mut has_answers,
         known,
         mut facts,
+        mut matches,
         mut probed,
     } = cache;
     if force_all {
+        matches.clear();
         store.clear();
         aux_deps.clear();
         tree_deps.clear();
+        size_deps.clear();
         has_answers = HasAnswers::default();
     }
     let mut motion = carried.unwrap_or(motion);
@@ -810,6 +840,7 @@ pub(crate) fn run(
     key.push(groups.len());
     key.extend(groups.iter().flat_map(|g| g.key.iter().copied()));
     if facts.key != key {
+        matches.clear();
         facts = RuleFacts::new(key, sheets, &index, &groups);
     }
     let rules = Rules {
@@ -825,7 +856,7 @@ pub(crate) fn run(
     let has_link_deps = has_link_deps(sheets);
 
     // `@keyframes` by name across the applying sheets (later ones win).
-    let mut keyframes: HashMap<&str, &crate::keyframes::Keyframes> = HashMap::new();
+    let mut keyframes: HashMap<&str, &crate::keyframes::Keyframes> = HashMap::default();
     for sheet in sheets
         .iter()
         .copied()
@@ -842,7 +873,7 @@ pub(crate) fn run(
             }
         }
     }
-    let mut tries: HashMap<&str, &Arc<DeclBlock>> = HashMap::new();
+    let mut tries: HashMap<&str, &Arc<DeclBlock>> = HashMap::default();
     for sheet in sheets
         .iter()
         .filter(|s| !s.tries.is_empty() && s.applies(input.media))
@@ -859,7 +890,7 @@ pub(crate) fn run(
         .filter(|r| r.media.as_ref().is_none_or(|m| m.matches(input.media)))
         .map(|r| &**r)
         .collect();
-    let mut functions: HashMap<&str, &subst::FunctionRule> = HashMap::new();
+    let mut functions: HashMap<&str, &subst::FunctionRule> = HashMap::default();
     for sheet in sheets
         .iter()
         .filter(|s| !s.extras.functions.is_empty() && s.applies(input.media))
@@ -872,7 +903,7 @@ pub(crate) fn run(
     }
     // `@property` registrations (the last one per name wins): the root
     // starts from every initial value; non-inherited ones reset per element.
-    let mut registered: HashMap<&str, &crate::sheet::PropertyRule> = HashMap::new();
+    let mut registered: HashMap<&str, &crate::sheet::PropertyRule> = HashMap::default();
     for sheet in sheets
         .iter()
         .filter(|s| !s.properties.is_empty() && s.applies(input.media))
@@ -916,13 +947,14 @@ pub(crate) fn run(
         has_link_deps,
         root_font: Cell::new(16.0),
         root_line_height: Cell::new(19.2),
-        cache: HashMap::new(),
-        pseudo_cache: HashMap::new(),
-        metrics: RefCell::new(HashMap::new()),
+        cache: HashMap::default(),
+        pseudo_cache: HashMap::default(),
+        metrics: RefCell::new(HashMap::default()),
         uses_metrics: Cell::new(false),
         reads: Cell::new(NameSet::NONE),
         container_sizes: input.container_sizes,
         has_cq: Cell::new(false),
+        size_dep: Cell::new(false),
         has_scroll_cq: Cell::new(false),
         ancestors: Cell::new(None),
         empty: Aux {
@@ -942,6 +974,10 @@ pub(crate) fn run(
         tree_dep: Cell::new(false),
         siblings: RefCell::default(),
         known: RefCell::new(known),
+        matches: RefCell::new(matches),
+        reuse: Cell::new(false),
+        keep: Cell::new(false),
+        conditional: Cell::new(false),
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -957,14 +993,16 @@ pub(crate) fn run(
         ctx,
         marks,
         incremental,
+        tick,
         aux: Auxes::new(doc.len(), incremental),
         store,
         aux_deps,
-        fingerprints: HashMap::new(),
         hidden: false,
         damage: StyleDamage::None,
         svg_filters: Vec::new(),
         tree_deps,
+        size_deps,
+        shared_differ: SharedPairs::default(),
     };
     if let Some((id, out)) = probe {
         out.set(t.probe(styles, id));
@@ -997,8 +1035,10 @@ pub(crate) fn run(
     let store = std::mem::take(&mut t.store);
     let aux_deps = std::mem::take(&mut t.aux_deps);
     let mut tree_deps = std::mem::take(&mut t.tree_deps);
-    if tree_changed && !tree_deps.is_empty() {
+    let mut size_deps = std::mem::take(&mut t.size_deps);
+    if tree_changed {
         tree_deps.retain(|&n| styles.get(n).is_some());
+        size_deps.retain(|&n| styles.get(n).is_some());
     }
     let damage = t.damage;
     if let Some((id, out)) = probe {
@@ -1028,6 +1068,12 @@ pub(crate) fn run(
         });
     }
     let known = t.ctx.known.take();
+    let mut matches = t.ctx.matches.take();
+    if motion.borrow().is_empty() {
+        matches = QuickMap::default();
+    } else if tree_changed || t.hidden {
+        matches.retain(|&n, _| styles.get(n).is_some());
+    }
     drop(t);
     *styles.engine_data() = Some(Box::new(DocCache {
         sheets: sheet_ids,
@@ -1051,9 +1097,11 @@ pub(crate) fn run(
         },
         svg_filters,
         tree_deps,
+        size_deps,
         has_answers,
         known,
         facts,
+        matches,
         probed,
     }));
     damage
@@ -1131,7 +1179,7 @@ fn mark_tree_deps(
             any = true;
         }
     };
-    let mut parents = HashSet::new();
+    let mut parents = HashSet::default();
     for c in &changes.changes {
         match c {
             DomChange::Attribute { element, .. } => mark(*element),
@@ -1162,28 +1210,31 @@ fn mark_svg_filters(doc: &Document, styles: &StyleMap, users: &[NodeId], marks: 
     any
 }
 
-/// Mark the subtrees of query containers whose size differs between `old`
-/// and the input's (their descendants' `@container` queries and `cq*`
-/// units resolve against it; others keep their styles). Returns whether
-/// any was marked.
+/// Mark what depends on a query container whose size differs between the one
+/// `old` was computed with and the input's. Returns whether any was marked.
 fn mark_containers(
     doc: &Document,
-    old: &HashMap<NodeId, ContainerSize>,
+    old: &DocCache,
     input: &StyleInput<'_>,
     marks: &mut [u8],
 ) -> bool {
-    let new = input.container_sizes;
-    let changed = old
+    let (old, new, users) = (&old.container_sizes, input.container_sizes, &old.size_deps);
+    let changed: HashSet<NodeId> = old
         .iter()
         .filter(|&(id, s)| new.get(id) != Some(s))
-        .map(|(id, _)| id)
-        .chain(new.keys().filter(|id| !old.contains_key(id)));
+        .map(|(id, _)| *id)
+        .chain(new.keys().filter(|id| !old.contains_key(id)).copied())
+        .collect();
+    if changed.is_empty() {
+        return false;
+    }
     let mut any = false;
-    for &id in changed {
+    for &id in users {
         if doc.element(id).is_some()
             && let Some(m) = marks.get_mut(id.index())
+            && doc.ancestors(id).any(|a| changed.contains(&a))
         {
-            *m |= D_SUBTREE;
+            *m |= D_SELF;
             any = true;
         }
     }
@@ -1390,7 +1441,7 @@ fn mark_sheet_diff(
         let mut hit = !index.generated.is_empty() && !doc.generated(id).is_empty();
         let ancestors = crate::index::AncestorFilter::of(doc, id, quirks);
         for ix in [&index.elements, &index.pseudos] {
-            ix.for_candidates(el, quirks, &ancestors, |e| {
+            ix.for_candidates(el, mctx.is_root(id), quirks, &ancestors, |e| {
                 if !hit {
                     let sel = selector(e);
                     hit = mctx.matches(sel, id) || visited && link_deps && vctx.matches(sel, id);
@@ -1477,13 +1528,13 @@ struct Traversal<'a> {
     ctx: Ctx<'a>,
     marks: Option<Vec<u8>>,
     incremental: bool,
+    /// [`Mode::Tick`].
+    tick: bool,
     aux: Auxes,
     /// [`DocCache::aux`], updated for every recomputed element.
     store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
     aux_deps: Vec<NameSet>,
-    /// [`CustomMap::fingerprint`] by map address (the maps outlive the pass).
-    fingerprints: HashMap<usize, u64>,
     /// Some element became `display: none` (its descendants lose their
     /// styles).
     hidden: bool,
@@ -1491,6 +1542,10 @@ struct Traversal<'a> {
     svg_filters: Vec<NodeId>,
     /// [`DocCache::tree_deps`].
     tree_deps: HashSet<NodeId>,
+    /// [`DocCache::size_deps`].
+    size_deps: HashSet<NodeId>,
+    /// [`CustomMap::differing`] of the pairs of shared properties met.
+    shared_differ: SharedPairs,
     damage: StyleDamage,
 }
 
@@ -1663,6 +1718,15 @@ impl<'a> Traversal<'a> {
                 };
                 let parent_style = parent.and_then(|p| styles.get(p).cloned());
                 self.ctx.reads.set(NameSet::NONE);
+                self.ctx.size_dep.set(false);
+                // (A mark of the clock says nothing about the rules.)
+                let shown = old.as_ref().is_some_and(|o| o.display != Display::None);
+                let same_rules = shown && !f.force && (mark == 0 || self.tick);
+                if !same_rules {
+                    self.ctx.matches.get_mut().remove(&id);
+                }
+                self.ctx.reuse.set(same_rules);
+                self.ctx.keep.set(same_rules && self.tick);
                 let (mut new, mut aux) = self.ctx.style_element(
                     id,
                     styles,
@@ -1716,7 +1780,7 @@ impl<'a> Traversal<'a> {
                         &mut motion.borrow_mut(),
                     );
                 }
-                aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux);
+                aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux, child_force);
                 if svg_filter_ops(&new).next().is_some() {
                     self.svg_filters.push(id);
                 }
@@ -1780,6 +1844,11 @@ impl<'a> Traversal<'a> {
                 } else if !self.tree_deps.is_empty() {
                     self.tree_deps.remove(&id);
                 }
+                if self.ctx.size_dep.get() {
+                    self.size_deps.insert(id);
+                } else if !self.size_deps.is_empty() {
+                    self.size_deps.remove(&id);
+                }
                 self.aux.set(id, aux);
                 style
             } else {
@@ -1830,16 +1899,24 @@ impl<'a> Traversal<'a> {
 
     /// Record `id`'s recomputed aux data (its parent's is `paux`) in the
     /// store; returns what of it its children see changed (`parent`: what it
-    /// saw changed itself).
-    fn record_aux(&mut self, id: NodeId, paux: &Aux, aux: &Aux, parent: NameSet) -> NameSet {
+    /// saw changed itself; `forced`: they are all styled anew anyway).
+    fn record_aux(
+        &mut self,
+        id: NodeId,
+        paux: &Aux,
+        aux: &Aux,
+        parent: NameSet,
+        forced: bool,
+    ) -> NameSet {
         let own = !Arc::ptr_eq(&aux.customs, &paux.customs) || aux.grid.is_some();
-        let new = own.then(|| {
-            let customs = *self
-                .fingerprints
-                .entry(ptr(&aux.customs))
-                .or_insert_with(|| aux.customs.fingerprint());
-            aux_fingerprint(customs, aux.grid.as_deref())
-        });
+        if own
+            && let Some((_, old)) = self.store.get_mut(&id)
+            && Arc::ptr_eq(&old.customs, &aux.customs)
+            && old.grid == aux.grid
+        {
+            return NameSet::NONE;
+        }
+        let new = own.then(|| aux_fingerprint(aux.customs.fingerprint(), aux.grid.as_deref()));
         let old = match new {
             Some(fp) => self.store.insert(id, (fp, aux.clone())),
             None => self.store.remove(&id),
@@ -1852,10 +1929,14 @@ impl<'a> Traversal<'a> {
                 NameSet::NONE
             }
         };
+        let known = &mut self.shared_differ;
         match (&old, new) {
+            _ if forced => NameSet::ALL,
             (Some((o, _)), Some(n)) if *o == n => NameSet::NONE,
-            (Some((_, old)), _) => old.customs.differing(&aux.customs) | grid(old) | grid(aux),
-            (None, Some(_)) => parent | paux.customs.differing(&aux.customs) | grid(aux),
+            (Some((_, old)), _) => {
+                old.customs.differing(&aux.customs, known) | grid(old) | grid(aux)
+            }
+            (None, Some(_)) => parent | paux.customs.differing(&aux.customs, known) | grid(aux),
             (None, None) => parent,
         }
     }
@@ -3024,8 +3105,9 @@ struct Ctx<'a> {
     root_font: Cell<f32>,
     /// Used `line-height` of the root element in px (for `rlh`).
     root_line_height: Cell<f32>,
-    cache: HashMap<ShareKey<'a>, (Arc<ComputedStyle>, Aux)>,
-    pseudo_cache: HashMap<PseudoKey, Option<Arc<ComputedStyle>>>,
+    /// (And whether they depend on the size of a container.)
+    cache: HashMap<ShareKey<'a>, (Arc<ComputedStyle>, Aux, bool)>,
+    pseudo_cache: HashMap<PseudoKey, (Option<Arc<ComputedStyle>>, bool)>,
     metrics: RefCell<HashMap<MetricsKey, (f32, f32, f32, f32)>>,
     /// A computed value used font metrics (`ex`/`ch`, `lh` of a `normal`
     /// line height): see [`StyleMap::set_uses_font_metrics`].
@@ -3034,10 +3116,12 @@ struct Ctx<'a> {
     /// declaration depends on the inherited [`Aux`].
     reads: Cell<NameSet>,
     /// Container sizes from the layout pass, for `@container` queries.
-    container_sizes: &'a HashMap<NodeId, ContainerSize>,
+    container_sizes: &'a ContainerSizes,
     /// A matched rule carries `@container` queries (see
     /// [`StyleMap::set_has_container_queries`]).
     has_cq: Cell<bool>,
+    /// The style of the element at hand depends on the size of a container.
+    size_dep: Cell<bool>,
     /// One of them asks for `scroll-state()`.
     has_scroll_cq: Cell<bool>,
     /// The [`AncestorFilter`] of the element being styled, kept by the
@@ -3071,6 +3155,15 @@ struct Ctx<'a> {
     tree_dep: Cell<bool>,
     /// The parent asked last and the places of its children.
     known: RefCell<KnownStyles>,
+    matches: RefCell<QuickMap<NodeId, Matches>>,
+    /// The element at hand matches what it did, if [`Self::matches`] has it;
+    /// it is to be kept there.
+    reuse: Cell<bool>,
+    keep: Cell<bool>,
+    /// Whether a rule matches that was looked at depends on more than what
+    /// marks an element when it changes: on custom properties around it, on
+    /// what is in the top layer.
+    conditional: Cell<bool>,
     siblings: RefCell<(Option<NodeId>, HashMap<NodeId, u32>)>,
 }
 
@@ -3098,7 +3191,7 @@ impl<'a> Ctx<'a> {
             let mut size = None;
             let (sized, scrolled) = (q.needs_size(), q.needs_scroll());
             if sized || scrolled {
-                self.has_cq.set(true);
+                self.asks_size();
                 if scrolled {
                     self.has_scroll_cq.set(true);
                 }
@@ -3120,6 +3213,7 @@ impl<'a> Ctx<'a> {
             if q.needs_style() {
                 // Whether it matches depends on what the parent passes on.
                 self.reads.set(NameSet::ALL);
+                self.conditional.set(true);
             }
             let customs = self.query_customs.borrow();
             let custom = |name: &str| customs.get(name).cloned();
@@ -3134,6 +3228,11 @@ impl<'a> Ctx<'a> {
             }
         }
         true
+    }
+
+    fn asks_size(&self) {
+        self.has_cq.set(true);
+        self.size_dep.set(true);
     }
 
     /// Reference px sizes for container query length units (`cqw`/`cqi`
@@ -3219,7 +3318,8 @@ impl<'a> Ctx<'a> {
             Some((n, filter)) if n == id => filter,
             _ => AncestorFilter::of(self.doc, id, self.quirks),
         };
-        doc_ix.for_candidates(el, self.quirks, &ancestors, |e| {
+        let is_root = mctx.is_root(id);
+        doc_ix.for_candidates(el, is_root, self.quirks, &ancestors, |e| {
             if tree.is_some() && rules.get(e.rule).origin == AUTHOR {
                 return;
             }
@@ -3246,7 +3346,7 @@ impl<'a> Ctx<'a> {
         {
             mctx.shadow.set(Some((root, host)));
             let list = if pseudos { &ix.pseudos } else { &ix.elements };
-            list.for_candidates(el, self.quirks, &ancestors, |e| {
+            list.for_candidates(el, is_root, self.quirks, &ancestors, |e| {
                 let sel = sel_of(off + e.rule, e.sel);
                 if mctx.matches(sel, id)
                     && self.container_ok(styles, id, rules.get(off + e.rule).rule)
@@ -3642,10 +3742,37 @@ impl<'a> Ctx<'a> {
         if !Arc::ptr_eq(&self.query_customs.borrow(), &paux.customs) {
             *self.query_customs.borrow_mut() = paux.customs.clone();
         }
-        let buf = self.match_rules(self.mctx, styles, id, el, tree);
-        let visited_buf = (visited && self.has_link_deps)
-            .then(|| self.match_rules(self.vctx, styles, id, el, tree))
-            .filter(|v| *v != buf);
+        let (reuse, keep) = match self.starting.get() {
+            true => (false, false),
+            false => (self.reuse.get(), self.keep.get()),
+        };
+        let kept = reuse.then(|| self.matches.borrow().get(&id).cloned());
+        let (buf, visited_buf, kept_customs) = match kept.flatten() {
+            Some(m) => {
+                self.has_starting.set(m.starting);
+                (m.rules, m.visited, m.customs)
+            }
+            None => {
+                #[cfg(test)]
+                MATCHED.with(|c| c.set(c.get() + 1));
+                self.conditional.set(false);
+                let buf = self.match_rules(self.mctx, styles, id, el, tree);
+                let visited_buf = (visited && self.has_link_deps)
+                    .then(|| self.match_rules(self.vctx, styles, id, el, tree))
+                    .filter(|v| *v != buf);
+                if keep && !self.conditional.get() {
+                    let matches = Matches {
+                        rules: buf.clone(),
+                        visited: visited_buf.clone(),
+                        pseudos: None,
+                        starting: self.has_starting.get(),
+                        customs: None,
+                    };
+                    self.matches.borrow_mut().insert(id, matches);
+                }
+                (buf, visited_buf, None)
+            }
+        };
 
         let inline = el.inline_style().filter(|s| !s.trim().is_empty());
         let mut reads = self.reads.get();
@@ -3677,18 +3804,34 @@ impl<'a> Ctx<'a> {
         }
         if !animated
             && let Some(k) = &key
-            && let Some(hit) = self.cache.get(k)
+            && let Some((style, aux, sized)) = self.cache.get(k)
         {
-            if hit.0.display == Display::Contents {
+            if style.display == Display::Contents {
                 self.reads.set(reads | NameSet::GRID);
             }
-            return hit.clone();
+            self.size_dep.set(self.size_dep.get() || *sized);
+            return (style.clone(), aux.clone());
         }
+        // (Whether what follows, which sharing skips, does.)
+        let matching_sized = self.size_dep.replace(false);
 
         let inline_block = inline.map(|s| parse_declaration_list(s, Some(self.base), self.quirks));
         let matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
-        let mut customs =
-            compute_customs(&paux.customs, &matched, self.reset_customs, &self.host(id));
+        let kept_customs = kept_customs.filter(|(of, _)| Arc::ptr_eq(of, &paux.customs));
+        let mut customs = match kept_customs {
+            Some((_, customs)) => customs,
+            None => {
+                let customs =
+                    compute_customs(&paux.customs, &matched, self.reset_customs, &self.host(id));
+                if keep
+                    && !self.tree_dep.get()
+                    && let Some(m) = self.matches.borrow_mut().get_mut(&id)
+                {
+                    m.customs = Some((paux.customs.clone(), customs.clone()));
+                }
+                customs
+            }
+        };
         if animated {
             let before = styles.get(id).map(|s| &**s);
             self.motion_customs(id.into(), &mut customs, before, cq);
@@ -3728,7 +3871,6 @@ impl<'a> Ctx<'a> {
             );
             b.build(&matched).0
         });
-        let mut customs = customs;
         if !self.typed_customs.is_empty() {
             self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq, id);
         }
@@ -3782,8 +3924,10 @@ impl<'a> Ctx<'a> {
             && !self.tree_dep.get()
             && let Some(k) = key
         {
-            self.cache.insert(k, (style.clone(), aux.clone()));
+            let sized = self.size_dep.get();
+            self.cache.insert(k, (style.clone(), aux.clone(), sized));
         }
+        self.size_dep.set(self.size_dep.get() || matching_sized);
         (style, aux)
     }
 
@@ -3801,20 +3945,46 @@ impl<'a> Ctx<'a> {
     ) -> Vec<(PseudoElement, Arc<ComputedStyle>)> {
         *self.query_customs.borrow_mut() = aux.customs.clone();
         let rules = self.rules;
-        let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
-        self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
-            if let Some(p) = sel.pseudo {
-                // (The UA sheet has a rule for that of any element.)
-                if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
-                    return;
-                }
-                let starting = rules.get(r).rule.starting;
+        let (reuse, keep) = match self.starting.get() {
+            true => (false, false),
+            false => (self.reuse.get(), self.keep.get()),
+        };
+        let kept = |matches: &QuickMap<NodeId, Matches>| {
+            let m = matches.get(&id)?;
+            Some((m.pseudos.clone()?, m.starting))
+        };
+        let kept = reuse.then(|| kept(&self.matches.borrow())).flatten();
+        let found = match kept {
+            Some((found, starting)) => {
                 self.has_starting.set(self.has_starting.get() || starting);
-                if !starting || self.starting.get() {
-                    found.push((p, r, s));
-                }
+                found
             }
-        });
+            None => {
+                let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
+                self.conditional.set(false);
+                self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
+                    if let Some(p) = sel.pseudo {
+                        // (The UA sheet has a rule for that of any element.)
+                        if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
+                            return;
+                        }
+                        let starting = rules.get(r).rule.starting;
+                        self.has_starting.set(self.has_starting.get() || starting);
+                        if !starting || self.starting.get() {
+                            found.push((p, r, s));
+                        }
+                    }
+                });
+                if keep
+                    && !self.conditional.get()
+                    && let Some(m) = self.matches.borrow_mut().get_mut(&id)
+                {
+                    m.pseudos = Some(found.clone());
+                    m.starting |= self.has_starting.get();
+                }
+                found
+            }
+        };
         if found.is_empty() {
             return Vec::new();
         }
@@ -3911,8 +4081,12 @@ impl<'a> Ctx<'a> {
                 pseudo: Some(which),
             });
             let s = match self.pseudo_cache.get(&key).filter(|_| !animated) {
-                Some(hit) => hit.clone(),
+                Some((hit, sized)) => {
+                    self.size_dep.set(self.size_dep.get() || *sized);
+                    hit.clone()
+                }
                 None => {
+                    let before = self.size_dep.replace(false);
                     let matched = self.matched(&buf, None, None);
                     let host = self.host(id);
                     let mut customs =
@@ -3955,8 +4129,10 @@ impl<'a> Ctx<'a> {
                     };
                     let s = keep.then(|| self.known.borrow_mut().share(s));
                     if !used_attr && !animated && !self.tree_dep.get() {
-                        self.pseudo_cache.insert(key, s.clone());
+                        let sized = self.size_dep.get();
+                        self.pseudo_cache.insert(key, (s.clone(), sized));
                     }
+                    self.size_dep.set(self.size_dep.get() || before);
                     s
                 }
             };
@@ -4199,7 +4375,7 @@ impl<'a> Ctx<'a> {
         };
         let (vw, vh) = (self.media.viewport.width, self.media.viewport.height);
         let (cqw, cqh) = if spec.uses_cq_units() {
-            self.has_cq.set(true);
+            self.asks_size();
             cq.unwrap_or((vw, vh))
         } else {
             (vw, vh)
@@ -4425,7 +4601,7 @@ fn compute_customs(
             };
         }
     }
-    let mut pending: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    let mut pending: HashMap<Arc<str>, Arc<str>> = HashMap::default();
     for d in winners {
         match &d.value {
             CustomValue::Tokens(t) => {
@@ -4454,7 +4630,7 @@ fn compute_customs(
             base: &map,
             host,
             pending: &pending,
-            done: HashMap::new(),
+            done: HashMap::default(),
             stack: Vec::new(),
             cyclic: Vec::new(),
         };
@@ -4469,6 +4645,10 @@ fn compute_customs(
                 None => map.remove(&name),
             };
         }
+    }
+    // (`* { --tw-ring: … }` says the same on every element.)
+    if map.fingerprint() == parent.fingerprint() {
+        return parent.clone();
     }
     Arc::new(map.settled())
 }
@@ -5388,7 +5568,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         if !spec.uses_cq_units() {
             return (vw, vh);
         }
-        self.ctx.has_cq.set(true);
+        self.ctx.asks_size();
         self.cq.unwrap_or((vw, vh))
     }
 
@@ -8397,6 +8577,8 @@ fn motion_now() -> std::time::Instant {
 thread_local! {
     /// Elements styled (including aux recomputations) on this thread.
     static STYLED: Cell<usize> = const { Cell::new(0) };
+    /// Those of them that rules were matched for.
+    static MATCHED: Cell<usize> = const { Cell::new(0) };
     static MOTION_NOW: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -9031,7 +9213,7 @@ mod tests {
         sheets: Vec<Arc<dyn Stylesheet>>,
         media: MediaContext,
         doc: Document,
-        sizes: HashMap<NodeId, ContainerSize>,
+        sizes: ContainerSizes,
     }
 
     impl Small {
@@ -9065,7 +9247,7 @@ mod tests {
                     print: false,
                 },
                 doc,
-                sizes: HashMap::new(),
+                sizes: ContainerSizes::new(),
             }
         }
 
@@ -9128,6 +9310,21 @@ mod tests {
         f.assert_fresh(&map);
     }
 
+    /// Widgets of web components change below their shadow root all the time:
+    /// the rest of the document has nothing to do with it.
+    #[test]
+    fn a_shadow_roots_children_restyle_alone() {
+        let mut f = Small::new(".row:last-child span { padding-left: 5px }", 50);
+        let host = f.id("r3");
+        let root = f.doc.attach_shadow(host, Default::default()).unwrap();
+        let mut map = f.compute();
+        let new = f.doc.create_element("p", vec![]);
+        f.doc.append_child(root, new);
+        assert!(f.restyle(&mut map) <= 3, "the host's own at most");
+        assert!(map.get(new).is_some());
+        f.assert_fresh(&map);
+    }
+
     #[test]
     fn nth_of_in_a_subject_restyles_siblings_not_their_subtrees() {
         let mut f = Small::new(".row:nth-child(1 of .on) { padding-left: 5px }", 50);
@@ -9165,7 +9362,7 @@ mod tests {
     }
 
     #[test]
-    fn container_size_change_restyles_only_that_container() {
+    fn container_size_change_restyles_only_what_asks_for_it() {
         let mut f = Small::new(
             ".row { container-type: inline-size } @container (min-width: 300px) { span { padding-left: 5px } }",
             50,
@@ -9183,7 +9380,6 @@ mod tests {
                 },
             );
         }
-        // First sizes: every container's subtree.
         f.restyle(&mut map);
         f.sizes.insert(
             r1,
@@ -9194,7 +9390,7 @@ mod tests {
             },
         );
         let n = f.restyle(&mut map);
-        assert!(n <= 2, "the resized container and its span ({n})");
+        assert_eq!(n, 1, "the span in the resized container, which asks for it");
         let s1 = f.id("s1");
         assert_eq!(map.get(s1).unwrap().padding.left, LengthPercentage::Px(5.0));
         f.assert_fresh(&map);
@@ -9481,6 +9677,58 @@ mod tests {
             engine.motion_targets(&map).is_empty(),
             "finished: idle again"
         );
+    }
+
+    /// The frames of an animation use the rules matched for the first one,
+    /// until something else changes what matches; and always compute what a
+    /// style from scratch is.
+    #[test]
+    fn frames_match_rules_once() {
+        advance(0);
+        let (engine, mut doc, sheets, x) = motion_fixture(
+            "@property --n { syntax: '<number>'; inherits: true; initial-value: 0 } \
+             @keyframes go { from { --n: 0; opacity: 0 } to { --n: 100; opacity: 1 } } \
+             :root { --c: red } \
+             #x { --k: 1; animation: go 1s linear both; color: var(--c); order: 1 } \
+             #x.on { --c: lime; order: 2 } \
+             #x::before { content: 'a'; order: 3 } #x.on::before { order: 4 }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let matched = || MATCHED.with(|c| c.replace(0));
+        let input = motion_input(&doc, &sheets, &media);
+        let mut map = engine.compute_styles(&input);
+        engine.tick_motion(&input, &mut map, None);
+        matched();
+        let look = |map: &StyleMap| {
+            let (s, b) = (map.get(x).unwrap(), map.pseudo(x, PseudoElement::Before));
+            (s.color, s.order, b.unwrap().order)
+        };
+        for _ in 0..5 {
+            advance(100);
+            engine.tick_motion(&input, &mut map, None);
+        }
+        assert_eq!(matched(), 0);
+        assert_eq!(look(&map), (Color::rgb(255, 0, 0), 1, 3));
+        assert!((map.get(x).unwrap().opacity - 0.5).abs() < 1e-5);
+        assert_eq!(engine.custom_property(&doc, &map, x, "--n").unwrap(), "50");
+        // Another class: from the next style on, and in the frames after it.
+        doc.set_attribute(x, "class", "on");
+        let changes = doc.take_changes();
+        let input = motion_input(&doc, &sheets, &media);
+        engine.restyle(&input, &mut map, &changes);
+        assert_eq!(look(&map), (Color::rgb(0, 255, 0), 2, 4));
+        for _ in 0..2 {
+            advance(100);
+            engine.tick_motion(&input, &mut map, None);
+            assert_eq!(look(&map), (Color::rgb(0, 255, 0), 2, 4));
+        }
+        assert_eq!(engine.custom_property(&doc, &map, x, "--n").unwrap(), "70");
     }
 
     /// `var()` in `animation` and `transition`, whole or in part.

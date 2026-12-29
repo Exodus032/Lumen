@@ -3517,6 +3517,12 @@ fn sticky_boxes_follow_the_scrollport_within_their_containing_block() {
     let shifts = tree.scroll_shifts().expect("sticky shifts");
     let limit = (panel.max_y() - sticky_rect.max_y()).max(0.0);
     assert_near(shifts[index].y, limit);
+    // What it holds moves with it.
+    let inside = tree.fragments[index].children[0].index();
+    let known = lumen_common::layout::GeometryTables::default();
+    assert_near(tree.sticky_offset(index, &known).y, limit);
+    assert_near(tree.sticky_offset(inside, &known).y, limit);
+    assert_near(tree.sticky_offset(0, &known).y, 0.0);
 
     // Inside a scroll container the offset and the sticky displacement
     // cancel while the box stays pinned to the container's top.

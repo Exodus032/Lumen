@@ -11,7 +11,7 @@
 //! Grammars are written in the CSS value definition syntax and compiled on
 //! first use.
 
-use std::collections::HashMap;
+use lumen_common::hash::KeyedMap as HashMap;
 use std::sync::LazyLock;
 
 use cssparser::Parser;

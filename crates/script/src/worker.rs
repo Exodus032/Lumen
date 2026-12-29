@@ -719,6 +719,8 @@ pub(crate) struct WorkerShared {
     close_requested: Cell<bool>,
     /// A module of the worker's own graph could not be fetched.
     load_failed: RefCell<Option<String>>,
+    /// Module sources fetched ahead of the loader.
+    module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
     rejections: Rc<RefCell<crate::shared::Rejections>>,
     /// Promises handled after they were rejected without a handler.
     handled: Rc<RefCell<Vec<Persistent<Value<'static>>>>>,
@@ -945,6 +947,7 @@ pub(crate) fn worker_main_with(
         time_origin: Instant::now(),
         close_requested: Cell::new(false),
         load_failed: RefCell::new(None),
+        module_prefetch: Arc::default(),
         rejections: Rc::new(RefCell::new(Vec::new())),
         handled: Rc::default(),
         children: RefCell::new(PageWorkers::default()),
@@ -1061,7 +1064,6 @@ pub(crate) fn worker_main_with(
         internals: Some(internals),
         timeout_reported: Cell::new(false),
         heap,
-        next_measure: Cell::new(Instant::now()),
     };
     let started = worker.shared.worklet.is_some() || worker.start(&source);
     if worker.shared.sw.is_some() {
@@ -1095,8 +1097,6 @@ struct WorkerThread {
     internals: Option<Persistent<Object<'static>>>,
     timeout_reported: Cell<bool>,
     heap: Arc<AtomicUsize>,
-    /// When `heap` may be measured again.
-    next_measure: Cell<Instant>,
 }
 
 impl WorkerThread {
@@ -1107,6 +1107,10 @@ impl WorkerThread {
         let url = self.shared.url.as_str().to_owned();
         self.entry(|ctx, i| {
             let result = if module {
+                let (shared, cx) = (&self.shared, module_fetch_context(&self.shared));
+                shared
+                    .module_prefetch
+                    .prefetch_imports(&cx, &url, source, "");
                 run_module(ctx, i, source, &url)
             } else {
                 let mut opts = EvalOptions::default();
@@ -1516,19 +1520,11 @@ impl WorkerThread {
         });
     }
 
-    /// Publish the heap size. The engine walks every object for it, so a busy
-    /// worker spends at most a twentieth of its time here.
+    /// Publish the heap size.
     fn measure_heap(&self) {
-        let start = Instant::now();
-        if start < self.next_measure.get() {
-            return;
-        }
-        self.heap.store(
-            usize::try_from(self._runtime.memory_usage().malloc_size).unwrap_or(0)
-                + self.shared.children.borrow().heap_bytes(),
-            Ordering::Relaxed,
-        );
-        self.next_measure.set(Instant::now() + start.elapsed() * 20);
+        let own = self.context.with(|ctx| crate::realm::heap_size(&ctx));
+        let all = own + self.shared.children.borrow().heap_bytes();
+        self.heap.store(all, Ordering::Relaxed);
     }
 
     fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
@@ -1948,6 +1944,16 @@ fn fetch_import(shared: &WorkerShared, url: &Url) -> std::result::Result<(String
     Ok((script.text, script.muted))
 }
 
+fn module_fetch_context(shared: &WorkerShared) -> crate::modprefetch::FetchContext {
+    crate::modprefetch::FetchContext {
+        client: shared.client.clone(),
+        base: shared.url.clone(),
+        fetcher: shared.services.fetcher.clone(),
+        // (Workers have no import maps.)
+        map: Arc::default(),
+    }
+}
+
 /// Fetch an imported module (also `audioWorklet.addModule`): CORS applies to
 /// other origins, and the MIME type must match the import.
 pub(crate) fn fetch_module(
@@ -1967,32 +1973,15 @@ pub(crate) fn fetch_module(
             (script.text, script.mime)
         }
         _ => {
-            let request = ScriptRequest {
-                url: url.as_str().to_owned(),
-                method: "GET".to_owned(),
-                headers: Vec::new(),
-                body: None,
-                mode: Mode::Cors,
-                credentials: lumen_common::net::Credentials::SameOrigin,
-                destination: Destination::Script,
-                cache: lumen_common::net::CacheMode::Default,
-                redirect: Redirect::Follow,
-                integrity: String::new(),
-                referrer_policy: None,
-                referrer: None,
-                keepalive: false,
-            };
-            let plan = net::plan(&shared.client, &shared.url, request)?;
-            let response = net::execute(&*shared.services.fetcher, &plan)?;
-            if !(200..300).contains(&response.status) {
-                return Err(format!("HTTP status {}", response.status));
+            let cx = module_fetch_context(shared);
+            let prefetch = &shared.module_prefetch;
+            let module = prefetch
+                .take(url.as_str())
+                .unwrap_or_else(|| crate::modprefetch::fetch(&cx, url.as_str(), ""))?;
+            if !json {
+                prefetch.prefetch_imports(&cx, url.as_str(), &module.source, "");
             }
-            let mime = response
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map_or_else(String::new, |(_, v)| essence(v));
-            (script_text(&response.body), mime)
+            (module.source, module.mime)
         }
     };
     let ok = if json {
@@ -2656,6 +2645,16 @@ fn install_messaging<'js>(
         "isProxy",
         Function::new(ctx.clone(), |value: Value<'js>| natives::is_proxy(&value))?,
     )?;
+    for (name, plain) in [
+        ("plainWire", crate::realm::Plain::Wire),
+        ("plainClone", crate::realm::Plain::Clone),
+        ("plainRead", crate::realm::Plain::Read),
+    ] {
+        n.set(
+            name,
+            Function::new(ctx.clone(), move |value: Value<'js>| plain.run(&value))?,
+        )?;
+    }
     {
         let (hub, realm) = (hub.clone(), realm.clone());
         n.set(

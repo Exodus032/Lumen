@@ -9,8 +9,8 @@ use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::fakes::{DocBuilder, FixedWidthText};
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
-    Appearance, BorderStyle, BoxSizing, Color, ColorScheme, Cursor, Display, MediaContext, PseudoElement,
-    LengthPercentage, StyleDamage, StyleEngine, StyleInput, StyleMap, Stylesheet,
+    Appearance, BorderStyle, BoxSizing, Color, ColorScheme, Cursor, Display, LengthPercentage,
+    MediaContext, PseudoElement, StyleDamage, StyleEngine, StyleInput, StyleMap, Stylesheet,
 };
 use lumen_css::CssEngine;
 

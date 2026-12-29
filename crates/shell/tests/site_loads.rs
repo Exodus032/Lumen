@@ -45,7 +45,7 @@ impl Fetcher for Web {
             .lock()
             .unwrap()
             .push((url.to_string(), request.mode, request.credentials));
-        if url.path() == "/slow.js" {
+        if url.path().starts_with("/slow") {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         let mut walk = Walk::new(request)?;
@@ -551,5 +551,48 @@ fn written_scripts_wait_for_those_their_scripts_write() {
         "while (log.length < 4) await new Promise(r => setTimeout(r, 10)); return log.join();",
     );
     assert_eq!(log, "outer,function,end function,false,false,false,false");
+    page.close();
+}
+
+/// The page goes on while the modules of an `import()` load, and they run
+/// once all are there; one that fails is asked for again by the next.
+#[test]
+fn imports_do_not_hold_the_page_up() {
+    let web = Web::new(
+        r#"<script type=importmap>{"imports":{"bare":"./slow-bare.js"}}</script>
+        <script>window.log = []; let ticks = 0; const t = setInterval(() => ticks++, 5);
+        const get = (n, o) => import(n, o).then(m => log.push(n + ':' + (m.default?.x ?? m.default)), e => log.push(n + ':' + e.name));
+        Promise.all([get('./slow-a.js'), get('./slow-a.js'), get('./slow.json', { with: { type: 'json' } }), get('./none.js')])
+          .then(() => { log.push(ticks > 5 ? 'went on' : 'held up ' + ticks); return get('./none.js'); }).then(() => get('./slow-a.js')).then(() => window.done = 1);</script>"#,
+    )
+    .file("https://a.test/slow-a.js", "import b from './slow-b.js'; import c from 'bare'; log.push('a runs'); export default b + c;")
+    .file("https://a.test/slow-b.js", "log.push('b runs'); export default 'b'")
+    .file("https://a.test/slow-bare.js", "export default 'c'")
+    .file("https://a.test/slow.json", "{\"x\": 7}");
+    let page = Page::visit(Arc::new(web), PAGE);
+    let log = page
+        .run("while (!window.done) await new Promise(r => setTimeout(r, 10)); return log.join();");
+    let mut all: Vec<&str> = log.split(',').collect();
+    let at = |what: &str| all.iter().position(|l| *l == what);
+    assert!(
+        at("b runs") < at("a runs") && at("a runs") < at("./slow-a.js:bc"),
+        "{log}"
+    );
+    assert_eq!(
+        all.split_off(all.len() - 3),
+        ["went on", "./none.js:TypeError", "./slow-a.js:bc"]
+    );
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        [
+            "./none.js:TypeError",
+            "./slow-a.js:bc",
+            "./slow-a.js:bc",
+            "./slow.json:7",
+            "a runs",
+            "b runs"
+        ]
+    );
     page.close();
 }

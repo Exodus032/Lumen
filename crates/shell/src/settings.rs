@@ -1117,15 +1117,18 @@ impl SavedStorage {
 
 /// `path.tmp` then rename over `path` (creating the directory).
 pub(crate) fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
+    let text = text.as_ref();
+    if let Err(e) = std::fs::write(&tmp, text) {
+        // (Made only when it is not there, which is once.)
+        let dir = path
+            .parent()
+            .filter(|_| e.kind() == std::io::ErrorKind::NotFound);
+        std::fs::create_dir_all(dir.ok_or(e)?)?;
+        std::fs::write(&tmp, text)?;
+    }
     std::fs::rename(&tmp, path)
 }
 

@@ -4,6 +4,7 @@
 //! media queries through `services.style`; fragment parse/serialize through
 //! `services.html`; network through `services.fetcher`.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -405,11 +406,28 @@ fn ns_code(ns: Namespace) -> u8 {
 }
 
 /// Attribute names are lowercased on HTML elements.
-fn attr_name(doc: &Document, id: NodeId, name: &str) -> String {
+fn attr_name<'a>(doc: &Document, id: NodeId, name: &'a str) -> Cow<'a, str> {
     match doc.element(id) {
-        Some(e) if e.namespace == Namespace::Html => name.to_ascii_lowercase(),
-        _ => name.to_owned(),
+        Some(e)
+            if e.namespace == Namespace::Html && name.bytes().any(|c| c.is_ascii_uppercase()) =>
+        {
+            Cow::Owned(name.to_ascii_lowercase())
+        }
+        _ => Cow::Borrowed(name),
     }
+}
+
+/// What `matches` and its like throw for `sel`.
+fn selector_error(ctx: &Ctx<'_>, sel: &str, error: &Error) -> rquickjs::Error {
+    if !matches!(error, Error::Syntax(_)) {
+        return dom_err(ctx, "NotSupportedError", &error.to_string());
+    }
+    let message = if sel.is_empty() {
+        "The provided selector is empty.".to_owned()
+    } else {
+        format!("'{sel}' is not a valid selector.")
+    };
+    dom_err(ctx, "SyntaxError", &message)
 }
 
 /// Whether attribute `name` (already normalized) of `id` selects the source
@@ -1999,10 +2017,11 @@ pub(crate) fn sync_policies(ctx: &Ctx<'_>, s: &Shared) {
     }
 }
 
-/// `markLink(object)`: see [`crate::realm::mark_link`]; returns the object.
+/// `markLink(object, kind)`: see [`crate::realm::mark_link`]; returns the
+/// object.
 pub(crate) fn mark_link<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    Function::new(ctx.clone(), |object: Value<'js>| {
-        crate::realm::mark_link(&object);
+    Function::new(ctx.clone(), |object: Value<'js>, kind: Opt<u32>| {
+        crate::realm::mark_link(&object, kind.0.unwrap_or(0));
         object
     })
 }
@@ -2164,7 +2183,7 @@ pub(crate) fn motion_rows<'js>(
     Ok(rows)
 }
 
-/// Install every native function into `n` (once; `__ready` guards re-entry).
+/// Install every native function into `n` (once: the prelude asks no more then).
 fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     crate::csp::install_document(ctx, n, s)?;
     define_natives!(ctx, n, s, $);
@@ -2538,6 +2557,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Ok(id.index() as u32)
         })
     });
+    doc_fn!(
+        "root",
+        |ctx, d, id| tree_ancestors(d, id).last().unwrap_or(id).index() as u32
+    );
     doc_fn!("ancestors", |ctx, d, id| ids(tree_ancestors(d, id)));
     doc_fn!("path", |ctx, d, id, composed: bool| ids(event_path(
         d, id, composed
@@ -2780,6 +2803,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let name = attr_name(d, id, &name);
         Nullable(d.element(id).and_then(|e| e.attr(&name)).map(str::to_owned))
     });
+    doc_fn!("hasAttr", |ctx, d, id, name: String| {
+        let name = attr_name(d, id, &name);
+        d.element(id).is_some_and(|e| e.attr(&name).is_some())
+    });
+    // Whether a list attribute (`class`) holds `token`.
+    doc_fn!("hasToken", |ctx, d, id, name: String, token: String| {
+        let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r');
+        let list = d.element(id).and_then(|e| e.attr(&name)).unwrap_or("");
+        !token.is_empty() && list.split(space).any(|t| t == token)
+    });
+    doc_fn!("attrNames", |ctx, d, id| d
+        .element(id)
+        .map(|e| e.attrs.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
+        .unwrap_or_default());
     doc_fn!("attrs", |ctx, d, id| d
         .element(id)
         .map(|e| e
@@ -3017,19 +3054,28 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 Ok(false)
             })
         })?;
-        match r {
-            Ok(v) => Ok(v),
-            Err(Error::Syntax(_)) => Err(dom_err(
-                &ctx,
-                "SyntaxError",
-                &if sel.is_empty() {
-                    "The provided selector is empty.".to_owned()
-                } else {
-                    format!("'{sel}' is not a valid selector.")
-                },
-            )),
-            Err(e) => Err(dom_err(&ctx, "NotSupportedError", &e.to_string())),
-        }
+        r.map_err(|e| selector_error(&ctx, &sel, &e))
+    });
+    def!("closest", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     sel: String|
+     -> Result<Option<u32>> {
+        sh.host.borrow_mut().form_sync();
+        let r = sh.with_doc(|d| -> Result<lumen_common::Result<Option<u32>>> {
+            let id = node(&ctx, d, raw)?;
+            for id in std::iter::once(id).chain(tree_ancestors(d, id)) {
+                if d.node(id).is_element() {
+                    match sh.services.style.matches(d, id, &sel) {
+                        Ok(true) => return Ok(Ok(Some(id.index() as u32))),
+                        Ok(false) => {}
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+            }
+            Ok(Ok(None))
+        })?;
+        r.map_err(|e| selector_error(&ctx, &sel, &e))
     });
     def!("body", |sh| sh
         .with_doc(|d| opt(d.body().filter(|&b| !d.unseen(b)))));
@@ -3676,6 +3722,52 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 ]
             })
             .collect()
+    });
+    def!("isProperty", |_sh, name: String| {
+        crate::inline_style::is_property(&name)
+    });
+    def!("cssWhole", |_sh, value: String, custom: bool| {
+        Nullable(crate::inline_style::whole(&value, custom))
+    });
+    def!("properties", |_sh| crate::inline_style::properties());
+    def!("cssRules", |_sh, text: String| {
+        crate::inline_style::rule_texts(&text)
+    });
+    // One property of the element's `style` attribute.
+    def!("styleGet", |sh,
+                      ctx: Ctx<'js>,
+                      raw: u32,
+                      name: String|
+     -> Result<String> {
+        sh.with_doc(|d| {
+            let id = node(&ctx, d, raw)?;
+            let quirks = d.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+            let Some(text) = d.element(id).and_then(|e| e.inline_style()) else {
+                return Ok(String::new());
+            };
+            let mut styles = sh.inline_styles.borrow_mut();
+            Ok(styles.get(&*sh.services.style, quirks, text, &name))
+        })
+    });
+    // The `style` attribute after `setProperty()` (`null`: as it is).
+    def!("styleSet", |sh,
+                      ctx: Ctx<'js>,
+                      raw: u32,
+                      name: String,
+                      value: String,
+                      important: bool|
+     -> Result<Nullable<String>> {
+        sh.with_doc(|d| {
+            let id = node(&ctx, d, raw)?;
+            let quirks = d.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+            let text = d
+                .element(id)
+                .and_then(|e| e.inline_style())
+                .unwrap_or_default();
+            let mut styles = sh.inline_styles.borrow_mut();
+            let set = (&*name, &*value, important);
+            Ok(Nullable(styles.set(&*sh.services.style, quirks, text, set)))
+        })
     });
     // CSSOM declaration blocks (`el.style`, rule styles) in the engine's
     // model, as flat `[name, value, important ('' | '1'), …]` triples.
@@ -5216,6 +5308,9 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         }
         host.set_session_entry(entry);
         host.document_mut().url = url.clone();
+        if let Some(client) = sh.sw_client.borrow().as_ref() {
+            client.moved(&url);
+        }
         host.emit(EngineEvent::HistoryUpdate {
             url,
             replace,
@@ -6275,6 +6370,5 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         crate::realm::ask_others(&ctx, &question)
     });
 
-    n.set("__ready", true)?;
     Ok(())
 }
