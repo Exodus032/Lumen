@@ -2743,7 +2743,8 @@ impl Ctx<'_> {
             }
         };
         let stride = self.pixmap.width() as usize * 4;
-        let mut saved = Vec::new();
+        let pixels = |r: &IRect| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
+        let mut saved = Vec::with_capacity((pixels(&r) - pixels(&keep)) * 4);
         {
             let data = self.pixmap.data_mut();
             for y in r.y0..r.y1 {
