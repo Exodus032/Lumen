@@ -17,8 +17,8 @@ use lumen_common::layout::{
 use lumen_common::media::VideoSurfaceRef;
 use lumen_common::style::{
     AppliedDecoration, BackgroundClip, BorderStyle, BoxShadow, Color, ColorScheme, ColorStop,
-    ComputedStyle, CornerRadius, DecorationThickness, Display, Float, Gradient, GradientKind,
-    GradientLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
+    ComputedStyle, CornerRadius, DecorationThickness, Display, FilterOp, Float, Gradient,
+    GradientKind, GradientLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
     LinearDirection, MaskImage, ObjectFit, Overflow, Position, TextDecorationLine,
     TextDecorationStyle, UnderlinePosition, Visibility,
 };
@@ -634,51 +634,53 @@ fn hidden_fragments_are_skipped_but_visible_children_paint() {
     assert_eq!(ops(&list), [Op::Fill(GREEN)]);
 }
 
+/// Parts of a translucent element that lie over each other do not show
+/// through (a disabled button's label on its background): the element is a
+/// layer. Apart from each other they take the opacity into their colors.
 #[test]
-fn opacity_multiplies_into_colors() {
-    let mut tb = TreeBuilder::new();
-    let html = root(&mut tb);
-    let half = ComputedStyle {
-        opacity: 0.5,
-        color: Color::rgba(0, 0, 0, 200),
-        ..bg(RED)
+fn translucent_groups_are_layers_only_where_they_overlap() {
+    let half = |s: ComputedStyle| ComputedStyle { opacity: 0.5, ..s };
+    let label = |background: ComputedStyle, text_y: f32| {
+        let mut tb = TreeBuilder::new();
+        let html = root(&mut tb);
+        let outer = tb.block(
+            Some(html),
+            half(ComputedStyle::default()),
+            r(0.0, 0.0, 50.0, 90.0),
+        );
+        tb.block(Some(outer), background, r(0.0, 0.0, 50.0, 40.0));
+        tb.text(outer, ComputedStyle::default(), 0.0, text_y);
+        tb.build()
     };
-    let div = tb.block(Some(html), half, r(0.0, 0.0, 50.0, 50.0));
-    tb.text(
-        div,
-        ComputedStyle {
-            opacity: 0.5,
-            color: Color::rgba(0, 0, 0, 200),
-            ..ComputedStyle::default()
-        },
-        0.0,
-        10.0,
-    );
-    tb.block(
-        Some(div),
-        ComputedStyle {
-            opacity: 0.5,
-            ..bg(BLUE)
-        },
-        r(0.0, 0.0, 5.0, 5.0),
-    );
-    tb.block(
-        Some(div),
-        ComputedStyle {
-            opacity: 0.0,
-            ..bg(GREEN)
-        },
-        r(0.0, 0.0, 5.0, 5.0),
-    );
-    let list = tb.build();
+    let layer = |list: &DisplayList| {
+        list.items.iter().find_map(|i| match i {
+            DisplayItem::PushFilter { ops, .. } => Some(ops.to_vec()),
+            _ => None,
+        })
+    };
+    let over = label(bg(RED), 10.0);
+    assert_eq!(layer(&over), Some(vec![FilterOp::Opacity(0.5)]));
+    let whole = r(0.0, 0.0, 50.0, 90.0);
     assert_eq!(
-        ops(&list),
+        ops(&over),
         [
-            Op::Fill(Color::rgba(255, 0, 0, 128)),
-            Op::Text(Color::rgba(0, 0, 0, 100)), // text uses its element's (already counted) opacity
-            Op::Fill(Color::rgba(0, 0, 255, 64)), // 0.5 × 0.5
+            Op::Filter(whole),
+            Op::Fill(RED),
+            Op::Text(Color::BLACK),
+            Op::Pop
         ]
     );
+    let below = label(bg(RED), 60.0);
+    assert_eq!(layer(&below), None);
+    let faded = [
+        Op::Fill(RED.with_opacity(0.5)),
+        Op::Text(Color::BLACK.with_opacity(0.5)),
+    ];
+    assert_eq!(ops(&below), faded);
+    // A group in a group: both apply, once each.
+    let nested = label(half(bg(BLUE)), 60.0);
+    assert_eq!(layer(&nested), None);
+    assert!(ops(&nested).contains(&Op::Fill(BLUE.with_opacity(0.25))));
 }
 
 /// Every decorating box's lines paint in order: under and over the text
@@ -1519,8 +1521,8 @@ fn accent_color_scheme_and_disabled() {
     assert_eq!(icon_of(&dark).unwrap().2, Color::BLACK);
 
     // Disabledness comes from the element state, not from the style: a
-    // gray-text control is not disabled, and a disabled one is gray
-    // (`GrayText` of its scheme) whatever its colors.
+    // gray-text control is not disabled, and a disabled one is gray (as
+    // Chromium's) whatever its colors.
     let gray = Color::rgb(0x6D, 0x6D, 0x6D);
     let gray_text = checkbox(
         ComputedStyle {
@@ -1540,7 +1542,8 @@ fn accent_color_scheme_and_disabled() {
         ..bare_control()
     };
     let disabled = checkbox_in(author_colored.clone(), true, false, ElementState::DISABLED);
-    assert_eq!(ops(&disabled), [Op::Fill(gray), Op::Icon(Icon::Check)]);
+    let light = Color::rgb(0xD1, 0xD1, 0xD1);
+    assert_eq!(ops(&disabled), [Op::Fill(light), Op::Icon(Icon::Check)]);
     let dark_disabled = checkbox_in(
         ComputedStyle {
             color_scheme: ColorScheme::Dark,
@@ -1553,7 +1556,7 @@ fn accent_color_scheme_and_disabled() {
     assert_eq!(
         ops(&dark_disabled),
         [
-            Op::Fill(Color::rgb(0x8E, 0x8E, 0x8E)),
+            Op::Fill(Color::rgb(0x75, 0x75, 0x75)),
             Op::Icon(Icon::Check)
         ]
     );
@@ -1561,7 +1564,7 @@ fn accent_color_scheme_and_disabled() {
     let frame = checkbox_in(author_colored, false, false, ElementState::DISABLED);
     match frame.items.last() {
         Some(DisplayItem::Border { colors, .. }) => {
-            assert_eq!(colors.top, FRAME.with_opacity(0.3));
+            assert_eq!(colors.top, light);
         }
         other => panic!("expected the native frame, got {other:?}"),
     }
@@ -1737,10 +1740,10 @@ fn block_level_control_paints_widget_and_clipped_text() {
             Op::Pop,
         ]
     );
-    // Chevron: in the arrow area (20 px at the 16 px default font) at the
+    // Chevron: in the arrow area (17 px) at the
     // inline end of the content box (3..79 × 2..18), text color.
     let (rect, _, color) = icon_of(&list).unwrap();
-    assert_eq!(rect, r(61.0, 2.0, 16.0, 16.0));
+    assert_eq!(rect, r(62.0, 1.5, 17.0, 17.0));
     assert_eq!(color, GREEN);
 }
 
@@ -1761,12 +1764,12 @@ fn rtl_dropdown_chevron_at_the_left() {
     );
     tb.tree.fragments[select.index()].padding = Edges::new(2.0, 2.0, 2.0, 20.0);
     let (rect, icon, _) = icon_of(&tb.build()).unwrap();
-    assert_eq!((rect, icon), (r(22.0, 2.0, 16.0, 16.0), Icon::ChevronDown));
+    assert_eq!((rect, icon), (r(20.0, 1.5, 17.0, 17.0), Icon::ChevronDown));
 }
 
-/// A drop-down as `lumen-layout` emits it with the UA sheet: 13.333 px
-/// font, 1 px border, 1 px padding, and `round(max(1.25 × font, 12))` =
-/// 17 px reserved for the arrow at the inline end of the content box.
+/// A drop-down as `lumen-layout` emits it: 17 px reserved for the arrow at the
+/// inline end of the content box, whatever the font; the arrow does not shrink
+/// with the box (as Chromium's).
 #[test]
 fn dropdown_chevron_fits_layouts_arrow_area() {
     use lumen_common::style::Direction;
@@ -1775,7 +1778,6 @@ fn dropdown_chevron_fits_layouts_arrow_area() {
             let mut tb = TreeBuilder::new();
             let html = root(&mut tb);
             let style = ComputedStyle {
-                font_size: 13.333,
                 direction,
                 ..control_style(true)
             };
@@ -1784,9 +1786,7 @@ fn dropdown_chevron_fits_layouts_arrow_area() {
             tb.tree.fragments[select.index()].padding = Edges::all(1.0);
             let (icon, _, _) = icon_of(&tb.build()).unwrap();
             // Content box: x 2..118; arrow area: 17 px at its inline end.
-            let side = content_h.min(17.0);
-            assert_eq!(icon.width, side);
-            assert_eq!(icon.height, side);
+            assert_eq!((icon.width, icon.height), (17.0, 17.0));
             assert!(
                 icon.x >= area_x && icon.max_x() <= area_x + 17.0,
                 "{icon:?}"
@@ -1936,8 +1936,10 @@ fn translucent_control_widget_takes_opacity() {
     assert_eq!(
         ops(&list),
         [
-            Op::Fill(ACCENT_LIGHT.with_opacity(0.5)),
-            Op::Icon(Icon::Check)
+            Op::Filter(r(10.0, 10.0, 13.0, 13.0)),
+            Op::Fill(ACCENT_LIGHT),
+            Op::Icon(Icon::Check),
+            Op::Pop
         ]
     );
 }

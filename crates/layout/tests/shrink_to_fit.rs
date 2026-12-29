@@ -217,3 +217,39 @@ fn limited_quirks_lines_have_no_strut() {
     assert_eq!(tall(limited), 16.0);
     assert!(tall("<!DOCTYPE html>") > 20.0);
 }
+
+/// `<input type=range>` styled by the page: the thumb stands in the track,
+/// which is centred in the control (they were not there at all).
+#[test]
+fn styled_sliders_have_a_thumb_in_their_track() {
+    let page = load(&format!(
+        "{BASE}<style>input {{ display: block; margin: 0; appearance: none; width: 200px; height: 30px }}
+         input::-webkit-slider-runnable-track {{ height: 4px; background: #ccc }}
+         input::-webkit-slider-thumb {{ appearance: none; width: 20px; height: 12px; \
+         margin-top: -4px; background: red }}</style><input id=s type=range value=30>"
+    ));
+    let at = |width: f32, height: f32| {
+        let found = page.tree.fragments.iter().map(|f| f.rect);
+        found
+            .filter(|r| r.width == width && r.height == height)
+            .map(|r| (r.x, r.y))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page.rect("s"), Rect::new(0.0, 0.0, 200.0, 30.0));
+    assert_eq!(at(200.0, 4.0), [(0.0, 13.0)], "track");
+    assert_eq!(at(20.0, 12.0), [(54.0, 9.0)], "thumb: 30 % of 180 px");
+}
+
+/// Controls the page takes the look of (Chromium's sizes).
+#[test]
+fn sizes_of_controls_without_their_native_look() {
+    let page = load(&format!(
+        "{BASE}<style>input {{ display: block; margin: 0 }}</style>\
+         <input id=c type=checkbox style='appearance: none'>\
+         <input id=n type=checkbox>\
+         <input id=s type=search style='width: 100px; padding: 5px; border: 1px solid'>"
+    ));
+    assert_eq!(page.rect("c").size(), Size::new(0.0, 0.0));
+    assert_eq!(page.rect("n").size(), Size::new(13.0, 13.0));
+    assert_eq!(page.rect("s").width, 100.0, "border-box");
+}

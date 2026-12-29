@@ -98,7 +98,7 @@ fn origin_level(o: StyleOrigin) -> u8 {
 
 const AUTHOR: u8 = 2;
 
-const PSEUDOS: [PseudoElement; 18] = [
+const PSEUDOS: [PseudoElement; 20] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -115,6 +115,8 @@ const PSEUDOS: [PseudoElement; 18] = [
     PseudoElement::BarValue,
     PseudoElement::BarFair,
     PseudoElement::BarPoor,
+    PseudoElement::SliderTrack,
+    PseudoElement::SliderThumb,
     PseudoElement::FileButton,
     PseudoElement::TargetText,
 ];
@@ -3834,7 +3836,9 @@ impl<'a> Ctx<'a> {
                 PseudoElement::CalendarPickerIndicator
                 | PseudoElement::DateTimeEdit
                 | PseudoElement::ColorSwatchWrapper
-                | PseudoElement::ColorSwatch => {
+                | PseudoElement::ColorSwatch
+                | PseudoElement::SliderTrack
+                | PseudoElement::SliderThumb => {
                     el.namespace == Namespace::Html
                         && el.is("input")
                         && buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
