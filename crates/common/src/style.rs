@@ -2726,6 +2726,9 @@ pub struct ComputedStyle {
     /// line) rather than where an inline box would have been. Not
     /// inherited.
     pub block_origin: bool,
+    /// The children are flex or grid items: a flex or grid container, or a
+    /// `display: contents` element inside one. Not inherited.
+    pub holds_items: bool,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
@@ -3272,6 +3275,7 @@ impl Default for ComputedStyle {
             appearance: Appearance::None,
             native_frame: false,
             block_origin: false,
+            holds_items: false,
             accent_color: None,
             caret_color: None,
             text_fill_color: None,
@@ -3865,6 +3869,11 @@ impl StyleMap {
     /// The events recorded since the last call.
     pub fn take_motion(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.motion)
+    }
+
+    /// Neither [`Self::take_motion`] nor [`Self::take_boxes`] has anything.
+    pub fn all_taken(&self) -> bool {
+        self.motion.is_empty() && self.boxes.is_empty()
     }
 
     /// Some applicable rule carries an `@container` condition (the page then

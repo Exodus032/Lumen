@@ -222,10 +222,11 @@ pub(crate) fn run(sh: &Shared) {
             Some(_) => c.sent != Some(state),
             None => requested || c.sent.is_none(),
         };
+        // (Also when nothing was drawn: it is looked at again then.)
+        c.due = now + c.period.unwrap_or_default();
         if !fresh {
             continue;
         }
-        c.due = now + c.period.unwrap_or_default();
         // What was drawn since the capture began may be unreadable.
         let clean = surface.is_none_or(|s| service.origin_clean(s));
         c.source.set_muted(!clean);

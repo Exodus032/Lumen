@@ -986,7 +986,7 @@ fn has_authorization(headers: &[(String, String)]) -> bool {
 
 /// How long the decoded body of the response may be.
 fn body_limit(request: &Request) -> u64 {
-    if request.to_file {
+    if request.unbounded {
         u64::MAX
     } else if request.unsafe_request {
         SCRIPT_BODY_LIMIT as u64
@@ -1322,7 +1322,7 @@ impl NetFetcher {
         out: &mut dyn FetchStream,
     ) -> Result<()> {
         let key = Self::cache_key(request, &walk);
-        if !request.to_file
+        if !request.unbounded
             && let Some(hit) = self.cached(request, &mut walk, &key)
         {
             return stream_buffered(hit, out);

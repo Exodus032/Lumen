@@ -2955,7 +2955,10 @@ fn fetch_loop(
     video: bool,
 ) -> lumen_common::Result<()> {
     let mut woken = 0;
-    let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone());
+    let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone(), {
+        let shared = shared.clone();
+        move || shared.stop()
+    });
     // Sniff the container before looking for MP4 boxes: a WebM file starts
     // with the EBML magic (`1A 45 DF A3`).
     let magic = loader.read(0, 4)?;
@@ -3114,6 +3117,7 @@ fn fetch_loop(
             signal.notify();
         }
         if loaded {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3166,6 +3170,7 @@ fn fetch_loop(
             )
         };
         if full {
+            loader.rest();
             signal.wait(&mut woken, Duration::from_millis(10));
             continue;
         }
@@ -3349,6 +3354,7 @@ fn fetch_fragments(
             }
         }
         if at_end {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3362,6 +3368,7 @@ fn fetch_fragments(
             }
         };
         if full {
+            loader.rest();
             signal.wait(&mut woken, Duration::from_millis(10));
             continue;
         }
@@ -3663,6 +3670,7 @@ fn fetch_webm(
             endless = false;
         }
         if at_end {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3676,6 +3684,7 @@ fn fetch_webm(
             )
         };
         if full {
+            loader.rest();
             signal.wait(&mut woken, Duration::from_millis(10));
             continue;
         }
@@ -3738,6 +3747,7 @@ fn fetch_webm(
             }
         }
         if quota_hit {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3984,6 +3994,7 @@ fn fetch_audio(
             }
         }
         if at_end {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3999,6 +4010,7 @@ fn fetch_audio(
             })
         };
         if full {
+            loader.rest();
             signal.wait(
                 &mut woken,
                 if playing {

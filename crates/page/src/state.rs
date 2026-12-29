@@ -539,6 +539,9 @@ pub(crate) struct DocState {
     pub(crate) askers: Vec<crate::host::HostLink>,
     /// Scripts `document.write` made (for content security policies).
     written_scripts: HashSet<NodeId>,
+    /// External scripts that run in the order of their insertion
+    /// ([`Document::script_in_order`]), with what each became once loaded.
+    ordered_scripts: VecDeque<(NodeId, Option<Task>)>,
     /// `integrity` of module scripts by URL, from the import maps.
     pub(crate) module_integrity: HashMap<String, String>,
     /// Navigations of frames without an engine yet.
@@ -877,6 +880,7 @@ impl DocState {
             askers: Vec::new(),
             module_integrity: HashMap::new(),
             written_scripts: HashSet::new(),
+            ordered_scripts: VecDeque::new(),
             early_openings: Vec::new(),
             leaving: Default::default(),
             user_activated: false,
@@ -1031,6 +1035,9 @@ impl DocState {
         if asked.is_some() {
             self.fit_frame();
         }
+        if self.at_rest(asked) {
+            return;
+        }
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
         let why = (*crate::engine::TRACE_ENGINE).then(|| {
@@ -1068,6 +1075,23 @@ impl DocState {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    /// Whether every style is what it was after the last update: scripts ask
+    /// far more often than anything changes.
+    fn at_rest(&mut self, asked: Option<Asked>) -> bool {
+        self.collect_changes();
+        let changed = self.restyle_all
+            || self.sheets_dirty
+            || self.sheets_changed
+            || self.containers_changed
+            || self.pending.overflowed
+            || !self.pending.is_empty();
+        let waiting = !self.styles.all_taken()
+            || !self.animated.is_empty()
+            || self.doc.top_layer().iter().any(|e| e.leaves);
+        let framed = asked.is_none() && self.viewport.visible;
+        !changed && !waiting && self.motion_plan.at_rest(framed)
     }
 
     /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).
@@ -2443,6 +2467,8 @@ impl DocState {
             | Task::Print
             | Task::FontsChanged => true,
         });
+        self.ordered_scripts.retain(|s| s.0 != node);
+        self.release_ordered_scripts();
     }
 
     /// `node` (an element or a text's parent) changed: if it is part of an
@@ -2526,6 +2552,11 @@ impl DocState {
             {
                 Some(url) => {
                     fetch.map_integrity(kind, &url, &self.module_integrity);
+                    let asap = !self.doc.script_in_order(node)
+                        || self.doc.element(node).is_some_and(|e| e.has_attr("async"));
+                    if !asap {
+                        self.ordered_scripts.push_back((node, None));
+                    }
                     self.loader.push(
                         Target::Script {
                             node,
@@ -2559,6 +2590,15 @@ impl DocState {
                     external: false,
                 }));
             }
+        }
+    }
+
+    /// Queue the scripts at the front of [`Self::ordered_scripts`] that are
+    /// loaded.
+    fn release_ordered_scripts(&mut self) {
+        while let Some((_, Some(_))) = self.ordered_scripts.front() {
+            let first = self.ordered_scripts.pop_front();
+            self.tasks.extend(first.and_then(|s| s.1));
         }
     }
 
@@ -2799,7 +2839,7 @@ impl DocState {
                     }
                 }
                 (Target::Script { node, kind, url }, Payload::Script(source)) => {
-                    self.tasks.push_back(match source {
+                    let task = match source {
                         Some(source) => Task::Script(ReadyScript {
                             node,
                             kind,
@@ -2812,7 +2852,13 @@ impl DocState {
                             EventTarget::Node(node),
                             DomEvent::simple("error", false, false),
                         ),
-                    });
+                    };
+                    let mut ordered = self.ordered_scripts.iter_mut();
+                    match ordered.find(|s| s.0 == node && s.1.is_none()) {
+                        Some(place) => place.1 = Some(task),
+                        None => self.tasks.push_back(task),
+                    }
+                    self.release_ordered_scripts();
                 }
                 (
                     Target::Sheet {

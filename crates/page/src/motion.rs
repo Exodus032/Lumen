@@ -95,6 +95,11 @@ impl MotionPlan {
             .collect()
     }
 
+    /// No animation runs, or for a frame (`framed`) none is due.
+    pub(crate) fn at_rest(&self, framed: bool) -> bool {
+        self.targets.is_empty() && !self.stale || framed && self.due(Instant::now()).is_empty()
+    }
+
     /// On a page that is not visible nobody keeps the list: everything
     /// advances before script gets an answer.
     pub(crate) fn behind(&self, now: Instant) -> bool {
@@ -460,6 +465,13 @@ mod tests {
             ],
             ..MotionPlan::default()
         };
+        // Nothing to do for a frame that comes too soon, or for none.
+        plan.ticked(now, true);
+        let soon = Instant::now().duration_since(now) < TICK_INTERVAL / 2;
+        assert!(!soon || plan.at_rest(true));
+        plan.ticked = None;
+        assert!(!plan.at_rest(true) && !plan.at_rest(false));
+        assert!(MotionPlan::default().at_rest(false));
         plan.new_task();
         let ask = |plan: &mut MotionPlan, node, at| plan.take_behind(Asked::Node(node), &doc, at);
         assert_eq!(ask(&mut plan, inner, now), [outer]);
