@@ -6,8 +6,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumen_common::display::{DisplayItem, DisplayList, Moving};
+use lumen_common::display::{DisplayItem, DisplayList, Moving, object_fit_rect};
 use lumen_common::geom::{Point, Rect, Size};
+use lumen_common::image::ImageRef;
 use lumen_common::style::FilterOp;
 
 use crate::caret::PxRect;
@@ -23,6 +24,38 @@ pub(crate) struct PageShown {
     /// Notices, bubbles, select list, IME composition or a dialog were
     /// drawn over the page.
     pub overlays: bool,
+}
+
+impl PageShown {
+    /// The page itself lies there as in `other`.
+    pub fn same_place(&self, other: &PageShown) -> bool {
+        (self.scroll, self.scale, self.dest) == (other.scroll, other.scale, other.dest)
+    }
+
+    /// The part of the page area that something drawn over it covers, in
+    /// `rect` (window px, `scale` device px each).
+    pub fn covered(&self, rect: &Rect, scale: f32) -> Option<PxRect> {
+        // (As it is drawn: to the nearest pixel.)
+        let px = |v: f32| (v * scale).round() as i64;
+        let (x, y) = (px(rect.x), px(rect.y));
+        let d = self.dest;
+        let side = |from: i64, len: i64, start: u32, size: u32| {
+            let (start, end) = (i64::from(start), i64::from(start) + i64::from(size));
+            let (lo, hi) = (from.clamp(start, end), (from + len).clamp(start, end));
+            (hi > lo).then_some((lo as u32, (hi - lo) as u32))
+        };
+        let (x, w) = side(x, px(rect.width), d.x, d.w)?;
+        let (y, h) = side(y, px(rect.height), d.y, d.h)?;
+        Some(PxRect { x, y, w, h })
+    }
+}
+
+/// Have the page redrawn in `regions` also where one of `before` was drawn
+/// over it and none of `now` is.
+pub(crate) fn uncover(regions: &mut Vec<PxRect>, before: &[PxRect], now: &[PxRect]) {
+    for r in before.iter().filter(|r| !now.contains(r)) {
+        add_region(regions, *r);
+    }
 }
 
 /// Where pixels may differ.
@@ -202,6 +235,55 @@ fn same(a: &DisplayItem, b: &DisplayItem) -> bool {
     }
 }
 
+/// Where `new` shows something else than `old` if both draw a version of one
+/// vector image in the same place.
+fn picture_changes(old: &DisplayItem, new: &DisplayItem) -> Option<Vec<Rect>> {
+    // `old` with the image of `new`, and where one of them is drawn.
+    let swapped = |image: &ImageRef| {
+        let mut item = old.clone();
+        if let DisplayItem::Image { image: i, .. } | DisplayItem::TiledImage { image: i, .. } =
+            &mut item
+        {
+            *i = Arc::clone(image);
+        }
+        item
+    };
+    let (from, to, tile, area) = match (old, new) {
+        (
+            DisplayItem::Image { image: from, .. },
+            DisplayItem::Image {
+                image: to,
+                rect,
+                fit,
+                position,
+                ..
+            },
+        ) => {
+            let size = (to.width as f32, to.height as f32);
+            (
+                from,
+                to,
+                object_fit_rect(*rect, size, *fit, *position),
+                *rect,
+            )
+        }
+        (
+            DisplayItem::TiledImage { image: from, .. },
+            DisplayItem::TiledImage {
+                image: to, tiling, ..
+            },
+        ) if !tiling.repeat_x && !tiling.repeat_y => (from, to, tiling.tile, tiling.area),
+        _ => return None,
+    };
+    let (older, newer) = (from.vector.as_ref()?, to.vector.as_ref()?);
+    if (from.width, from.height) != (to.width, to.height) || !same(&swapped(to), new) {
+        return None;
+    }
+    let changed = newer.changed_since(&**older, tile.width, tile.height)?;
+    let placed = changed.iter().map(|r| r.translate(tile.x, tile.y));
+    Some(placed.filter_map(|r| r.intersection(&area)).collect())
+}
+
 /// Which items of the new list are others than in the old one.
 #[derive(Debug, Default)]
 pub(crate) struct Changed {
@@ -301,7 +383,10 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
     let mut damage = Damage::default();
     let mut scopes = Scopes::default();
     let (mut a, mut b) = (old, new);
+    // So many items further on are others in the same order.
+    let mut paired = 0usize;
     while !(a.is_empty() && b.is_empty()) {
+        let first = new.len() - b.len();
         if let ([x, ..], [y, ..]) = (a, b) {
             let alike = same(x, y);
             if alike {
@@ -313,19 +398,36 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
                     damage.add(scopes.area(area));
                 }
                 scopes.push(area, spreads(x) || spreads(y));
-                marks.items.push((new.len() - b.len()) as u32);
+                marks.items.push(first as u32);
+            } else if paired > 0 {
+                if closes(x) || closes(y) {
+                    return None;
+                }
+                let areas = match picture_changes(x, y) {
+                    Some(areas) => areas,
+                    None => [x, y].iter().filter_map(|i| i.bounds()).collect(),
+                };
+                for r in areas {
+                    damage.add(scopes.area(r));
+                }
+                marks.items.push(first as u32);
             }
-            if alike || x.opens() && y.opens() {
+            if alike || x.opens() && y.opens() || paired > 0 {
                 (a, b) = (&a[1..], &b[1..]);
+                paired = paired.saturating_sub(1);
                 continue;
             }
         }
         let (i, j) = resync(a, b)?;
         let kind = |i: &DisplayItem| (i.opens(), closes(i));
-        let first = new.len() - b.len();
-        let pairs = a[..i].iter().zip(&b[..j]);
-        marks.moved_on |= i != j || pairs.clone().any(|(x, y)| kind(x) != kind(y));
-        let others = pairs.enumerate().filter(|(_, (x, y))| !same(x, y));
+        let mut pairs = a[..i].iter().zip(&b[..j]);
+        if i == j && pairs.all(|(x, y)| kind(x) == kind(y)) {
+            paired = i;
+            continue;
+        }
+        marks.moved_on = true;
+        let others = a[..i].iter().zip(&b[..j]).enumerate();
+        let others = others.filter(|(_, (x, y))| !same(x, y));
         marks.items.extend(others.map(|(n, _)| (first + n) as u32));
         for changed in [&a[..i], &b[..j]] {
             let depth = scopes.open.len();
@@ -1324,6 +1426,78 @@ mod tests {
         );
     }
 
+    /// What lies over the page is drawn again with every redraw; the page
+    /// only where it was and is not any more.
+    #[test]
+    fn a_dot_that_moves_in_a_vector_image_is_all_that_changes() {
+        use lumen_common::image::ImageDecoder as _;
+        let decoder = lumen_paint::ImageCodec;
+        let picture = |x: u32| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="red"/><circle cx="{x}" cy="50" r="5"/></svg>"#
+            );
+            let image = decoder
+                .decode(svg.as_bytes(), Some("image/svg+xml"))
+                .unwrap();
+            image_item(Rect::new(100.0, 200.0, 800.0, 600.0), Arc::new(image))
+        };
+        let of = |x| list(vec![rect_item(0.0, 0.0, 9.0, 9.0), picture(x)]);
+        let mut changed = Changed::default();
+        let damage = changes(&of(30), &of(300), &mut changed);
+        assert_eq!(changed.items, [1]);
+        let rects = settled(damage, &of(300), Point::ZERO);
+        assert_eq!(
+            rects,
+            [
+                Rect::new(150.0, 290.0, 20.0, 20.0),
+                Rect::new(690.0, 290.0, 20.0, 20.0)
+            ]
+        );
+        // In another place, everything.
+        let mut moved = of(30);
+        if let DisplayItem::Image { rect, .. } = &mut moved.items[1] {
+            rect.x += 1.0;
+        }
+        let all = settled(list_damage(&moved, &of(300)), &moved, Point::ZERO);
+        assert!(all.iter().any(|r| r.width >= 800.0), "{all:?}");
+    }
+
+    #[test]
+    fn what_covered_the_page_is_uncovered() {
+        let shown = PageShown {
+            scroll: Point::ZERO,
+            scale: 1.0,
+            dest: PxRect {
+                x: 0,
+                y: 80,
+                w: 1000,
+                h: 800,
+            },
+            overlays: true,
+        };
+        assert!(shown.same_place(&PageShown {
+            overlays: false,
+            ..shown
+        }));
+        assert!(!shown.same_place(&PageShown {
+            scroll: Point::new(0.0, 1.0),
+            ..shown
+        }));
+        let px = |x, y, w, h| PxRect { x, y, w, h };
+        let status = shown.covered(&Rect::new(-2.0, 680.0, 200.0, 40.0), 1.25);
+        assert_eq!(status, Some(px(0, 850, 247, 30)));
+        // One in the chrome covers nothing.
+        assert_eq!(shown.covered(&Rect::new(0.0, 0.0, 99.0, 64.0), 1.25), None);
+        let status = [status.unwrap()];
+        let film = px(500, 100, 300, 200);
+        let mut regions = vec![film];
+        uncover(&mut regions, &status, &status);
+        assert_eq!(regions, [film]);
+        let wider = [px(0, 850, 300, 30)];
+        uncover(&mut regions, &status, &wider);
+        assert_eq!(regions, [film, status[0]]);
+    }
+
     /// A new picture of a video changes the pixels it covers and no others,
     /// also in an embedded page: around it nothing is drawn again.
     #[test]
@@ -1429,5 +1603,31 @@ mod tests {
         assert_eq!(named(&old, &new), (vec![2, 6], false));
         new.remove(4);
         assert!(named(&old, &new).1);
+        // Neighbours in different scopes, from the last item of one into the
+        // next: bobbing letters.
+        let word = |dy: f32| {
+            let clip = |y: f32| DisplayItem::PushClip {
+                rect: Rect::new(20.0, y, 30.0, 30.0),
+                radii: CornerRadii::ZERO,
+            };
+            let mut items = old.clone();
+            items.extend([
+                clip(300.0),
+                rect_item(20.0, 300.0 + dy, 9.0, 9.0),
+                DisplayItem::PopClip,
+                rect_item(30.0, 300.0 + dy, 9.0, 9.0),
+                clip(300.0 + dy),
+                rect_item(40.0, 300.0 + dy, 9.0, 9.0),
+                DisplayItem::PopClip,
+            ]);
+            items.push(rect_item(0.0, 400.0, 10.0, 10.0));
+            items
+        };
+        let (old, new) = (word(0.0), word(2.0));
+        assert_eq!(named(&old, &new), (vec![10, 12, 13, 14], false));
+        let damage = list_damage(&list(old), &list(new.clone()));
+        for r in settled(damage, &list(new), Point::ZERO) {
+            assert!(r.y >= 300.0 && r.max_y() <= 332.0, "{r:?}");
+        }
     }
 }

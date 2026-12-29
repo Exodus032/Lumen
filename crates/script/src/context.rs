@@ -2437,7 +2437,7 @@ impl ScriptContext for JsContext {
 
     fn collect_load_garbage(&mut self) {
         // QuickJS sets the threshold to 1.5 times what its last own
-        // collection left. (Measuring the heap costs as much as collecting.)
+        // collection left.
         // SAFETY: the context and its runtime are alive.
         #[allow(unsafe_code)]
         let threshold = unsafe {
@@ -2450,7 +2450,7 @@ impl ScriptContext for JsContext {
     }
 
     fn heap_bytes(&self) -> usize {
-        let own = usize::try_from(self.runtime.memory_usage().malloc_size).unwrap_or(0);
+        let own = self.context.with(|ctx| crate::realm::heap_size(&ctx));
         // (The realms of one runtime have a share each: they are added up.)
         own / self.shared.realms.living().max(1) + self.shared.workers.borrow().heap_bytes()
     }

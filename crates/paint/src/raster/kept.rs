@@ -24,7 +24,7 @@ use super::*;
 /// A run is drawn so often before its picture is made.
 const TRIES: u32 = 3;
 /// At most this many runs are kept.
-const MAX_RUNS: usize = 8;
+const MAX_RUNS: usize = 16;
 /// All pictures together (a picture never covers more than the page area).
 const MAX_BYTES: usize = 96 * 1024 * 1024;
 /// Pictures cover steps of so many pixels, so that what moves on slowly does
@@ -101,7 +101,8 @@ struct Span {
     opaque: bool,
 }
 
-/// How much work an item is, very roughly: a few glyphs are 1.
+/// How much work an item is, very roughly: a few glyphs are 1, and so are
+/// 256 pixels of a gradient or a picture.
 fn weight(item: &DisplayItem) -> usize {
     match item {
         DisplayItem::Glyphs { glyphs, .. } => 1 + glyphs.len() / 8,
@@ -112,7 +113,12 @@ fn weight(item: &DisplayItem) -> usize {
         | DisplayItem::PopClip
         | DisplayItem::PushFixed
         | DisplayItem::PopFixed => 0,
-        _ => 30,
+        // (More than a window of it does not show.)
+        _ => {
+            30 + item
+                .bounds()
+                .map_or(0.0, |r| (r.width * r.height).min(2.0e6) / 256.0) as usize
+        }
     }
 }
 
@@ -509,7 +515,7 @@ pub(crate) fn rasterize_moving(
     regions: &[Rect],
     moving: &Moving<'_>,
 ) {
-    scratch.vectors.release_unused();
+    scratch.vectors.start(true);
     let mut kept = std::mem::take(&mut scratch.kept);
     prepare(&mut kept, list, page, moving);
     if let Some((within, _)) = destination(target, page) {
@@ -850,6 +856,28 @@ mod tests {
             [Step::Draw(0..3)]
         );
         assert_eq!(plan(&[clip()], &[0]), None);
+        // Of many runs the one that fills the window is kept, few as its
+        // items are.
+        let wide = DisplayItem::BoxShadow {
+            rect: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+            offset: Point::ZERO,
+            blur: 9.0,
+            spread: 0.0,
+            inset: true,
+        };
+        let mut items = vec![rect(), wide];
+        let mut moving = vec![0];
+        for _ in 0..=MAX_RUNS {
+            moving.push(items.len() as u32);
+            items.push(rect());
+            items.extend(work(3));
+        }
+        let steps = plan(&items, &moving).unwrap();
+        assert!(steps.contains(&run(1..2, &[])));
+        let runs = steps.iter().filter(|s| matches!(s, Step::Run { .. }));
+        assert!(runs.count() <= MAX_RUNS);
     }
 
     #[test]
@@ -862,6 +890,21 @@ mod tests {
         add_spans(&row, &mut spans);
         let all: Vec<_> = spans.iter().map(|s| (s.x.clone(), s.opaque)).collect();
         assert_eq!(all, [(10..50, true), (50..72, false)]);
+    }
+
+    /// From see-through to opaque.
+    fn fade() -> Gradient {
+        let stop = |a, at| lumen_common::style::ColorStop {
+            color: Color::rgba(0, 0, 0, a),
+            position: Some(LengthPercentage::Percent(at)),
+        };
+        Gradient {
+            kind: GradientKind::Linear(LinearDirection::Angle(90.0)),
+            stops: vec![stop(30, 0.0), stop(255, 0.7)],
+            repeating: false,
+            hints: Vec::new(),
+            interpolation: Default::default(),
+        }
     }
 
     /// Numbers that look random, below `n`.
@@ -938,6 +981,15 @@ mod tests {
                         out.push(match kind {
                             1 => layer(FilterOp::Opacity(0.6)),
                             2 => layer(FilterOp::Blend(BlendMode::Multiply)),
+                            3 if self.roll(2) == 0 => DisplayItem::PushGradientMask {
+                                gradient: fade().into(),
+                                tiling: ImageTiling {
+                                    area: rect,
+                                    tile: rect,
+                                    repeat_x: false,
+                                    repeat_y: false,
+                                },
+                            },
                             3 => DisplayItem::PushClip {
                                 rect,
                                 radii: CornerRadii::ZERO,

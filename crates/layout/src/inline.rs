@@ -1706,9 +1706,10 @@ fn layout_lines(
                     PieceKind::Float(item) if !pieces[j].placed => {
                         let node = ic.item_node(item);
                         // The unbreakable content continuing after the float decides
-                        // whether its anchor stays on this line.
+                        // whether its anchor stays on this line (the spaces
+                        // before it hang when nothing does).
                         let mut follow = 0.0f32;
-                        let mut follow_trail = 0.0f32;
+                        let mut follow_trail = hang;
                         let mut k = j + 1;
                         while k < n && !(pieces[k - 1].break_after || pieces[k].break_before) {
                             follow += pieces[k].width;

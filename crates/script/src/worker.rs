@@ -1061,7 +1061,6 @@ pub(crate) fn worker_main_with(
         internals: Some(internals),
         timeout_reported: Cell::new(false),
         heap,
-        next_measure: Cell::new(Instant::now()),
     };
     let started = worker.shared.worklet.is_some() || worker.start(&source);
     if worker.shared.sw.is_some() {
@@ -1095,8 +1094,6 @@ struct WorkerThread {
     internals: Option<Persistent<Object<'static>>>,
     timeout_reported: Cell<bool>,
     heap: Arc<AtomicUsize>,
-    /// When `heap` may be measured again.
-    next_measure: Cell<Instant>,
 }
 
 impl WorkerThread {
@@ -1516,19 +1513,11 @@ impl WorkerThread {
         });
     }
 
-    /// Publish the heap size. The engine walks every object for it, so a busy
-    /// worker spends at most a twentieth of its time here.
+    /// Publish the heap size.
     fn measure_heap(&self) {
-        let start = Instant::now();
-        if start < self.next_measure.get() {
-            return;
-        }
-        self.heap.store(
-            usize::try_from(self._runtime.memory_usage().malloc_size).unwrap_or(0)
-                + self.shared.children.borrow().heap_bytes(),
-            Ordering::Relaxed,
-        );
-        self.next_measure.set(Instant::now() + start.elapsed() * 20);
+        let own = self.context.with(|ctx| crate::realm::heap_size(&ctx));
+        let all = own + self.shared.children.borrow().heap_bytes();
+        self.heap.store(all, Ordering::Relaxed);
     }
 
     fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
