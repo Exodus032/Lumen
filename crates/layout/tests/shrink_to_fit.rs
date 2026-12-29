@@ -343,3 +343,36 @@ fn breaks_of_balanced_and_pretty_text() {
     assert_eq!(lines("balance", &long(5)), "10 10 10 10 5 7");
     assert_eq!(lines("pretty", &long(6)), "10 10 10 10 10 5 7");
 }
+
+/// Rows of `fit-content()`: a definite minimum height is what an item asks
+/// for, and items over several rows do not grow one that is full
+/// (Chromium's numbers; lichess.org's news stood 95 px too low).
+#[test]
+fn fit_content_rows() {
+    let rows = |rows: &str, over: u32, style: &str| {
+        let page = load(&format!(
+            "{BASE}<style>i {{ display: block }}</style>
+             <div style='display: grid; row-gap: 15px; grid-template-rows: {rows}'>
+             <i style='grid-area: 1/1/3; height: {over}px'></i>
+             <b id=a style='grid-area: 1/2; {style}'><i style='height: 800px'></i></b>
+             <b id=b style='grid-area: 2/2; overflow: hidden'><i style='height: 200px'></i></b></div>"
+        ));
+        (page.rect("a").height, page.rect("b").height)
+    };
+    let least = "min-height: 224px";
+    assert_eq!(
+        rows(
+            "fit-content(0px)",
+            428,
+            "min-height: 224px; overflow: hidden"
+        ),
+        (224.0, 200.0)
+    );
+    assert_eq!(rows("fit-content(0px)", 428, least), (224.0, 200.0));
+    assert_eq!(rows("fit-content(300px)", 428, least), (300.0, 200.0));
+    // What is missing is shared.
+    assert_eq!(
+        rows("fit-content(0px) fit-content(200px)", 499, least),
+        (254.0, 230.0)
+    );
+}

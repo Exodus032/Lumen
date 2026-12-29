@@ -1222,11 +1222,10 @@ fn plan_paragraph(
     // Where a line from `a` ends normally.
     let greedy = |a: usize| {
         let (mut w, mut hang, mut last) = (0.0f32, 0.0f32, None);
-        for j in a..end {
+        for (j, p) in pieces.iter().enumerate().take(end).skip(a) {
             if j > a && opportunity(j) {
                 last = Some(j);
             }
-            let p = &pieces[j];
             hang = p.hang(hang);
             if p.width - p.trail > 0.0 && w + p.width - hang > room(a) + EPS {
                 // (`None`: a word wider than the line.)

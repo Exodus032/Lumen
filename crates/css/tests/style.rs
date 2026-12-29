@@ -2563,3 +2563,24 @@ fn page_rules_give_size_and_margins() {
         Default::default()
     );
 }
+
+/// A layer's own rules come after the layers in it, wherever they stand, and
+/// before the next layer (Notion's fonts; numbers from Chromium).
+#[test]
+fn a_layer_is_ranked_with_the_layers_in_it() {
+    let order = |css: &str| one("div", &[], css).get("x").order;
+    let inside_first = "@layer a { @layer t { div { order: 1 } } div { order: 2 } }";
+    assert_eq!(order(inside_first), 2);
+    assert_eq!(
+        order("@layer a { @scope (div) { @layer t { :scope { order: 1 } } :scope { order: 2 } } }"),
+        2
+    );
+    assert_eq!(
+        order("@layer a, b; @layer b { div { order: 2 } } @layer a.t { div { order: 1 } }"),
+        2
+    );
+    assert_eq!(
+        order("@layer a { @layer t { div { order: 1 !important } } div { order: 2 !important } }"),
+        1
+    );
+}

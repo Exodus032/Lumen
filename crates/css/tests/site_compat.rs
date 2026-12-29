@@ -636,7 +636,7 @@ fn slotted_rules_reach_through_nested_slots() {
     assert_eq!(item.color, Color::rgb(7, 7, 7), "the outer tree wins");
     assert_eq!(
         map.get(slot).unwrap().display,
-        Display::Contents,
+        lumen_common::style::Display::Contents,
         "a slot passed on is not itself slotted"
     );
 }
