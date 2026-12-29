@@ -1077,7 +1077,10 @@ impl Engine {
             if st.doc.has_changes() {
                 st.collect_changes();
             }
-            if st.loader.delays_load() || st.tasks.iter().any(|t| matches!(t, Task::Script(_))) {
+            if st.loader.delays_load()
+                || !st.waiting_modules.is_empty()
+                || st.tasks.iter().any(|t| matches!(t, Task::Script(_)))
+            {
                 return;
             }
         }

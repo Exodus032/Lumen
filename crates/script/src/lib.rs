@@ -102,7 +102,7 @@
 //! is matched by [`ScriptContext::pattern_matches`] with QuickJS `RegExp`
 //! (`v` flag; ≤ 16 compiled patterns cached per context).
 //!
-//! Known limitations: static imports are fetched synchronously; no CSSOM, Range/Selection, Shadow DOM or custom elements; CORS
+//! Known limitations: no CSSOM, Range/Selection, Shadow DOM or custom elements; CORS
 //! checks apply to the final response of a redirect chain only;
 //! `RadioNodeList`s are static snapshots; `valueAsNumber` covers
 //! `number range date month time datetime-local`.

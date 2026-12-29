@@ -428,6 +428,8 @@ pub(crate) struct DocState {
     pub tasks: VecDeque<Task>,
     /// Tasks for elements behind a script the parser waits for.
     pub(crate) unreached_tasks: Vec<Task>,
+    /// Inserted module scripts whose imports are on their way.
+    pub(crate) waiting_modules: Vec<ReadyScript>,
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
@@ -498,6 +500,7 @@ pub(crate) struct DocState {
     /// change: the painted highlight spans are recomputed when the pair
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
+    pub(crate) moves: crate::anchoring::Moves,
     pub highlight_epoch: u64,
     /// Bumped whenever a box may show elsewhere: layouts, scrolling,
     /// transforms, clips, the frame's place.
@@ -648,28 +651,9 @@ impl DocState {
     /// inline` around its `<header>` measures the header; Microsoft's nav
     /// sized its overflow menu from a 0 px wrapper).
     pub(crate) fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
-        use lumen_common::style::{Display, Position};
-        let inline = |id: NodeId| {
-            self.styles
-                .get(id)
-                .is_some_and(|s| s.display == Display::Inline)
-        };
-        if !inline(node) {
-            return own;
-        }
-        let blocks: Vec<NodeId> = self
-            .doc
-            .flat_children(node)
-            .filter(|&c| {
-                self.styles.get(c).is_some_and(|s| {
-                    !s.display.is_inline_level()
-                        && s.display != Display::None
-                        && s.display != Display::Contents
-                        && s.float == lumen_common::style::Float::None
-                        && !matches!(s.position, Position::Absolute | Position::Fixed)
-                })
-            })
-            .collect();
+        let inline = |id: NodeId| self.is_inline(id);
+        let mut blocks = Vec::new();
+        self.blocks_in_inline(node, &mut blocks);
         if blocks.is_empty() {
             return own;
         }
@@ -694,6 +678,36 @@ impl DocState {
             }
         }
         out
+    }
+
+    fn is_inline(&self, node: NodeId) -> bool {
+        self.styles
+            .get(node)
+            .is_some_and(|s| s.display == lumen_common::style::Display::Inline)
+    }
+
+    /// The blocks inside the inline element `node`, those in inline elements
+    /// inside it too.
+    fn blocks_in_inline(&self, node: NodeId, out: &mut Vec<NodeId>) {
+        use lumen_common::style::{Display, Float, Position};
+        if !self.is_inline(node) {
+            return;
+        }
+        for c in self.doc.flat_children(node) {
+            let Some(s) = self.styles.get(c) else {
+                continue;
+            };
+            if s.display == Display::Inline {
+                self.blocks_in_inline(c, out);
+            } else if !s.display.is_inline_level()
+                && s.display != Display::None
+                && s.display != Display::Contents
+                && s.float == Float::None
+                && !matches!(s.position, Position::Absolute | Position::Fixed)
+            {
+                out.push(c);
+            }
+        }
     }
 
     /// A document whose first styles were computed with change tracking off;
@@ -823,6 +837,7 @@ impl DocState {
             links,
             tasks: VecDeque::new(),
             unreached_tasks: Vec::new(),
+            waiting_modules: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
             smil_seen: 0,
@@ -857,6 +872,7 @@ impl DocState {
             viewer: None,
             icons: crate::icons::Icons::new(),
             layout_epoch: 0,
+            moves: Default::default(),
             geometry_epoch: 0,
             observed: Default::default(),
             sight: None,
@@ -1320,6 +1336,7 @@ impl DocState {
             return;
         }
         self.note_style_scans(&changes);
+        self.note_moves(&changes);
         self.take_transition_changes(&mut changes);
         if changes.is_empty() {
             return;
@@ -1498,6 +1515,18 @@ impl DocState {
     /// normally converges because containers are size-contained).
     pub fn flush_layout(&mut self) {
         self.settle_insertions();
+        if !self.layout_dirty {
+            return;
+        }
+        let anchor = self.find_anchor();
+        self.layout_now();
+        match anchor {
+            Some(anchor) => self.hold_anchor(anchor),
+            None => self.moves = Default::default(),
+        }
+    }
+
+    fn layout_now(&mut self) {
         for pass in 0..CONTAINER_PASSES {
             if !self.layout_dirty {
                 return;
@@ -2468,6 +2497,7 @@ impl DocState {
         self.links.remove(&node);
         self.link_events.remove(&node);
         self.forms.purge(node);
+        self.waiting_modules.retain(|script| script.node != node);
         self.tasks.retain(|task| match task {
             Task::Event(EventTarget::Node(n), _) => *n != node,
             Task::Script(script) => script.node != node,
@@ -4093,7 +4123,13 @@ impl DocState {
     /// scrolls it too.
     fn containing_scrollers(&self, element: NodeId) -> Option<(Vec<NodeId>, bool)> {
         let fragments = &self.layout.fragments;
-        let own = fragments.iter().position(|f| f.node == Some(element))?;
+        let first = |node: NodeId| fragments.iter().position(|f| f.node == Some(node));
+        // (A link around nothing but blocks has no fragment of its own.)
+        let own = first(element).or_else(|| {
+            let mut blocks = Vec::new();
+            self.blocks_in_inline(element, &mut blocks);
+            blocks.into_iter().find_map(first)
+        })?;
         let mut parent = vec![usize::MAX; fragments.len()];
         for (i, f) in fragments.iter().enumerate() {
             for c in f.children.iter().filter(|c| c.index() > i) {
@@ -4155,12 +4191,11 @@ impl DocState {
             .get(element)
             .map(|s| scroll_sides(s, "margin", Size::ZERO))
             .unwrap_or_default();
+        let mut boxes = vec![element];
+        self.blocks_in_inline(element, &mut boxes);
         let painted = |st: &DocState| {
-            let rects = st.layout.visual_rects(element);
-            rects
-                .into_iter()
-                .reduce(|a, b| a.union(&b))
-                .map(|r| r.inflate(&margin))
+            let rects = boxes.iter().flat_map(|&b| st.layout.visual_rects(b));
+            rects.reduce(|a, b| a.union(&b)).map(|r| r.inflate(&margin))
         };
         let (scrollers, document) = self.containing_scrollers(element)?;
         for el in scrollers {
@@ -4998,6 +5033,11 @@ impl ScriptHost for DocState {
 
     fn settle_viewport(&mut self) {
         self.fit_frame();
+        // (A layout may scroll along with what it moves, see `anchoring`.)
+        if self.viewport.scroll.y > 0.0 {
+            self.update_style_query();
+            self.flush_layout();
+        }
     }
 
     fn next_window(&mut self, name: &str, shape: Option<PopupShape>) {

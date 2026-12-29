@@ -693,3 +693,47 @@ fn blank_frames_do_not_delay_load() {
     tab.answer("late.js");
     tab.until("page load true");
 }
+
+/// Module scripts wait for what they import without holding the page up, in
+/// their order; `async` ones do not wait for each other.
+#[test]
+fn modules_wait_for_their_imports() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script type=module>import './slow.js'; console.log('first')</script>
+                 <script type=module async>import './slower.js'; console.log('async')</script>
+                 <script type=module>console.log('second')</script>
+                 <script>addEventListener('DOMContentLoaded', () => console.log('content'));
+                 setTimeout(() => console.log('timer'), 30)</script>",
+            ),
+            ("slow.js", "text/javascript", "import './deep.js'"),
+            ("deep.js", "text/javascript", "console.log('deep')"),
+            ("slower.js", "text/javascript", "console.log('slower')"),
+        ],
+        &["deep.js", "slower.js"],
+    );
+    tab.until("timer");
+    assert!(!tab.saw("second") && !tab.saw("content"), "{:?}", tab.log);
+    tab.answer("deep.js");
+    tab.until("content");
+    assert!(!tab.saw("loaded"), "{:?}", tab.log);
+    tab.answer("slower.js");
+    tab.until("loaded");
+    let ran: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| {
+            [
+                "deep", "first", "second", "content", "slower", "async", "loaded",
+            ]
+            .contains(l)
+        })
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            "deep", "first", "second", "content", "slower", "async", "loaded"
+        ]
+    );
+}

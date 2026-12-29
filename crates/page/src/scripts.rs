@@ -369,6 +369,8 @@ pub(crate) struct ParserScript {
     source: Option<ScriptSource>,
     /// `source` is final: nothing (more) to fetch.
     fetched: bool,
+    /// What a module imports is there, too.
+    linked: bool,
     /// Inside `<head>`.
     in_head: bool,
     /// How many scripts wrote it (`document.write` output of a written
@@ -406,6 +408,7 @@ impl ParserScript {
             defer: el.has_attr("defer"),
             source,
             fetched: !matches!(src, Some(Some(_))),
+            linked: kind != ScriptKind::Module,
             in_head: doc
                 .ancestors(node)
                 .any(|a| doc.element(a).is_some_and(|e| e.is("head"))),
@@ -418,6 +421,11 @@ impl ParserScript {
 
     fn external(&self) -> bool {
         self.src.is_some()
+    }
+
+    /// It can run (or its fetch failed).
+    fn runnable(&self) -> bool {
+        self.fetched && (self.linked || self.source.is_none())
     }
 
     /// Step 4: classic, not (external and async/defer); import maps (they
@@ -463,6 +471,8 @@ pub(crate) struct ParserRun {
     awaited: usize,
     /// How many nodes the parser made (in document order; scripts add more).
     parsed: usize,
+    /// The script engine woke the page: a module may have its imports.
+    pub(crate) woken: bool,
     /// The blocking script of the document that ran last.
     reached: Option<NodeId>,
     jobs: Jobs<ScriptJob, Option<ScriptSource>>,
@@ -520,19 +530,21 @@ impl ParserRun {
         let parsing = self.order.front().map(|&next| &self.scripts[next]);
         match parsing.filter(|next| next.blocking()) {
             Some(next) if next.fetched => None,
-            Some(_) => (self.arrived.iter()).position(|&i| !self.before(self.scripts[i].node)),
-            None => (!self.arrived.is_empty()).then_some(0),
+            Some(_) => (self.arrived.iter())
+                .position(|&i| self.scripts[i].runnable() && !self.before(self.scripts[i].node)),
+            None => (self.arrived.iter()).position(|&i| self.scripts[i].runnable()),
         }
     }
 
     /// Something can be done without waiting.
     pub(crate) fn ready(&self) -> bool {
         self.jobs.ready()
+            || self.woken
             || self.next_async().is_some()
             || match self.order.front() {
                 _ if self.awaits_sheet => false,
-                Some(&next) => self.scripts[next].fetched,
-                None => !self.content_loaded || self.awaited == 0,
+                Some(&next) => self.scripts[next].runnable(),
+                None => !self.content_loaded || (self.awaited == 0 && self.arrived.is_empty()),
             }
     }
 
@@ -588,6 +600,7 @@ impl Engine {
             arrived: VecDeque::new(),
             awaited: 0,
             parsed: state.as_ref().map_or(0, |s| s.borrow().doc.len()),
+            woken: false,
             reached: None,
             jobs: Jobs::new(self.wake.clone(), move |job| match job {
                 ScriptJob::Fetch {
@@ -701,10 +714,11 @@ impl Engine {
             if run.runs && !run.content_loaded && !run.blocked() {
                 run.awaits_sheet = self.hinted_sheets_load(&mut run);
             }
+            self.link_modules(&mut run);
             let next = match (run.next_async(), run.order.front().copied()) {
                 (Some(at), _) => run.arrived.remove(at),
                 _ if run.awaits_sheet => break,
-                (None, Some(next)) if !run.scripts[next].fetched => break,
+                (None, Some(next)) if !run.scripts[next].runnable() => break,
                 (None, Some(_)) => run.order.pop_front(),
                 (None, None) if !run.content_loaded => {
                     if run.runs {
@@ -716,7 +730,7 @@ impl Engine {
                     run.content_loaded = true;
                     None
                 }
-                (None, None) if run.awaited == 0 => {
+                (None, None) if run.awaited == 0 && run.arrived.is_empty() => {
                     self.scripts_done();
                     return true;
                 }
@@ -746,6 +760,29 @@ impl Engine {
         }
         self.load = Some(Load::Scripts(run));
         false
+    }
+
+    /// Look which modules have their imports (the import maps come first).
+    fn link_modules(&mut self, run: &mut ParserRun) {
+        run.woken = false;
+        if run.blocked() {
+            return;
+        }
+        let Some(state) = self.state() else { return };
+        for &i in run.order.iter().chain(&run.arrived) {
+            let script = &run.scripts[i];
+            let (false, true, Some(source)) = (script.linked, script.fetched, &script.source)
+            else {
+                continue;
+            };
+            let url = match &script.src {
+                Some(Some(url)) => url.clone(),
+                _ => state.borrow().doc.url.clone(),
+            };
+            let node = Some(script.node);
+            let linked = self.with_script(|ctx| ctx.module_ready(&source.text, &url, node));
+            run.scripts[i].linked = linked.unwrap_or(true);
+        }
     }
 
     /// The blocking scripts ran. Resource hints are loaded by now: those

@@ -60,6 +60,29 @@ impl State {
         self.entries.insert(url.to_owned(), Entry::Queued);
         self.queue.push_back((url.to_owned(), nonce.to_owned()));
     }
+
+    /// Whether nothing `url` imports, by itself or through others, is still
+    /// on its way.
+    fn imports_there(&mut self, url: &str, loaded: impl Fn(&str) -> bool) -> bool {
+        let (mut left, mut seen) = (vec![url], std::collections::HashSet::from([url]));
+        while let Some(module) = left.pop() {
+            for import in self.imports.get(module).into_iter().flatten() {
+                if loaded(import) || !seen.insert(import) {
+                    continue;
+                }
+                match self.entries.get(import) {
+                    Some(Entry::Queued | Entry::Running) if self.workers > 0 => {
+                        self.waited = true;
+                        return false;
+                    }
+                    // (The import fails, with this one.)
+                    Some(Entry::Done(Err(_))) => return true,
+                    _ => left.push(import),
+                }
+            }
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -81,16 +104,19 @@ impl ModulePrefetch {
         let Ok(base) = Url::parse(url) else {
             return;
         };
+        // (Asked again for a graph that is on its way.)
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.imports.contains_key(url) {
+            return;
+        }
+        drop(state);
         let mut deps: Vec<String> = Vec::new();
         for spec in static_imports(source) {
             if let Some(dep) = cx.map.resolve(spec, &base) {
                 deps.push(dep.into());
             }
         }
-        if deps.is_empty() {
-            return;
-        }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for dep in &deps {
             if state.entries.len() >= MAX_ENTRIES {
                 break;
@@ -139,27 +165,31 @@ impl ModulePrefetch {
             && state.entries.len() < MAX_ENTRIES
         {
             state.enqueue(url, nonce);
+            state.imports.remove(url);
         }
         self.start(state, cx);
-        let (mut left, mut seen) = (vec![url], std::collections::HashSet::from([url]));
-        while let Some(module) = left.pop() {
-            match state.entries.get(module) {
-                Some(Entry::Queued | Entry::Running) if state.workers > 0 => {
-                    state.waited = true;
-                    return false;
-                }
-                // (The import fails, with this one.)
-                Some(Entry::Done(Err(_))) => return true,
-                _ => {}
+        match state.entries.get(url) {
+            Some(Entry::Queued | Entry::Running) if state.workers > 0 => {
+                state.waited = true;
+                false
             }
-            let imports = state.imports.get(module).into_iter().flatten();
-            left.extend(
-                imports
-                    .map(String::as_str)
-                    .filter(|&m| !loaded(m) && seen.insert(m)),
-            );
+            Some(Entry::Done(Err(_))) => true,
+            _ => state.imports_there(url, loaded),
         }
-        true
+    }
+
+    /// [`Self::ready`] for what the module script `source` of `url` imports.
+    pub(crate) fn imports_ready(
+        self: &Arc<Self>,
+        cx: &FetchContext,
+        url: &str,
+        source: &str,
+        nonce: &str,
+        loaded: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.prefetch_imports(cx, url, source, nonce);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.imports_there(url, loaded)
     }
 
     /// The prefetched source of `url`: waits for a running fetch; `None`

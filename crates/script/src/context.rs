@@ -1765,6 +1765,29 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn module_ready(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
+        let s = &self.shared;
+        let external = element
+            .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
+        let mut name = url.clone();
+        if !external {
+            let element = element.map_or(0, NodeId::index);
+            name.set_fragment(Some(&format!("lumen-script-{element}")));
+        }
+        let imported = s.imported.borrow();
+        if s.waker.borrow().is_none() || imported.contains(name.as_str()) {
+            return true;
+        }
+        remember_nonce(s, element, name.as_str());
+        s.module_prefetch.imports_ready(
+            &module_fetch_context(s),
+            name.as_str(),
+            source,
+            &nonce_of(s, name.as_str()),
+            |url| imported.contains(url),
+        )
+    }
+
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
         let s = self.shared.clone();
         let external = element
