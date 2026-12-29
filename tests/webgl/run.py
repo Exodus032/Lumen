@@ -25,6 +25,8 @@ wpt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wpt)
 
 PORT = 8730
+# (Some pages look at 200 MB of pixels one by one.)
+wpt.PATIENCE = 240
 BASE = f"http://webgl.localhost:{PORT}/sdk/tests/"
 # The pages tell the page around them how it went: here, themselves.
 HARNESS = b"""<script>window.webglTestHarness={ok:0,bad:0,why:[],done:0,

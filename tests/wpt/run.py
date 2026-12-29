@@ -40,6 +40,8 @@ import run as popups  # noqa: E402
 BASE = "http://web-platform.localhost:8710"
 VIEW = (800, 600)
 LEFT_OUT = re.compile(r"\.h2\.|shadowrealm|audioworklet|test262|serviceworker|service-worker|webtransport|websocket-h3|-manual\.")
+# Seconds a page may keep Lumen from answering.
+PATIENCE = 60
 IDLE = getattr(subprocess, "IDLE_PRIORITY_CLASS", 0)
 
 # What to wait for before the picture of a reftest is taken.
@@ -118,7 +120,7 @@ class Lumen(popups.Lumen):
         try:
             self.send(cmd)
             while True:
-                line = self.lines.get(timeout=60)
+                line = self.lines.get(timeout=PATIENCE)
                 if line is None:
                     raise Gone("ended")
                 if "panicked at" in line:
