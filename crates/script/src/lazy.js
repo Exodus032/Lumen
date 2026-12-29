@@ -4178,7 +4178,7 @@ getters(Document.prototype, {
   // The colours are attributes of `<body>` by their old names.
   ...Object.fromEntries([['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'], ['alinkColor', 'alink'], ['bgColor', 'bgcolor']].map(([k, a]) => [k, [
     function () { const b = this.body; return b && b.localName === 'body' ? b.getAttribute(a) ?? '' : ''; },
-    function (v) { const b = this.body; if (b && b.localName === 'body') b.setAttribute(a, v === null ? '' : v); },
+    function (v) { const b = this.body; if (b && b.localName === 'body') setAttr(nid(b), a, v === null ? '' : v); },
   ]])),
   applets() { nid(this); return memo(this, 'applets', () => liveElements(() => [])); },
   webkitHidden() { return this.hidden; },
@@ -5051,8 +5051,9 @@ function openUrl(el, s, url) {
   }
   s.networkState = NET_LOADING;
   s.currentSrc = url;
-  // `preload="none"` (without `autoplay`) fetches nothing until play().
-  if (!s.force && s.paused && N.getAttr(s.node, 'preload') === 'none' && !has(el, 'autoplay')) {
+  // `preload="none"` (without `autoplay`) fetches nothing until play(). (What
+  // the page itself holds is there already: `sourceopen` does not wait.)
+  if (!s.force && s.paused && !url.startsWith('blob:') && N.getAttr(s.node, 'preload') === 'none' && !has(el, 'autoplay')) {
     s.deferred = true;
     s.networkState = NET_IDLE;
     fire(el, 'suspend');
@@ -6316,7 +6317,7 @@ I.mediaReady = true;
 const { I, N } = this;
 I.loadChunk('dom');
 const G = globalThis;
-const { ID, KEY, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, wrap, insertNode, removeNode, staticList, document, dispatch,
+const { ID, KEY, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, removeAttr, nid, wrap, insertNode, removeNode, staticList, document, dispatch,
   Event, SubmitEvent, reflect, defineHtmlClass: htmlClass, tokenList } = I;
 // Form-control natives (`forms.rs`): the page owns control state.
 const F = I.F || (I.F = N.forms());

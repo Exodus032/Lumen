@@ -536,7 +536,10 @@ pub(crate) fn presentational_hints(
             | "video"
             | "marquee"
     ) || InputType::of(el) == Some(InputType::Image))
-        && let Some(w) = sized("width").and_then(non_zero_dimension)
+        && let Some(w) = sized("width").and_then(match name {
+            "table" | "td" | "th" => non_zero_dimension,
+            _ => dimension,
+        })
     {
         b.push(Prop::Width, Value::Length(w));
     }
@@ -544,7 +547,10 @@ pub(crate) fn presentational_hints(
         name,
         "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video" | "marquee"
     ) || InputType::of(el) == Some(InputType::Image))
-        && let Some(h) = sized("height").and_then(non_zero_dimension)
+        && let Some(h) = sized("height").and_then(match name {
+            "td" | "th" => non_zero_dimension,
+            _ => dimension,
+        })
     {
         b.push(Prop::Height, Value::Length(h));
     }

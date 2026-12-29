@@ -77,3 +77,11 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
 - `src/compute/block.rs` (`generate_item_list`): the list of children has its
   size from the start (long lists of large items were copied again and again
   while they grew).
+- Sizes from contents: `block.rs` resolves the percentages of a container's
+  items again once its width is found from them; `flexbox.rs` measures growing
+  and clipped items of a row by their contents (`content_based_main_size`),
+  takes no percentages of a height the row got from its contents, no
+  `max-height` for the height of a stretched item, and does not shrink an item
+  below what `aspect-ratio` makes of its cross size.
+- `Style::item_static_align`: where `text-align` starts the empty line an
+  absolutely positioned inline-level box is alone on.
