@@ -1987,15 +1987,7 @@ impl Ctx<'_> {
                 }
             }
             // Source-over onto the backdrop (premultiplied).
-            _ => {
-                for (px, back) in buf.chunks_exact(4).zip(saved.chunks_exact_mut(4)) {
-                    let inv = 255 - u32::from(px[3]);
-                    for k in 0..4 {
-                        back[k] =
-                            (u32::from(px[k]) + div255(u32::from(back[k]) * inv)).min(255) as u8;
-                    }
-                }
-            }
+            _ => crate::scale::over(&mut saved, &buf),
         }
         for (row, y) in saved.chunks_exact(w * 4).zip(region.y0 as usize..) {
             data[y * stride + x0..y * stride + x0 + w * 4].copy_from_slice(row);
@@ -5514,6 +5506,18 @@ fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
         }
         return;
     }
+    if mode == BlendMode::Normal {
+        let pixels = row.as_chunks_mut::<4>().0.iter_mut();
+        for (px, back) in pixels.zip(back.as_chunks::<4>().0) {
+            // (In 16 bits: 255² and what rounds it fit.)
+            let of = |v: u16| (v + 128 + ((v + 128) >> 8)) >> 8;
+            let faded = px.map(|v| of(u16::from(v) * opacity as u16));
+            let rest = 255 - faded[3];
+            *px =
+                std::array::from_fn(|k| (faded[k] + of(u16::from(back[k]) * rest)).min(255) as u8);
+        }
+        return;
+    }
     for (px, back) in row.chunks_exact_mut(4).zip(back.chunks_exact(4)) {
         let px: &mut [u8; 4] = px.try_into().expect("four");
         let back: [u8; 4] = back.try_into().expect("four");
@@ -5528,14 +5532,6 @@ fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
             BlendMode::PlusLighter => {
                 for (v, b) in px.iter_mut().zip(back) {
                     *v = v.saturating_add(b);
-                }
-            }
-            BlendMode::Normal => {
-                if px[3] < 255 {
-                    let inv = 255 - u32::from(px[3]);
-                    for (v, b) in px.iter_mut().zip(back) {
-                        *v = (u32::from(*v) + div255(u32::from(b) * inv)).min(255) as u8;
-                    }
                 }
             }
             _ if back[3] == 0 => {}
@@ -5832,19 +5828,37 @@ fn blur_reduced(buf: &mut [u8], w: usize, h: usize, sigma: f32, step: usize) {
     };
     let mix = |a: u32, b: u32, t: u32| (a * (256 - t) + b * t) >> 8;
     let columns: Vec<_> = (0..w).map(|x| around(x, sw)).collect();
+    let mut line = vec![[0u64; 2]; sw];
     for (y, row) in buf.chunks_exact_mut(w * 4).enumerate() {
         let (y0, y1, t) = around(y, sh);
-        for (x, sum) in sums.iter_mut().enumerate() {
+        for (x, out) in line.iter_mut().enumerate() {
             let (a, b) = (small[y0 * sw + x], small[y1 * sw + x]);
-            *sum = std::array::from_fn(|k| mix(u32::from(a[k]), u32::from(b[k]), t));
+            *out = paired(std::array::from_fn(|k| {
+                mix(u32::from(a[k]), u32::from(b[k]), t)
+            }));
         }
-        for (p, &(x0, x1, t)) in row.chunks_exact_mut(4).zip(&columns) {
-            let (a, b) = (&sums[x0], &sums[x1]);
-            for k in 0..4 {
-                p[k] = ((mix(a[k], b[k], t) + 128) >> 8) as u8;
-            }
+        for (p, &(x0, x1, t)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            *p = between(line[x0], line[x1], t);
         }
     }
+}
+
+/// Four channels of 16 bits as the first and third, the second and fourth.
+fn paired(v: [u32; 4]) -> [u64; 2] {
+    let two = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+    [two(v[0], v[2]), two(v[1], v[3])]
+}
+
+/// Between `a` and `b` ([`paired`], in 1/256) with the weight `t` (of 256) of
+/// the latter, rounded.
+fn between(a: [u64; 2], b: [u64; 2], t: u32) -> [u8; 4] {
+    // (At most 2¹⁶ · 256 each: they do not reach each other.)
+    let mix = |k: usize| {
+        let sum = a[k] * u64::from(256 - t) + b[k] * u64::from(t);
+        (sum + 0x0000_8000_0000_8000) >> 16
+    };
+    let (even, odd) = (mix(0), mix(1));
+    [even as u8, odd as u8, (even >> 32) as u8, (odd >> 32) as u8]
 }
 
 /// One box blur of radius `r` over the `len` samples from `start`, `stride`
@@ -6751,6 +6765,42 @@ mod tests {
                         "{mode:?} {src:?} on {back:?}: {got:?}, {exact:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Layers that are only made transparent are drawn over each pixel by
+    /// itself, rounded; blurs are interpolated in two channels at a time.
+    #[test]
+    fn many_channels_at_once_are_as_good_as_one() {
+        let backs: Vec<[u8; 4]> = (0..=255u8).map(|v| [v, 255 - v, 255, v]).collect();
+        for opacity in [0u32, 1, 77, 128, 254, 255] {
+            for a in [0u8, 1, 90, 200, 255] {
+                let px = [a, a / 2, 0, a];
+                let mut row = vec![px; backs.len()];
+                composite_row(
+                    row.as_flattened_mut(),
+                    backs.as_flattened(),
+                    opacity,
+                    BlendMode::Normal,
+                );
+                for (got, back) in row.iter().zip(&backs) {
+                    let faded = px.map(|v| div255(u32::from(v) * opacity));
+                    let one = |k: usize| faded[k] + div255(u32::from(back[k]) * (255 - faded[3]));
+                    assert_eq!(got.map(u32::from), std::array::from_fn(|k| one(k).min(255)));
+                }
+            }
+        }
+        for t in [0u32, 1, 127, 255] {
+            for (a, b) in [
+                ([0, 65280, 300, 9], [65280, 0, 65280, 77]),
+                ([65280; 4], [65280; 4]),
+            ] {
+                let one = |k: usize| {
+                    let (a, b): (u32, u32) = (a[k], b[k]);
+                    ((((a * (256 - t) + b * t) >> 8) + 128) >> 8) as u8
+                };
+                assert_eq!(between(paired(a), paired(b), t), std::array::from_fn(one));
             }
         }
     }
