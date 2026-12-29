@@ -98,7 +98,7 @@ fn origin_level(o: StyleOrigin) -> u8 {
 
 const AUTHOR: u8 = 2;
 
-const PSEUDOS: [PseudoElement; 18] = [
+const PSEUDOS: [PseudoElement; 20] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -115,6 +115,8 @@ const PSEUDOS: [PseudoElement; 18] = [
     PseudoElement::BarValue,
     PseudoElement::BarFair,
     PseudoElement::BarPoor,
+    PseudoElement::SliderTrack,
+    PseudoElement::SliderThumb,
     PseudoElement::FileButton,
     PseudoElement::TargetText,
 ];
@@ -3044,8 +3046,8 @@ impl<'a> Ctx<'a> {
     /// Every selector of an applicable rule that matches `id` (`pseudos`:
     /// those styling a pseudo-element, else those without), as `f(rule,
     /// selector, key)`. `key` is the specificity with the tree context in
-    /// its top bits, so contexts sort first: 0 = rules of the inner tree
-    /// (`:host`, `::slotted()`), 1 = the element's own tree, 2 = an outer
+    /// its top bits, so contexts sort first: 0 = rules of the inner trees
+    /// (`:host`, `::slotted()`; further in is lower), 1 = the element's own tree, 2 = an outer
     /// tree's `::part()` (normal declarations of outer contexts win).
     /// Author rules of the document reach shadow trees only via
     /// `::part()`; UA rules apply everywhere.
@@ -3161,7 +3163,14 @@ impl<'a> Ctx<'a> {
         pseudos: bool,
         mut f: impl FnMut(u32, &'a Selector, u32),
     ) {
-        const INNER: u32 = 0;
+        // (The inner trees among each other, the element's own shadow tree
+        // lowest: four bits, taken from the count of ids.)
+        const HOST: u32 = 0;
+        const SLOTTED: u32 = 15;
+        let inner = |level: u32, specificity: u32| {
+            let ids = (specificity >> 20).min(63);
+            level << 26 | ids << 20 | specificity & 0xF_FFFF
+        };
         const OWN: u32 = 1 << 30;
         const OUTER: u32 = 2 << 30;
         let rules = self.rules;
@@ -3225,19 +3234,25 @@ impl<'a> Ctx<'a> {
                     && mctx.matches(sel, id)
                     && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
-                    f(off + e.rule, sel, sel.specificity | INNER);
+                    f(off + e.rule, sel, inner(HOST, sel.specificity));
                 }
             }
         }
-        // `::slotted()` rules of the shadow tree it is assigned into: the
-        // root containing the assigned slot (its nearest slot, so
-        // re-projected content uses the tree that slots it directly).
-        if let Some(slot) = doc.assigned_slot(id)
-            && let Some(root) = doc.containing_shadow_root(slot)
-            && let Some(host) = doc.shadow_host(root)
-            && let Some((ix, off)) = group(root)
-            && !ix.slotted.is_empty()
-        {
+        // `::slotted()` rules of the shadow trees it is assigned into: that
+        // of its slot, and further in those the slot itself is handed on to
+        // (a component that puts its slot into another component).
+        let slots = std::iter::successors(doc.assigned_slot(id), |&slot| doc.assigned_slot(slot));
+        for (depth, slot) in slots.enumerate() {
+            let Some(root) = doc.containing_shadow_root(slot) else {
+                break;
+            };
+            let Some(host) = doc.shadow_host(root) else {
+                break;
+            };
+            let Some((ix, off)) = group(root).filter(|(ix, _)| !ix.slotted.is_empty()) else {
+                continue;
+            };
+            let level = SLOTTED.saturating_sub(depth as u32).max(HOST + 1);
             mctx.shadow.set(Some((root, host)));
             for e in &ix.slotted {
                 let sel = sel_of(off + e.rule, e.sel);
@@ -3247,7 +3262,7 @@ impl<'a> Ctx<'a> {
                     && mctx.unscoped(|| arg.iter().any(|a| mctx.matches(a, id)))
                     && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
-                    f(off + e.rule, sel, sel.specificity | INNER);
+                    f(off + e.rule, sel, inner(level, sel.specificity));
                 }
             }
         }
@@ -3821,7 +3836,9 @@ impl<'a> Ctx<'a> {
                 PseudoElement::CalendarPickerIndicator
                 | PseudoElement::DateTimeEdit
                 | PseudoElement::ColorSwatchWrapper
-                | PseudoElement::ColorSwatch => {
+                | PseudoElement::ColorSwatch
+                | PseudoElement::SliderTrack
+                | PseudoElement::SliderThumb => {
                     el.namespace == Namespace::Html
                         && el.is("input")
                         && buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)

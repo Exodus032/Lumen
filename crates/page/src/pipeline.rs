@@ -253,6 +253,7 @@ impl Engine {
     /// End the load in flight as cancelled (Stop, superseding Navigate):
     /// pending background fetches are dropped, the shell keeps its frame.
     pub(crate) fn abort_load(&mut self) {
+        self.parser_stops();
         self.load = None;
         let Some(url) = self.loading.take() else {
             return;
@@ -407,6 +408,12 @@ impl Engine {
             sandbox,
             policy,
             isolated: false,
+            ancestors: container.map_or_else(Vec::new, |c| {
+                let above = c.parent.ancestors.iter().cloned();
+                std::iter::once(c.parent.origin.clone())
+                    .chain(above)
+                    .collect()
+            }),
         }
     }
 
@@ -1243,6 +1250,7 @@ impl Engine {
             sandbox: Sandbox::NONE,
             origin,
             isolated: false,
+            ancestors: Vec::new(),
         }));
         let title = doc.title();
         if let Some(title) = &title {

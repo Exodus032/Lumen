@@ -3634,6 +3634,10 @@ pub enum PseudoElement {
     /// (`::-webkit-meter-suboptimum-value`), and even less.
     BarFair,
     BarPoor,
+    /// `::-webkit-slider-runnable-track` and `::-webkit-slider-thumb` of an
+    /// `<input type=range>` (where author rules match).
+    SliderTrack,
+    SliderThumb,
     /// `::file-selector-button` of `<input type=file>` (where author rules
     /// match; layout knows the look of others).
     FileButton,
@@ -3692,7 +3696,7 @@ impl PseudoElement {
     }
 
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
-    pub const ALL: [PseudoElement; 18] = [
+    pub const ALL: [PseudoElement; 20] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -3709,6 +3713,8 @@ impl PseudoElement {
         PseudoElement::BarValue,
         PseudoElement::BarFair,
         PseudoElement::BarPoor,
+        PseudoElement::SliderTrack,
+        PseudoElement::SliderThumb,
         PseudoElement::FileButton,
         PseudoElement::TargetText,
     ];
@@ -3869,6 +3875,11 @@ impl StyleMap {
     /// The events recorded since the last call.
     pub fn take_motion(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.motion)
+    }
+
+    /// Neither [`Self::take_motion`] nor [`Self::take_boxes`] has anything.
+    pub fn all_taken(&self) -> bool {
+        self.motion.is_empty() && self.boxes.is_empty()
     }
 
     /// Some applicable rule carries an `@container` condition (the page then

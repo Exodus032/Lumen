@@ -539,8 +539,8 @@ pub(crate) struct DocState {
     pub(crate) askers: Vec<crate::host::HostLink>,
     /// Scripts `document.write` made (for content security policies).
     written_scripts: HashSet<NodeId>,
-    /// External scripts that run in the order of their insertion
-    /// ([`Document::script_in_order`]), with what each became once loaded.
+    /// External scripts that run in the order they were inserted in
+    /// ([`Document::script_in_order`]), with what became of their fetch.
     ordered_scripts: VecDeque<(NodeId, Option<Task>)>,
     /// `integrity` of module scripts by URL, from the import maps.
     pub(crate) module_integrity: HashMap<String, String>,
@@ -1035,6 +1035,9 @@ impl DocState {
         if asked.is_some() {
             self.fit_frame();
         }
+        if self.at_rest(asked) {
+            return;
+        }
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
         let why = (*crate::engine::TRACE_ENGINE).then(|| {
@@ -1072,6 +1075,23 @@ impl DocState {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    /// Whether every style is what it was after the last update: scripts ask
+    /// far more often than anything changes.
+    fn at_rest(&mut self, asked: Option<Asked>) -> bool {
+        self.collect_changes();
+        let changed = self.restyle_all
+            || self.sheets_dirty
+            || self.sheets_changed
+            || self.containers_changed
+            || self.pending.overflowed
+            || !self.pending.is_empty();
+        let waiting = !self.styles.all_taken()
+            || !self.animated.is_empty()
+            || self.doc.top_layer().iter().any(|e| e.leaves);
+        let framed = asked.is_none() && self.viewport.visible;
+        !changed && !waiting && self.motion_plan.at_rest(framed)
     }
 
     /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).
@@ -2066,6 +2086,15 @@ impl DocState {
         if roots.is_empty() {
             return;
         }
+        // Scripts start in the order they were inserted in, which is not
+        // that of the document (loaders put each before the last one).
+        for change in &log.changes {
+            if let DomChange::Inserted { node } = change
+                && self.doc.element(*node).is_some_and(|e| e.is_script())
+            {
+                self.script_candidate(*node);
+            }
+        }
         let gone = |f: &FillsScreen| !self.doc.is_connected(f.node);
         if self.full.as_ref().is_some_and(gone) {
             self.full = None;
@@ -2434,6 +2463,8 @@ impl DocState {
         }
         self.started.remove(&node);
         self.written_scripts.remove(&node);
+        self.ordered_scripts.retain(|(n, _)| *n != node);
+        self.run_ordered_scripts();
         self.links.remove(&node);
         self.link_events.remove(&node);
         self.forms.purge(node);
@@ -2447,8 +2478,6 @@ impl DocState {
             | Task::Print
             | Task::FontsChanged => true,
         });
-        self.ordered_scripts.retain(|s| s.0 != node);
-        self.release_ordered_scripts();
     }
 
     /// `node` (an element or a text's parent) changed: if it is part of an
@@ -2503,6 +2532,7 @@ impl DocState {
             return;
         };
         let src = el.script_src().map(str::to_owned);
+        let in_order = !el.has_attr("async") && self.doc.script_in_order(node);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -2532,9 +2562,7 @@ impl DocState {
             {
                 Some(url) => {
                     fetch.map_integrity(kind, &url, &self.module_integrity);
-                    let asap = !self.doc.script_in_order(node)
-                        || self.doc.element(node).is_some_and(|e| e.has_attr("async"));
-                    if !asap {
+                    if in_order {
                         self.ordered_scripts.push_back((node, None));
                     }
                     self.loader.push(
@@ -2573,12 +2601,11 @@ impl DocState {
         }
     }
 
-    /// Queue the scripts at the front of [`Self::ordered_scripts`] that are
-    /// loaded.
-    fn release_ordered_scripts(&mut self) {
+    /// Those of the scripts that run in order whose turn it is.
+    fn run_ordered_scripts(&mut self) {
         while let Some((_, Some(_))) = self.ordered_scripts.front() {
-            let first = self.ordered_scripts.pop_front();
-            self.tasks.extend(first.and_then(|s| s.1));
+            let next = self.ordered_scripts.pop_front();
+            self.tasks.extend(next.and_then(|(_, task)| task));
         }
     }
 
@@ -2834,11 +2861,13 @@ impl DocState {
                         ),
                     };
                     let mut ordered = self.ordered_scripts.iter_mut();
-                    match ordered.find(|s| s.0 == node && s.1.is_none()) {
-                        Some(place) => place.1 = Some(task),
+                    match ordered.find(|(n, _)| *n == node) {
+                        Some(waiting) => {
+                            waiting.1 = Some(task);
+                            self.run_ordered_scripts();
+                        }
                         None => self.tasks.push_back(task),
                     }
-                    self.release_ordered_scripts();
                 }
                 (
                     Target::Sheet {

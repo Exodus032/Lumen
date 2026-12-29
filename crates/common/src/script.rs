@@ -1823,6 +1823,12 @@ pub trait ScriptContext {
     /// nothing (HTML "muted errors": the response was opaque).
     fn mute_script(&mut self, url: &Url);
 
+    /// The parser got further, and `nodes` (by number) came into view
+    /// ([`Document::parser_moves`](crate::dom::Document::parser_moves)).
+    fn parser_moved(&mut self, nodes: std::ops::Range<usize>) {
+        let _ = nodes;
+    }
+
     /// Evaluate `source` in the main realm and return the JSON string of its
     /// completion value (test automation, `LUMEN_AUTOMATION=1`). Errors are
     /// the exception message. The default: scripting is unavailable.

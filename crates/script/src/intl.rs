@@ -537,6 +537,31 @@ mod backend {
         }
     }
 
+    /// The names of regions (`r`), languages (`l`) and currencies (`c`) that
+    /// Windows words otherwise than Chromium (`Turkey` for `Türkiye`; pages
+    /// compare them with what their server wrote), by language: a line
+    /// `=language`, then `rTR name` sorted.
+    static CHROME_NAMES: &str = include_str!("intl_names.txt");
+
+    fn chrome_name(locale: &str, name_type: &str, code: &str) -> Option<&'static str> {
+        let kind = match name_type {
+            "region" => "r",
+            "language" => "l",
+            "currency" => "c",
+            _ => return None,
+        };
+        let of = |language: &str| {
+            let start = CHROME_NAMES.find(&format!("={language}\n"))? + language.len() + 2;
+            let rest = &CHROME_NAMES[start..];
+            Some(&rest[..rest.find("\n=").unwrap_or(rest.len())])
+        };
+        // (A language with a region has lines of its own, or those of the
+        // language alone.)
+        let names = of(locale).or_else(|| of(locale.split('-').next()?))?;
+        let line = format!("{kind}{code} ");
+        names.lines().find_map(|l| l.strip_prefix(&line))
+    }
+
     fn opt<'a>(opts: &'a str, name: &str) -> Option<&'a str> {
         opts.split('\u{1}').find_map(|pair| {
             let (k, v) = pair.split_once('=')?;
@@ -3068,6 +3093,9 @@ mod backend {
             }
 
             pub(super) fn of(&self, code: &str) -> Result<Option<String>, String> {
+                if let Some(name) = super::chrome_name(&self.locale, &self.name_type, code) {
+                    return Ok(Some(name.to_owned()));
+                }
                 let c = cs(code)?;
                 let mut e = U_ZERO_ERROR;
                 let mut buf = Buf::new();
@@ -3100,7 +3128,10 @@ mod backend {
                         )
                     },
                     "currency" => {
-                        let cur = utf16(code);
+                        // (Terminated; ICU gives a code it does not know back:
+                        // that is this buffer.)
+                        let mut cur = utf16(code);
+                        cur.push(0);
                         let mut choice: UBool = 0;
                         let mut len = 0i32;
                         let p = unsafe {
@@ -3113,7 +3144,7 @@ mod backend {
                                 &mut e,
                             )
                         };
-                        if p.is_null() || e > 0 || len <= 0 {
+                        if p.is_null() || p == cur.as_ptr() || e > 0 || len <= 0 {
                             return Ok(None);
                         }
                         return Ok(Some(String::from_utf16_lossy(unsafe {

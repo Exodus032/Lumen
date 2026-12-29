@@ -390,7 +390,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             let root = node(&ctx, d, raw)?;
             Ok(ids(subtree(d, root).filter(|&n| {
                 d.element(n).is_some_and(|e| {
-                    e.namespace == Namespace::Html && (e.name.contains('-') || e.has_attr("is"))
+                    e.namespace == Namespace::Html
+                        && (e.name.contains('-') || e.has_attr("is"))
+                        && !d.unseen(n)
                 })
             })))
         })

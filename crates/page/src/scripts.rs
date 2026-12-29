@@ -759,7 +759,7 @@ impl Engine {
             .filter(|&i| !run.scripts[i].runs_async())
             .collect();
         run.order = order.into();
-        self.parser_moves(run.parser_at());
+        self.parser_moves(run.parser_at(), run.parsed);
         last.retain(|&i| run.scripts[i].runs_async());
         for i in last {
             if run.scripts[i].fetched {
@@ -822,13 +822,13 @@ impl Engine {
                 let script = &run.scripts[next];
                 if script.depth == 0 && script.blocking() {
                     run.reached = Some(script.node);
-                    self.parser_moves(run.reached);
+                    self.parser_moves(run.reached, run.parsed);
                 }
                 let written = self.run_parser_script(&run.scripts[next]);
                 run.scripts[next].source = None;
                 self.report_violations();
                 self.queue_written(&mut run, next, written);
-                self.parser_moves(run.parser_at());
+                self.parser_moves(run.parser_at(), run.parsed);
             }
             // Input, timers and frames in between.
             if turn.elapsed() >= SCRIPT_BUDGET
@@ -888,7 +888,8 @@ impl Engine {
 
     /// The parser is at the script `at` now, which may start `<meta>`
     /// policies. What scripts asked for before that is not for them.
-    fn parser_moves(&self, at: Option<NodeId>) {
+    fn parser_moves(&mut self, at: Option<NodeId>, parsed: usize) {
+        self.show_parsed(at, parsed);
         let Some(state) = self.state() else { return };
         let Some(csp) = state.borrow().doc.csp.clone() else {
             return;
@@ -897,6 +898,22 @@ impl Engine {
             state.borrow_mut().update_style();
         }
         csp.parser_at(at);
+    }
+
+    /// Script sees the document up to `at` (`None`: all of it).
+    fn show_parsed(&mut self, at: Option<NodeId>, parsed: usize) {
+        let Some(state) = self.state() else { return };
+        let nodes = state.borrow_mut().doc.parser_moves(at, parsed);
+        if !nodes.is_empty() {
+            self.with_script(|ctx| ctx.parser_moved(nodes));
+        }
+    }
+
+    /// The load ends here: script sees what was parsed.
+    pub(crate) fn parser_stops(&mut self) {
+        if let Some(Load::Scripts(run)) = &self.load {
+            self.show_parsed(None, run.parsed);
+        }
     }
 
     /// The scripts in the `document.write` output of script `writer` run

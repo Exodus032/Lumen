@@ -585,6 +585,54 @@ fn slotted_children_get_slotted_rules_from_the_assigning_root() {
     );
 }
 
+/// A component that hands its slot on to a component inside: the `::slotted()`
+/// rules of both apply to what is assigned, the outer one's winning over
+/// ids of the inner one's (Microsoft's carousel in its `store-layout`).
+#[test]
+fn slotted_rules_reach_through_nested_slots() {
+    let mut doc = page(|b| {
+        b.open("x-outer", &[("id", "outer")])
+            .open("i", &[("id", "item")])
+            .close()
+            .close()
+    });
+    let open = || ShadowRootData {
+        mode: ShadowRootMode::Open,
+        ..ShadowRootData::default()
+    };
+    let outer = find(&doc, "outer");
+    let outer_root = doc.attach_shadow(outer, open()).unwrap();
+    let inner = el(&mut doc, outer_root, "x-inner", &[]);
+    el(&mut doc, inner, "slot", &[]);
+    let inner_root = doc.attach_shadow(inner, open()).unwrap();
+    el(&mut doc, inner_root, "slot", &[]);
+
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let sheet = |css: &str| vec![engine.parse_stylesheet(css, &base, &[])];
+    let scoped = vec![
+        ScopedSheets {
+            scope: outer_root,
+            sheets: sheet("::slotted(i) { color: rgb(7,7,7) }"),
+        },
+        ScopedSheets {
+            scope: inner_root,
+            sheets: sheet("::slotted(#item) { color: rgb(1,2,3); font-weight: 700 }"),
+        },
+    ];
+    let map = engine.compute_styles(&StyleInput {
+        document: &doc,
+        author_sheets: &[],
+        scoped_sheets: &scoped,
+        media: &media(),
+        text: &FixedWidthText,
+        container_sizes: &NO_SIZES,
+    });
+    let item = map.get(find(&doc, "item")).unwrap();
+    assert_eq!(item.font_weight, FontWeight(700), "the inner tree's rule");
+    assert_eq!(item.color, Color::rgb(7, 7, 7), "the outer tree wins");
+}
+
 /// A shadow root (and its scoped sheet) that appears after the first compute
 /// must be picked up by the next incremental restyle: the host's subtree is
 /// restyled with the new group's rules.
