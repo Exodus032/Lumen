@@ -65,9 +65,13 @@ const MASK_KEEP_BYTES: usize = 256 * 1024;
 /// device size they are drawn) of what the running frame does not draw.
 const VECTOR_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Budget with the renders the running frame does draw: evicting those
-/// means rendering them again for the next one.
+/// Budget with the renders the running frame does draw (while something
+/// moves, one of the last [`RECENT`]): evicting those means rendering them
+/// again for the next one.
 const VECTOR_FRAME_BYTES: usize = 24 * 1024 * 1024;
+
+/// See [`VECTOR_FRAME_BYTES`].
+const RECENT: u32 = 4;
 
 /// Vector images drawn over more pixels than this are only rendered around
 /// the part that shows, in steps of [`PART_STEP`] pixels (cloudflare.com
@@ -125,6 +129,8 @@ struct VectorEntry {
     part: [u32; 4],
     pixels: Arc<[u8]>,
     used: u64,
+    /// Frames since then.
+    age: u32,
 }
 
 impl VectorCache {
@@ -145,15 +151,14 @@ impl VectorCache {
                 && e.part == part
         };
         if let Some(e) = self.entries.iter_mut().find(|e| same(e)) {
-            e.used = self.tick;
+            (e.used, e.age) = (self.tick, 0);
             return Some(e.pixels.clone());
         }
-        let pixels: Arc<[u8]> = if part == [0, 0, width, height] {
-            source.render(width, height)?
-        } else {
-            source.render_part(width, height, part)?
-        }
-        .into();
+        let pixels: Arc<[u8]> = match self.carried_on(source, (width, height), part) {
+            Some(pixels) => pixels,
+            None if part == [0, 0, width, height] => source.render(width, height)?.into(),
+            None => source.render_part(width, height, part)?.into(),
+        };
         if pixels.len() != part[2] as usize * part[3] as usize * 4 {
             return None;
         }
@@ -165,16 +170,89 @@ impl VectorCache {
             part,
             pixels: pixels.clone(),
             used: self.tick,
+            age: 0,
         });
         while self.bytes > VECTOR_CACHE_BYTES && self.entries.len() > 1 {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].used)
                 .expect("non-empty");
-            if self.entries[oldest].used > self.frame && self.bytes <= VECTOR_FRAME_BYTES {
+            let e = &self.entries[oldest];
+            let wanted = e.used > self.frame || self.moving && e.age <= RECENT;
+            if wanted && self.bytes <= VECTOR_FRAME_BYTES {
                 break;
             }
             let e = self.entries.swap_remove(oldest);
             self.bytes -= e.pixels.len();
+        }
+        Some(pixels)
+    }
+
+    /// The pixels of `part` of `source` made of those of the version of it
+    /// shown before, if little has changed since.
+    fn carried_on(
+        &mut self,
+        source: &Arc<dyn VectorImage>,
+        (width, height): (u32, u32),
+        part: [u32; 4],
+    ) -> Option<Arc<[u8]>> {
+        let [left, top, columns, rows] = part;
+        let size = |w: u32, h: u32| u64::from(w) * u64::from(h);
+        // (Icons are drawn as quickly as compared.)
+        if !self.moving || size(columns, rows) < 4096 {
+            return None;
+        }
+        let side = |lo: f32, hi: f32, start: u32, len: u32| {
+            let at = |v: f32| (v - start as f32).clamp(0.0, len as f32) as u32;
+            (at(lo.floor() - 2.0), at(hi.ceil() + 2.0))
+        };
+        let areas = |older: &VectorEntry| -> Option<Vec<[u32; 4]>> {
+            let changed = source.changed_since(&*older.source, width as f32, height as f32)?;
+            let places = changed.iter().map(|r| {
+                let (x0, x1) = side(r.x, r.max_x(), left, columns);
+                let (y0, y1) = side(r.y, r.max_y(), top, rows);
+                [x0, y0, x1 - x0, y1 - y0]
+            });
+            Some(places.filter(|[_, _, w, h]| *w > 0 && *h > 0).collect())
+        };
+        // The version closest to it, of the latest few.
+        let alike = |e: &VectorEntry| (e.width, e.height, e.part) == (width, height, part);
+        let olds = self.entries.iter().enumerate().rev();
+        let (drawn, n, areas) = olds
+            .filter(|(_, e)| alike(e))
+            .take(4)
+            .filter_map(|(n, e)| {
+                let areas = areas(e)?;
+                Some((
+                    areas.iter().map(|a| size(a[2], a[3])).sum::<u64>(),
+                    n,
+                    areas,
+                ))
+            })
+            .min_by_key(|(drawn, ..)| *drawn)?;
+        if drawn * 2 > size(columns, rows) {
+            return None;
+        }
+        let fresh: Vec<Vec<u8>> = areas
+            .iter()
+            .map(|&[x, y, w, h]| source.render_part(width, height, [left + x, top + y, w, h]))
+            .collect::<Option<_>>()?;
+        // The older one is done with if nobody else shows it.
+        let mut pixels = match Arc::strong_count(&self.entries[n].source) {
+            1 => {
+                let e = self.entries.swap_remove(n);
+                self.bytes -= e.pixels.len();
+                e.pixels
+            }
+            _ => Arc::clone(&self.entries[n].pixels),
+        };
+        let stride = columns as usize * 4;
+        let to = Arc::make_mut(&mut pixels);
+        for (&[x, y, w, _], from) in areas.iter().zip(&fresh) {
+            let (x, w) = (x as usize * 4, w as usize * 4);
+            let rows = to.chunks_exact_mut(stride).skip(y as usize);
+            for (row, from) in rows.zip(from.chunks_exact(w)) {
+                row[x..x + w].copy_from_slice(from);
+            }
         }
         Some(pixels)
     }
@@ -218,12 +296,15 @@ impl VectorCache {
         self.release_unused();
     }
 
-    /// Forget the images nobody else has.
+    /// Forget the images nobody else has. (While something moves, the next
+    /// version of one is made of it: a few frames later at most.)
     fn release_unused(&mut self) {
+        let moving = self.moving;
         self.frame = self.tick;
         let bytes = &mut self.bytes;
-        self.entries.retain(|e| {
-            let keep = Arc::strong_count(&e.source) > 1;
+        self.entries.retain_mut(|e| {
+            e.age += 1;
+            let keep = Arc::strong_count(&e.source) > 1 || moving && e.age <= RECENT;
             if !keep {
                 *bytes -= e.pixels.len();
             }
@@ -1003,6 +1084,8 @@ impl Scratch {
     pub(crate) fn rest(&mut self) {
         self.kept.clear();
         self.vectors.gradients = Vec::new();
+        self.vectors.moving = false;
+        self.vectors.release_unused();
     }
 }
 
@@ -6205,6 +6288,38 @@ mod tests {
         fn byte_size(&self) -> usize {
             0
         }
+    }
+
+    /// A vector image of which a dot moves is only drawn anew around it.
+    #[test]
+    fn the_next_version_of_a_vector_image_is_made_of_the_last() {
+        let at = |x: u32| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="120" height="80" rx="9" fill="url(#g)"/><circle cx="{x}" cy="30" r="5" fill="lime"/></svg>"##
+            );
+            let image = crate::codec::decode(svg.as_bytes(), None).unwrap();
+            image.vector.clone().unwrap()
+        };
+        let whole = [0, 0, 240, 160];
+        let mut cache = VectorCache::default();
+        // Another, larger one than the budget, is drawn before it.
+        let large = at(60);
+        for part in [whole, [32, 0, 160, 96]] {
+            for x in [20, 24, 28] {
+                cache.start(true);
+                cache.get(&large, 960, 640, [0, 0, 960, 640]).unwrap();
+                let image = at(x);
+                let whole = image.render_part(240, 160, part).unwrap();
+                if x > 20 {
+                    let pixels = cache.carried_on(&image, (240, 160), part);
+                    assert!(*pixels.expect("made of the last") == *whole, "{x}");
+                }
+                assert!(*cache.get(&image, 240, 160, part).unwrap() == *whole);
+            }
+        }
+        drop(large);
+        cache.start(false);
+        assert!(cache.entries.is_empty() && cache.bytes == 0);
     }
 
     fn frame(scratch: &mut Scratch, items: Vec<DisplayItem>, w: u32, h: u32, scale: f32) {

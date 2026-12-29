@@ -6,8 +6,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumen_common::display::{DisplayItem, DisplayList, Moving};
+use lumen_common::display::{DisplayItem, DisplayList, Moving, object_fit_rect};
 use lumen_common::geom::{Point, Rect, Size};
+use lumen_common::image::ImageRef;
 use lumen_common::style::FilterOp;
 
 use crate::caret::PxRect;
@@ -234,6 +235,55 @@ fn same(a: &DisplayItem, b: &DisplayItem) -> bool {
     }
 }
 
+/// Where `new` shows something else than `old` if both draw a version of one
+/// vector image in the same place.
+fn picture_changes(old: &DisplayItem, new: &DisplayItem) -> Option<Vec<Rect>> {
+    // `old` with the image of `new`, and where one of them is drawn.
+    let swapped = |image: &ImageRef| {
+        let mut item = old.clone();
+        if let DisplayItem::Image { image: i, .. } | DisplayItem::TiledImage { image: i, .. } =
+            &mut item
+        {
+            *i = Arc::clone(image);
+        }
+        item
+    };
+    let (from, to, tile, area) = match (old, new) {
+        (
+            DisplayItem::Image { image: from, .. },
+            DisplayItem::Image {
+                image: to,
+                rect,
+                fit,
+                position,
+                ..
+            },
+        ) => {
+            let size = (to.width as f32, to.height as f32);
+            (
+                from,
+                to,
+                object_fit_rect(*rect, size, *fit, *position),
+                *rect,
+            )
+        }
+        (
+            DisplayItem::TiledImage { image: from, .. },
+            DisplayItem::TiledImage {
+                image: to, tiling, ..
+            },
+        ) if !tiling.repeat_x && !tiling.repeat_y => (from, to, tiling.tile, tiling.area),
+        _ => return None,
+    };
+    let (older, newer) = (from.vector.as_ref()?, to.vector.as_ref()?);
+    if (from.width, from.height) != (to.width, to.height) || !same(&swapped(to), new) {
+        return None;
+    }
+    let changed = newer.changed_since(&**older, tile.width, tile.height)?;
+    let placed = changed.iter().map(|r| r.translate(tile.x, tile.y));
+    Some(placed.filter_map(|r| r.intersection(&area)).collect())
+}
+
 /// Which items of the new list are others than in the old one.
 #[derive(Debug, Default)]
 pub(crate) struct Changed {
@@ -359,6 +409,15 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
         marks.moved_on |= i != j || pairs.clone().any(|(x, y)| kind(x) != kind(y));
         let others = pairs.enumerate().filter(|(_, (x, y))| !same(x, y));
         marks.items.extend(others.map(|(n, _)| (first + n) as u32));
+        if let ([x], [y]) = (&a[..i], &b[..j])
+            && let Some(changed) = picture_changes(x, y)
+        {
+            for r in changed {
+                damage.add(scopes.area(r));
+            }
+            (a, b) = (&a[1..], &b[1..]);
+            continue;
+        }
         for changed in [&a[..i], &b[..j]] {
             let depth = scopes.open.len();
             for item in changed {
@@ -1358,6 +1417,40 @@ mod tests {
 
     /// What lies over the page is drawn again with every redraw; the page
     /// only where it was and is not any more.
+    #[test]
+    fn a_dot_that_moves_in_a_vector_image_is_all_that_changes() {
+        use lumen_common::image::ImageDecoder as _;
+        let decoder = lumen_paint::ImageCodec::default();
+        let picture = |x: u32| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="red"/><circle cx="{x}" cy="50" r="5"/></svg>"#
+            );
+            let image = decoder
+                .decode(svg.as_bytes(), Some("image/svg+xml"))
+                .unwrap();
+            image_item(Rect::new(100.0, 200.0, 800.0, 600.0), Arc::new(image))
+        };
+        let of = |x| list(vec![rect_item(0.0, 0.0, 9.0, 9.0), picture(x)]);
+        let mut changed = Changed::default();
+        let damage = changes(&of(30), &of(300), &mut changed);
+        assert_eq!(changed.items, [1]);
+        let rects = settled(damage, &of(300), Point::ZERO);
+        assert_eq!(
+            rects,
+            [
+                Rect::new(150.0, 290.0, 20.0, 20.0),
+                Rect::new(690.0, 290.0, 20.0, 20.0)
+            ]
+        );
+        // In another place, everything.
+        let mut moved = of(30);
+        if let DisplayItem::Image { rect, .. } = &mut moved.items[1] {
+            rect.x += 1.0;
+        }
+        let all = settled(list_damage(&moved, &of(300)), &moved, Point::ZERO);
+        assert!(all.iter().any(|r| r.width >= 800.0), "{all:?}");
+    }
+
     #[test]
     fn what_covered_the_page_is_uncovered() {
         let shown = PageShown {

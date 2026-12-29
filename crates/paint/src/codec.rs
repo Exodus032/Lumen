@@ -3,6 +3,7 @@
 
 mod avif;
 mod bmp;
+mod changes;
 mod colour;
 mod exif;
 mod ico;
@@ -448,6 +449,30 @@ impl VectorImage for Svg {
             .viewport_transform(width as f32, height as f32)
             .post_translate(-(x as f32), -(y as f32));
         self.draw(w, h, transform)
+    }
+
+    fn changed_since(
+        &self,
+        older: &dyn VectorImage,
+        width: f32,
+        height: f32,
+    ) -> Option<Vec<lumen_common::geom::Rect>> {
+        let older: &Svg = older.as_any()?.downcast_ref()?;
+        let to = self.viewport_transform(width, height);
+        let (sx, sy) = to.get_scale();
+        let coarse = |svg: &Svg| {
+            let tile = svg.tile * sx * sy;
+            tile > MAX_SVG_PIXELS as f32
+        };
+        if to != older.viewport_transform(width, height) || coarse(self) || coarse(older) {
+            return None;
+        }
+        let boxes = changes::boxes(&older.tree, &self.tree)?;
+        Some(boxes.iter().map(|r| changes::place(r, to)).collect())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn byte_size(&self) -> usize {
