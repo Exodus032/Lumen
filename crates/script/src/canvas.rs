@@ -24,7 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::EngineServices;
 use lumen_common::canvas::{
-    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+    CanvasImage, ElementImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
 };
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Size;
@@ -166,7 +166,7 @@ fn image_object<'js>(ctx: &Ctx<'js>, image: CanvasImage) -> Result<Object<'js>> 
 struct CanvasBackend {
     services: EngineServices,
     handles: Rc<RefCell<Handles>>,
-    pixels: Rc<dyn Fn(u32) -> Option<CanvasImage>>,
+    pixels: Rc<dyn Fn(u32) -> Option<ElementImage>>,
     paint: Rc<dyn Fn()>,
     /// Whose web fonts text may use.
     fonts: Rc<dyn Fn() -> FontScope>,
@@ -353,7 +353,7 @@ impl CanvasBackend {
 }
 
 impl CanvasSources for &CanvasBackend {
-    fn element(&mut self, node: u32) -> Option<CanvasImage> {
+    fn element(&mut self, node: u32) -> Option<ElementImage> {
         (self.pixels)(node)
     }
 
@@ -460,7 +460,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let image = sh.host.borrow_mut().image_pixels(id);
         Ok(match image {
             Some(image) if !image.origin_clean => Readable::Tainted,
-            Some(image) => Readable::Yes(Nullable(Some(image_object(&ctx, image)?))),
+            Some(image) => Readable::Yes(Nullable(Some(image_object(&ctx, image.into())?))),
             None => Readable::Yes(Nullable(None)),
         })
     });
@@ -475,7 +475,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     let id = sh.with_doc(|d| node(&ctx, d, raw))?;
                     let image = sh.host.borrow_mut().image_pixels(id);
                     let canvas = &backend.services.canvas;
-                    let handle = image.and_then(|image| {
+                    let handle = image.map(CanvasImage::from).and_then(|image| {
                         let handle = canvas.bitmap_from_pixels(
                             image.width,
                             image.height,

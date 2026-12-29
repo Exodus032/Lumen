@@ -17,15 +17,78 @@ pub(crate) struct Placed {
 }
 
 /// Rows and columns `x0..x1`, `y0..y1` of a destination of `width` pixels.
+#[derive(Clone)]
 pub(crate) struct Area {
     pub x: std::ops::Range<usize>,
     pub y: std::ops::Range<usize>,
     pub width: usize,
+    /// The first row there is of the destination.
+    pub top: usize,
 }
 
 /// Bits of a weight; colors take 8 more, which leaves the sign of 16.
 const BITS: u32 = 7;
 const ONE: u32 = 1 << BITS;
+
+/// [`draw`] where `mask` is set, as far as it is: a byte for each pixel of the
+/// rows from the given one on, as wide as the destination.
+pub(crate) fn draw_within(
+    to: &mut [u8],
+    area: &Area,
+    (pixels, size): (&[u8], (usize, usize)),
+    placed: Placed,
+    opacity: f32,
+    mask: Option<(&[u8], usize)>,
+) {
+    const ROWS: usize = 32;
+    let Some((mask, top)) = mask else {
+        return draw(to, area, pixels, size, placed, opacity);
+    };
+    let stride = area.width;
+    let mut drawn = Vec::new();
+    for y0 in area.y.clone().step_by(ROWS) {
+        let part = Area {
+            y: y0..(y0 + ROWS).min(area.y.end),
+            ..area.clone()
+        };
+        let cover = |y: usize| &mask[(y - top) * stride..][area.x.clone()];
+        if part.y.clone().all(|y| cover(y).iter().all(|&c| c == 255)) {
+            draw(to, &part, pixels, size, placed, opacity);
+            continue;
+        }
+        if part.y.clone().all(|y| cover(y).iter().all(|&c| c == 0)) {
+            continue;
+        }
+        let row = |y: usize, top: usize| {
+            let from = (y - top) * stride;
+            (from + area.x.start) * 4..(from + area.x.end) * 4
+        };
+        drawn.resize(stride * ROWS * 4, 0);
+        for y in part.y.clone() {
+            drawn[row(y, y0)].copy_from_slice(&to[row(y, area.top)]);
+        }
+        let here = Area {
+            top: y0,
+            ..part.clone()
+        };
+        draw(&mut drawn, &here, pixels, size, placed, opacity);
+        for y in part.y {
+            fade_to(&mut to[row(y, area.top)], &drawn[row(y, y0)], cover(y));
+        }
+    }
+}
+
+/// Each pixel of `to` becomes that of `new` as far as `cover` says.
+pub(crate) fn fade_to(to: &mut [u8], new: &[u8], cover: &[u8]) {
+    let to = to.as_chunks_mut::<4>().0.iter_mut();
+    for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
+        let (c, rest) = (u16::from(c), 255 - u16::from(c));
+        *to = std::array::from_fn(|k| {
+            let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
+            ((v + (v >> 8)) >> 8) as u8
+        });
+    }
+}
 
 /// The two source pixels and the weight of the second for destination pixel
 /// `at`.
@@ -109,7 +172,7 @@ pub(crate) fn draw(
         for y in area.y.clone() {
             let (row, ..) = sample(y, (placed.y0, placed.sy), height, placed);
             let row = &src[row * width..(row + 1) * width];
-            let mut from = (y * area.width + area.x.start) * 4;
+            let mut from = ((y - area.top) * area.width + area.x.start) * 4;
             let mut put = |run: &[[u8; 4]]| {
                 over(&mut dst[from..from + 4 * run.len()], run.as_flattened());
                 from += 4 * run.len();
@@ -148,7 +211,7 @@ pub(crate) fn draw(
         let [first, second] = &rows;
         mix(first, second, weight, &mut mixed);
         faded(&mut mixed, fade);
-        let from = (y * area.width + area.x.start) * 4;
+        let from = ((y - area.top) * area.width + area.x.start) * 4;
         over(&mut dst[from..from + 4 * n], mixed.as_flattened());
     }
 }
@@ -218,7 +281,10 @@ pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     let (many, few) = src.as_chunks::<8>();
     let (many_dst, few_dst) = dst.as_chunks_mut::<8>();
     for (d, s) in many_dst.iter_mut().zip(many) {
-        blend(d, s);
+        // (Snow, a canvas over a page: most of it is nothing.)
+        if s.as_flattened() != [0; 32] {
+            blend(d, s);
+        }
     }
     for (d, s) in few_dst.iter_mut().zip(few) {
         blend(std::array::from_mut(d), &[*s]);
@@ -284,6 +350,7 @@ mod tests {
                 x: 11..117,
                 y: 2..83,
                 width: dw,
+                top: 0,
             };
             let mut ours = back.clone();
             let placed = Placed {
@@ -347,7 +414,12 @@ mod tests {
             let mut dst = back.clone();
             draw(
                 &mut dst,
-                &Area { x, y, width: 100 },
+                &Area {
+                    x,
+                    y,
+                    width: 100,
+                    top: 0,
+                },
                 &src,
                 (50, 40),
                 placed,
@@ -372,6 +444,7 @@ mod tests {
             x: 0..1280,
             y: 0..800,
             width: 1280,
+            top: 0,
         };
         let placed = Placed {
             x0: 0.0,

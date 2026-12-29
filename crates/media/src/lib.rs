@@ -66,6 +66,7 @@ pub mod player;
 #[cfg(windows)]
 pub mod recorder;
 #[cfg(windows)]
+mod reduce;
 pub mod remote;
 pub mod segment;
 pub mod source;

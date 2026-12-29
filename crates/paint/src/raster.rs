@@ -1915,13 +1915,7 @@ impl Ctx<'_> {
                         },
                         y,
                     );
-                    let cov = &cov[region.x0 as usize..];
-                    for ((d, s), &c) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)).zip(cov) {
-                        let c = u32::from(c);
-                        for k in 0..4 {
-                            d[k] = div255(u32::from(s[k]) * c + u32::from(d[k]) * (255 - c)) as u8;
-                        }
-                    }
+                    crate::scale::fade_to(dst, row, &cov[region.x0 as usize..]);
                 }
             }
         }
@@ -2668,14 +2662,7 @@ impl Ctx<'_> {
                 to.copy_from_slice(from);
                 continue;
             }
-            let pixels = to.as_chunks_mut::<4>().0.iter_mut();
-            for ((to, from), &c) in pixels.zip(from.as_chunks::<4>().0).zip(&cover) {
-                let (c, rest) = (u16::from(c), 255 - u16::from(c));
-                *to = std::array::from_fn(|k| {
-                    let v = u16::from(from[k]) * c + u16::from(to[k]) * rest + 128;
-                    ((v + (v >> 8)) >> 8) as u8
-                });
-            }
+            crate::scale::fade_to(to, from, &cover);
         }
     }
 
@@ -4332,6 +4319,12 @@ impl Ctx<'_> {
                 nearest,
                 repeat: spread == SpreadMode::Repeat,
             };
+            let size = (pixels.width as usize, pixels.height as usize);
+            let nowhere = IRect {
+                y1: area.y0,
+                ..area
+            };
+            let mut rest = [area, nowhere];
             let straight = self.uncut_rows(clip, fill.snap()).intersect(area);
             if !straight.is_empty() {
                 let stride = self.pixmap.width() as usize;
@@ -4339,8 +4332,8 @@ impl Ctx<'_> {
                     x: straight.x0 as usize..straight.x1 as usize,
                     y: straight.y0 as usize..straight.y1 as usize,
                     width: stride,
+                    top: 0,
                 };
-                let size = (pixels.width as usize, pixels.height as usize);
                 let dst = self.pixmap.data_mut();
                 crate::scale::draw(dst, &part, pixels.bytes(), size, placed, opacity);
                 let (above, below) = (
@@ -4353,15 +4346,27 @@ impl Ctx<'_> {
                         ..area
                     },
                 );
-                for part in [above, below] {
-                    let Some(rect) = part.to_rect().filter(|_| !part.is_empty()) else {
-                        continue;
-                    };
-                    let paint = image_paint(src, spread, quality, opacity, [sx, sy, x0, y0]);
-                    self.fill_rect(clip, part, rect, &paint);
-                }
-                return;
+                rest = [above, below];
             }
+            for part in rest.into_iter().filter(|part| !part.is_empty()) {
+                if self.shape_clipped(clip, part) && !self.ensure_mask(clip) {
+                    continue;
+                }
+                let mask = match self.shape_clipped(clip, part) {
+                    true => self.mask.as_ref().map(|mask| (mask.data(), self.mask_y0)),
+                    false => None,
+                };
+                let area = crate::scale::Area {
+                    x: part.x0 as usize..part.x1 as usize,
+                    y: part.y0 as usize..part.y1 as usize,
+                    width: self.pixmap.width() as usize,
+                    top: 0,
+                };
+                let dst = self.pixmap.data_mut();
+                let from = (pixels.bytes(), size);
+                crate::scale::draw_within(dst, &area, from, placed, opacity, mask);
+            }
+            return;
         }
         let paint = image_paint(src, spread, quality, opacity, [sx, sy, x0, y0]);
         self.fill_rect(clip, area, area_rect, &paint);
@@ -4432,6 +4437,52 @@ impl Ctx<'_> {
         let Some(shader) = gradient_shader(&layer.gradient, r, own, self.scale, opacity) else {
             return;
         };
+        let along = match &layer.gradient.kind {
+            GradientKind::Linear(LinearDirection::Angle(angle)) => match angle.rem_euclid(180.0) {
+                0.0 => Some(crate::bands::Along::Down),
+                90.0 => Some(crate::bands::Along::Across),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(along) = along {
+            let whole = fill.snap();
+            let straight = self.uncut_rows(clip, whole).intersect(area);
+            if !straight.is_empty() {
+                let part = crate::scale::Area {
+                    x: straight.x0 as usize..straight.x1 as usize,
+                    y: straight.y0 as usize..straight.y1 as usize,
+                    width: self.pixmap.width() as usize,
+                    top: 0,
+                };
+                let at = match along {
+                    crate::bands::Along::Down => whole.x0,
+                    crate::bands::Along::Across => whole.y0,
+                };
+                crate::bands::fill(&mut self.pixmap, &part, shader.clone(), along, at);
+                let paint = Paint {
+                    shader,
+                    anti_alias: false,
+                    ..Paint::default()
+                };
+                let (above, below) = (
+                    IRect {
+                        y1: straight.y0,
+                        ..area
+                    },
+                    IRect {
+                        y0: straight.y1,
+                        ..area
+                    },
+                );
+                for part in [above, below].into_iter().filter(|p| !p.is_empty()) {
+                    if let Some(rect) = part.to_rect() {
+                        self.fill_rect(clip, part, rect, &paint);
+                    }
+                }
+                return;
+            }
+        }
         let paint = Paint {
             shader,
             anti_alias: false,

@@ -447,9 +447,9 @@ impl ScriptHost for TestHost {
         }))
     }
 
-    fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::ElementImage> {
         self.canvas_calls.push(format!("pixels {element:?}"));
-        self.images.get(&element).cloned()
+        self.images.get(&element).cloned().map(Into::into)
     }
 
     fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
