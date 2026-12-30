@@ -1559,6 +1559,10 @@ pub trait TabSpawner: Send + Sync {
     /// The user's settings ([`crate::prefs::EnginePrefs`]) have changed.
     fn prefs_changed(&self) {}
 
+    /// The window that a service worker of another process wished for as
+    /// `request`: its tab, if there is one.
+    fn worker_window(&self, _request: u32, _tab: Option<TabId>, _url: &Url) {}
+
     /// [`Self::spawn`] for the tab whose last engine left `window`.
     fn wake(
         &self,

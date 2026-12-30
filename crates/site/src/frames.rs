@@ -15,7 +15,7 @@ use lumen_common::autofill::AutofillEvent;
 use lumen_common::display::{FrameBufferMut, RasterParams};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
-use lumen_common::net::{Destination, Initiator, Request};
+use lumen_common::net::{Destination, Fetcher, Initiator, Request};
 use lumen_common::permissions::PermissionName;
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
@@ -818,7 +818,7 @@ impl Nest {
             .name("lumen-document".to_owned())
             .stack_size(1 << 20)
             .spawn(move || {
-                let response = sites.fetcher().fetch(&request);
+                let response = sites.door().fetch(&request);
                 let last = response.as_ref().map_or(&request.url, |r| &r.url).clone();
                 let timing = None;
                 own.goes_on(last, Document { response, timing });

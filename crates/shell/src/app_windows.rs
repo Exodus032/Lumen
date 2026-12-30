@@ -169,7 +169,7 @@ impl Profile {
             incognito: true,
             pages: Arc::clone(&pages),
             fetcher,
-            spawner: crate::site_processes::spawner(services, pages, true),
+            spawner: crate::site_processes::spawner(services, pages, true, script.as_deref()),
             history: Rc::new(RefCell::new(history)),
             script,
             autofill,
@@ -484,6 +484,9 @@ impl Browser {
                 };
                 if let Some(engine) = profile.and_then(|p| p.script.as_ref()) {
                     engine.service_workers().window_opened(request, tab, &url);
+                }
+                if let Some(profile) = profile {
+                    profile.spawner.worker_window(request, tab, &url);
                 }
                 self.current = idx?;
             }

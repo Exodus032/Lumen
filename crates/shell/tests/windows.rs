@@ -196,7 +196,13 @@ impl Browser {
         #[cfg(windows)]
         let sites = lumen_shell::site_processes::wanted().then(|| {
             let network = Arc::clone(&services.fetcher);
-            lumen_shell::site_processes::sites(services.clone(), network, false, program.into())
+            lumen_shell::site_processes::sites(
+                services.clone(),
+                network,
+                false,
+                program.into(),
+                None,
+            )
         });
         #[cfg(windows)]
         let engines = sites.clone().map(|sites| sites as Arc<dyn TabSpawner>);

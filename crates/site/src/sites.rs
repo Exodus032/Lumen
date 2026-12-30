@@ -34,6 +34,7 @@ use crate::keep::{self, Kept};
 use crate::message::{Opened, Printed, Settings, ToSite};
 use crate::paint::{Look, View};
 use crate::process::{Loss, Process, Tenant};
+use crate::workers::{Door, Wish};
 
 /// A process without a tab stays this long: going back to its site is common.
 const LINGER: Duration = Duration::from_secs(10);
@@ -158,6 +159,9 @@ pub struct Parts {
     pub scripts: bool,
     pub incognito: bool,
     pub stores: Option<Stores>,
+    /// Service workers have a wish ([`Wish::Focus`]: for the tab). What comes
+    /// of [`Wish::Open`] is told to [`TabSpawner::worker_window`].
+    pub on_wish: Box<dyn Fn(Wish) + Send + Sync>,
 }
 
 /// All site processes of a profile.
@@ -171,6 +175,11 @@ pub struct Sites {
     leaving: Mutex<HashMap<TabId, Arc<Route>>>,
     /// What the profile keeps for its sites.
     stores: Option<Stores>,
+    /// Windows that service workers wished for: the process, its number for
+    /// the wish.
+    wishes: Mutex<Vec<(u32, Weak<Process>, u32)>>,
+    /// … whose tabs have no engine yet.
+    expected: Mutex<Vec<(TabId, Weak<Process>, u32, Url)>>,
     own: Weak<Sites>,
 }
 
@@ -184,6 +193,8 @@ impl Sites {
             started: AtomicU32::new(0),
             windows: Mutex::default(),
             leaving: Mutex::default(),
+            wishes: Mutex::default(),
+            expected: Mutex::default(),
             own: Weak::clone(own),
         });
         if let Some(stores) = &sites.stores {
@@ -209,9 +220,34 @@ impl Sites {
                 SiteEvent::Notification { id, .. } => *id >> 32 == u64::from(process.number),
             };
             if theirs {
+                if let SiteEvent::Notification { id, kind, .. } = event {
+                    process.noted(*id, *kind);
+                }
                 process.tell(&ToSite::Site(event.clone()));
             }
         }
+    }
+
+    pub(crate) fn stores(&self) -> Option<&Stores> {
+        self.stores.as_ref()
+    }
+
+    pub(crate) fn wish(&self, from: &Arc<Process>, wish: Wish) {
+        let wish = match wish {
+            Wish::Open(request, url) => {
+                let mut wishes = lock(&self.wishes);
+                if wishes.len() >= 16 {
+                    wishes.remove(0);
+                }
+                // (Numbers of several processes are several times the same.)
+                static NEXT: AtomicU32 = AtomicU32::new(1);
+                let own = NEXT.fetch_add(1, Ordering::Relaxed);
+                wishes.push((own, Arc::downgrade(from), request));
+                Wish::Open(own, url)
+            }
+            wish => wish,
+        };
+        (self.parts.on_wish)(wish);
     }
 
     fn settings(&self, site: &Site) -> Settings {
@@ -257,8 +293,12 @@ impl Sites {
         lock(&self.processes).get(site).cloned()
     }
 
-    pub(crate) fn fetcher(&self) -> Arc<dyn Fetcher> {
-        Arc::clone(&self.parts.fetcher)
+    /// The network for documents.
+    pub(crate) fn door(&self) -> Door {
+        Door {
+            inner: Arc::clone(&self.parts.fetcher),
+            sites: Weak::clone(&self.own),
+        }
     }
 
     /// The process ids, by site (for `about:processes` and tests).
@@ -355,6 +395,28 @@ impl TabSpawner for Sites {
         let until = Instant::now() + PATIENCE;
         for process in all {
             process.has_finished(until);
+        }
+    }
+
+    fn worker_window(&self, request: u32, tab: Option<TabId>, url: &Url) {
+        let wish = {
+            let mut wishes = lock(&self.wishes);
+            let at = wishes.iter().position(|(own, ..)| *own == request);
+            at.map(|at| wishes.remove(at))
+        };
+        let Some((_, from, request)) = wish else {
+            return;
+        };
+        let Some(process) = from.upgrade() else {
+            return;
+        };
+        match tab.filter(|_| process.site.has(url)) {
+            // (Its page's engine is told when there is one.)
+            Some(tab) => lock(&self.expected).push((tab, from, request, url.clone())),
+            None => {
+                let (tab, url) = (None, url.clone());
+                process.tell(&ToSite::WindowOpened { request, tab, url });
+            }
         }
     }
 
@@ -887,7 +949,7 @@ impl Route {
                 };
                 let arrived = match is_blank(&trip.url) {
                     true => Arrived::Document(Ok(blank(&trip.url)), Origin::new_opaque()),
-                    false => request.run(&*parts.fetcher, sandbox),
+                    false => request.run(&own.sites.door(), sandbox),
                 };
                 let timing = parts.fetcher.timing(&asked);
                 let refused = violations(&checks);
@@ -1064,6 +1126,7 @@ impl Route {
         for command in std::mem::take(&mut state.early) {
             state.seat.command(command);
         }
+        self.wished(state);
         let Some(mut trip) = trip else { return };
         if let Some(entry) = trip.entry.take() {
             state.seat.command(EngineCommand::SetSessionEntry(entry));
@@ -1091,6 +1154,29 @@ impl Route {
         state.trip = Some(trip);
     }
 
+    /// Its page has an engine: a worker may wait for that.
+    fn wished(&self, state: &State) {
+        let mut expected = lock(&self.sites.expected);
+        let Some(at) = expected.iter().position(|(tab, ..)| *tab == self.tab) else {
+            return;
+        };
+        let engine = match &state.seat {
+            Seat::Empty => return,
+            Seat::Here(_) => None,
+            Seat::There(process, engine) => Some((process, *engine)),
+        };
+        let (_, from, request, url) = expected.swap_remove(at);
+        if let Some(from) = from.upgrade() {
+            let engine = engine.filter(|(process, _)| Arc::ptr_eq(process, &from));
+            let tab = engine.map(|(_, engine)| engine);
+            from.tell(&ToSite::WindowOpened { request, tab, url });
+        }
+    }
+
+    pub(crate) fn tab(&self) -> TabId {
+        self.tab
+    }
+
     /// An engine of this tab says something.
     fn event(&self, event: EngineEvent) {
         let mut state = lock(&self.state);
@@ -1099,6 +1185,7 @@ impl Route {
             EngineEvent::LoadStarted { .. } if std::mem::take(&mut state.announced) => return,
             EngineEvent::NavigationCommitted { url } => {
                 state.address = Some(without_fragment(url));
+                self.wished(&state);
                 state.used |= !is_blank(url);
                 // (One in another process got its document from here: the trip
                 // ended then, and this may be the next one.)

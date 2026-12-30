@@ -32,3 +32,4 @@ mod pulse;
 pub mod sites;
 pub mod types;
 pub mod wire;
+pub mod workers;

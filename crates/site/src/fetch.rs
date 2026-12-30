@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use lumen_common::csp::{Csp, ViolationText};
@@ -616,8 +616,27 @@ struct Work {
 /// in.
 pub type Tops = Arc<dyn Fn(&Url) -> bool + std::marker::Send + Sync>;
 
+/// A request for a document that a worker of the process is asked about, until
+/// it has answered.
+pub struct Asked {
+    network: Weak<Mutex<Vec<(u64, Request)>>>,
+    id: u64,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(asked) = self.network.upgrade() {
+            lock(&asked).retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+const PRELOAD: &str = "service-worker-navigation-preload";
+
 /// The network for one site's process.
 pub struct Network {
+    /// See [`Asked`].
+    documents: Arc<Mutex<Vec<(u64, Request)>>>,
     site: Site,
     tops: Tops,
     fetcher: Arc<dyn Fetcher>,
@@ -633,7 +652,36 @@ impl Network {
             fetcher,
             send,
             work: Arc::default(),
+            documents: Arc::default(),
         }
+    }
+
+    pub fn asks(&self, id: u64, request: Request) -> Asked {
+        lock(&self.documents).push((id, request));
+        let network = Arc::downgrade(&self.documents);
+        Asked { network, id }
+    }
+
+    /// Whether a worker's process asks for a document because it was asked
+    /// about it, not because one of its pages goes there.
+    pub fn is_preload(request: &Request) -> bool {
+        let mut names = request.headers.iter().map(|(name, _)| name);
+        names.any(|name| name.eq_ignore_ascii_case(PRELOAD))
+    }
+
+    /// A worker may have the document it is asked about loaded meanwhile
+    /// (navigation preload): exactly what the browser would load itself.
+    fn preloads(&self, request: &Request) -> Option<Box<Request>> {
+        let documents = lock(&self.documents);
+        let (_, asked) = (documents.iter()).find(|(_, asked)| asked.url == request.url)?;
+        let mut asked = asked.clone();
+        let own = |(name, _): &&(String, String)| name.eq_ignore_ascii_case(PRELOAD);
+        asked
+            .headers
+            .extend(request.headers.iter().find(own).cloned());
+        asked.redirect = Redirect::Manual;
+        asked.divert = None;
+        Some(Box::new(asked))
     }
 
     pub fn fetcher(&self) -> Arc<dyn Fetcher> {
@@ -667,7 +715,12 @@ impl Network {
     pub fn asked(&self, ask: Ask) {
         match ask {
             Ask::Fetch { id, mut request } => {
-                if !guard::admit(&self.site, &mut request, &*self.tops) {
+                if let Some(preload) = (request.destination.is_navigation())
+                    .then(|| self.preloads(&request))
+                    .flatten()
+                {
+                    request = preload;
+                } else if !guard::admit(&self.site, &mut request, &*self.tops) {
                     let refused = Err(Error::Blocked(guard::REFUSED.to_owned()));
                     return Network::end(&self.send, id, refused);
                 }

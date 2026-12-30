@@ -1,6 +1,6 @@
 //! A site's process, as the browser sees it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -13,13 +13,15 @@ use lumen_common::display::DisplayList;
 use lumen_common::forms::{LENT, SelectedFile};
 use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, PrintJob};
 use lumen_common::net::{Destination, Fetcher, Initiator, Request, Response, Tainting};
-use lumen_common::permissions::{PermissionName, PermissionPrompt};
+use lumen_common::permissions::{
+    NotificationAction, NotificationEventKind, PermissionName, PermissionPrompt,
+};
 use lumen_common::shown::Damage;
 use lumen_page::abroad::{ELSEWHERE, FrameStart};
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
 use crate::engine::PRINTED;
-use crate::fetch::{Ask, Network, Tell, violations};
+use crate::fetch::{Ask, Asked, Network, Tell, violations};
 use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
 use crate::keep::Keeper;
@@ -28,6 +30,7 @@ use crate::paint::{Easel, Inlay, Look, Memory, News, Pixels, Studio, View};
 use crate::pulse::{Need, Pulse};
 use crate::sites::{Document, Moving, Route, Sites, without_fragment};
 use crate::wire::{Origins, decode, encode};
+use crate::workers::{Served, Wish};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -96,6 +99,14 @@ pub struct Process {
     lent: Mutex<Vec<PathBuf>>,
     /// PDF files on their way.
     files: Mutex<HashMap<u64, Sender<Vec<u8>>>>,
+    /// Who waits for the answers of its service workers.
+    serving: Mutex<HashMap<u64, Sender<Served>>>,
+    /// When the user last used a notification of its site: a worker may open
+    /// or show a window then.
+    clicked: Mutex<Option<Instant>>,
+    /// The notifications of its workers on the screen: only it knows what
+    /// they are for.
+    notes: Mutex<HashSet<u64>>,
     /// Discarded windows whose place is there.
     asleep: AtomicU32,
     /// It has stored everything ([`ToSite::Finish`]).
@@ -117,6 +128,9 @@ struct Tenants {
     next: u64,
     over: bool,
 }
+
+/// So long after the user has used a notification may a worker show a window.
+const CLICKED: Duration = Duration::from_secs(10);
 
 /// The numbers a process gives to the engines of windows its pages open begin
 /// at 1, the browser's here.
@@ -172,6 +186,9 @@ impl Process {
             keeper: OnceLock::new(),
             lent: Mutex::default(),
             files: Mutex::default(),
+            serving: Mutex::default(),
+            clicked: Mutex::default(),
+            notes: Mutex::default(),
             asleep: AtomicU32::new(0),
             finished: Default::default(),
             tenants: Mutex::new(Tenants {
@@ -538,10 +555,72 @@ impl Process {
 
     /// How long it has had no engine.
     pub fn idle(&self) -> Option<Duration> {
-        if self.asleep.load(Ordering::Relaxed) > 0 {
+        if self.asleep.load(Ordering::Relaxed) > 0 || !lock(&self.notes).is_empty() {
             return None;
         }
         lock(&self.tenants).empty.map(|since| since.elapsed())
+    }
+
+    /// Ask its service workers about a request for a document, as long as the
+    /// result is kept.
+    pub(crate) fn serve(&self, request: &Request, to: Sender<Served>) -> Option<Asked> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let asked = self.network()?.asks(id, request.clone());
+        lock(&self.serving).insert(id, to);
+        let mut request = Box::new(request.clone());
+        request.initiator = guard::introduced(&request.initiator, &request.url, &self.site);
+        self.tell(&ToSite::Serve { id, request }).then_some(asked)
+    }
+
+    /// The user used the notification `id`, or closed it.
+    pub fn noted(&self, id: u64, kind: NotificationEventKind) {
+        match kind {
+            NotificationEventKind::Click => *lock(&self.clicked) = Some(Instant::now()),
+            NotificationEventKind::Close => drop(lock(&self.notes).remove(&id)),
+        }
+    }
+
+    fn wishes(self: &Arc<Process>, wish: Wish) -> bool {
+        let Some(sites) = self.sites.upgrade() else {
+            return true;
+        };
+        let used = || (*lock(&self.clicked)).is_some_and(|at| at.elapsed() < CLICKED);
+        match wish {
+            Wish::Notification(action) => {
+                match &action {
+                    NotificationAction::Show(note) => {
+                        let own = note.id >> 32 == u64::from(self.number);
+                        if !own || !guard::speaks_for(&self.site, &note.origin) {
+                            return false;
+                        }
+                        lock(&self.notes).insert(note.id);
+                    }
+                    // (An id of another process is nobody's here.)
+                    NotificationAction::Close(id) => {
+                        if !lock(&self.notes).remove(id) {
+                            return true;
+                        }
+                    }
+                }
+                sites.wish(self, Wish::Notification(action));
+            }
+            Wish::Open(request, url) => {
+                if used() && matches!(url.scheme(), "http" | "https") {
+                    sites.wish(self, Wish::Open(request, url));
+                } else {
+                    let tab = None;
+                    self.tell(&ToSite::WindowOpened { request, tab, url });
+                }
+            }
+            Wish::Focus(engine) => {
+                let route = self.tenant(engine).and_then(|t| t.route());
+                if let Some(route) = route.filter(|_| used()) {
+                    sites.wish(self, Wish::Focus(route.tab().0));
+                }
+            }
+        }
+        true
     }
 
     pub fn network(&self) -> Option<&Network> {
@@ -640,6 +719,12 @@ impl Process {
                     let _ = to.send(file.0);
                 }
             }
+            FromSite::Served { id, served } => {
+                if let Some(to) = lock(&self.serving).remove(&id) {
+                    let _ = to.send(served);
+                }
+            }
+            FromSite::Wish(wish) => return self.wishes(wish),
             FromSite::Finished => {
                 *lock(&self.finished.0) = true;
                 self.finished.1.notify_all();
@@ -678,6 +763,11 @@ impl Process {
             && request.url.scheme() == "lumen-file"
         {
             return self.read_lent(network, *id, &request.url);
+        }
+        if let Ask::Fetch { request, .. } = &ask
+            && Network::is_preload(request)
+        {
+            return network.asked(ask);
         }
         if let Ask::Fetch { id, request } = &ask
             && request.destination == Destination::Document
@@ -768,7 +858,12 @@ impl Process {
             let refused = lumen_common::Error::Blocked(guard::REFUSED.to_owned());
             return network.answer(id, Err(refused), None);
         }
-        let (own, fetcher) = (Arc::downgrade(self), network.fetcher());
+        let sites = Weak::clone(&self.sites);
+        let own = Arc::downgrade(self);
+        let fetcher = crate::workers::Door {
+            inner: network.fetcher(),
+            sites,
+        };
         let _ = std::thread::Builder::new()
             .name("lumen-document".to_owned())
             .stack_size(1 << 20)

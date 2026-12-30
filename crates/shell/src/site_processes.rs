@@ -20,14 +20,15 @@ pub fn spawner(
     services: EngineServices,
     network: Arc<dyn Fetcher>,
     incognito: bool,
+    script: Option<&lumen_script::ScriptEngine>,
 ) -> Arc<dyn TabSpawner> {
     #[cfg(windows)]
     if wanted()
         && let Ok(program) = std::env::current_exe()
     {
-        return sites(services, network, incognito, program);
+        return sites(services, network, incognito, program, script);
     }
-    let _ = (network, incognito);
+    let _ = (network, incognito, script);
     Arc::new(lumen_page::PageSpawner::new(services))
 }
 
@@ -36,21 +37,25 @@ pub fn engines(services: EngineServices, program: &str) -> Arc<dyn TabSpawner> {
     #[cfg(windows)]
     if wanted() {
         let network = Arc::clone(&services.fetcher);
-        return sites(services, network, false, program.into());
+        return sites(services, network, false, program.into(), None);
     }
     let _ = program;
     Arc::new(lumen_page::PageSpawner::new(services))
 }
 
-/// [`spawner`] with site processes, which are `program`.
+/// [`spawner`] with site processes, which are `program`. What their service
+/// workers want goes to the host of those of `script`.
 #[cfg(windows)]
 pub fn sites(
     services: EngineServices,
     network: Arc<dyn Fetcher>,
     incognito: bool,
     program: std::path::PathBuf,
+    script: Option<&lumen_script::ScriptEngine>,
 ) -> Arc<lumen_site::sites::Sites> {
     use lumen_site::sites::{Parked, Parts, Sites};
+    use lumen_site::workers::Wish;
+    let workers = script.map(|script| script.service_workers());
     let parked = Parked::new(Arc::clone(&services.fetcher));
     let (prefs, scripts) = (Arc::clone(&services.prefs), services.script.is_some());
     let stores = services.script.as_ref().and_then(|s| s.hand_over());
@@ -67,6 +72,16 @@ pub fn sites(
         scripts,
         incognito,
         stores,
+        on_wish: Box::new(move |wish| {
+            let Some(host) = workers.as_ref().and_then(|workers| workers.host()) else {
+                return;
+            };
+            match wish {
+                Wish::Notification(action) => host.notification(action),
+                Wish::Open(request, url) => host.open_window(request, url),
+                Wish::Focus(tab) => host.focus(lumen_common::msg::TabId(tab)),
+            }
+        }),
     })
 }
 
@@ -75,8 +90,23 @@ pub fn sites(
 pub fn serve(to: lumen_sandbox::channel::Answerer) {
     use lumen_common::prefs::EnginePrefs;
     use lumen_site::engine::{Crew, run};
+    use lumen_site::workers::{Served, Wish};
 
     struct Unknown;
+
+    struct Wishes(lumen_site::engine::OnWish);
+
+    impl lumen_script::ServiceWorkerHost for Wishes {
+        fn notification(&self, action: lumen_common::permissions::NotificationAction) {
+            (self.0)(Wish::Notification(action));
+        }
+        fn open_window(&self, request: u32, url: lumen_common::Url) {
+            (self.0)(Wish::Open(request, url));
+        }
+        fn focus(&self, tab: lumen_common::msg::TabId) {
+            (self.0)(Wish::Focus(tab.0));
+        }
+    }
 
     // (Which links were visited no page may find out, and no process.)
     impl lumen_common::dom::VisitedLinks for Unknown {
@@ -89,7 +119,7 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
         return;
     };
     let local = Arc::new(lumen_net::NetFetcher::new());
-    run(outbox, inbox, local, |settings, fetcher, stores| {
+    run(outbox, inbox, local, |settings, fetcher, stores, wish| {
         let painter = Arc::new(lumen_paint::Painter::new());
         let text = Arc::new(lumen_text::LumenTextSystem::new());
         let media = Arc::new(lumen_media::MediaEngine::new());
@@ -105,10 +135,14 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             Arc::new(engine)
         });
         let fetcher = match &script {
-            Some(engine) => Arc::new(lumen_script::ServiceWorkerFetcher::new(
-                fetcher,
-                engine.service_workers(),
-            )),
+            Some(engine) => {
+                let workers = engine.service_workers();
+                workers.set_host(Arc::new(Wishes(wish)));
+                // (The browser asks the workers about documents.)
+                Arc::new(lumen_script::ServiceWorkerFetcher::for_parts(
+                    fetcher, workers,
+                ))
+            }
             None => fetcher,
         };
         let services = EngineServices {
@@ -126,7 +160,9 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             visited: Arc::new(Unknown),
             prefs: Arc::clone(&prefs),
         };
-        let (clearing, finishing) = (script.clone(), script);
+        let (clearing, finishing) = (script.clone(), script.clone());
+        let workers = script.map(|script| script.service_workers());
+        let (serving, waiting, with) = (workers.clone(), workers, services.clone());
         Crew {
             clear: Box::new(move |origins| match (&clearing, origins) {
                 (Some(script), Some(origins)) => script.clear_site_data_of(&origins),
@@ -145,6 +181,29 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             finish: Box::new(move || {
                 if let Some(script) = &finishing {
                     script.flush_storage();
+                }
+            }),
+            serve: Arc::new(move |request| {
+                let Some(workers) = &serving else {
+                    return Served::Passes;
+                };
+                match workers.document(request, &with) {
+                    Ok(None) => Served::Passes,
+                    Err(error) => Served::Fails(error),
+                    Ok(Some(answer)) => {
+                        let head = lumen_common::net::ResponseHead {
+                            url: answer.url,
+                            status: answer.status,
+                            headers: answer.headers,
+                            tainting: answer.tainting,
+                        };
+                        Served::Answer(head, lumen_site::fetch::Bytes(answer.body))
+                    }
+                }
+            }),
+            window_opened: Box::new(move |request, tab, url| {
+                if let Some(workers) = &waiting {
+                    workers.window_opened(request, tab, url);
                 }
             }),
             spawner: Arc::new(lumen_page::PageSpawner::new(services.clone())),

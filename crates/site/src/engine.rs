@@ -23,6 +23,7 @@ use crate::keep::{self, Remote};
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
 use crate::paint::Painter;
 use crate::wire::{Origins, decode, encode};
+use crate::workers::{Served, Wish};
 
 /// What the engines of this process are made of.
 pub struct Crew {
@@ -38,9 +39,16 @@ pub struct Crew {
     pub clear: Box<dyn Fn(Option<HashSet<String>>)>,
     /// Write what is still to be stored.
     pub finish: Box<dyn Fn()>,
+    /// Ask the service workers about a document. Takes as long as they do.
+    pub serve: Arc<dyn Fn(&Request) -> Served + std::marker::Send + Sync>,
+    /// The window a worker wished for ([`Wish::Open`]).
+    pub window_opened: Box<dyn Fn(u32, Option<TabId>, &Url)>,
     /// Write a job as a PDF file, with its notes in the margins.
     pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
 }
+
+/// Takes what service workers want from the browser.
+pub type OnWish = Arc<dyn Fn(Wish) + std::marker::Send + Sync>;
 
 /// The way to the windows and frames of other processes.
 struct Way {
@@ -194,7 +202,7 @@ pub fn run(
     outbox: Outbox,
     inbox: Inbox,
     local: Arc<dyn Fetcher>,
-    make: impl FnOnce(&Settings, Arc<dyn Fetcher>, Stores) -> Crew,
+    make: impl FnOnce(&Settings, Arc<dyn Fetcher>, Stores, OnWish) -> Crew,
 ) {
     let origins = Arc::new(Origins::new(false));
     let mut next = {
@@ -262,7 +270,11 @@ pub fn run(
     lumen_common::permissions::number_from(u64::from(settings.first >> NUMBERS) << 32);
     let stores = keep::stores(remote, settings.incognito, settings.kept);
     let permissions = Arc::clone(&stores.permissions);
-    let crew = make(&settings, Arc::clone(&fetcher) as _, stores);
+    let wish = {
+        let send = Arc::clone(&send);
+        Arc::new(move |wish| drop(send(FromSite::Wish(wish))))
+    };
+    let crew = make(&settings, Arc::clone(&fetcher) as _, stores, wish);
     let painter = {
         let send = Arc::clone(&send);
         let news = Arc::new(move |news| send(FromSite::Paint(news)));
@@ -352,6 +364,23 @@ pub fn run(
             ToSite::Word(word) => abroad::hear(word),
             ToSite::Site(event) => permissions.tell(&event),
             ToSite::Clear(origins) => (crew.clear)(origins.map(|o| o.into_iter().collect())),
+            ToSite::Serve { id, request } => {
+                let (serve, send) = (Arc::clone(&crew.serve), Arc::clone(&sink.send));
+                let started = std::thread::Builder::new()
+                    .name("lumen-sw-document".to_owned())
+                    .stack_size(256 << 10)
+                    .spawn(move || {
+                        let served = serve(&request);
+                        send(FromSite::Served { id, served });
+                    });
+                if started.is_err() {
+                    let served = Served::Passes;
+                    (sink.send)(FromSite::Served { id, served });
+                }
+            }
+            ToSite::WindowOpened { request, tab, url } => {
+                (crew.window_opened)(request, tab.map(TabId), &url);
+            }
             ToSite::Finish => {
                 (crew.finish)();
                 (sink.send)(FromSite::Finished);

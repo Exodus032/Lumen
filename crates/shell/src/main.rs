@@ -139,7 +139,12 @@ fn main() {
         visited: history.visited(),
         prefs,
     };
-    let spawner = lumen_shell::site_processes::spawner(services.clone(), pages.clone(), false);
+    let spawner = lumen_shell::site_processes::spawner(
+        services.clone(),
+        pages.clone(),
+        false,
+        script_engine.as_deref(),
+    );
     let engines = std::sync::Arc::clone(&spawner);
     let deps = lumen_shell::ShellDeps {
         settings,

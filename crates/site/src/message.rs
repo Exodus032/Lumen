@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lumen_common::display::DisplayList;
 use lumen_common::msg::*;
-use lumen_common::net::Initiator;
+use lumen_common::net::{Initiator, Request};
 use lumen_common::prefs::Prefs;
 use lumen_common::script::{DragOperation, PostedMessage};
 use lumen_common::security::Sandbox;
@@ -25,6 +25,7 @@ use crate::guard::Site;
 use crate::keep::Kept;
 use crate::paint::{News, Paint};
 use crate::wire::{Get, Malformed, Put, Result, Wire};
+use crate::workers::{Served, Wish};
 use crate::{choice, plain, record};
 
 /// The browser → a site's process.
@@ -82,6 +83,17 @@ pub enum ToSite {
     Clear(Option<Vec<String>>),
     /// Write everything that is still to be stored, and say so.
     Finish,
+    /// Has a service worker an answer to this request for a document?
+    Serve {
+        id: u64,
+        request: Box<Request>,
+    },
+    /// The window a worker wished for: the engine of its tab, if it is here.
+    WindowOpened {
+        request: u32,
+        tab: Option<u64>,
+        url: Url,
+    },
 }
 choice!(ToSite {
     0 => Start(a),
@@ -100,6 +112,8 @@ choice!(ToSite {
     13 => Wake { tab, token },
     14 => Forsake(a),
     15 => Pdf { order, page, job },
+    16 => Serve { id, request },
+    17 => WindowOpened { request, tab, url },
 });
 
 /// A site's process → the browser.
@@ -140,6 +154,12 @@ pub enum FromSite {
     },
     /// See [`ToSite::Finish`].
     Finished,
+    /// To [`ToSite::Serve`].
+    Served {
+        id: u64,
+        served: Served,
+    },
+    Wish(Wish),
 }
 choice!(FromSite {
     0 => Event { tab, event },
@@ -152,7 +172,11 @@ choice!(FromSite {
     7 => Asleep { tab, token },
     8 => Print { tab, page, job },
     9 => Pdf { order, file },
+    10 => Served { id, served },
+    11 => Wish(a),
 });
+choice!(Served { 0 => Passes, 1 => Answer(a, b), 2 => Fails(a) });
+choice!(Wish { 0 => Notification(a), 1 => Open(a, b), 2 => Focus(a) });
 choice!(Step { 0 => Set(a, b), 1 => Remove(a), 2 => Clear });
 
 record!(Window {
