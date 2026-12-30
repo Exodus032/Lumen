@@ -1021,7 +1021,7 @@ struct SheetParser<'a> {
 }
 
 /// `@scope (<roots>) to (<limits>)`.
-struct ScopeSpec {
+pub(crate) struct ScopeSpec {
     /// The root list as one `:where(…)` selector (scoping adds no
     /// specificity).
     roots: Vec<Selector>,
@@ -1416,7 +1416,7 @@ fn query_len_ctx(media: &MediaContext, root_font: f32) -> LenCtx {
 }
 
 /// `@container [<name>]? <condition>`.
-fn parse_container_prelude(input: &mut Parser<'_>) -> PResult<ContainerQuery> {
+pub(crate) fn parse_container_prelude(input: &mut Parser<'_>) -> PResult<ContainerQuery> {
     let state = input.state();
     let name = if let Ok(id) =
         input.try_parse(|i| Ok::<_, ParseError<()>>(i.expect_ident()?.to_string()))
@@ -2182,7 +2182,7 @@ fn places(prop: Prop) -> bool {
 /// `:where(…)` (scoping adds no specificity); limits may use `:scope`.
 /// The prelude-less form (rooted at the owner `<style>`'s parent) is not
 /// supported.
-fn parse_scope_prelude(input: &mut Parser<'_>) -> PResult<ScopeSpec> {
+pub(crate) fn parse_scope_prelude(input: &mut Parser<'_>) -> PResult<ScopeSpec> {
     let block = |input: &mut Parser<'_>| -> PResult<String> {
         input.expect_parenthesis_block()?;
         input.parse_nested_block(|i| {

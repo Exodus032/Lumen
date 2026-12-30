@@ -383,6 +383,25 @@ impl Jar {
         });
     }
 
+    /// The cookies for `url`, whatever their `SameSite`.
+    pub fn shown(&self, url: &Url) -> Vec<lumen_common::net::CookieInfo> {
+        let now = unix_now();
+        let found = self.cookies.iter().map(|s| &s.cookie);
+        found
+            .filter(|c| !c.expired(now) && c.matches(url))
+            .map(|c| lumen_common::net::CookieInfo {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                domain: format!("{}{}", if c.domain_suffixed { "." } else { "" }, c.domain),
+                path: c.path.clone(),
+                expires: c.expires,
+                secure: c.secure,
+                http_only: c.http_only,
+                same_site: c.same_site,
+            })
+            .collect()
+    }
+
     /// The `Cookie` header of a request to `url`: `name=value; name=value`,
     /// longest path first, then oldest first. Without `http_only`, what
     /// `document.cookie` shows.

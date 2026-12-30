@@ -4530,6 +4530,23 @@ pub trait StyleEngine: Send + Sync {
         None
     }
 
+    /// The text of a sheet (`None`: the browser's own) taken apart for the
+    /// developer tools; `None` when the engine cannot.
+    fn source(
+        &self,
+        css: Option<&str>,
+        quirks: bool,
+    ) -> Option<Arc<dyn crate::inspect::SheetSource>> {
+        let _ = (css, quirks);
+        None
+    }
+
+    /// The same for a `style` attribute.
+    fn source_block(&self, css: &str, quirks: bool) -> Vec<crate::inspect::SourceDecl> {
+        let _ = (css, quirks);
+        Vec::new()
+    }
+
     /// Whether `value` is a valid value of property `name` (inline style
     /// writes drop invalid values, as in Chrome); `None` when the engine
     /// does not model `name`.

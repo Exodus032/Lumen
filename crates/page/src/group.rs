@@ -18,6 +18,7 @@ use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Origin, Point, Url, site};
 
 use crate::engine::{Outbox, Waker};
+use crate::inspect::Line;
 use crate::host::{HostLink, Reservation};
 
 /// The value of a header without its parameters.
@@ -96,6 +97,8 @@ struct Tab {
     window: Mutex<WindowPlace>,
     /// When a document here last used the user's gesture up.
     gesture_used: Mutex<Option<Instant>>,
+    /// To the developer tools, should they look at the tab.
+    line: Arc<Line>,
 }
 
 /// The place of a discarded tab among the windows connected with it, until
@@ -106,6 +109,7 @@ impl Sleeper {
     /// The tab's new engine is there.
     pub fn wake(&self, out: Outbox, engine: Waker, host: HostLink) -> Place {
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(self.0.history_length()),
             session_storage: Mutex::default(),
@@ -227,6 +231,7 @@ impl Place {
     /// Of a tab's own engine.
     pub fn of_tab(out: Outbox, engine: Waker, host: HostLink) -> Place {
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(1),
             session_storage: Mutex::default(),
@@ -264,6 +269,7 @@ impl Place {
         origin: Origin,
     ) -> Place {
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(0),
             session_storage: Mutex::default(),
@@ -553,6 +559,23 @@ impl Place {
         // everything meant for it by then.)
         if let Some(node) = node(&self.group.lock(), to) {
             node.engine.send(command);
+        }
+    }
+
+    pub fn line(&self) -> Arc<Line> {
+        Arc::clone(&self.tab.line)
+    }
+
+    pub fn parent(&self) -> Option<u32> {
+        self.read(|n| n.parent).flatten()
+    }
+
+    /// Send `command` to every other engine of the tab.
+    pub fn tell_all(&self, command: &EngineCommand) {
+        for n in self.group.lock().iter() {
+            if Arc::ptr_eq(&n.tab, &self.tab) && n.id != self.id {
+                n.engine.send(command.clone());
+            }
         }
     }
 

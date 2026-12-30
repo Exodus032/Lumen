@@ -344,30 +344,36 @@ pub enum ReferrerPolicy {
 }
 
 impl ReferrerPolicy {
+    const ALL: [(&str, ReferrerPolicy); 8] = [
+        ("no-referrer", ReferrerPolicy::NoReferrer),
+        (
+            "no-referrer-when-downgrade",
+            ReferrerPolicy::NoReferrerWhenDowngrade,
+        ),
+        ("same-origin", ReferrerPolicy::SameOrigin),
+        ("origin", ReferrerPolicy::Origin),
+        ("strict-origin", ReferrerPolicy::StrictOrigin),
+        (
+            "origin-when-cross-origin",
+            ReferrerPolicy::OriginWhenCrossOrigin,
+        ),
+        (
+            "strict-origin-when-cross-origin",
+            ReferrerPolicy::StrictOriginWhenCrossOrigin,
+        ),
+        ("unsafe-url", ReferrerPolicy::UnsafeUrl),
+    ];
+
     /// One policy (`referrerpolicy="…"`).
     pub fn parse(text: &str) -> Option<ReferrerPolicy> {
-        const ALL: [(&str, ReferrerPolicy); 8] = [
-            ("no-referrer", ReferrerPolicy::NoReferrer),
-            (
-                "no-referrer-when-downgrade",
-                ReferrerPolicy::NoReferrerWhenDowngrade,
-            ),
-            ("same-origin", ReferrerPolicy::SameOrigin),
-            ("origin", ReferrerPolicy::Origin),
-            ("strict-origin", ReferrerPolicy::StrictOrigin),
-            (
-                "origin-when-cross-origin",
-                ReferrerPolicy::OriginWhenCrossOrigin,
-            ),
-            (
-                "strict-origin-when-cross-origin",
-                ReferrerPolicy::StrictOriginWhenCrossOrigin,
-            ),
-            ("unsafe-url", ReferrerPolicy::UnsafeUrl),
-        ];
         let text = text.trim();
-        let found = ALL.iter().find(|(name, _)| name.eq_ignore_ascii_case(text));
+        let found = Self::ALL.iter().find(|(name, _)| name.eq_ignore_ascii_case(text));
         found.map(|&(_, policy)| policy)
+    }
+
+    pub fn name(self) -> &'static str {
+        let found = Self::ALL.iter().find(|(_, policy)| *policy == self);
+        found.map_or("", |(name, _)| name)
     }
 
     /// The last known policy of a `Referrer-Policy` header.
@@ -551,7 +557,8 @@ impl Initiator {
     }
 }
 
-/// The browser's own pages (any query); they run no script.
+/// The browser's own pages (any query). They run no script, but for the
+/// developer tools in the tab the shell made for them.
 pub fn is_internal_page(url: &Url) -> bool {
     url.scheme() == "about"
         && matches!(
@@ -562,6 +569,7 @@ pub fn is_internal_page(url: &Url) -> bool {
                 | "history"
                 | "downloads"
                 | "credits"
+                | "devtools"
                 | "certificate"
         )
 }
@@ -667,6 +675,71 @@ pub struct Request {
     pub to_file: bool,
     /// Takes the bodies no document shows.
     pub divert: Option<Divert>,
+    /// The developer tools follow it.
+    pub watch: Option<Watch>,
+}
+
+/// A cookie as the developer tools show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieInfo {
+    pub name: String,
+    pub value: String,
+    /// With a leading dot when subdomains get it, too.
+    pub domain: String,
+    pub path: String,
+    /// Unix seconds; `None`: until the browser closes.
+    pub expires: Option<u64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+}
+
+/// Hears of every hop of a request, from the thread that fetches.
+pub trait RequestWatch: Send + Sync {
+    /// It goes out with these headers, all there are.
+    fn sent(&self, url: &Url, method: Method, headers: &[(String, String)]);
+    /// The answer's head came by `protocol` (redirects, too).
+    fn answered(&self, status: u16, headers: &[(String, String)], protocol: &'static str);
+    /// Nothing goes out: the cache has the answer.
+    fn cached(&self);
+    /// What asked for it (`Fetch`, `XHR`) and where script did, as JSON
+    /// frames.
+    fn origin(&self) -> Option<(&'static str, &str)> {
+        None
+    }
+}
+
+/// Of a request script makes while the developer tools look: who asked. They
+/// put their own watch in its place.
+pub struct AskedBy {
+    pub kind: &'static str,
+    pub stack: String,
+}
+
+impl RequestWatch for AskedBy {
+    fn sent(&self, _: &Url, _: Method, _: &[(String, String)]) {}
+    fn answered(&self, _: u16, _: &[(String, String)], _: &'static str) {}
+    fn cached(&self) {}
+    fn origin(&self) -> Option<(&'static str, &str)> {
+        Some((self.kind, &self.stack))
+    }
+}
+
+#[derive(Clone)]
+pub struct Watch(pub Arc<dyn RequestWatch>);
+
+impl PartialEq for Watch {
+    fn eq(&self, other: &Watch) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Watch {}
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Watch")
+    }
 }
 
 /// A part of a body, or why the rest does not come.
@@ -728,6 +801,7 @@ impl Request {
             keepalive: false,
             to_file: false,
             divert: None,
+            watch: None,
         }
     }
 
@@ -1084,6 +1158,11 @@ pub trait Fetcher: Send + Sync {
     /// size limit (→ [`crate::Error::TooLarge`]) and a timeout (→ [`crate::Error::Timeout`]).
     fn fetch(&self, request: &Request) -> Result<Response>;
 
+    /// Whose requests these are without the developer tools' watching.
+    fn plain(&self) -> Option<Arc<dyn Fetcher>> {
+        None
+    }
+
     /// How the last response from `url` (the one requested, before
     /// redirects) came, if it came from the network lately.
     fn timing(&self, request: &Request) -> Option<FetchTiming> {
@@ -1137,6 +1216,18 @@ pub trait Fetcher: Send + Sync {
     /// `client`; `HttpOnly` is refused. The default ignores it.
     fn set_document_cookie(&self, client: &Client, cookie: &str) {
         let _ = (client, cookie);
+    }
+
+    /// The cookies a request to `url` could carry, for the developer tools.
+    fn cookies(&self, url: &Url) -> Vec<CookieInfo> {
+        let _ = url;
+        Vec::new()
+    }
+
+    /// Store what a `Set-Cookie: set_cookie` from `url` itself would, for
+    /// them.
+    fn put_cookie(&self, url: &Url, set_cookie: &str) {
+        let _ = (url, set_cookie);
     }
 
     /// Open a WebSocket: the handshake and all IO run on their own thread,

@@ -154,6 +154,14 @@ impl Fetcher for CountingFetcher {
         self.inner.document_cookies(client)
     }
 
+    fn cookies(&self, url: &Url) -> Vec<lumen_common::net::CookieInfo> {
+        self.inner.cookies(url)
+    }
+
+    fn put_cookie(&self, url: &Url, set_cookie: &str) {
+        self.inner.put_cookie(url, set_cookie);
+    }
+
     fn set_document_cookie(&self, client: &Client, cookie: &str) {
         self.inner.set_document_cookie(client, cookie);
     }

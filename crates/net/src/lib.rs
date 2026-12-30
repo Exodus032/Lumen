@@ -485,6 +485,9 @@ impl NetFetcher {
     fn fetch_http(&self, request: &Request, mut walk: Walk<'_>) -> Result<Response> {
         let key = Self::cache_key(request, &walk);
         if let Some(hit) = self.cached(request, &mut walk, &key) {
+            if let Some(watch) = &request.watch {
+                watch.0.cached();
+            }
             return Ok(hit);
         }
         let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
@@ -595,7 +598,13 @@ impl NetFetcher {
                 partition: &partition,
             };
             let started = Instant::now();
+            if let Some(watch) = &request.watch {
+                watch.0.sent(&walk.url, walk.method, &exchange.headers);
+            }
             let hop = self.send(&exchange, buffered)?;
+            if let Some(watch) = &request.watch {
+                watch.0.answered(hop.status, &hop.headers, hop.protocol());
+            }
             let sent = exchange.headers;
             if with_cookies {
                 let context = walk.site_context();
@@ -644,11 +653,7 @@ impl NetFetcher {
     ) {
         let text = |name: &str| hop.header(name).map(str::to_owned);
         let timing = FetchTiming {
-            protocol: match hop.body {
-                HopBody::H1(_) | HopBody::H1Coded(..) => "http/1.1",
-                HopBody::H2(_) => "h2",
-                HopBody::H3(_) => "h3",
-            },
+            protocol: hop.protocol(),
             request: sent,
             response: Instant::now(),
             redirects,
@@ -1062,6 +1067,15 @@ enum HopBody {
 }
 
 impl Hop {
+    /// Its ALPN name.
+    fn protocol(&self) -> &'static str {
+        match self.body {
+            HopBody::H1(_) | HopBody::H1Coded(..) => "http/1.1",
+            HopBody::H2(_) => "h2",
+            HopBody::H3(_) => "h3",
+        }
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -1325,6 +1339,9 @@ impl NetFetcher {
         if !request.to_file
             && let Some(hit) = self.cached(request, &mut walk, &key)
         {
+            if let Some(watch) = &request.watch {
+                watch.0.cached();
+            }
             return stream_buffered(hit, out);
         }
         let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
@@ -1454,6 +1471,14 @@ impl Fetcher for NetFetcher {
         }
         let context = client.site_context(&client.url);
         self.jar().header(&client.url, context, false)
+    }
+
+    fn cookies(&self, url: &Url) -> Vec<lumen_common::net::CookieInfo> {
+        self.jar().shown(url)
+    }
+
+    fn put_cookie(&self, url: &Url, set_cookie: &str) {
+        self.jar().set(set_cookie, url, SiteContext::Strict);
     }
 
     /// Store one script-written cookie (`document.cookie = "a=b; Path=/"`)

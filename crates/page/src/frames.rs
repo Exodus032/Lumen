@@ -501,7 +501,7 @@ struct FrameSink {
 
 impl EventSink for FrameSink {
     fn send(&self, _tab: TabId, event: EngineEvent) {
-        if matches!(event, EngineEvent::Console(_)) {
+        if matches!(event, EngineEvent::Console(_) | EngineEvent::Inspect(_)) {
             return self.out.emit(event);
         }
         let _ = self.events.send(event);

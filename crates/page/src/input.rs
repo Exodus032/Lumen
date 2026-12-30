@@ -149,6 +149,9 @@ fn split_at(st: &DocState, element: NodeId, pos: Point) -> Option<Border> {
 
 impl Engine {
     pub(crate) fn input(&mut self, event: InputEvent) {
+        if self.inspector.is_some() && self.picks(&event) {
+            return;
+        }
         if self.locked_input(&event) || self.route_to_frame(&event) {
             return;
         }
