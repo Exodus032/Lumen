@@ -1331,6 +1331,9 @@ impl Engine {
     /// `javascript` preference is on now, and the URL is not one of the
     /// privileged internal pages (PLAN.md §10.5), which never get a context.
     pub(crate) fn scripting_for(&self, url: &Url) -> bool {
+        if self.is_tools {
+            return self.services.script.is_some() && crate::tools::is_tools_page(url);
+        }
         if let Some(forced) = self.frame_scripting {
             return forced && self.services.script.is_some();
         }

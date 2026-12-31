@@ -2994,6 +2994,42 @@ fn overflow_scroll_paints_classic_scrollbars() {
     );
 }
 
+/// In the dark color scheme the thumb is lighter than the track, in the
+/// light one darker.
+#[test]
+fn scrollbars_follow_the_color_scheme() {
+    let bars = |color_scheme| {
+        let mut tb = TreeBuilder::new();
+        let root = tb.block(None, bg(Color::WHITE), r(0.0, 0.0, 800.0, 600.0));
+        let style = ComputedStyle {
+            display: Display::Block,
+            overflow_x: Overflow::Hidden,
+            overflow_y: Overflow::Scroll,
+            color_scheme,
+            ..ComputedStyle::default()
+        };
+        let scroller = tb.block(Some(root), style, r(10.0, 10.0, 200.0, 100.0));
+        let node = tb.tree.fragments[scroller.index()].node.unwrap();
+        tb.tree
+            .scroll_overflow
+            .insert(node, r(10.0, 10.0, 200.0, 400.0));
+        let list = tb.build();
+        let bar: Vec<u8> = list
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Rect { rect, color, .. } if rect.width == 15.0 => Some(color.r),
+                _ => None,
+            })
+            .collect();
+        <[u8; 2]>::try_from(bar).expect("a track and a thumb")
+    };
+    let [track, thumb] = bars(ColorScheme::Light);
+    assert!(track > thumb);
+    let [track, thumb] = bars(ColorScheme::Dark);
+    assert!(track < thumb);
+}
+
 /// A scroller whose track is shorter than the 20 px minimum thumb gets a
 /// thumb no longer than the track (SoundCloud's 15 px tall scrollers
 /// panicked painting it).

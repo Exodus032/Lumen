@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
+use lumen_common::json::Json;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey, PictureInPictureNews};
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::patience;
@@ -1707,6 +1708,56 @@ impl ScriptContext for JsContext {
             }
         })
         .unwrap_or_else(|| Err("JavaScript context is unavailable".to_owned()))
+    }
+
+    fn inspect_start(&mut self) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "loadChunk", ("inspect",));
+            self.call::<_, ()>(ctx, i, "toolsStart", ());
+        });
+    }
+
+    fn inspect(&mut self, json: &str) {
+        let Some(msg) = Json::parse(json) else { return };
+        let (Some(id), Some(method)) = (msg.num("id"), msg.str("method")) else {
+            return;
+        };
+        let none = Json::Obj(Vec::new());
+        let params = msg.get("params").unwrap_or(&none);
+        let node = params.num("nodeId").unwrap_or(0.0);
+        if method != "Runtime.evaluate" {
+            let what = params.num("objectId").unwrap_or(node);
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "toolsAsk", (id, method, what)));
+            return;
+        }
+        let source = params.str("expression").unwrap_or_default();
+        self.run_with(self.shared.limits.script_timeout, |ctx, i| {
+            let Some(source) = self.call::<_, String>(ctx, i, "toolsBefore", (node, source)) else {
+                return;
+            };
+            let mut options = EvalOptions::default();
+            options.strict = false;
+            options.promise = source.contains("await");
+            let later = options.promise;
+            let (value, threw) = match ctx.eval_with_options::<Value, _>(source, options) {
+                Ok(value) => (value, false),
+                Err(_) => (ctx.catch(), true),
+            };
+            self.call::<_, ()>(ctx, i, "toolsAfter", (id, value, threw, later));
+        });
+    }
+
+    fn inspect_stop(&mut self) {
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "toolsStop", ()));
+    }
+
+    fn be_tools(&mut self) {
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "loadChunk", ("toolspage",)));
+    }
+
+    fn tools_messages(&mut self, messages: &[lumen_common::inspect::ToolsMessage]) {
+        let list: Vec<String> = messages.iter().filter_map(|m| m.to_json()).collect();
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "toolsTell", (list,)));
     }
 
     fn security_violation(&mut self, violation: &lumen_common::csp::Violation) {

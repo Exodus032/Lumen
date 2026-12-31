@@ -1481,6 +1481,7 @@ impl Card {
             shown: shared.surface.0.shown(),
             late: self.pace.late,
             rate: self.pace.rate,
+            lasting: self.pace.lasting,
             brief: (shared.silent() || !shared.has_audio.load(Ordering::Acquire))
                 && shared.duration_opt().is_some_and(|d| d < BRIEF_SECONDS),
             heavy: matches!(codec, Codec::Hevc { .. }),

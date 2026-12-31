@@ -1052,6 +1052,11 @@ impl ApplicationHandler<UserEvent> for Browser {
                     }
                 }
                 let Some(idx) = self.windows.iter().position(|w| w.tabs.has_tab(tab)) else {
+                    // (Or it is the page of a window's developer tools.)
+                    let mut windows = self.windows.iter_mut();
+                    if let Some(w) = windows.find(|w| w.tools.is_page(tab)) {
+                        w.tools_event(tab, epoch, event);
+                    }
                     return;
                 };
                 if let EngineEvent::PictureInPicture(wanted) = event {
@@ -1255,7 +1260,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         }
         for w in &mut self.windows {
             deadline = [deadline, w.about_to_wait(now)].into_iter().flatten().min();
-            live += w.tabs.live_count();
+            live += w.tabs.live_count() + w.tools.count();
             live_web += w.tabs.live_web_count();
             if let Some(at) = w.tabs.take_freed() {
                 self.compaction.follow(at);

@@ -123,6 +123,9 @@ fn custom() -> Settings {
         discard_after_minutes: 0,
         throttle_background: false,
         hardware_video: false,
+        tools_place: lumen_common::inspect::ToolsPlace::Right,
+        tools_width: 0,
+        tools_height: 0,
         unknown: vec![("from_the_future".into(), "x".into())],
     }
 }

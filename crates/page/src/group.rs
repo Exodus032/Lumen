@@ -20,6 +20,7 @@ use lumen_common::{Origin, Point, Url, site};
 use crate::abroad::{self, Window, Word};
 use crate::engine::{Outbox, Waker};
 use crate::host::{HostLink, Reservation};
+use crate::inspect::Line;
 
 /// The value of a header without its parameters.
 fn token<'a>(response: &'a Response, name: &str) -> &'a str {
@@ -103,6 +104,8 @@ struct Tab {
     window: Mutex<WindowPlace>,
     /// When a document here last used the user's gesture up.
     gesture_used: Mutex<Option<Instant>>,
+    /// To the developer tools, should they look at the tab.
+    line: Arc<Line>,
 }
 
 /// The place of a discarded tab among the windows connected with it, until
@@ -113,6 +116,7 @@ impl Sleeper {
     /// The tab's new engine is there.
     pub fn wake(&self, out: Outbox, engine: Waker, host: HostLink) -> Place {
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(self.0.history_length()),
             session_storage: Mutex::default(),
@@ -273,8 +277,10 @@ pub(crate) fn away(id: u32) {
 
 /// Of a tab whose page is in another process.
 fn far_tab(id: u32, length: u32) -> Arc<Tab> {
+    let out = abroad::far(id);
     Arc::new(Tab {
-        out: abroad::far(id),
+        line: Line::new(out.clone()),
+        out,
         length: AtomicU32::new(length),
         session_storage: Mutex::default(),
         window: Mutex::default(),
@@ -405,6 +411,7 @@ impl Place {
     /// Of a tab's own engine.
     pub fn of_tab(out: Outbox, engine: Waker, host: HostLink) -> Place {
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(1),
             session_storage: Mutex::default(),
@@ -442,6 +449,7 @@ impl Place {
         origin: Origin,
     ) -> Place {
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(0),
             session_storage: Mutex::default(),
@@ -534,6 +542,7 @@ impl Place {
     ) -> Place {
         let place = Place::from_abroad(windows, id, engine, host);
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(place.history_length()),
             session_storage: Mutex::default(),
@@ -806,6 +815,28 @@ impl Place {
         // everything meant for it by then.)
         if let Some(node) = node(&self.group.lock(), to) {
             node.engine.send(command);
+        }
+    }
+
+    /// Whether the developer tools look at the tab.
+    pub fn inspected(&self) -> bool {
+        self.tab.line.on()
+    }
+
+    pub fn line(&self) -> Arc<Line> {
+        Arc::clone(&self.tab.line)
+    }
+
+    pub fn parent(&self) -> Option<u32> {
+        self.read(|n| n.parent).flatten()
+    }
+
+    /// Send `command` to every other engine of the tab.
+    pub fn tell_all(&self, command: &EngineCommand) {
+        for n in self.group.lock().iter() {
+            if Arc::ptr_eq(&n.tab, &self.tab) && n.id != self.id {
+                n.engine.send(command.clone());
+            }
         }
     }
 

@@ -756,6 +756,27 @@ impl TabManager {
         }
     }
 
+    /// Another manager with the same surroundings, but `history` and engines
+    /// of its own kind: for the developer tools' page.
+    pub(crate) fn beside(
+        &self,
+        spawner: impl FnOnce(Arc<dyn TabSpawner>) -> Arc<dyn TabSpawner>,
+        history: SharedHistory,
+        viewport: Size,
+        scale: f32,
+    ) -> TabManager {
+        let mut other = TabManager::new(
+            spawner(Arc::clone(&self.spawner)),
+            Arc::clone(&self.deliver),
+            history,
+            Arc::clone(&self.clipboard),
+            viewport,
+            scale,
+        );
+        other.set_color_scheme(self.color_scheme);
+        other
+    }
+
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
     }
@@ -2310,6 +2331,17 @@ impl TabManager {
         Some((t.engine.clone()?, i == self.active))
     }
 
+    /// The engine `tab` has now, and its number.
+    pub(crate) fn engine_now(&self, tab: TabId) -> Option<(u64, Sender<EngineCommand>)> {
+        let t = self.tabs.iter().find(|t| t.id == tab)?;
+        Some((t.epoch, t.engine.clone()?))
+    }
+
+    /// The active tab is shown, or hidden with the window's other content.
+    pub(crate) fn set_shown(&mut self, shown: bool) {
+        self.send_active(EngineCommand::SetVisible(shown));
+    }
+
     /// Send `cmd` to the active tab's engine (OS file drags).
     pub fn send_active(&mut self, cmd: EngineCommand) {
         if let Some(t) = self.tabs.get_mut(self.active) {
@@ -3056,6 +3088,8 @@ impl TabManager {
                 eprintln!("{}", console_line(tab, &message));
                 false
             }
+            // (The app's: `app_tools`.)
+            EngineEvent::Inspect(_) | EngineEvent::Tools(_) => false,
             EngineEvent::Dialog(request) => {
                 // "example.com says"; file:/data:/about: pages: "This page says".
                 let origin = match &t.origin {

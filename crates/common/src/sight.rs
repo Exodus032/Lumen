@@ -486,7 +486,7 @@ impl BoxIndex {
             );
             let covers = |at: Point| {
                 let at = Point::new(at.x + scene.scroll.x, at.y + scene.scroll.y);
-                tree.hit_test_detail(at, scene.scroll)
+                tree.hit_test_detail(at, scene.scroll, scene.geometry)
                     .is_some_and(|h| !inside(h.fragment.index()))
             };
             let corners = scene.corners(k);

@@ -109,11 +109,22 @@ use lumen_common::style::{
 /// Default canvas color when the root's used color scheme is dark.
 pub const DARK_CANVAS: Color = Color::rgb(0x12, 0x12, 0x12);
 
-/// Classic scrollbar track/thumb (light theme).
-const SCROLLBAR_TRACK: Color = Color::rgb(0xf1, 0xf1, 0xf1);
-const SCROLLBAR_THUMB: Color = Color::rgb(0xc1, 0xc1, 0xc1);
-/// Overlay scrollbar thumb (`overflow: auto`, see the module docs).
-const OVERLAY_THUMB: Color = Color::rgba(0x00, 0x00, 0x00, 0x55);
+/// Classic scrollbar track and thumb, and the overlay scrollbar's thumb
+/// (`overflow: auto`, see the module docs), by the box's used color scheme.
+fn scrollbar_colors(scheme: ColorScheme) -> [Color; 3] {
+    match scheme {
+        ColorScheme::Light => [
+            Color::rgb(0xf1, 0xf1, 0xf1),
+            Color::rgb(0xc1, 0xc1, 0xc1),
+            Color::rgba(0x00, 0x00, 0x00, 0x55),
+        ],
+        ColorScheme::Dark => [
+            Color::rgb(0x2c, 0x2c, 0x2c),
+            Color::rgb(0x9f, 0x9f, 0x9f),
+            Color::rgba(0xff, 0xff, 0xff, 0x55),
+        ],
+    }
+}
 /// Overlay scrollbar thickness.
 const OVERLAY_WIDTH: f32 = 8.0;
 
@@ -127,7 +138,8 @@ pub(crate) fn build(tree: &LayoutTree, capacity: usize) -> DisplayList {
         patch::forget();
         return DisplayList::new(tree.document_size, Color::WHITE);
     };
-    let mut builder = Builder::new(tree, root);
+    let geometry = GeometryTables::default();
+    let mut builder = Builder::new(tree, root, &geometry);
     builder.init_all();
     builder.list.items.reserve_exact(capacity);
     builder.paint_stacking_context(root.0);
@@ -140,7 +152,8 @@ pub(crate) fn build_without(tree: &LayoutTree, omit: &dyn Fn(NodeId) -> bool) ->
     let Some(root) = tree.root.filter(|r| r.index() < tree.fragments.len()) else {
         return DisplayList::new(tree.document_size, Color::WHITE);
     };
-    let mut b = Builder::new(tree, root);
+    let geometry = GeometryTables::default();
+    let mut b = Builder::new(tree, root, &geometry);
     b.omit = (0..tree.fragments.len() as u32)
         .filter(|&i| b.is_box(i) && b.frag(i).node.is_some_and(omit))
         .collect();
@@ -160,7 +173,8 @@ pub(crate) fn build_subset(
     inside: &dyn Fn(NodeId) -> bool,
 ) -> Option<(DisplayList, Rect)> {
     let root = tree.root.filter(|r| r.index() < tree.fragments.len())?;
-    let mut b = Builder::new(tree, root);
+    let geometry = GeometryTables::default();
+    let mut b = Builder::new(tree, root, &geometry);
     b.init_all();
     // Viewport-fixed content is painted where layout put it, like the rest.
     b.fixed = None;
@@ -363,7 +377,7 @@ struct Builder<'a> {
     /// transformed).
     transforms: Option<Vec<AxisTransform>>,
     /// The layers drawn through a map.
-    planes: Option<Planes>,
+    planes: Option<&'a Planes>,
     /// Fragments left out with their subtrees, ascending.
     omit: Vec<u32>,
     /// Fragments hidden by `position-visibility`.
@@ -382,12 +396,12 @@ struct Builder<'a> {
     calls: u32,
     /// Fragments painted at the viewport (`position: fixed` with no
     /// transformed ancestor); `None` when there are none.
-    fixed: Option<Vec<bool>>,
+    fixed: Option<&'a [bool]>,
     /// Fragment is a top-layer root (see [`LayoutTree::top_layer`]).
     top: Vec<bool>,
     /// Per-fragment paint translation from inner scroll offsets and sticky
     /// displacements (`LayoutTree::scroll_shifts`), `None` when nothing moves.
-    shift: Option<Vec<Point>>,
+    shift: Option<&'a [Point]>,
     /// Translation applied to the items being emitted (of the fragment
     /// [`Self::enter`] entered).
     item_shift: Point,
@@ -401,7 +415,7 @@ struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     /// A builder with no fragment initialized yet ([`Self::init`]).
-    fn new(tree: &'a LayoutTree, root: FragmentId) -> Builder<'a> {
+    fn new(tree: &'a LayoutTree, root: FragmentId, geometry: &'a GeometryTables) -> Builder<'a> {
         let n = tree.fragments.len();
         let (background, canvas_source) = canvas_background(tree, root);
         let mut top = vec![false; n];
@@ -426,17 +440,17 @@ impl<'a> Builder<'a> {
             chain: Vec::new(),
             transforms: (!tree.transforms.is_empty()).then(|| vec![AxisTransform::IDENTITY; n]),
             omit: Vec::new(),
-            out_of_sight: tree.hidden_by_anchor(&GeometryTables::default()),
-            planes: GeometryTables::default().into_planes(tree),
+            out_of_sight: tree.hidden_by_anchor(geometry),
+            planes: geometry.planes(tree),
             in_scene: false,
             scenes: 0,
             xf: AxisTransform::IDENTITY,
             units: Vec::new(),
             pushes: Vec::new(),
             calls: 0,
-            fixed: tree.viewport_fixed(),
+            fixed: geometry.fixed(tree),
             top,
-            shift: tree.scroll_shifts(),
+            shift: geometry.shifts(tree),
             item_shift: Point::ZERO,
             isolate: None,
             watched: patch::watched(),
@@ -532,7 +546,7 @@ impl<'a> Builder<'a> {
             parent_opacity
         };
         let frag = i as u32;
-        let planes = self.planes.as_ref();
+        let planes = self.planes;
         if planes.is_some_and(|t| t.is_hidden(frag)) || self.out_of_sight.contains(&frag) {
             self.opacity[i] = 0.0;
         }
@@ -545,7 +559,7 @@ impl<'a> Builder<'a> {
                 };
                 let at = tree.transforms.partition_point(|(id, _)| id.index() < i);
                 let own = tree.transforms.get(at).filter(|(id, _)| id.index() == i);
-                t[i] = plane_transform(i, p, own.map(|(_, t)| t), &base, self.shift.as_deref());
+                t[i] = plane_transform(i, p, own.map(|(_, t)| t), &base, self.shift);
                 t[i]
             }
             None => AxisTransform::IDENTITY,
@@ -944,7 +958,7 @@ impl<'a> Builder<'a> {
         self.in_scene = true;
         let mut parts = Vec::new();
         self.scene_parts(i, &mut parts);
-        if let Some(planes) = &self.planes {
+        if let Some(planes) = self.planes {
             parts = planes.sort(parts);
         }
         for (c, part) in parts {
@@ -975,7 +989,7 @@ impl<'a> Builder<'a> {
             let scene = |t: &Planes| t.scene_of(c).is_some();
             if !self.is_stacking_context(c) {
                 parts.push((c, ScenePart::Atomic));
-            } else if self.planes.as_ref().is_some_and(scene) {
+            } else if self.planes.is_some_and(scene) {
                 self.scene_parts(c, parts);
             } else {
                 parts.push((c, ScenePart::Context));
@@ -995,7 +1009,7 @@ impl<'a> Builder<'a> {
     /// `position: fixed` element): the rasterizer shifts the viewport
     /// origin there, so nested fixed elements need no marker of their own.
     fn fixed_root(&self, i: u32) -> bool {
-        let Some(fixed) = &self.fixed else {
+        let Some(fixed) = self.fixed else {
             return false;
         };
         let p = self.parent[i as usize];
@@ -1199,6 +1213,7 @@ impl<'a> Builder<'a> {
         if f.style.scrollbar_width == ScrollbarWidth::None {
             return;
         }
+        let [track_color, thumb, overlay_thumb] = scrollbar_colors(f.style.color_scheme);
         let offset = self.tree.scroll.offset(node);
         let (gutter_v, gutter_h) = f.style.scrollbar_gutters();
         let (vbar, hbar) = (gutter_v > 0.0, gutter_h > 0.0);
@@ -1220,7 +1235,7 @@ impl<'a> Builder<'a> {
                             gutter_v,
                             (pad.height - gutter_h).max(0.0),
                         ),
-                        color: SCROLLBAR_TRACK,
+                        color: track_color,
                         radii: CornerRadii::ZERO,
                     },
                 );
@@ -1235,7 +1250,7 @@ impl<'a> Builder<'a> {
                             (pad.width - gutter_v).max(0.0),
                             gutter_h,
                         ),
-                        color: SCROLLBAR_TRACK,
+                        color: track_color,
                         radii: CornerRadii::ZERO,
                     },
                 );
@@ -1265,7 +1280,7 @@ impl<'a> Builder<'a> {
             } else {
                 0.0
             };
-            let color = if vbar { SCROLLBAR_THUMB } else { OVERLAY_THUMB };
+            let color = if vbar { thumb } else { overlay_thumb };
             self.emit(
                 clip,
                 DisplayItem::Rect {
@@ -1291,7 +1306,7 @@ impl<'a> Builder<'a> {
             } else {
                 0.0
             };
-            let color = if hbar { SCROLLBAR_THUMB } else { OVERLAY_THUMB };
+            let color = if hbar { thumb } else { overlay_thumb };
             self.emit(
                 clip,
                 DisplayItem::Rect {
@@ -1328,7 +1343,6 @@ impl<'a> Builder<'a> {
             return Point::ZERO;
         }
         self.shift
-            .as_ref()
             .and_then(|s| s.get(i as usize))
             .copied()
             .unwrap_or(Point::ZERO)
