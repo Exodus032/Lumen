@@ -14,8 +14,8 @@ use lumen_common::farewell::Hold;
 use lumen_common::fetch::{method_name, safelisted_request_header, visible_headers};
 use lumen_common::integrity::Integrity;
 use lumen_common::net::{
-    CacheMode, Client, Credentials, Destination, Fetcher, Initiator, Method, Mode, Redirect,
-    Request, ResponseHead, Tainting,
+    AskedBy, CacheMode, Client, Credentials, Destination, Fetcher, Initiator, Method, Mode,
+    Redirect, Request, ResponseHead, Tainting, Watch,
 };
 use lumen_common::{Origin, Url};
 
@@ -39,6 +39,8 @@ pub(crate) struct ScriptRequest {
     pub referrer: Option<String>,
     /// It outlives the document.
     pub keepalive: bool,
+    /// For the developer tools: `Fetch` or `XHR` and where that was called.
+    pub by: Option<String>,
 }
 
 /// Bytes the bodies of a document's `keepalive` requests may have together.
@@ -200,6 +202,13 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
     if let (Some(integrity), _) = Integrity::parse(&req.integrity) {
         request.set_integrity(integrity.into());
     }
+    request.watch = req.by.as_deref().map(|by| {
+        let (kind, place) = by.split_once(' ').unwrap_or((by, ""));
+        Watch(Arc::new(AskedBy {
+            kind: if kind == "XHR" { "XHR" } else { "Fetch" },
+            place: place.to_owned(),
+        }))
+    });
     Ok(request)
 }
 
@@ -336,6 +345,7 @@ mod tests {
             referrer_policy: None,
             referrer: None,
             keepalive: false,
+            by: None,
         }
     }
 

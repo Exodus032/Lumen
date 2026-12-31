@@ -34,6 +34,7 @@
 //! - `theme`    — chrome themes and palettes (phase 4).
 //! - `settings` — user settings and `settings.tsv` (phase 4).
 //! - `menus`    — what the toolbar, tab, omnibox and site menus offer.
+//! - `tools`    — the developer tools' page and its line to the tab (F12).
 //! - `newtab`   — the themed `about:newtab` page (phase 4).
 //! - `sys`      — the shell's only `unsafe` code: Win32 calls (phase 4).
 
@@ -84,13 +85,14 @@ pub mod proxy;
 pub mod secure_dns;
 mod session;
 pub mod settings;
-pub mod site_processes;
 mod share;
+pub mod site_processes;
 mod suggest;
 #[allow(unsafe_code)]
 mod sys;
 pub mod tabs;
 pub mod theme;
+pub mod tools;
 mod zoom;
 
 use std::sync::Arc;

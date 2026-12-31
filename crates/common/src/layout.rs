@@ -675,7 +675,7 @@ impl LayoutTree {
     /// Fragment `i`'s border box moved by the scroll offsets around it, but
     /// not transformed.
     pub fn shifted_rect_in(&self, i: usize, geometry: &GeometryTables) -> Rect {
-        let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
+        let shifts = geometry.shifts(self);
         shift_rect(
             &self.fragments[i].rect,
             shifts.as_ref().and_then(|s| s.get(i)),
@@ -691,7 +691,7 @@ impl LayoutTree {
     /// painted.
     pub fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
         let (axis, planes) = geometry.maps(self);
-        let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
+        let shifts = geometry.shifts(self);
         let rect = match axis {
             Some(axis) => axis[i].apply_rect(rect),
             None => shift_rect(rect, shifts.as_ref().and_then(|s| s.get(i))),
@@ -709,7 +709,7 @@ impl LayoutTree {
         let own = match axis {
             Some(axis) => Projective::of_axis(&axis[i]),
             None => {
-                let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
+                let shifts = geometry.shifts(self);
                 let by = shifts.as_ref().and_then(|s| s.get(i)).copied();
                 let by = by.unwrap_or(Point::ZERO);
                 Projective::of_axis(&AxisTransform {
@@ -728,9 +728,7 @@ impl LayoutTree {
     /// Whether fragment `i` is fixed to the viewport.
     pub fn viewport_fixed_in(&self, i: usize, geometry: &GeometryTables) -> bool {
         geometry
-            .fixed
-            .get_or_init(|| self.viewport_fixed())
-            .as_ref()
+            .fixed(self)
             .is_some_and(|v| v.get(i).copied().unwrap_or(false))
     }
 
@@ -904,7 +902,7 @@ impl LayoutTree {
         let Some(i) = geometry.fragments_of(self, node).next() else {
             return;
         };
-        let fixed = geometry.fixed.get_or_init(|| self.viewport_fixed());
+        let fixed = geometry.fixed(self);
         if fixed
             .as_ref()
             .is_some_and(|v| v.get(i).copied().unwrap_or(false))
@@ -1045,43 +1043,42 @@ impl LayoutTree {
     /// Inner scroll containers shift their content by [`LayoutTree::scroll`]
     /// exactly as paint does ([`Self::scroll_shifts`]).
     pub fn hit_test_at(&self, point: Point, scroll: Point) -> Option<NodeId> {
-        self.hit_test_detail(point, scroll).map(|h| h.node)
+        self.hit_test_detail(point, scroll, &GeometryTables::default())
+            .map(|h| h.node)
     }
 
     /// [`Self::hit_test_at`] with the fragment that was hit and the point in
     /// its untransformed layout coordinates (for hit testing inside
     /// replaced content, e.g. the shapes of an inline `<svg>`).
-    pub fn hit_test_detail(&self, point: Point, scroll: Point) -> Option<FragmentHit> {
+    pub fn hit_test_detail(
+        &self,
+        point: Point,
+        scroll: Point,
+        geometry: &GeometryTables,
+    ) -> Option<FragmentHit> {
         let n = self.fragments.len();
         if n == 0 {
             return None;
         }
-        let fixed = self.viewport_fixed();
+        let fixed = geometry.fixed(self);
+        let shifts = geometry.shifts(self);
+        let (axis, planes) = geometry.maps(self);
+        let hidden = self.hidden_by_anchor(geometry);
         HIT_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             let HitScratch {
                 parent,
                 order,
-                shifts,
-                scroll: scroll_scratch,
                 buffers,
                 entries,
             } = &mut *scratch;
-            // Per-fragment inner-scroll translations, into a recycled buffer
-            // (paint's clip-chain rules; `None` when nothing scrolls).
-            let scroll_shifts = self
-                .scroll_shifts_into(shifts, scroll_scratch)
-                .then_some(shifts.as_slice());
             self.paint_parents(parent);
-            let axis = self.plane_transforms(parent, scroll_shifts);
-            let planes = Planes::new(self, parent, axis.as_deref(), scroll_shifts);
-            let hidden = self.hidden_by_anchor(&GeometryTables::default());
             let maps = PointMaps {
                 scroll,
-                fixed: fixed.as_deref(),
-                axis: axis.as_deref(),
-                shifts: scroll_shifts,
-                planes: planes.as_ref(),
+                fixed,
+                axis,
+                shifts,
+                planes,
                 hidden: &hidden,
             };
             // Fragments in painting order (bottom to top), duplicates allowed:
@@ -1092,7 +1089,7 @@ impl LayoutTree {
                 let mut walk = PaintOrder {
                     tree: self,
                     parent,
-                    planes: planes.as_ref(),
+                    planes,
                     order,
                     buffers,
                     entries,
@@ -1219,35 +1216,44 @@ impl LayoutTree {
     /// transformed ancestor, and everything inside such an element). `None`
     /// when the document has no viewport-fixed content.
     pub fn viewport_fixed(&self) -> Option<Vec<bool>> {
-        if !self
-            .fragments
-            .iter()
-            .any(|f| f.style.position == Position::Fixed)
-        {
-            return None;
-        }
+        /// Reached from the root.
+        const SEEN: u8 = 1;
+        /// Inside a fixed element.
+        const INSIDE: u8 = 2;
+        /// A transform is above it.
+        const TRANSFORMED: u8 = 4;
         let n = self.fragments.len();
-        let mut fixed = vec![false; n];
-        let mut any = false;
-        let root = self.root?;
-        // (fragment, inside a fixed element, a transform is above it)
-        let mut stack = vec![(root, false, false)];
-        while let Some((id, inside, transformed)) = stack.pop() {
-            let i = id.index();
-            let Some(f) = self.fragments.get(i) else {
-                continue;
-            };
+        let mut above = vec![0u8; n];
+        let mut fixed = Vec::new();
+        *above.get_mut(self.root?.index())? = SEEN;
+        for (i, f) in self.fragments.iter().enumerate() {
+            let mut here = above[i];
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
-            let root_fixed = is_box && f.style.position == Position::Fixed && !transformed;
-            let here = inside || root_fixed;
-            fixed[i] = here;
-            any |= here;
-            let below_transformed = transformed || (is_box && f.style.contains_out_of_flow());
-            for &c in f.children.iter().rev() {
-                stack.push((c, here, below_transformed));
+            if here == 0 || here == SEEN && f.children.is_empty() && !is_box {
+                // (Most: text in the flow.)
+                continue;
+            }
+            if is_box {
+                if f.style.position == Position::Fixed && here & TRANSFORMED == 0 {
+                    here |= INSIDE;
+                }
+                if f.style.contains_out_of_flow() {
+                    here |= TRANSFORMED;
+                }
+            }
+            if here & INSIDE != 0 {
+                if fixed.is_empty() {
+                    fixed = vec![false; n];
+                }
+                fixed[i] = true;
+            }
+            for c in &f.children {
+                if c.index() > i && c.index() < n {
+                    above[c.index()] = here;
+                }
             }
         }
-        any.then_some(fixed)
+        (!fixed.is_empty()).then_some(fixed)
     }
 
     /// The first fragment generated by `node` (e.g. to scroll to `#anchor`).
@@ -1491,8 +1497,8 @@ impl LayoutTree {
             .iter()
             .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
         let areas = geometry.overflow.get_or_init(|| {
-            let fixed = geometry.fixed.get_or_init(|| self.viewport_fixed());
-            overflow_areas(&self.fragments, fixed.as_deref(), self.root)
+            let fixed = geometry.fixed(self);
+            overflow_areas(&self.fragments, fixed, self.root)
         });
         let (area, padding) = (areas.get(i)?, self.fragments[i].padding_box());
         Some(Size::new(
@@ -1524,27 +1530,28 @@ impl LayoutTree {
     /// subtracting it. Fixed fragments and absolutely positioned ones whose
     /// containing block escapes a scroller are unaffected, matching paint's
     /// clip chains. `None` when no inner scroll offset is set.
-    ///
-    /// Allocates; hot callers pass recycled buffers to
-    /// [`Self::scroll_shifts_into`].
     pub fn scroll_shifts(&self) -> Option<Vec<Point>> {
-        let mut own = Vec::new();
-        let mut scratch = ScrollScratch::default();
-        self.scroll_shifts_into(&mut own, &mut scratch)
-            .then_some(own)
+        self.scroll_shifts_in(
+            self.viewport_fixed().as_deref(),
+            &mut ScrollScratch::default(),
+        )
     }
 
-    /// [`Self::scroll_shifts`] filling caller-provided buffers; `false`
-    /// (leaving `own` empty) when no inner scroll offset is set.
-    pub fn scroll_shifts_into(&self, own: &mut Vec<Point>, scratch: &mut ScrollScratch) -> bool {
-        own.clear();
+    /// [`Self::scroll_shifts`] with [`Self::viewport_fixed`] known, leaving
+    /// what it found out about sticky boxes in `scratch`.
+    fn scroll_shifts_in(
+        &self,
+        fixed: Option<&[bool]>,
+        scratch: &mut ScrollScratch,
+    ) -> Option<Vec<Point>> {
+        let mut own = Vec::new();
         let sticky_any = self.fragments.iter().any(|f| {
             !matches!(f.kind, FragmentKind::Text(_)) && f.style.position == Position::Sticky
         });
         let anchored_scroll = !self.anchored.is_empty()
             && (!self.scroll.offsets.is_empty() || self.scroll.document != Point::ZERO);
         if self.scroll.offsets.is_empty() && !sticky_any && !anchored_scroll {
-            return false;
+            return None;
         }
         let n = self.fragments.len();
         let ScrollScratch {
@@ -1577,8 +1584,6 @@ impl LayoutTree {
         }
         // Trans**lations**: painting moves content by the negative of the
         // offsets, and by sticky displacements.
-        let fixed = self.viewport_fixed();
-        own.clear();
         own.resize(n, Point::ZERO);
         child.clear();
         child.resize(n, Point::ZERO);
@@ -1601,11 +1606,11 @@ impl LayoutTree {
                 own[i] = pc;
                 continue;
             }
-            let fixed_here = fixed.as_ref().is_some_and(|v| v[i]);
+            let fixed_here = fixed.is_some_and(|v| v[i]);
             // Only the fixed subtree's root ignores its ancestors' inner
             // scroll offsets; inside it (dialogs, popup menus) scroll
             // containers still move their content.
-            let fixed_parent = p != u32::MAX && fixed.as_ref().is_some_and(|v| v[p as usize]);
+            let fixed_parent = p != u32::MAX && fixed.is_some_and(|v| v[p as usize]);
             let transformed = is_box && f.style.contains_out_of_flow();
             let mut shift = if fixed_here && !fixed_parent {
                 pf
@@ -1630,9 +1635,9 @@ impl LayoutTree {
             fix[i] = if transformed { child[i] } else { pf };
         }
         if anchored_scroll {
-            self.follow_anchors(parent, fixed.as_deref(), own);
+            self.follow_anchors(parent, fixed, &mut own);
         }
-        true
+        Some(own)
     }
 
     /// Anchor scroll compensation: each anchor-positioned element (and its
@@ -1718,18 +1723,8 @@ impl LayoutTree {
 
     /// How far the sticky boxes around fragment `i`, and itself, moved it.
     pub fn sticky_offset(&self, i: usize, geometry: &GeometryTables) -> Point {
-        let table = geometry.sticky.get_or_init(|| {
-            let shifts = self.sticky_shifts()?;
-            let mut parent = vec![u32::MAX; shifts.len()];
-            for (i, f) in self.fragments.iter().enumerate() {
-                for c in &f.children {
-                    if let Some(p) = parent.get_mut(c.index()) {
-                        *p = i as u32;
-                    }
-                }
-            }
-            Some((shifts, parent))
-        });
+        let _ = geometry.shifts(self);
+        let table = geometry.sticky.get().and_then(Option::as_ref);
         let mut offset = Point::ZERO;
         if let Some((shifts, parent)) = table {
             let mut i = i;
@@ -1843,8 +1838,7 @@ impl LayoutTree {
     }
 }
 
-/// Recycled buffers for [`LayoutTree::scroll_shifts_into`] (hit testing calls
-/// it per query; the vectors keep their capacity between calls).
+/// Tables of [`LayoutTree::scroll_shifts`].
 #[derive(Debug, Default)]
 pub struct ScrollScratch {
     parent: Vec<u32>,
@@ -1865,8 +1859,6 @@ pub(crate) const NO_PARENT: u32 = u32::MAX;
 struct HitScratch {
     parent: Vec<u32>,
     order: Vec<u32>,
-    shifts: Vec<Point>,
-    scroll: ScrollScratch,
     buffers: Vec<Vec<u32>>,
     entries: Vec<Vec<(u32, u8)>>,
 }
@@ -2733,6 +2725,11 @@ impl ByNode {
 }
 
 impl GeometryTables {
+    /// Some fragments belong to other nodes now ([`Relayout::Same`]).
+    pub fn renamed(&mut self) {
+        self.by_node.take();
+    }
+
     /// The fragments of `tree` that `node` generated, ascending.
     fn fragments_of<'a>(
         &'a self,
@@ -2753,13 +2750,31 @@ impl GeometryTables {
             .chain(search.into_iter().flatten())
     }
 
+    /// [`LayoutTree::viewport_fixed`] of `tree`.
+    pub fn fixed(&self, tree: &LayoutTree) -> Option<&[bool]> {
+        self.fixed.get_or_init(|| tree.viewport_fixed()).as_deref()
+    }
+
+    /// [`LayoutTree::scroll_shifts`] of `tree`.
+    pub fn shifts(&self, tree: &LayoutTree) -> Option<&[Point]> {
+        let shifts = self.shifts.get_or_init(|| {
+            let mut scratch = ScrollScratch::default();
+            let fixed = self.fixed(tree);
+            let shifts = tree.scroll_shifts_in(fixed, &mut scratch);
+            let sticky = (!scratch.sticky.is_empty()).then_some((scratch.sticky, scratch.parent));
+            let _ = self.sticky.set(sticky);
+            shifts
+        });
+        shifts.as_deref()
+    }
+
     /// [`LayoutTree::plane_transforms`] and the planes of `tree`.
     fn maps(&self, tree: &LayoutTree) -> (Option<&[AxisTransform]>, Option<&Planes>) {
         let (axis, planes) = self.maps.get_or_init(|| {
             if tree.transforms.is_empty() {
                 return (None, None);
             }
-            let shifts = self.shifts.get_or_init(|| tree.scroll_shifts()).as_deref();
+            let shifts = self.shifts(tree);
             let mut parent = Vec::new();
             tree.paint_parents(&mut parent);
             let axis = tree.plane_transforms(&parent, shifts);
@@ -2772,17 +2787,13 @@ impl GeometryTables {
     /// What stays known when only values of `transform` change.
     pub fn transformed(self) -> GeometryTables {
         GeometryTables {
+            by_node: self.by_node,
+            asked: self.asked,
             shifts: self.shifts,
             fixed: self.fixed,
             sticky: self.sticky,
             ..GeometryTables::default()
         }
-    }
-
-    /// [`Self::planes`], kept.
-    pub fn into_planes(self, tree: &LayoutTree) -> Option<Planes> {
-        self.maps(tree);
-        self.maps.into_inner()?.1
     }
 
     /// The planes of `tree`.
@@ -2850,6 +2861,9 @@ pub enum Relayout {
     /// Laid out these elements again; everything outside their boxes is as
     /// it was.
     Within(Vec<NodeId>),
+    /// Laid out again what changed, and all came out as it was: only the
+    /// nodes of some text fragments are others.
+    Same,
     /// Boxes anywhere may have moved.
     Moved,
 }

@@ -28,6 +28,8 @@ pub struct Area {
     /// Only whole pixels change, up to the nearest at each side: the picture
     /// of a video.
     pub sharp: bool,
+    /// The number of the first item that draws something else there.
+    pub item: u32,
 }
 
 impl Damage {
@@ -36,12 +38,16 @@ impl Damage {
         areas: Vec::new(),
     };
 
-    fn add(&mut self, area: Option<Area>) {
-        if let Some(Area { rect, .. }) = area
+    /// Item `item` draws something else in `area`.
+    fn add(&mut self, item: usize, area: Option<Area>) {
+        if let Some(area) = area
             && !self.all
-            && !rect.is_empty()
+            && !area.rect.is_empty()
         {
-            self.areas.extend(area);
+            self.areas.push(Area {
+                item: item as u32,
+                ..area
+            });
         }
     }
 
@@ -53,24 +59,25 @@ impl Damage {
         self
     }
 
-    /// The areas in px of the viewport, which shows from `scroll` on, of a
-    /// page with these `backdrops` ([`backdrops`]), and which are sharp;
-    /// `None`: everywhere.
-    pub fn settle(&self, backdrops: &[(Rect, bool)], scroll: Point) -> Option<Vec<(Rect, bool)>> {
-        if self.all {
-            return None;
-        }
-        let place = |r: &Rect, fixed: bool| match fixed {
-            true => *r,
-            false => r.translate(-scroll.x, -scroll.y),
-        };
+    /// The areas in px of the viewport, which shows the page from `scroll`
+    /// on, and which are sharp; `None`: everywhere.
+    pub fn placed(&self, scroll: Point) -> Option<Vec<(Rect, bool)>> {
         let areas = self.areas.iter();
-        let mut rects: Vec<(Rect, bool)> =
-            areas.map(|a| (place(&a.rect, a.fixed), a.sharp)).collect();
+        (!self.all).then(|| {
+            areas
+                .map(|a| (placed(&a.rect, a.fixed, scroll), a.sharp))
+                .collect()
+        })
+    }
+
+    /// [`Self::placed`], with all of each of the page's `backdrops`
+    /// ([`backdrops`]) that is touched.
+    pub fn settle(&self, backdrops: &[(Rect, bool)], scroll: Point) -> Option<Vec<(Rect, bool)>> {
+        let mut rects = self.placed(scroll)?;
         if rects.is_empty() {
             return Some(rects);
         }
-        let backdrops = backdrops.iter().map(|(r, fixed)| place(r, *fixed));
+        let backdrops = backdrops.iter().map(|(r, fixed)| placed(r, *fixed, scroll));
         let backdrops: Vec<Rect> = backdrops.collect();
         let mut grown = !backdrops.is_empty();
         while std::mem::take(&mut grown) {
@@ -86,6 +93,14 @@ impl Damage {
             }
         }
         Some(rects)
+    }
+}
+
+/// `r` of the document or, if `fixed`, of the viewport, in px of the latter.
+fn placed(r: &Rect, fixed: bool, scroll: Point) -> Rect {
+    match fixed {
+        true => *r,
+        false => r.translate(-scroll.x, -scroll.y),
     }
 }
 
@@ -165,6 +180,7 @@ impl Scopes {
             rect: rect?,
             fixed: self.fixed > 0,
             sharp: false,
+            item: 0,
         })
     }
 
@@ -279,8 +295,25 @@ pub fn changes(old: &DisplayList, new: &DisplayList, changed: &mut Changed) -> D
     crate::tally::add(counted, 1, || {
         format!("compare lists (change by change: {})", small.is_some())
     });
-    small.unwrap_or_else(|| range_damage(&old.items, &new.items))
+    let damage = small.unwrap_or_else(|| range_damage(&old.items, &new.items));
+    for a in damage
+        .areas
+        .iter()
+        .filter(|a| a.rect.width * a.rect.height > LARGE)
+    {
+        crate::tally::add(crate::tally::start(), 1, || {
+            let item = format!("{:?}", new.items.get(a.item as usize));
+            format!(
+                "large change: {}",
+                item.chars().take(160).collect::<String>()
+            )
+        });
+    }
+    damage
 }
+
+/// An area worth a word in the tally.
+const LARGE: f32 = 250_000.0;
 
 /// So many items are looked through for where two lists go on alike.
 const RESYNC: usize = 160;
@@ -365,7 +398,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
                 // What is inside may be clipped or filtered differently.
                 let area = x.scope_area().union(&y.scope_area());
                 if !same_group(x, y) {
-                    damage.add(scopes.area(area));
+                    damage.add(first, scopes.area(area));
                 }
                 scopes.push(area, spreads(x) || spreads(y));
                 marks.items.push(first as u32);
@@ -378,7 +411,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
                     None => [x, y].iter().filter_map(|i| i.bounds()).collect(),
                 };
                 for r in areas {
-                    damage.add(scopes.area(r));
+                    damage.add(first, scopes.area(r));
                 }
                 marks.items.push(first as u32);
             }
@@ -403,7 +436,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) ->
             let depth = scopes.open.len();
             for item in changed {
                 if !scopes.step(item) {
-                    damage.add(item.bounds().and_then(|r| scopes.area(r)));
+                    damage.add(first, item.bounds().and_then(|r| scopes.area(r)));
                 } else if scopes.open.len() < depth {
                     return None;
                 }
@@ -485,6 +518,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
                 rect,
                 fixed: fixed > 0,
                 sharp: false,
+                item: prefix as u32,
             })
             .into_iter()
             .collect(),
@@ -506,8 +540,14 @@ impl Movers {
     /// What has not changed for so long stands still.
     pub const STILL: Duration = Duration::from_secs(3);
 
-    /// The list drawn at `now` differs so from the last one.
-    pub fn step(&mut self, changed: Changed, now: Instant) -> Moving<'_> {
+    /// The list drawn at `now` differs so from the last one, in `areas`
+    /// ([`Moving::areas`]).
+    pub fn step<'a>(
+        &'a mut self,
+        changed: Changed,
+        areas: &'a [(u32, Rect)],
+        now: Instant,
+    ) -> Moving<'a> {
         if changed.moved_on {
             self.items.clear();
             self.seen.clear();
@@ -535,6 +575,7 @@ impl Movers {
             page: self.page,
             items: &self.items,
             now: &self.now,
+            areas,
         }
     }
 
@@ -653,7 +694,7 @@ impl Live {
                     if let Some(old) = videos.next()
                         && *old != (surface_id(surface), surface.serial())
                     {
-                        damage.add(scopes.picture(*rect));
+                        damage.add(n, scopes.picture(*rect));
                         changed.items.push(n as u32);
                     }
                 }
@@ -664,10 +705,11 @@ impl Live {
                         changed.items.push(n as u32);
                     }
                     for (r, sharp) in parts {
-                        damage.add(match sharp {
+                        let area = match sharp {
                             true => scopes.picture(r),
                             false => scopes.area(r),
-                        });
+                        };
+                        damage.add(n, area);
                     }
                 }
                 item if scopes.step(item) => {}
@@ -676,7 +718,7 @@ impl Live {
                         && let Some(old) = images.next()
                         && *old != (id, animation.frame_index_at(now))
                     {
-                        damage.add(scopes.area(rect));
+                        damage.add(n, scopes.area(rect));
                         changed.items.push(n as u32);
                     }
                 }

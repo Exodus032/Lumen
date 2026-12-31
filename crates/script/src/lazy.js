@@ -835,7 +835,7 @@ async function fetch(input, init = undefined) {
       k.body.used = true;
     }
   }
-  const desc = describe(k, {});
+  const desc = describe(k, I.toolsPlace ? { by: I.toolsPlace('Fetch') } : {});
   // (What `integrity` checks is the whole body.)
   const startStream = !k.integrity && N.netStreamStart;
   return new Promise((resolve, reject) => {
@@ -1023,7 +1023,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (ex[1] && type === null) list.push(['content-type', ex[1]]);
     // (Text always goes out as UTF-8, whatever its type says.)
     else if (typeof ex[0] === 'string' && type !== null) { const named = charsetOf(type); if (named !== null && !/^utf-8$/i.test(named)) k.headers.set('content-type', type.replace(/(;\s*charset\s*=\s*)(?:"[^"]*"|[^;\s]*)/i, '$1UTF-8')); }
-    const desc = describe({ url: k.url, method: k.method, headers: k.headers, body: makeBody(ex), mode: 'cors', credentials: k.withCredentials ? 'include' : 'same-origin', cache: 'default' }, {});
+    const desc = describe({ url: k.url, method: k.method, headers: k.headers, body: makeBody(ex), mode: 'cors', credentials: k.withCredentials ? 'include' : 'same-origin', cache: 'default' }, I.toolsPlace ? { by: I.toolsPlace('XHR') } : {});
     k.send = true;
     if (!k.async) {
       if (N.dismissing && N.dismissing()) throw domErr('NetworkError', `Failed to execute 'send' on 'XMLHttpRequest': Failed to load '${k.url}': Synchronous XHR in page dismissal. See https://www.chromestatus.com/feature/4664843055398912 for more details.`);
@@ -9028,7 +9028,7 @@ function consoleArgs(args) {
   return pad + formatArgs(args);
 }
 const SAY_LEVEL = { debug: 0, log: 1, info: 2, warn: 3, error: 4 };
-const say = (level, args) => N.console(level, consoleArgs(args));
+const say = (level, args) => { const text = consoleArgs(args); N.console(level, text); if (I.toolsSaw) I.toolsSaw(text, args); };
 const consoleObj = {
   log(...a) { say(1, a); },
   info(...a) { say(2, a); },
@@ -9048,7 +9048,7 @@ const consoleObj = {
   group(...a) { if (a.length) say(1, a); consoleState.group++; },
   groupCollapsed(...a) { if (a.length) say(1, a); consoleState.group++; },
   groupEnd() { if (consoleState.group) consoleState.group--; },
-  clear() {},
+  clear() { if (I.toolsCleared) I.toolsCleared(); },
   profile() {},
   profileEnd() {},
   timeStamp() {},

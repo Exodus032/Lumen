@@ -4,16 +4,17 @@
 //! the way to the card and back, and many at once would wait for each other.
 //! The first one brings the driver along, some 70 MB whatever its size: it has
 //! to be large, or to have played for a while where it is seen well; others may
-//! join it. The short silent films that pages move with stay away. While a
-//! game has the screen the card is its alone. Whoever loses the card moves to
-//! an ordinary decoder at the next keyframe, so that nobody sees it.
+//! join it. The short silent films that pages move with stay away, unless one
+//! goes round and round and keeps the processor busy. While a game has the
+//! screen the card is its alone. Whoever loses the card moves to an ordinary
+//! decoder at the next keyframe, so that nobody sees it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Videos on the card at the same time.
 const MOST: usize = 4;
-/// Pixels of the smallest one, also as it is shown.
+/// Pixels of the smallest one, also as it is shown unless it goes on.
 const LEAST: u64 = 640 * 360;
 /// Of the smallest one that starts the driver at once: without it such a film
 /// takes two thirds of a processor core and more, with it a tenth.
@@ -21,11 +22,15 @@ const FIRST: u64 = 2560 * 1440;
 /// The same if its decoder needs as much memory as the driver.
 const HEAVY: u64 = 1920 * 1080;
 /// Pixels of one on the screen that is worth the driver because it goes on.
-const WATCHED: u64 = 848 * 480;
+const WATCHED: u64 = 426 * 240;
 /// Pixels a second that are worth the driver, once the film goes on: 720p with
 /// 30 pictures a second takes a quarter of a processor core, 1080p a half; on
 /// the card it is 7 and 12 percent.
 const BUSY: u64 = 1280 * 720 * 20;
+/// So many times as many are worth it however small the film is shown.
+const ANYWHERE: u64 = 4;
+/// So many times as many are worth it from the first seconds on.
+const AT_ONCE: u64 = 2;
 /// `0`: never, `1`: always, whatever the settings say.
 pub const SWITCH: &str = "LUMEN_VIDEO_HARDWARE";
 
@@ -66,9 +71,12 @@ pub struct Wish {
     pub shown: Option<(u32, u32)>,
     /// The processor does not keep up with it.
     pub late: bool,
-    /// Pictures a second, once it has played for a while; 0 = not yet.
+    /// Pictures a second, once it has played for a few seconds; 0 = not yet.
     pub rate: u32,
-    /// Short and not heard: part of the page rather than something to watch.
+    /// It has played for a while.
+    pub lasting: bool,
+    /// Short and not heard: part of the page rather than something to watch,
+    /// as long as it does not go on ([`Self::rate`]).
     pub brief: bool,
     /// Its ordinary decoder needs as much memory as the driver (HEVC: 107 MB
     /// for 1080p, 146 MB with ten bits; H.264 and VP9: 30 to 40).
@@ -83,15 +91,17 @@ impl Wish {
             return (all >= LEAST).then_some(all);
         }
         let shown = self.shown.map_or(all, pixels);
-        let lasting = all * u64::from(self.rate) >= BUSY && shown >= WATCHED;
-        let least = if self.late || !self.brief && (others || lasting) {
+        let busy = if self.lasting { BUSY } else { BUSY * AT_ONCE };
+        let work = all * u64::from(self.rate);
+        let lasting = work >= busy && (shown >= WATCHED || work >= BUSY * ANYWHERE);
+        let least = if self.late || lasting || others && !self.brief {
             LEAST
         } else if self.heavy {
             HEAVY
         } else {
             FIRST
         };
-        (all >= least && shown >= LEAST).then_some(all)
+        (all >= least && (lasting || shown >= LEAST)).then_some(all)
     }
 }
 
@@ -195,6 +205,7 @@ mod tests {
             shown: None,
             late: false,
             rate: 0,
+            lasting: true,
             brief: false,
             heavy: false,
         }
@@ -256,22 +267,38 @@ mod tests {
             rate,
             ..wish(height)
         };
-        // Not where it is small, nor what a page moves with, which does not
-        // join others either.
+        // Not where it is small, nor what a page moves with for a moment,
+        // which does not join others either.
         let small = Wish {
-            shown: Some((800, 450)),
+            shown: Some((400, 225)),
             ..fast(1080, 30)
         };
         assert!(places.claim(small).is_none());
+        // (Unless it is a lot of work.)
+        let huge = Wish {
+            shown: small.shown,
+            ..fast(2160, 30)
+        };
+        assert!(places.claim(huge).is_some());
         let brief = Wish {
             brief: true,
-            ..fast(1080, 60)
+            ..fast(1080, 0)
         };
         assert!(places.claim(brief).is_none());
+        // (One that goes round and round is no less work.)
+        let round = Wish { rate: 30, ..brief };
+        assert!(places.claim(round).is_some());
         let watched = places.claim(fast(1080, 30)).unwrap();
         assert!(places.claim(brief).is_none());
-        assert!(places.claim(small).is_some());
+        assert!(places.claim(small).is_none());
         drop(watched);
+        // Much of it need not last.
+        let soon = |height, rate| Wish {
+            lasting: false,
+            ..fast(height, rate)
+        };
+        assert!(places.claim(soon(720, 30)).is_none());
+        assert!(places.claim(soon(1080, 24)).is_some());
         for (height, rate, card) in [
             (1080, 0, false),
             (1080, 24, true),
