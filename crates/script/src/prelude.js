@@ -2006,7 +2006,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
-  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
+  + 'style CSSStyleDeclaration;dom Attr NamedNodeMap DOMTokenList DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
   + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
@@ -2039,10 +2039,10 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
 // removes the proxy again. Form-associated classes get such a layer for
 // the `forms` chunk when they are created.
 const layers = [];
-// `only`: the names (between spaces) that load it.
+// `only`: the names (between spaces) that load it, none of which is below.
 function lazyLayer(upper, chunk, only) {
   const lower = protoOf(upper);
-  const missing = k => typeof k === 'string' && !(chunk in loaded) && (!only || only.includes(` ${k} `)) && !(k in lower);
+  const missing = k => typeof k === 'string' && !(chunk in loaded) && (only ? only.includes(` ${k} `) : !(k in lower));
   const layer = N.markLink(new Proxy(lower, {
     get(t, k, r) { if (missing(k)) { loadChunk(chunk); return r[k]; } return readFrom(t, k, r); },
     set(t, k, v, r) { if (missing(k)) { loadChunk(chunk); r[k] = v; return true; } return writeTo(t, k, v, r); },
@@ -2155,9 +2155,9 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
 {
   const lower = EventTarget.prototype;
   // What script finds above `Window.prototype`: the elements and frames that
-  // have names, nothing else (its traps are in the `win` chunk).
+  // have names, nothing else (its traps are in the `above` chunk).
   const properties = new Proxy(Object.create(lower, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } }),
-    new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
+    new Proxy({ __proto__: null }, { get(t, k) { loadChunk('above'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
   // (null: neither the name of a lazy global nor maybe of an element.)
   // (A digit starts the number of a frame.)
@@ -2235,6 +2235,7 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
     toLocaleLowerCase(l = undefined) { return II().caseMap(l, false, String(this)); },
   }, false);
 }
+lazyLayer(HTMLElement.prototype, 'style', ' style ');
 lazyLayer(Element.prototype, 'dom');
 lazyLayer(Document.prototype, 'dom');
 lazyLayer(Node.prototype, 'dom');
