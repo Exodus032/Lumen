@@ -75,6 +75,7 @@ impl HostLink {
 
     /// Something was sent to an engine there.
     pub fn ring(&self) {
+        lumen_common::jitter::point();
         self.desk().rung = true;
         self.0.1.notify_one();
     }
@@ -91,6 +92,7 @@ impl HostLink {
 
     /// Sleep until the next [`Self::ring`] or `due`.
     fn sleep(&self, due: Option<Instant>) {
+        lumen_common::jitter::point();
         let mut desk = self.desk();
         while !desk.rung && desk.arrivals.is_empty() {
             desk = match due {

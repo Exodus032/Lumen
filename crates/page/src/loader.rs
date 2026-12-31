@@ -478,7 +478,9 @@ fn lock(queue: &Mutex<Queue<FetchJob>>) -> MutexGuard<'_, Queue<FetchJob>> {
 fn work(job: (FetchJob, bool), queue: &Jobs, tx: &Sender<Done>, wake: &Waker) {
     let mut next = Some(job);
     while let Some((job, picture)) = next {
+        lumen_common::jitter::point();
         let payload = run_guarded(job.work, &job.cx);
+        lumen_common::jitter::point();
         // (The place is free before the page hears of it.)
         next = {
             let mut queue = lock(queue);
