@@ -311,9 +311,12 @@ fn scripts_see_what_the_parser_got_to() {
          new MutationObserver(l => l.forEach(r => r.addedNodes.forEach(n => n.id && saw.push(n.id)))).observe(document, { childList: true, subtree: true });
          </script><div id=box><p id=one>1</p><script>now();
          box.append(Object.assign(document.createElement('b'), { id: 'added' })); box.insertAdjacentHTML('beforeend', '<i id=html></i>');
-         window.between = 1;</script><p id=later>2</p><x-a id=x></x-a></div><form id=f></form><iframe id=w></iframe>\
-         <script>now(); log.push([...box.childNodes].map(n => n.id || n.nodeName).join())</script><p id=end>",
-    );
+         window.between = 1;</script><p id=later>2</p><x-a id=x></x-a></div><form id=f></form>
+         <iframe id=w onload='window.loads = (window.loads || 0) + 1'></iframe>\
+         <script>now(); log.push([...box.childNodes].map(n => n.id || n.nodeName).join())</script><p id=end>
+         <script defer src=1.js></script><script defer src=1.js></script>",
+    )
+    .file("https://a.test/1.js", "window.ran = (window.ran || 0) + 1;");
     let page = Page::visit(Arc::new(web), PAGE);
     assert_eq!(
         page.eval("log.join(' ')"),
@@ -324,6 +327,8 @@ fn scripts_see_what_the_parser_got_to() {
         page.eval("saw.join()"),
         "box,one,added,html,later,x,f,w,end"
     );
+    // (Each once, however many scripts run after the parser.)
+    assert_eq!(page.eval("[ran, loads].join()"), "2,1");
     assert_eq!(page.eval("made.join()"), "x,number");
     assert_eq!(page.eval("document.querySelectorAll('p').length"), "3");
     page.close();
