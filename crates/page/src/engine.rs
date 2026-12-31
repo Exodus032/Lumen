@@ -47,7 +47,9 @@ pub(crate) const MAX_PARALLEL: usize = 32;
 fn has_paint_content(list: &DisplayList) -> bool {
     list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
-        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => !run.glyphs.is_empty(),
+        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => {
+            !run.glyphs.is_empty()
+        }
         DisplayItem::Image { .. }
         | DisplayItem::Video { .. }
         | DisplayItem::TiledImage { .. }
@@ -1553,8 +1555,10 @@ impl Engine {
                 let result = self
                     .with_script(|script| script.eval_to_string(&source))
                     .unwrap_or_else(|| {
-                        if matches!(self.content, Content::Page(_)) {
-                            Err("JavaScript is disabled".to_owned())
+                        if let Content::Page(page) = &self.content {
+                            // (Such as the page that says why a site did not load.)
+                            let title = page.state.borrow().doc.title().unwrap_or_default();
+                            Err(format!("no scripts in this document: {title}"))
                         } else {
                             Err("No document".to_owned())
                         }
