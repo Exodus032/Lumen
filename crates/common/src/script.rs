@@ -536,6 +536,13 @@ pub trait ScriptHost {
         kind.then_some(node)
     }
 
+    /// Whether the frame of `element` can have the focus because something in
+    /// it does: `visibility: hidden` frames can, those not rendered cannot.
+    fn frame_takes_focus(&mut self, element: NodeId) -> bool {
+        let _ = element;
+        true
+    }
+
     /// `scrollWidth`/`scrollHeight` of a box that is no scroll container:
     /// its padding box grown over what sticks out; `None` when `node` has
     /// no such box.

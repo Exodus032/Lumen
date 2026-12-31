@@ -2610,7 +2610,7 @@ let enteredFrame = null;
 const isFrameElement = el => /^i?frame$/.test(el.localName);
 // This document takes the focus from those around it.
 const takeFocus = () => { if (N.fromParent('frameFocused') === undefined) N.focusOwnFrame(); };
-I.enterFrame = id => { moveFocus(wrap(id), false, true); };
+I.enterFrame = id => { if (N.frameTakesFocus(id)) moveFocus(wrap(id), false, true); };
 I.focusWindow = () => {
   const f = wrap(N.focused());
   if (f && isFrameElement(f)) moveFocus(null);
