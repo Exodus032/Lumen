@@ -2491,7 +2491,9 @@ pub fn overflow_areas(
     root: Option<FragmentId>,
 ) -> Vec<Rect> {
     let mut areas = vec![Rect::ZERO; frags.len()];
-    each_overflow_area(frags, fixed, root, |i, area| areas[i] = area);
+    each_overflow_area(frags, 0..frags.len(), fixed, root, |i, area| {
+        areas[i] = area
+    });
     areas
 }
 
@@ -2523,22 +2525,76 @@ fn inside_of(open: &mut Vec<Inside>, of: usize) -> &mut Inside {
     &mut open[at - 1]
 }
 
-/// [`overflow_areas`], one by one from the last.
+/// Whether absolutely positioned boxes inside one of this style belong to it.
+fn contains_absolute(s: &ComputedStyle) -> bool {
+    s.position != Position::Static || s.contains_out_of_flow()
+}
+
+/// The innermost subtree around fragment `moved` that nothing reaches out of
+/// ([`overflow_areas`]) when only the transform of that changes: its first
+/// fragment. `None`: all of the document.
+pub fn overflow_scope(
+    frags: &[Fragment],
+    fixed: Option<&[bool]>,
+    root: FragmentId,
+    moved: usize,
+) -> Option<usize> {
+    // The way there, from the root.
+    let mut path = vec![root.index()];
+    while let Some(&at) = path.last()
+        && at != moved
+    {
+        let children = frags.get(at)?.children.iter().map(|c| c.index());
+        path.push(children.filter(|&c| c > at && c <= moved).max()?);
+    }
+    let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
+    let mut k = path.len() - 1;
+    while k > 0 {
+        let f = &frags[path[k]];
+        let mut to = k - 1;
+        if !matches!(f.kind, FragmentKind::Text(_)) && f.style.position == Position::Absolute {
+            while to > 0 && !contains_absolute(&frags[path[to]].style) {
+                to -= 1;
+            }
+        }
+        if is_fixed(path[k]) && !is_fixed(path[to]) {
+            return Some(path[k]);
+        }
+        let around = &frags[path[to]];
+        let s = &around.style;
+        let hides = |o: Overflow| o != Overflow::Visible;
+        let clips = matches!(around.kind, FragmentKind::Control(..))
+            || matches!(around.kind, FragmentKind::Box)
+                && (s.containment.paint || hides(s.overflow_x) && hides(s.overflow_y));
+        if clips && to > 0 {
+            return Some(path[to]);
+        }
+        k = to;
+    }
+    None
+}
+
+/// [`overflow_areas`], one by one from the last, of the subtree `range`.
 pub fn each_overflow_area(
     frags: &[Fragment],
+    range: std::ops::Range<usize>,
     fixed: Option<&[bool]>,
     root: Option<FragmentId>,
     mut area_of: impl FnMut(usize, Rect),
 ) {
     const NONE: u32 = u32::MAX;
-    let n = frags.len();
-    let mut parent = vec![NONE; n];
-    for (i, f) in frags.iter().enumerate() {
+    let (first, n) = (range.start, range.end);
+    let mut parent = vec![NONE; range.len()];
+    for (i, f) in frags.iter().enumerate().take(n).skip(first) {
         for c in f.children.iter().filter(|c| c.index() > i && c.index() < n) {
-            parent[c.index()] = i as u32;
+            parent[c.index() - first] = i as u32;
         }
     }
-    let parent = |i: usize| Some(parent[i]).filter(|&p| p != NONE).map(|p| p as usize);
+    let parent = |i: usize| {
+        Some(parent[i - first])
+            .filter(|&p| p != NONE)
+            .map(|p| p as usize)
+    };
     let root = root.map(FragmentId::index);
     let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
     let transform_of = |f: &Fragment| {
@@ -2559,7 +2615,8 @@ pub fn each_overflow_area(
     };
     // In pre-order children come later, so a reverse walk sees them first.
     let mut open: Vec<Inside> = Vec::new();
-    for (i, f) in frags.iter().enumerate().rev() {
+    for i in range.rev() {
+        let f = &frags[i];
         if matches!(f.kind, FragmentKind::Text(_)) && f.children.is_empty() {
             // Most fragments: text in the flow of the box it is in.
             area_of(i, f.rect);
@@ -2641,13 +2698,14 @@ pub fn each_overflow_area(
         // the list inside scroll).
         let mut to = direct;
         if out_of_flow && s.position == Position::Absolute {
-            loop {
-                let a = &frags[to].style;
-                if a.position != Position::Static || a.contains_out_of_flow() {
-                    break;
-                }
-                let Some(p) = parent(to) else { break };
+            while !contains_absolute(&frags[to].style)
+                && let Some(p) = parent(to)
+            {
                 to = p;
+            }
+            if first > 0 && to == first && !contains_absolute(&frags[to].style) {
+                // Outside of the subtree.
+                continue;
             }
         }
         // Inside a viewport-fixed box (a dialog, a popup menu) everything
@@ -2903,6 +2961,19 @@ pub trait LayoutEngine: Send + Sync {
     /// patching and clamping scroll offsets). The default leaves it as is.
     fn refresh_scroll_overflow(&self, tree: &mut LayoutTree, viewport: Size) {
         let _ = (tree, viewport);
+    }
+
+    /// The same after nothing but the transforms of the boxes of `moved`
+    /// took other values. `geometry`: of `tree`.
+    fn refresh_moved_overflow(
+        &self,
+        tree: &mut LayoutTree,
+        viewport: Size,
+        geometry: &GeometryTables,
+        moved: &[NodeId],
+    ) {
+        let _ = (geometry, moved);
+        self.refresh_scroll_overflow(tree, viewport);
     }
 
     /// Incremental relayout after changes confined to the descendants of

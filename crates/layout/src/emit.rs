@@ -9,6 +9,7 @@ use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size, round};
 use lumen_common::layout::{
     Backdrop, Fragment, FragmentId, FragmentKind, GridTracks, LayoutTree, PositionedGlyph,
     TextControlGeometry, TextFragment, VideoFragment, each_overflow_area, layout_unit,
+    overflow_scope,
 };
 use lumen_common::style::{
     BorderStyle, Color, ColorScheme, ComputedStyle, ContainerSize, ContainerType, CornerRadius,
@@ -2060,25 +2061,80 @@ pub(crate) fn scroll_overflow(
     root: Option<FragmentId>,
     viewport: Size,
 ) -> (Size, HashMap<DomId, Rect>) {
-    let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
     let mut containers = HashMap::new();
     let mut document = viewport;
-    each_overflow_area(frags, fixed, root, |i, area| {
+    each_overflow_area(frags, 0..frags.len(), fixed, root, |i, area| {
         let f = &frags[i];
         if root == Some(FragmentId(i as u32)) {
             document = Size::new(
                 viewport.width.max(area.max_x()),
                 viewport.height.max(area.max_y()),
             );
-        } else if matches!(f.kind, FragmentKind::Box)
-            && (scrolls(f.style.overflow_x) || scrolls(f.style.overflow_y))
-            && let Some(n) = f.node
-        {
+        } else if let Some(n) = scrolls(f) {
             // (Of several fragments the last one counts.)
             containers.entry(n).or_insert(area);
         }
     });
     (document, containers)
+}
+
+/// The node of a scroll container's box.
+fn scrolls(f: &Fragment) -> Option<DomId> {
+    let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+    let any = scrolls(f.style.overflow_x) || scrolls(f.style.overflow_y);
+    f.node
+        .filter(|_| any && matches!(f.kind, FragmentKind::Box))
+}
+
+/// More boxes than this are not looked at one by one.
+const MAX_MOVED: usize = 16;
+
+/// Bring [`scroll_overflow`]'s part of `tree` up to date after the
+/// transforms of the boxes of `moved` changed; `false`: all has to be
+/// measured.
+pub(crate) fn moved_overflow(
+    tree: &mut LayoutTree,
+    fixed: Option<&[bool]>,
+    moved: &[DomId],
+) -> bool {
+    let Some(root) = tree.root.filter(|_| moved.len() <= MAX_MOVED) else {
+        return false;
+    };
+    let frags = &tree.fragments;
+    // (Outermost first: they are in pre-order.)
+    let mut scopes: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, f) in frags.iter().enumerate() {
+        if !f.node.is_some_and(|n| moved.contains(&n)) || matches!(f.kind, FragmentKind::Text(_)) {
+            continue;
+        }
+        let Some(scope) = overflow_scope(frags, fixed, root, i) else {
+            return false;
+        };
+        if scopes.iter().any(|s| s.contains(&scope)) {
+            continue;
+        }
+        scopes.retain(|s| s.start < scope);
+        scopes.push(scope..spread_end(frags, scope));
+    }
+    let mut found: Vec<(DomId, Rect)> = Vec::new();
+    for scope in scopes {
+        let (first, end) = (found.len(), scope.end);
+        each_overflow_area(frags, scope, fixed, tree.root, |i, area| {
+            if let Some(n) = scrolls(&frags[i])
+                && !found[first..].iter().any(|(known, _)| *known == n)
+            {
+                found.push((n, area));
+            }
+        });
+        // (Of a box cut into several the last one counts.)
+        let split =
+            |f: &Fragment| scrolls(f).is_some_and(|n| found[first..].iter().any(|(k, _)| *k == n));
+        if frags[end..].iter().any(split) {
+            return false;
+        }
+    }
+    tree.scroll_overflow.extend(found);
+    true
 }
 
 /// Round a fragment's edges (and its border/padding edges) to whole CSS px
