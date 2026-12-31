@@ -232,6 +232,17 @@ fn automatic_calc_size_stretches() {
     assert_eq!(page.rect("i").width, 550.0);
 }
 
+/// Boxes that hold their margins in, too, make what they are in smaller with
+/// a negative one (GitLab's side bar).
+#[test]
+fn negative_margins_of_flex_boxes_count_in_widths() {
+    let page = load(
+        "<!DOCTYPE html><div id=o style='width: max-content'>\
+         <div style='display: flex; width: 240px; margin-left: -8px'>x</div></div>",
+    );
+    assert_eq!(page.rect("o").width, 232.0);
+}
+
 /// `width` of a `border-box` cell has its padding in it.
 #[test]
 fn border_box_cells() {

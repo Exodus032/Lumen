@@ -1,0 +1,13 @@
+[package]
+name = "lumen-site"
+description = "Page engines in processes without rights, one per site, and what the browser does for them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+lumen-page.workspace = true
+lumen-sandbox.workspace = true

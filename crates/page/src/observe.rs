@@ -11,6 +11,7 @@ use lumen_common::dom::NodeId;
 use lumen_common::msg::EngineCommand;
 use lumen_common::sight::{BoxIndex, BoxSizes, FrameSight, Scene, Sight, SightQuery, SightRoot};
 
+use crate::abroad::Word;
 use crate::engine::{Content, Engine};
 use crate::state::DocState;
 
@@ -23,9 +24,37 @@ pub(crate) struct FramePlace {
     wanted: AtomicU8,
     /// `None`: nowhere (not laid out yet, or without a box).
     sight: Mutex<Option<FrameSight>>,
+    /// The frame, if it or the document around it is in another process.
+    abroad: Option<u32>,
 }
 
 impl FramePlace {
+    pub fn abroad(frame: u32) -> FramePlace {
+        FramePlace {
+            abroad: Some(frame),
+            ..FramePlace::default()
+        }
+    }
+
+    /// The frame wants to know this much now: whether that is more.
+    fn want(&self, wanted: u8) -> bool {
+        let before = self.wanted.swap(wanted, Ordering::Relaxed);
+        if let Some(frame) = self.abroad.filter(|_| before != wanted) {
+            crate::abroad::say(Word::Wants { frame, wanted });
+        }
+        before < wanted
+    }
+
+    /// The frame, in another process, wants to know this much.
+    pub fn is_asked(&self, wanted: u8) {
+        self.wanted.store(wanted, Ordering::Relaxed);
+    }
+
+    /// The document around the frame, in another process, says where it is.
+    pub fn is_told(&self, sight: Option<FrameSight>) {
+        *self.sight.lock().unwrap_or_else(|e| e.into_inner()) = sight;
+    }
+
     fn get(&self) -> Option<FrameSight> {
         *self.sight.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -33,7 +62,11 @@ impl FramePlace {
     /// Whether that is news.
     fn set(&self, sight: Option<FrameSight>) -> bool {
         let mut now = self.sight.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *now, sight) != sight
+        let news = std::mem::replace(&mut *now, sight) != sight;
+        if let Some(to) = self.abroad.filter(|_| news) {
+            crate::abroad::say(Word::Placed { to, sight });
+        }
+        news
     }
 }
 
@@ -163,7 +196,7 @@ impl Engine {
             }
         }
         if let Some(parent) = &self.frame_parent
-            && parent.place.wanted.swap(wanted, Ordering::Relaxed) < wanted
+            && parent.place.want(wanted)
         {
             parent.wake.wake();
         }

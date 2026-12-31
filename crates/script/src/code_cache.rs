@@ -13,9 +13,10 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
+
+use lumen_common::disk::disk;
 
 /// Scripts smaller than this compile quickly; they are not cached.
 pub(crate) const MIN_SOURCE: usize = 64 << 10;
@@ -38,16 +39,35 @@ fn dir() -> Option<&'static Path> {
     DIR.get().and_then(Option::as_deref)
 }
 
+pub(crate) fn folder() -> Option<PathBuf> {
+    dir().map(Path::to_owned)
+}
+
 /// Delete every entry.
 pub(crate) fn clear() {
     let Some(dir) = dir() else { return };
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let _ = std::fs::remove_file(entry.path());
+        // (Those of sites with processes of their own are in folders.)
+        let _ = match entry.file_type().is_ok_and(|t| t.is_dir()) {
+            true => std::fs::remove_dir_all(entry.path()),
+            false => std::fs::remove_file(entry.path()),
+        };
     }
 }
 
+static BUILD: OnceLock<u64> = OnceLock::new();
+
+/// A process that cannot see its executable is told its build.
+pub fn set_build(build: u64) {
+    let _ = BUILD.set(build);
+}
+
 /// This build: the executable's size and modification time.
-static BUILD: LazyLock<u64> = LazyLock::new(|| {
+pub(crate) fn build() -> u64 {
+    *BUILD.get_or_init(own_build)
+}
+
+fn own_build() -> u64 {
     let mut h = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     if let Some(meta) = std::env::current_exe()
@@ -60,7 +80,7 @@ static BUILD: LazyLock<u64> = LazyLock::new(|| {
         }
     }
     h.finish()
-});
+}
 
 /// The cache key of a script of `len` bytes whose text has
 /// [`crate::fnsource::digest`] `digest`, loaded from `url`, if the cache is
@@ -70,7 +90,7 @@ pub(crate) fn key(url: &str, len: usize, digest: u64) -> Option<u64> {
         return None;
     }
     let mut h = DefaultHasher::new();
-    BUILD.hash(&mut h);
+    build().hash(&mut h);
     url.hash(&mut h);
     len.hash(&mut h);
     digest.hash(&mut h);
@@ -82,7 +102,7 @@ pub(crate) fn key(url: &str, len: usize, digest: u64) -> Option<u64> {
 pub(crate) fn own_key(known: u64) -> Option<u64> {
     dir()?;
     let mut h = DefaultHasher::new();
-    BUILD.hash(&mut h);
+    build().hash(&mut h);
     "own".hash(&mut h);
     known.hash(&mut h);
     Some(h.finish())
@@ -100,7 +120,7 @@ fn path_of(dir: &Path, key: u64) -> PathBuf {
 
 /// The bytecode stored for `key`, if present and intact.
 pub(crate) fn load(key: u64) -> Option<Vec<u8>> {
-    let mut data = std::fs::read(path_of(dir()?, key)).ok()?;
+    let mut data = disk().read(&path_of(dir()?, key)).ok()?;
     if data.len() < HEADER || &data[..8] != MAGIC {
         return None;
     }
@@ -124,23 +144,10 @@ pub(crate) fn store(key: u64, bytecode: &[u8]) {
     let _ = std::thread::Builder::new()
         .name("lumen-code-cache".into())
         .spawn(move || {
-            if write(dir, key, &data).is_ok() {
+            if disk().write(&path_of(dir, key), &data).is_ok() && disk().is_whole() {
                 evict(dir);
             }
         });
-}
-
-fn write(dir: &Path, key: u64, data: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let path = path_of(dir, key);
-    // Written aside and renamed: a reader never sees a partial file.
-    let tmp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    drop(f);
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }
 
 /// Drop the least recently written entries beyond [`MAX_TOTAL`].

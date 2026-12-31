@@ -19,7 +19,6 @@
 //! ignored and later deleted.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -27,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lumen_common::web_storage::{Area, Change, QuotaExceeded};
 use rquickjs::{Array, Ctx, Function, Object, Result};
+
+use lumen_common::disk::{self, disk};
 
 use crate::cache_store::CacheStore;
 use crate::idb_store::IdbFiles;
@@ -44,15 +45,7 @@ pub(crate) const LS_MAGIC: &[u8; 8] = b"LUMENLS1";
 // File helpers (shared by the IndexedDB and CacheStorage stores).
 // ---------------------------------------------------------------------------
 
-/// FNV-1a: stable across builds and Rust versions (file names, checksums).
-pub(crate) fn fnv64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
+pub(crate) use lumen_common::disk::fnv64;
 
 /// Whether data of `origin` may be written to disk (opaque origins share
 /// the serialization `null`: they stay in memory).
@@ -60,48 +53,19 @@ pub(crate) fn persistent(origin: &str) -> bool {
     origin != "null" && !origin.is_empty()
 }
 
-/// A file-name-safe, unique name for `origin` (`https://a.b:8080` →
-/// `https_a.b_8080_<hash>`).
+/// The name of `origin` in paths ([`disk::origin_key`]).
 pub(crate) fn origin_key(origin: &str) -> String {
-    let mut out: String = origin
-        .chars()
-        .take(96)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while out.contains("__") {
-        out = out.replace("__", "_");
-    }
-    out.push_str(&format!("_{:08x}", fnv64(origin.as_bytes()) as u32));
-    out
+    disk().know(origin);
+    disk::origin_key(origin)
 }
 
-/// Replace `path` with `bytes` atomically: a crash leaves either the old or
-/// the new file, never a torn one.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let result = std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    disk().write(path, bytes)
 }
 
 /// Remove a file; a missing one is fine.
 pub(crate) fn remove_file(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path)
+    if let Err(e) = disk().remove(path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("lumen: storage: cannot remove {}: {e}", path.display());
@@ -264,29 +228,21 @@ impl LocalStorage {
         if self.disk.is_some() {
             return;
         }
-        let mut disk = HashMap::new();
+        let mut files = HashMap::new();
         if let Some(dir) = &self.dir
-            && let Ok(entries) = std::fs::read_dir(dir)
+            && disk().is_whole()
+            && let Ok(entries) = disk().list(dir)
         {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|e| e != "ls") {
-                    continue;
-                }
-                let (Some(stem), Ok(meta)) =
-                    (path.file_stem().and_then(|s| s.to_str()), entry.metadata())
-                else {
+            for file in entries {
+                let Some(stem) = file.name.strip_suffix(".ls") else {
                     continue;
                 };
-                let size = meta.len() as usize;
+                let size = file.len as usize;
                 self.total += size;
-                disk.insert(
-                    stem.to_owned(),
-                    (size, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
-                );
+                files.insert(stem.to_owned(), (size, file.modified));
             }
         }
-        self.disk = Some(disk);
+        self.disk = Some(files);
     }
 
     /// The stored area of an origin not in memory yet.
@@ -299,12 +255,18 @@ impl LocalStorage {
         if self.doomed.contains(&stem) {
             return Area::default();
         }
-        let Some((size, _)) = self.disk.as_mut().and_then(|d| d.remove(&stem)) else {
-            return Area::default();
-        };
-        self.total -= size;
+        match self.disk.as_mut().and_then(|d| d.remove(&stem)) {
+            Some((size, _)) => self.total -= size,
+            // (Another process counts the files of all sites.)
+            None if disk().is_whole() => return Area::default(),
+            None => {}
+        }
         let path = Self::file(self.dir.as_deref().unwrap_or(Path::new("")), &stem);
-        match std::fs::read(&path).ok().and_then(|b| decode(&b, origin)) {
+        let bytes = disk().read(&path);
+        if bytes.is_err() && !disk().is_whole() {
+            return Area::default();
+        }
+        match bytes.ok().and_then(|b| decode(&b, origin)) {
             Some(area) => {
                 self.total += area.bytes();
                 area
@@ -575,6 +537,10 @@ impl SiteStorage {
         lock(&self.caches).set_dir(dir.join("CacheStorage"));
     }
 
+    pub(crate) fn dir(&self) -> Option<PathBuf> {
+        self.dir.get().cloned()
+    }
+
     pub(crate) fn local(&self) -> MutexGuard<'_, LocalStorage> {
         lock(&self.local)
     }
@@ -617,7 +583,9 @@ impl SiteStorage {
         if let Some(dir) = self.dir.get() {
             for sub in ["LocalStorage", "IndexedDB", "CacheStorage"] {
                 let path = dir.join(sub);
-                if let Err(e) = std::fs::remove_dir_all(&path)
+                // (Another process sees to its own files.)
+                if disk().is_whole()
+                    && let Err(e) = std::fs::remove_dir_all(&path)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
                     eprintln!("lumen: storage: cannot clear {}: {e}", path.display());

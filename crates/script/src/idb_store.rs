@@ -29,10 +29,12 @@
 //! reloads it before its next transaction.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+use lumen_common::disk::disk;
 
 use crate::storage::{fnv64, origin_key, persistent, remove_file, write_atomic};
 
@@ -183,48 +185,32 @@ impl Writer {
     }
 }
 
-fn write_jobs(jobs: VecDeque<Job>) {
-    // (one database after the other usually: its file stays open)
-    let mut open: Option<(PathBuf, std::fs::File)> = None;
-    for job in jobs {
-        if let Err(e) = write_job(&job, &mut open) {
-            open = None;
+fn write_jobs(mut jobs: VecDeque<Job>) {
+    while let Some(first) = jobs.pop_front() {
+        let frame = |job: &Job| frame_header(job.kind, job.version, job.text.as_bytes());
+        let written = if first.kind == KIND_SNAPSHOT {
+            write_atomic(
+                &first.path,
+                &[&first.header, &*frame(&first), first.text.as_bytes()].concat(),
+            )
+        } else {
+            // (What follows for the same database goes along.)
+            let same = |job: &Job| job.path == first.path && job.kind == KIND_OPS;
+            let more = jobs.iter().take_while(|job| same(job)).count();
+            let rest: Vec<Job> = jobs.drain(..more).collect();
+            let heads: Vec<Vec<u8>> = [&first].into_iter().chain(&rest).map(frame).collect();
+            let parts: Vec<&[u8]> = ([&first].into_iter().chain(&rest).zip(&heads))
+                .flat_map(|(job, head)| [&**head, job.text.as_bytes()])
+                .collect();
+            disk().append(&first.path, &first.header, &parts)
+        };
+        if let Err(e) = written {
             eprintln!(
                 "lumen: indexedDB: cannot write {}: {e}",
-                job.path.display()
+                first.path.display()
             );
         }
     }
-}
-
-fn write_job(job: &Job, open: &mut Option<(PathBuf, std::fs::File)>) -> std::io::Result<()> {
-    let head = frame_header(job.kind, job.version, job.text.as_bytes());
-    if job.kind == KIND_SNAPSHOT {
-        *open = None;
-        let mut bytes = job.header.clone();
-        bytes.reserve_exact(head.len() + job.text.len());
-        bytes.extend_from_slice(&head);
-        bytes.extend_from_slice(job.text.as_bytes());
-        return write_atomic(&job.path, &bytes);
-    }
-    let file = match open {
-        Some((path, file)) if *path == job.path => file,
-        _ => {
-            if let Some(parent) = job.path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&job.path)?;
-            if file.metadata()?.len() == 0 {
-                file.write_all(&job.header)?;
-            }
-            &mut open.insert((job.path.clone(), file)).1
-        }
-    };
-    file.write_all(&head)?;
-    file.write_all(job.text.as_bytes())
 }
 
 /// The IndexedDB files of the profile.
@@ -400,7 +386,7 @@ impl IdbFiles {
         let hash = fnv64(name.as_bytes());
         let mut path = dir.join(format!("{hash:016x}.idb"));
         let mut next = 1;
-        while let Ok(mut file) = std::fs::File::open(&path)
+        while let Ok(mut file) = disk().open(&path)
             && Header::read(&mut file).is_some_and(|h| h.name != name || !h.is_of(origin))
         {
             path = dir.join(format!("{hash:016x}-{next}.idb"));
@@ -441,7 +427,7 @@ impl IdbFiles {
             };
         };
         self.settle();
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = disk().read(&path) else {
             return Loaded {
                 generation,
                 ..Loaded::default()
@@ -471,9 +457,7 @@ impl IdbFiles {
         }
         if torn {
             // A torn tail: cut it so later appends follow valid frames.
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
-                let _ = f.set_len(parsed.valid as u64);
-            }
+            let _ = disk().cut(&path, parsed.valid as u64);
         }
         let meta = self.meta(origin, name);
         meta.snapshot = parsed.snapshot;
@@ -565,13 +549,9 @@ impl IdbFiles {
             return Vec::new();
         };
         self.settle();
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(String, u64)> = entries
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "idb"))
-            .filter_map(|e| list_one(&e.path(), origin))
+        let mut out: Vec<(String, u64)> = (disk().list(&dir).into_iter().flatten())
+            .filter(|f| f.name.ends_with(".idb"))
+            .filter_map(|f| list_one(&dir.join(f.name), f.len, origin))
             .collect();
         out.sort();
         out
@@ -583,17 +563,13 @@ impl IdbFiles {
             return 0;
         };
         self.settle();
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| std::fs::File::open(e.path()).ok())
-                    .filter(|f| Header::read(&mut &*f).is_some_and(|h| h.is_of(origin)))
-                    .filter_map(|f| f.metadata().ok())
-                    .map(|m| m.len())
-                    .sum()
+        (disk().list(&dir).into_iter().flatten())
+            .filter(|f| {
+                let file = disk().open(&dir.join(&f.name));
+                file.is_ok_and(|mut f| Header::read(&mut f).is_some_and(|h| h.is_of(origin)))
             })
-            .unwrap_or(0)
+            .map(|f| f.len)
+            .sum()
     }
 
     /// Clear browsing data (the caller removes the directory): every known
@@ -612,10 +588,9 @@ impl IdbFiles {
 
 /// Name and version of one database file of `origin`, walking frame heads
 /// only.
-fn list_one(path: &Path, origin: &str) -> Option<(String, u64)> {
-    let mut f = std::fs::File::open(path).ok()?;
+fn list_one(path: &Path, total: u64, origin: &str) -> Option<(String, u64)> {
+    let mut f = disk().open(path).ok()?;
     let head = Header::read(&mut f).filter(|h| h.is_of(origin))?;
-    let total = f.metadata().ok()?.len();
     let mut pos = head.len;
     let mut version = None;
     let mut fh = [0u8; FRAME_HEADER];

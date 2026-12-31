@@ -4,14 +4,17 @@
 //! In memory (no profile directory) entries hold their bodies. With a
 //! directory, an origin's caches load on first use from
 //! `CacheStorage/<origin key>/index` and bodies stay on disk
-//! (`<id>.body`, written when the entry is put; read back for each match), so memory holds only the index. The index is rewritten by
-//! the storage writer thread after changes (debounced, flushed on
+//! (`<id>.body`, written when the entry is put; read back for each match), so
+//! memory holds only the index. The index is rewritten by the storage writer
+//! thread after changes (debounced, flushed on
 //! shutdown); body files the index does not name (a crash before the index
 //! was written) are removed when the origin loads, and entries whose body
 //! file is missing are dropped.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use lumen_common::disk::disk;
 
 use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_file};
 
@@ -195,24 +198,6 @@ fn same_key(a: &str, b: &str, ignore_search: bool) -> bool {
     }
 }
 
-/// Writes a body to a file of its own. Nothing names the file before it is
-/// whole: a crash leaves one the index does not know, which goes when the
-/// origin loads. (Sites store hundreds of files at once, and `write_atomic`
-/// costs three times as much.)
-fn write_body(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    let written = match std::fs::write(path, body) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-            std::fs::write(path, body)
-        }
-        other => other,
-    };
-    if written.is_err() {
-        let _ = std::fs::remove_file(path);
-    }
-    written
-}
-
 fn body_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.body"))
 }
@@ -354,7 +339,7 @@ impl CacheStore {
                 let oc = self.origin(origin);
                 let id = oc.next_id;
                 oc.next_id += 1;
-                if let Err(e) = write_body(&body_path(&dir, id), &body) {
+                if let Err(e) = disk().write_new(&body_path(&dir, id), &body) {
                     eprintln!("lumen: CacheStorage: cannot write a body: {e}");
                     return false;
                 }
@@ -440,7 +425,7 @@ impl CacheStore {
 pub(crate) fn read_body(entry: StoredResponse, dir: Option<&Path>) -> Option<Matched> {
     let body = match entry.body {
         Body::Memory(bytes) => bytes,
-        Body::Disk { id, .. } => std::fs::read(body_path(dir?, id)).ok()?,
+        Body::Disk { id, .. } => disk().read(&body_path(dir?, id)).ok()?,
     };
     Some(Matched {
         url: entry.url,
@@ -454,12 +439,12 @@ pub(crate) fn read_body(entry: StoredResponse, dir: Option<&Path>) -> Option<Mat
 /// Load an origin's index; drops entries without a body file and removes
 /// body files no entry names.
 fn load_origin(dir: &Path, origin: &str) -> OriginCaches {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(files) = disk().list(dir) else {
         return OriginCaches::default();
     };
     let mut bodies: HashMap<u64, PathBuf> = HashMap::new();
-    for e in entries.flatten() {
-        let path = e.path();
+    for file in files {
+        let path = dir.join(file.name);
         let is_body = path.extension().is_some_and(|x| x == "body");
         let id = path
             .file_stem()
@@ -474,7 +459,8 @@ fn load_origin(dir: &Path, origin: &str) -> OriginCaches {
             _ => {}
         }
     }
-    let mut caches = std::fs::read(dir.join("index"))
+    let mut caches = disk()
+        .read(&dir.join("index"))
         .ok()
         .and_then(|b| OriginCaches::decode(&b, origin))
         .unwrap_or_default();

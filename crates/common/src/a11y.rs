@@ -79,6 +79,15 @@ pub enum Landmark {
 pub struct States(u32);
 
 impl States {
+    /// For another process: [`Self::from_bits`] reads it.
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_bits(bits: u32) -> States {
+        States(bits)
+    }
+
     pub const FOCUSABLE: States = States(1);
     pub const DISABLED: States = States(1 << 1);
     pub const READ_ONLY: States = States(1 << 2);
@@ -187,6 +196,38 @@ pub fn id(space: u32, n: u32) -> u64 {
 }
 
 impl Tree {
+    /// A tree from another process; `None` when its parts do not belong
+    /// together.
+    pub fn from_parts(
+        nodes: Vec<Node>,
+        focus: Option<u64>,
+        text: String,
+        runs: Vec<Run>,
+        selection: Option<Range<usize>>,
+    ) -> Option<Tree> {
+        let len = nodes.len();
+        let there = |i: &u32| (*i as usize) < len;
+        let within = |r: &Range<usize>| text.get(r.clone()).is_some();
+        // (A parent comes before its children: nobody goes round in circles.)
+        let good = nodes.iter().enumerate().all(|(i, n)| {
+            let after = |c: &u32| (*c as usize) > i && there(c);
+            n.children.iter().all(after)
+                && n.parent.is_none_or(|p| (p as usize) < i)
+                && within(&n.text)
+        }) && runs.iter().all(|r| within(&r.text))
+            && selection.as_ref().is_none_or(within);
+        let numbered = nodes.iter().enumerate();
+        let index = numbered.map(|(i, n)| (n.id, i as u32)).collect();
+        good.then_some(Tree {
+            nodes,
+            index,
+            focus,
+            text,
+            runs,
+            selection,
+        })
+    }
+
     /// Add `node` below `parent` as its last child.
     pub fn push(&mut self, parent: Option<u32>, mut node: Node) -> u32 {
         let at = self.nodes.len() as u32;

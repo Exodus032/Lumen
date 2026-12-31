@@ -581,6 +581,7 @@ impl<'a> Builder<'a> {
                     .into_iter()
                     .map(|l| MaskPaint {
                         tiling: map_tiling(&xf, l.tiling),
+                        radii: map_radii(&xf, l.radii),
                         ..l
                     })
                     .collect(),
@@ -2821,6 +2822,7 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
                 .iter()
                 .map(|l| MaskPaint {
                     tiling: map_tiling(xf, l.tiling),
+                    radii: map_radii(xf, l.radii),
                     ..l.clone()
                 })
                 .collect();
@@ -2967,6 +2969,24 @@ fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
             LayerBox::Padding => f.padding_box(),
             LayerBox::Content => f.content_box(),
         };
+        // (Its corners are cut like those of a background: buttons draw
+        // gradient borders as what is between two of these.)
+        let corners = |clip: LayerBox| {
+            let (border, padding) = (&f.border, &f.padding);
+            match clip {
+                LayerBox::Border => border_radii(f),
+                LayerBox::Padding => inner_radii(border_radii(f), border),
+                LayerBox::Content => inner_radii(
+                    border_radii(f),
+                    &Edges::new(
+                        border.top + padding.top,
+                        border.right + padding.right,
+                        border.bottom + padding.bottom,
+                        border.left + padding.left,
+                    ),
+                ),
+            }
+        };
         let mut any = false;
         let layers: Vec<MaskPaint> = layers
             .iter()
@@ -2988,6 +3008,7 @@ fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
                 Some(MaskPaint {
                     source,
                     tiling,
+                    radii: corners(l.clip),
                     composite: l.composite,
                 })
             })

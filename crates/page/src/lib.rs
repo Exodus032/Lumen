@@ -82,6 +82,7 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+pub mod abroad;
 mod address;
 mod anchoring;
 mod autofill;
@@ -95,6 +96,7 @@ mod dnd;
 mod docs;
 mod downloads;
 mod editing;
+pub mod elsewhere;
 mod engine;
 mod error_page;
 mod fields;
