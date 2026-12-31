@@ -154,6 +154,95 @@ fn idb_index_cursor_order_and_key_ranges() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// Chromium's answers: what is a key, what comes back of it, which ranges
+/// there are. (Dexie's smallest key is `-Infinity`.)
+#[test]
+fn idb_keys_are_chromiums() {
+    let mut f = fixture();
+    f.run(
+        r#"window.out = [];
+           const show = v => v instanceof ArrayBuffer ? 'ab' + new Uint8Array(v) : Array.isArray(v) ? '[' + v.map(show) + ']' : String(v);
+           const t = make => { try { const r = make(); out.push(show(r.lower) + '..' + show(r.upper)); } catch (e) { out.push(e.name + ' ' + e.message.split(': ').pop()); } };
+           const ring = []; ring.push(ring);
+           const gone = new ArrayBuffer(4); structuredClone(gone, { transfer: [gone] });
+           const R = IDBKeyRange, one = [1];
+           t(() => R.bound(-Infinity, [[]]));
+           t(() => R.only(NaN));
+           t(() => R.only(undefined));
+           t(() => R.only(ring));
+           t(() => R.only([one, one]));
+           t(() => R.only(gone));
+           t(() => R.lowerBound(new Uint8Array([1, 2])));
+           t(() => R.bound(2, 1));
+           t(() => R.bound(1, 1, true));
+           const open = indexedDB.open('keys', 1);
+           open.onupgradeneeded = () => open.result.createObjectStore('s', { autoIncrement: true });
+           open.onsuccess = () => {
+             const s = open.result.transaction('s', 'readwrite').objectStore('s');
+             for (const k of [Infinity, 'x', -Infinity, 0]) s.put('v' + k, k);
+             s.put('more').onerror = e => { e.preventDefault(); out.push(e.target.error.name); };
+             s.getAll(R.bound(-Infinity, Infinity)).onsuccess = e => console.log(out.concat(e.target.result).join('|'));
+           };
+        "#,
+    );
+    let want = "-Infinity..[[]]|DataError The parameter is not a valid key.|\
+                DataError The parameter is not a valid key.|DataError The parameter is not a valid key.|\
+                [[1],[1]]..[[1],[1]]|DataError The ArrayBuffer is detached.|ab1,2..undefined|\
+                DataError The lower key is greater than the upper key.|\
+                DataError The lower key and upper key are equal and one of the bounds is open.|\
+                ConstraintError|v-Infinity|v0|vInfinity";
+    let done = f.pump_until(Duration::from_secs(5), |f| {
+        f.host.borrow().logs().iter().any(|l| l == want)
+    });
+    assert!(done, "{:?} {:?}", f.errors(), f.host.borrow().logs());
+}
+
+/// Scripts that guard themselves fix members of the browser's objects
+/// (Confiant's: `navigator.sendBeacon`) or freeze them.
+#[test]
+fn host_objects_take_fixed_properties() {
+    let mut f = fixture();
+    f.run(
+        "for (const o of [navigator, performance, console]) {
+           Object.defineProperty(o, 'sendBeacon', { writable: false, configurable: false });
+           Object.defineProperty(o, 'one', { value: 1 });
+           const d = Object.getOwnPropertyDescriptor(o, 'one');
+           Object.freeze(o);
+           console.log([typeof o.sendBeacon, o.one, d.value, d.writable, d.configurable, Object.isFrozen(o),
+             Reflect.set(o, 'two', 2), Reflect.defineProperty(o, 'one', { value: 3 }), 'two' in o, delete o.nothing].join());
+         }
+         console.log(typeof navigator.userAgent, performance.now() > 0);",
+    );
+    let logs = f.host.borrow().logs();
+    let one = "undefined,1,1,false,false,true,false,false,false,true";
+    assert_eq!(logs, [one, one, one, "string true"], "{:?}", f.errors());
+}
+
+/// Properties defined on a storage area are items, as in Chromium.
+#[test]
+fn storage_properties_are_items() {
+    let mut f = fixture();
+    f.run(
+        "Object.defineProperty(localStorage, 'a', { value: 1 });
+         Object.defineProperty(localStorage, 'e', { enumerable: false });
+         try { Object.defineProperty(localStorage, 'c', { get() {} }); } catch (e) { console.log(e.message); }
+         console.log(localStorage.a, localStorage.getItem('e'), localStorage.length, Object.keys(localStorage));
+         Object.defineProperty(localStorage, 'getItem', { value: () => 'mine' });
+         localStorage.toString = 'x';
+         console.log(localStorage.getItem('a'), typeof localStorage.toString, localStorage.length, delete localStorage.a, 'a' in localStorage);",
+    );
+    assert_eq!(
+        f.host.borrow().logs(),
+        [
+            "Failed to set a named property 'c' on 'Storage': Accessor properties are not allowed.",
+            "1 undefined 2 [\"a\", \"e\"]",
+            "mine string 3 true false",
+        ],
+        "{:?}",
+        f.errors()
+    );
+}
+
 #[test]
 fn idb_transaction_abort_rolls_back_writes() {
     let mut f = fixture();

@@ -551,7 +551,32 @@ fn recordings_play_and_seek_and_learn_their_duration() {
 fn files_of_fragments_have_a_duration() {
     let whole = fixture("tiny-frag-av.mp4");
     let index = whole.windows(4).rposition(|w| w == b"mfra").unwrap() - 4;
-    for data in [whole.clone(), whole[..index].to_vec()] {
+    // Fragments far apart, as in a long file: each is asked for. And an
+    // index in front of them, of which nothing else is read.
+    let at = |kind: &[u8; 4]| whole.windows(4).position(|w| w == kind).unwrap() - 4;
+    let (first, last) = (
+        at(b"moof"),
+        whole[..index]
+            .windows(4)
+            .rposition(|w| w == b"moof")
+            .unwrap()
+            - 4,
+    );
+    assert!(first < last);
+    let gap = [
+        &(9u32 << 20).to_be_bytes()[..],
+        b"free",
+        &vec![0; (9 << 20) - 8],
+    ]
+    .concat();
+    let far = [&whole[..last], &gap, &whole[last..index]].concat();
+    let rest = (gap.len() + index - first) as u32;
+    let words = [1, 1000, 0, 0, 1, rest, 2000, 0x9000_0000u32];
+    let body: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let sidx = [&44u32.to_be_bytes()[..], b"sidx", &[0; 4], &body].concat();
+    assert_eq!(sidx.len(), 44);
+    let listed = [&whole[..first], &sidx, &gap, &whole[first..index]].concat();
+    for data in [whole.clone(), whole[..index].to_vec(), far, listed] {
         let fetcher = Arc::new(FixtureFetcher {
             data,
             calls: Mutex::new(0),

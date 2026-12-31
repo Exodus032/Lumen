@@ -47,7 +47,9 @@ pub(crate) const MAX_PARALLEL: usize = 32;
 fn has_paint_content(list: &DisplayList) -> bool {
     list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
-        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => !run.glyphs.is_empty(),
+        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => {
+            !run.glyphs.is_empty()
+        }
         DisplayItem::Image { .. }
         | DisplayItem::Video { .. }
         | DisplayItem::TiledImage { .. }
@@ -1560,7 +1562,7 @@ impl Engine {
                         Err(match st.error_page {
                             // (There are no scripts in it; it says why.)
                             true => format!("no page: {}", st.doc.text_content(NodeId::ROOT)),
-                            false => "JavaScript is disabled".to_owned(),
+                            false => "no scripts in this document".to_owned(),
                         })
                     });
                 self.emit(EngineEvent::EvalResult(result));

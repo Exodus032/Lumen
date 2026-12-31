@@ -196,7 +196,7 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
                         if nobody {
                             text.trim_caches();
                         }
-                        crate::sys::compact_heaps();
+                        lumen_memory::compact_heaps();
                     })
                 },
                 clear: Box::new(move |origins| match (&clearing, origins) {
