@@ -101,8 +101,9 @@ impl<J: Send + 'static, T: Send + 'static> Jobs<J, T> {
                 wake.wake();
             }
         };
-        lumen_memory::spawn("lumen-fetch", Some(FETCH_STACK_SIZE), run)
-            .expect("failed to spawn a fetch thread");
+        if lumen_memory::spawn("lumen-fetch", Some(FETCH_STACK_SIZE), run).is_err() {
+            lumen_memory::give_up();
+        }
     }
 
     /// The next finished job. A panic of the job goes on here.

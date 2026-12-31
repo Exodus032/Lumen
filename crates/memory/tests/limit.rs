@@ -207,11 +207,14 @@ mod windows {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let stack = std::thread::Builder::new().stack_size(16 * MB);
         let thread = stack.spawn(move || {
+            // (Also on a thread that otherwise gives up early.)
+            let _expendable = lumen_memory::expendable();
             wait.recv().unwrap();
+            let _ = lumen_memory::zeroed(50_000);
             (deep(15_000), deep(15_000))
         });
         std::thread::sleep(Duration::from_millis(100));
-        let waker = Hog::during(400);
+        let waker = Hog::during(4_500);
         go.send(()).unwrap();
         assert_eq!(thread.unwrap().join().unwrap(), (112_507_500, 112_507_500));
         waker.join().unwrap();

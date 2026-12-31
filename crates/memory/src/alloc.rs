@@ -98,6 +98,7 @@ pub(crate) struct Wait {
     size: usize,
     /// Since when, and until when; nothing before the first failure.
     time: Option<(u64, u64)>,
+    insists: bool,
     /// The browser needs this thread.
     needed: bool,
     slot: Option<&'static Slot>,
@@ -108,8 +109,17 @@ impl Wait {
         Wait {
             size,
             time: None,
+            insists: false,
             needed: false,
             slot: None,
+        }
+    }
+
+    /// Whoever's thread this is: the browser needs that it goes on.
+    pub fn insistent(size: usize) -> Wait {
+        Wait {
+            insists: true,
+            ..Wait::new(size)
         }
     }
 
@@ -131,7 +141,7 @@ impl Wait {
                 HELPER
             } else if self.size >= HUGE {
                 PAGE_LARGE
-            } else if slot.is_none() {
+            } else if slot.is_none() || self.insists {
                 self.needed = true;
                 LONG
             } else if clearing && self.size < BLOCK {

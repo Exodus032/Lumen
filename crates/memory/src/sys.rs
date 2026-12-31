@@ -200,10 +200,11 @@ pub fn watch_stacks() {
     unsafe { AddVectoredExceptionHandler(1, Some(stack_full)) };
 }
 
-/// A stack with less than this left is really full.
-const FULL: usize = 128 << 10;
+/// A stack with less than this left is really full. (Windows calls one full
+/// that has 32 KB left.)
+const FULL: usize = 48 << 10;
 /// What a stack grows by here.
-const STEP: usize = 16 << 10;
+const STEP: usize = 8 << 10;
 /// Below that: pages that raise the next exception. (More than std's
 /// `SetThreadStackGuarantee`, which Windows keeps as such pages.)
 const GUARD: usize = 32 << 10;
@@ -234,7 +235,8 @@ unsafe extern "system" fn stack_full(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: pages of this thread's reserved stack below what it uses.
         !unsafe { VirtualAlloc(at as *const c_void, bytes, MEM_COMMIT, protection) }.is_null()
     };
-    let mut wait = crate::alloc::Wait::new(STEP + GUARD);
+    // (Giving up is the end of the process.)
+    let mut wait = crate::alloc::Wait::insistent(STEP + GUARD);
     while !(get(low, STEP, PAGE_READWRITE) && get(low - GUARD, GUARD, PAGE_READWRITE | PAGE_GUARD))
     {
         if !wait.again() {
