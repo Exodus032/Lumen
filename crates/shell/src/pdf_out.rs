@@ -454,6 +454,8 @@ impl<'a, W: Write> Pdf<'a, W> {
             return Ok(());
         }
         let list = DisplayList {
+            remote: None,
+            gap: None,
             items: items.to_vec(),
             size: Size::new(area.max_x(), area.max_y()),
             background: Color::TRANSPARENT,
@@ -1148,6 +1150,14 @@ pub fn write<W: Write>(
     text: &dyn TextSystem,
     mut progress: impl FnMut(usize),
 ) -> io::Result<W> {
+    // (The page's process has what it is made of.)
+    if let Some(page) = &job.list.remote {
+        let (mut out, gone) = (out, "the page's process does not answer");
+        let file = page.pdf(job).ok_or_else(|| io::Error::other(gone))?;
+        out.write_all(&file)?;
+        progress(job.pages.len());
+        return Ok(out);
+    }
     let mut pdf = Pdf::new(out, painter, text)?;
     let (width, height) = (job.paper.width * 0.75, job.paper.height * 0.75);
     let scale = job.scale * 0.75;
@@ -1294,6 +1304,7 @@ mod tests {
             pages: vec![(0.0, 800.0), (800.0, 1600.0)],
             heads: Vec::new(),
             marks: Vec::new(),
+            notes: Vec::new(),
             title: "T\u{e4}st".into(),
             links: vec![(
                 Rect::new(10.0, 810.0, 40.0, 20.0),

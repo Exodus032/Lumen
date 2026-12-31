@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lumen_common::Url;
-use lumen_common::msg::{Disposition, EngineEvent, TabId};
+use lumen_common::msg::{Disposition, EngineEvent, TabId, TabSpawner};
 use lumen_common::net::Initiator;
 
 use super::{App, UserEvent, automation_enabled};
@@ -128,7 +128,7 @@ pub(super) fn clear_browsing_data(
     what: ClearData,
     history: &mut GlobalHistory,
     fetcher: &lumen_net::NetFetcher,
-    script: Option<&lumen_script::ScriptEngine>,
+    (script, engines): (Option<&lumen_script::ScriptEngine>, Option<&dyn TabSpawner>),
     downloads: &mut Downloads,
     incognito: bool,
 ) {
@@ -142,17 +142,21 @@ pub(super) fn clear_browsing_data(
         } else {
             fetcher.clear_cookies_since(from);
         }
-        match script {
-            Some(script) if from == 0 => script.clear_site_data(),
-            // (Whatever a site stored lately, it was open for that.)
-            Some(script) => {
-                let visited = history.entries().iter().filter(|e| e.last_visit >= from);
-                let origins = visited.filter_map(|e| Url::parse(&e.url).ok());
-                script.clear_site_data_of(
-                    &origins.map(|u| u.origin().ascii_serialization()).collect(),
-                );
-            }
-            None => {}
+        // (Whatever a site stored lately, it was open for that.)
+        let origins = (from != 0).then(|| {
+            let visited = history.entries().iter().filter(|e| e.last_visit >= from);
+            let origins = visited.filter_map(|e| Url::parse(&e.url).ok());
+            (origins.map(|u| u.origin().ascii_serialization())).collect()
+        });
+        // Sites with processes of their own forget first: they would write
+        // it down again.
+        if let Some(engines) = engines {
+            engines.clear_storage(origins.as_ref());
+        }
+        match (script, &origins) {
+            (Some(script), None) => script.clear_site_data(),
+            (Some(script), Some(origins)) => script.clear_site_data_of(origins),
+            (None, _) => {}
         }
     }
     if what.history {
@@ -249,6 +253,7 @@ impl App {
         // No script engine (`--disable-javascript`): JavaScript stays off.
         prefs.javascript &= self.js_enabled;
         self.prefs.set(prefs);
+        self.tabs.spawner().prefs_changed();
         if new.check_spelling != self.settings.check_spelling
             || new.spelling_languages != self.settings.spelling_languages
         {
@@ -343,11 +348,12 @@ impl App {
                 None
             }
             Request::Clear(what) => {
+                let engines = self.tabs.spawner();
                 clear_browsing_data(
                     what,
                     &mut self.tabs.history_mut(),
                     &self.fetcher,
-                    self.script.as_deref(),
+                    (self.script.as_deref(), Some(&*engines)),
                     &mut self.downloads.borrow_mut(),
                     self.incognito,
                 );
@@ -874,7 +880,7 @@ mod tests {
             only_cache,
             &mut history,
             &fetcher,
-            None,
+            (None, None),
             &mut downloads,
             false,
         );
@@ -893,7 +899,14 @@ mod tests {
             sites: true,
             ..ClearData::default()
         };
-        clear_browsing_data(all, &mut history, &fetcher, None, &mut downloads, false);
+        clear_browsing_data(
+            all,
+            &mut history,
+            &fetcher,
+            (None, None),
+            &mut downloads,
+            false,
+        );
         assert_eq!(fetcher.document_cookies(&Client::top(site.clone())), "");
         assert!(history.entries().is_empty());
         assert!(history.visited().is_empty(), ":visited reset too");

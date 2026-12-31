@@ -52,6 +52,15 @@ impl PartialEq for HostLink {
 }
 
 impl HostLink {
+    /// Of an engine in another process: no other goes there.
+    pub fn nowhere() -> HostLink {
+        let desk = Desk {
+            closed: true,
+            ..Desk::default()
+        };
+        HostLink(Arc::new((Mutex::new(desk), Condvar::new())))
+    }
+
     /// Of a new thread.
     pub fn fresh() -> Reservation {
         let desk = Desk {

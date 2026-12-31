@@ -149,7 +149,13 @@ fn main() {
         visited: history.visited(),
         prefs,
     };
-    let spawner = Arc::new(lumen_page::PageSpawner::new(services.clone()));
+    let spawner = lumen_shell::site_processes::spawner(
+        services.clone(),
+        pages.clone(),
+        false,
+        script_engine.as_deref(),
+    );
+    let engines = std::sync::Arc::clone(&spawner);
     let deps = lumen_shell::ShellDeps {
         settings,
         history,
@@ -164,6 +170,7 @@ fn main() {
     let start_urls = args;
     let result = lumen_shell::run(deps, start_urls);
     // Clean shutdown (quit, last window closed): write pending site storage.
+    engines.finish();
     if let Some(engine) = &script_engine {
         engine.flush_storage();
     }

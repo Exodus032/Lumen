@@ -926,6 +926,8 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::AllowCertificate { .. } => "AllowCertificate",
             EngineEvent::BackToSafety => "BackToSafety",
             EngineEvent::Unresponsive(_) => "Unresponsive",
+            EngineEvent::Pong => "Pong",
+            EngineEvent::PageLost => "PageLost",
             EngineEvent::EvalResult(_) => "EvalResult",
             EngineEvent::Accessibility(_) => "Accessibility",
         })

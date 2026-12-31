@@ -1785,12 +1785,22 @@ dependencies = [
  "lumen-paint",
  "lumen-sandbox",
  "lumen-script",
+ "lumen-site",
  "lumen-text",
  "png",
  "softbuffer",
  "windows",
  "windows-sys 0.61.2",
  "winit",
+]
+
+[[package]]
+name = "lumen-site"
+version = "0.1.0"
+dependencies = [
+ "lumen-common",
+ "lumen-page",
+ "lumen-sandbox",
 ]
 
 [[package]]

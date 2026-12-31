@@ -47,6 +47,7 @@ fn failed(role: Role, here: bool, why: &std::io::Error) {
         Role::Pictures => "Pictures and compressed fonts",
         Role::Media => "Sound and video",
         Role::Pdf => "PDF files",
+        Role::Site => "Pages",
     };
     let follows = if here {
         "are decoded without protection"
@@ -116,11 +117,15 @@ pub fn start(program: PathBuf) -> &'static Decoders {
 #[cfg(windows)]
 pub fn run_helper(args: &[String]) -> bool {
     broker::run_helper(args, |role, to| {
-        lumen_memory::start_helper();
+        // (A site's process has pages, not a decoder: it starts more.)
+        if role != Role::Site {
+            lumen_memory::start_helper();
+        }
         match role {
             Role::Pictures => pictures(to),
             Role::Webgl => lumen_gpu::serve(to),
             Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
+            Role::Site => crate::site_processes::serve(to),
         }
     })
 }

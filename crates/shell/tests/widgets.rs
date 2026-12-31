@@ -501,6 +501,11 @@ fn a_dropped_image_arrives_without_its_handlers() {
 
 #[test]
 fn a_drag_carries_its_picture() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let page = open(
         "<div id=src draggable=true style='position:absolute;left:0;top:0;width:80px;height:40px;background:rgb(1,2,3)'></div>\
          <div id=pic style='position:absolute;left:400px;top:300px;width:60px;height:20px;background:rgb(9,8,7)'></div>\

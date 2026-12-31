@@ -137,6 +137,11 @@ impl Outbox {
         Outbox { sink, tab }
     }
 
+    /// Of a tab whose page runs elsewhere.
+    pub(crate) fn to(sink: Arc<dyn EventSink>, tab: TabId) -> Outbox {
+        Outbox { sink, tab }
+    }
+
     pub fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
     }
@@ -187,6 +192,8 @@ pub(crate) struct Waker {
     tx: Sender<EngineCommand>,
     parent: Option<Arc<Waker>>,
     host: Option<HostLink>,
+    /// The engine runs in another process: its number there.
+    abroad: Option<u32>,
 }
 
 impl Waker {
@@ -196,11 +203,27 @@ impl Waker {
             tx,
             parent: parent.map(Arc::new),
             host: None,
+            abroad: None,
         }
+    }
+
+    /// Of an engine in another process.
+    pub(crate) fn abroad(id: u32) -> Waker {
+        Waker {
+            abroad: Some(id),
+            ..Waker::new(mpsc::channel().0, None)
+        }
+    }
+
+    pub(crate) fn is_abroad(&self) -> bool {
+        self.abroad.is_some()
     }
 
     /// Queue `command` for the engine from anywhere.
     pub(crate) fn send(&self, command: EngineCommand) {
+        if let Some(to) = self.abroad {
+            return crate::abroad::say(crate::abroad::Word::Command { to, command });
+        }
         let _ = self.tx.send(command);
         if let Some(parent) = &self.parent {
             parent.wake();
@@ -224,6 +247,7 @@ impl CommandPort {
             tx,
             parent: None,
             host: Some(host),
+            abroad: None,
         };
         *line.to.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
         CommandPort {
@@ -679,6 +703,13 @@ pub(crate) struct Engine {
     pub(crate) frame_parent: Option<crate::frames::FrameParent>,
     /// Messages from the parent document's engine.
     pub(crate) frame_inbox: Option<Receiver<crate::frames::FrameMessage>>,
+    /// The document around it is in another process ([`crate::abroad`]).
+    pub(crate) from_abroad: bool,
+    /// The window showed the empty document it opened with, in another
+    /// process.
+    pub(crate) initial_abroad: bool,
+    /// The place its frame left for the first document here ([`crate::abroad`]).
+    pub(crate) from_elsewhere: Option<lumen_common::msg::FramePoint>,
     /// Taken from `frame_inbox`, not yet processed.
     pub(crate) frame_early: VecDeque<crate::frames::FrameMessage>,
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
@@ -888,6 +919,9 @@ impl Engine {
             frame_srcdoc: None,
             frame_parent: None,
             frame_inbox: None,
+            from_abroad: false,
+            initial_abroad: false,
+            from_elsewhere: None,
             frame_early: VecDeque::new(),
             local_due: None,
             a11y: crate::a11y::Listener::default(),
@@ -1355,6 +1389,7 @@ impl Engine {
             }
             // (The script is through.)
             EngineCommand::GiveUp => {}
+            EngineCommand::Ping => self.out.emit(EngineEvent::Pong),
             EngineCommand::Respell(_)
                 if self.focus_frame.is_some_and(|f| self.has_child_engine(f)) =>
             {
@@ -2891,6 +2926,7 @@ impl TurnTrace {
 fn command_name(cmd: &EngineCommand) -> &'static str {
     match cmd {
         EngineCommand::GiveUp => "give-up",
+        EngineCommand::Ping => "ping",
         EngineCommand::Respell(_) => "respell",
         EngineCommand::Navigate { .. } => "navigate",
         EngineCommand::Input(InputEvent::MouseMove { .. }) => "mousemove",
