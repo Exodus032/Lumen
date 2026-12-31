@@ -120,8 +120,11 @@ def main():
                 if o.shots: b.say(f"capture {o.shots}/{name}.png"); time.sleep(1)
                 # A page without a script engine answers with an error: that is its error page.
                 ended = any("no memory" in l or "out of memory" in l for l in b.lines) or "error" in (last or "")
-                b.go(page("little")); asked = time.time(); after = None
+                # (A page that waits for memory answers late whether Ctrl+L is its own: what was typed meanwhile
+                # went to the page, and is typed again.)
+                asked = typed = time.time(); after = None; b.go(page("little"))
                 while time.time() < asked + 15 and b.alive() and after != '"fine"':
+                    if time.time() > typed + 4: typed = time.time(); b.go(page("little"))
                     time.sleep(0.2); after, _ = b.ask("state")
                 next_page = time.time() - asked; alive = b.alive(); code = b.close()
                 good = alive and after == '"fine"' and last is not None and longest < 15
