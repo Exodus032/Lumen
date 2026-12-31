@@ -8,15 +8,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lumen_common::Url;
+use lumen_common::capture_use;
 use lumen_common::disk::Stores;
 use lumen_common::display::DisplayList;
+use lumen_common::display_capture::{self, Answer};
 use lumen_common::forms::{LENT, SelectedFile};
-use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, PrintJob};
+use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, PrintJob, TabId};
 use lumen_common::net::{Destination, Fetcher, Initiator, Request, Response, Tainting};
 use lumen_common::permissions::{
     NotificationAction, NotificationEventKind, PermissionName, PermissionPrompt,
 };
 use lumen_common::shown::Damage;
+use lumen_common::tracks::TrackKind;
 use lumen_page::abroad::{ELSEWHERE, FrameStart};
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
@@ -25,6 +28,7 @@ use crate::fetch::{Ask, Asked, Network, Tell, violations};
 use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
 use crate::keep::Keeper;
+use crate::live::{Hold, Shelf};
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite};
 use crate::paint::{Easel, Inlay, Look, Memory, News, Pixels, Studio, View};
 use crate::pulse::{Need, Pulse};
@@ -94,6 +98,9 @@ pub struct Process {
     origins: Arc<Origins>,
     pub easel: Arc<Easel>,
     network: OnceLock<Network>,
+    /// Its cameras, microphones and shared displays.
+    shelf: Arc<Shelf>,
+    uses: Mutex<Uses>,
     keeper: OnceLock<Keeper>,
     /// Files its pages were given, by the number in their name.
     lent: Mutex<Vec<PathBuf>>,
@@ -112,6 +119,15 @@ pub struct Process {
     /// It has stored everything ([`ToSite::Finish`]).
     finished: (Mutex<bool>, Condvar),
     tenants: Mutex<Tenants>,
+}
+
+/// Who uses the open cameras and microphones.
+#[derive(Default)]
+struct Uses {
+    /// What the process says of its engines: a camera, a microphone.
+    said: HashMap<u64, (bool, bool)>,
+    /// The marks on the tabs.
+    marks: Vec<capture_use::Guard>,
 }
 
 struct Tenants {
@@ -166,14 +182,14 @@ impl Studio for Bench {
 impl Process {
     /// Start one for `site`.
     pub fn start(
-        program: &Path,
+        (program, memory): (&Path, usize),
         site: Site,
         settings: Settings,
         fetcher: Arc<dyn Fetcher>,
         stores: Option<Stores>,
         sites: Weak<Sites>,
     ) -> std::io::Result<Arc<Process>> {
-        let (partner, outbox, inbox) = Partner::start(program)?;
+        let (partner, outbox, inbox) = Partner::start(program, memory)?;
         let process = Arc::new_cyclic(|own: &Weak<Process>| Process {
             site: site.clone(),
             number: settings.first >> frames::NUMBERS,
@@ -183,6 +199,20 @@ impl Process {
             origins: Arc::new(Origins::new(true)),
             easel: Easel::new(Box::new(Bench(own.clone()))),
             network: OnceLock::new(),
+            shelf: {
+                let (to, changed) = (own.clone(), own.clone());
+                Shelf::new(
+                    Arc::new(move |live| {
+                        (to.upgrade()).is_some_and(|p| p.tell(&ToSite::Live(live)))
+                    }),
+                    Box::new(move || {
+                        if let Some(process) = changed.upgrade() {
+                            process.mark();
+                        }
+                    }),
+                )
+            },
+            uses: Mutex::default(),
             keeper: OnceLock::new(),
             lent: Mutex::default(),
             files: Mutex::default(),
@@ -231,7 +261,13 @@ impl Process {
                 process.tell(&ToSite::Net(Tell::Got { id, got }));
             }
         });
-        let keeper = Keeper::new(process.site.clone(), stores, speakers, answer);
+        let keeper = Keeper::new(
+            process.site.clone(),
+            stores,
+            speakers,
+            answer,
+            Arc::clone(&process.shelf),
+        );
         let _ = process.keeper.set(keeper);
         process.tell(&ToSite::Start(settings));
         let own = Arc::downgrade(&process);
@@ -725,6 +761,7 @@ impl Process {
                 }
             }
             FromSite::Wish(wish) => return self.wishes(wish),
+            FromSite::Hold(hold) => self.holds(hold),
             FromSite::Finished => {
                 *lock(&self.finished.0) = true;
                 self.finished.1.notify_all();
@@ -747,6 +784,86 @@ impl Process {
             }
         }
         true
+    }
+
+    fn holds(self: &Arc<Process>, hold: Hold) {
+        match hold {
+            Hold::Read { id, demand } => self.shelf.read(id, demand),
+            Hold::Rest { id } => self.shelf.rest(id),
+            Hold::Taken { id } => self.shelf.taken(id),
+            Hold::Close { id } => self.shelf.close(id),
+            Hold::Focus { number } => self.shelf.focus(number),
+            Hold::Share {
+                tab,
+                number,
+                origin,
+                options,
+            } => {
+                let shelf = Arc::downgrade(&self.shelf);
+                // (Dropped without an answer, it is denied.)
+                let answer = Answer::new(move |answer| {
+                    if let Some(shelf) = shelf.upgrade() {
+                        shelf.give(number, answer);
+                    }
+                });
+                if !self.knows(&origin) {
+                    return;
+                }
+                let request = display_capture::Request {
+                    origin,
+                    options,
+                    answer,
+                };
+                if let Some(tenant) = self.tenant(tab) {
+                    tenant.event(self, tab, EngineEvent::DisplayCapture(request));
+                }
+            }
+            Hold::Uses {
+                tab,
+                camera,
+                microphone,
+            } => {
+                {
+                    let said = &mut lock(&self.uses).said;
+                    if camera || microphone {
+                        said.insert(tab, (camera, microphone));
+                    } else {
+                        said.remove(&tab);
+                    }
+                }
+                self.mark();
+            }
+        }
+    }
+
+    /// Marks the tabs that use a camera or microphone. That one is open the
+    /// browser knows; for which of its pages, only the process: if it does
+    /// not say, it may be any of them.
+    fn mark(&self) {
+        let (camera, microphone) = self.shelf.open();
+        let all = self.all();
+        let tabs = |said: &HashMap<u64, (bool, bool)>, uses: fn(&(bool, bool)) -> bool| {
+            let users = |engine: &u64| said.get(engine).is_some_and(uses);
+            let some = all.iter().any(|(engine, _)| users(engine));
+            let of = all.iter().filter(|(engine, _)| !some || users(engine));
+            let mut tabs: Vec<TabId> = of.filter_map(|(_, t)| Some(t.route()?.tab())).collect();
+            tabs.sort_unstable_by_key(|tab| tab.0);
+            tabs.dedup();
+            tabs
+        };
+        let mut uses = lock(&self.uses);
+        let mut marks = Vec::new();
+        if camera {
+            let tabs = tabs(&uses.said, |uses| uses.0).into_iter();
+            marks.extend(tabs.map(|tab| capture_use::begin(tab, TrackKind::Video)));
+        }
+        if microphone {
+            let tabs = tabs(&uses.said, |uses| uses.1).into_iter();
+            marks.extend(tabs.map(|tab| capture_use::begin(tab, TrackKind::Audio)));
+        }
+        let old = std::mem::replace(&mut uses.marks, marks);
+        drop(uses);
+        drop(old);
     }
 
     fn asked(self: &Arc<Process>, ask: Ask) {
@@ -918,6 +1035,7 @@ impl Process {
 
     fn lost(self: &Arc<Process>) {
         self.partner.end();
+        self.shelf.clear();
         lock(&self.files).clear();
         // (Whoever waits for its pixels waits no longer.)
         self.easel.painted(0, Vec::new());

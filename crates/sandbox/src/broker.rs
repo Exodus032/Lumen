@@ -76,9 +76,6 @@ const MITIGATIONS_2: u64 = 3 << 28;
 /// twice; the largest video frames 20 MB each.
 const MEMORY: usize = 3 << 30;
 
-/// … and all pages of a site together.
-const SITE_MEMORY: usize = 8 << 30;
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -96,7 +93,8 @@ pub(crate) struct Helper {
 }
 
 impl Helper {
-    pub(crate) fn start(program: &Path, role: Role) -> io::Result<Helper> {
+    /// `memory`: the most it gets.
+    pub(crate) fn start(program: &Path, role: Role, memory: usize) -> io::Result<Helper> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let (theirs, ours) = sys::pipe()?;
         // One container per process: they have nothing in common.
@@ -118,10 +116,7 @@ impl Helper {
                     Role::Site => [MITIGATIONS | THREADS_MAY_MAKE_CODE, 0],
                     _ => [MITIGATIONS, MITIGATIONS_2],
                 },
-                memory: match role {
-                    Role::Site => SITE_MEMORY,
-                    _ => MEMORY,
-                },
+                memory,
             },
         )?;
         Ok(Helper {
@@ -309,7 +304,7 @@ impl Broker {
                 _ => {
                     state.idle.clear();
                     let helper =
-                        Helper::start(&sys::where_now(&self.program), self.role).map_err(|e| {
+                        Helper::start(&sys::where_now(&self.program), self.role, MEMORY).map_err(|e| {
                             let here = self.fallback == Fallback::Here && self.starts() == 0;
                             self.given_up.store(here, Ordering::Release);
                             (self.on_failure)(self.role, here, &e);

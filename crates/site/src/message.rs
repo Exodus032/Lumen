@@ -23,6 +23,7 @@ use lumen_common::{Rect, Size};
 use crate::fetch::{Ask, Bytes, Tell};
 use crate::guard::Site;
 use crate::keep::Kept;
+use crate::live::{Hold, Live};
 use crate::paint::{News, Paint};
 use crate::wire::{Get, Malformed, Put, Result, Wire};
 use crate::workers::{Served, Wish};
@@ -83,6 +84,7 @@ pub enum ToSite {
     Clear(Option<Vec<String>>),
     /// Write everything that is still to be stored, and say so.
     Finish,
+    Live(Live),
     /// Has a service worker an answer to this request for a document?
     Serve {
         id: u64,
@@ -114,6 +116,7 @@ choice!(ToSite {
     15 => Pdf { order, page, job },
     16 => Serve { id, request },
     17 => WindowOpened { request, tab, url },
+    18 => Live(a),
 });
 
 /// A site's process → the browser.
@@ -160,6 +163,7 @@ pub enum FromSite {
         served: Served,
     },
     Wish(Wish),
+    Hold(Hold),
 }
 choice!(FromSite {
     0 => Event { tab, event },
@@ -174,6 +178,7 @@ choice!(FromSite {
     9 => Pdf { order, file },
     10 => Served { id, served },
     11 => Wish(a),
+    12 => Hold(a),
 });
 choice!(Served { 0 => Passes, 1 => Answer(a, b), 2 => Fails(a) });
 choice!(Wish { 0 => Notification(a), 1 => Open(a, b), 2 => Focus(a) });

@@ -641,9 +641,10 @@ pub trait RemotePage: Send + Sync {
         None
     }
 
-    /// As [`Rasterizer::rasterize`]. What the other process does not paint in
-    /// time stays as it is in `target`.
-    fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams);
+    /// Draw the `parts` (device pixels) of the page that `page` puts into
+    /// `target`. What the other process does not paint in time stays there as
+    /// it is.
+    fn paint(&self, target: &mut FrameBufferMut<'_>, page: &RasterParams, parts: &[Rect]);
 }
 
 /// What is painted in the place of a frame of another process.
