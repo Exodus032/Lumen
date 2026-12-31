@@ -31,7 +31,9 @@ use winit::window::CursorIcon;
 use super::app_windows::WindowRequest;
 use super::{App, Hit, UserEvent, automation_enabled};
 use crate::caret::PxRect;
-use crate::damage::{Changed, Live, PageShown, list_damage, page_regions};
+use lumen_common::shown::{Changed, Live, list_damage};
+
+use crate::damage::{PageShown, page_regions};
 use crate::share::{self, Outcome, Picker, Source};
 use crate::tabs::Tab;
 

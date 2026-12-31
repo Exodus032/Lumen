@@ -215,6 +215,7 @@ impl DocState {
             pages,
             heads,
             marks: Vec::new(),
+            notes: Vec::new(),
             title,
         })
     }
@@ -338,6 +339,7 @@ fn empty_job() -> PrintJob {
         links: Vec::new(),
         heads: Vec::new(),
         marks: Vec::new(),
+        notes: Vec::new(),
         title: String::new(),
     }
 }

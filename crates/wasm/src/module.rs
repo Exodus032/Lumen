@@ -106,7 +106,7 @@ fn compile(bytes: &[u8], hastily: bool, spread: bool) -> Result<Module, String> 
 fn own_code(code: &[u8]) -> wasmtime::Result<Module> {
     // SAFETY: the engine's own output for a valid module, made right now and
     // changed by nobody.
-    unsafe { Module::deserialize(engine(), code) }
+    unsafe { crate::code::making(|| Module::deserialize(engine(), code)) }
 }
 
 /// Whether `bytes` are a module.

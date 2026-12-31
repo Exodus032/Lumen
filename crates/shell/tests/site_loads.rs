@@ -288,8 +288,11 @@ fn prints_have_the_lazy_images() {
     let EngineEvent::PrintJob(job) = job else {
         unreachable!()
     };
-    assert!(format!("{:?}", job.list).contains("Image"));
+    // (Pixels from another process do not say what they show.)
+    let elsewhere = job.list.remote.is_some();
+    assert!(elsewhere || format!("{:?}", job.list).contains("Image"));
     page.send(EngineCommand::PrintDone);
+    assert_eq!(page.eval("i.complete"), "true");
     page.close();
 }
 

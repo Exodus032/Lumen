@@ -181,9 +181,9 @@ pub const UNLOAD: &str = "unload";
 /// An origin list of the `allow` attribute or the `Permissions-Policy`
 /// header.
 #[derive(Clone, Debug, Default)]
-struct Allowlist {
-    any: bool,
-    origins: Vec<Origin>,
+pub struct Allowlist {
+    pub any: bool,
+    pub origins: Vec<Origin>,
 }
 
 impl Allowlist {
@@ -233,6 +233,28 @@ impl PermissionsPolicy {
             declared,
             top,
         }
+    }
+
+    /// All of it, feature by feature, for another process.
+    pub fn parts(&self) -> (Vec<bool>, Vec<Option<Allowlist>>, Origin) {
+        (
+            self.enabled.to_vec(),
+            self.declared.to_vec(),
+            self.top.clone(),
+        )
+    }
+
+    /// From [`Self::parts`]; `None`: not as many features as there are.
+    pub fn from_parts(
+        enabled: Vec<bool>,
+        declared: Vec<Option<Allowlist>>,
+        top: Origin,
+    ) -> Option<PermissionsPolicy> {
+        Some(PermissionsPolicy {
+            enabled: enabled.try_into().ok()?,
+            declared: declared.try_into().ok()?,
+            top,
+        })
     }
 
     /// The top-level document's origin.

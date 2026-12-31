@@ -47,6 +47,7 @@ fn failed(role: Role, here: bool, why: &std::io::Error) {
         Role::Pictures => "Pictures and compressed fonts",
         Role::Media => "Sound and video",
         Role::Pdf => "PDF files",
+        Role::Site => "Pages",
     };
     let follows = if here {
         "are decoded without protection"
@@ -119,6 +120,7 @@ pub fn run_helper(args: &[String]) -> bool {
         Role::Pictures => pictures(to),
         Role::Webgl => lumen_gpu::serve(to),
         Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
+        Role::Site => crate::site_processes::serve(to),
     })
 }
 

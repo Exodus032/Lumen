@@ -19,6 +19,7 @@ use lumen_common::prefs::EnginePrefs;
 use lumen_common::display::{DisplayItem, DisplayList, FrameBufferMut, RasterParams, Rasterizer};
 use lumen_common::msg::{self, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId};
 use lumen_common::net::Initiator;
+use lumen_common::shown::{Changed, Live, Movers, changes};
 use lumen_common::style::{Color, ColorScheme, Cursor};
 use lumen_common::text::TextSystem;
 use lumen_common::{Error, Point, Rect, Size, Url};
@@ -38,7 +39,7 @@ use crate::chrome::{
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
-use crate::damage::{Changed, Live, Movers, PageShown, changes, page_regions, uncover};
+use crate::damage::{PageShown, page_regions, uncover};
 use crate::dialog::{Dialog, DialogInput};
 use crate::downloads::{
     self, BubbleHit, BubbleLayout, Download, DownloadEvent, DownloadState, Downloads,
@@ -124,6 +125,9 @@ fn shows_imported_data(url: &Url) -> bool {
 /// sites serve an empty shell, so the window would otherwise be a blank white
 /// rectangle. (A page whose text control has focus is never "nothing".)
 fn rendered_nothing(frame: &lumen_common::msg::Frame) -> bool {
+    if let Some(page) = &frame.display_list.remote {
+        return page.is_empty();
+    }
     !frame.display_list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
         DisplayItem::Image { .. }
@@ -5060,6 +5064,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::AllowCertificate { .. }
         | EngineEvent::BackToSafety
         | EngineEvent::Unresponsive(_)
+        | EngineEvent::Pong
+        | EngineEvent::PageLost
         | EngineEvent::Autofill(_)
         // (Handled before: `App::icon_event`.)
         | EngineEvent::SiteIcon(_)
@@ -5576,6 +5582,8 @@ mod tests {
 
     fn list(items: Vec<DisplayItem>) -> DisplayList {
         DisplayList {
+            remote: None,
+            gap: None,
             items,
             size: Size::new(800.0, 2000.0),
             background: Color::WHITE,
