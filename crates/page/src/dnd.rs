@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use lumen_common::Url;
 use lumen_common::display::{DisplayItem, DisplayList, FrameContentRef};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::forms::{InputType, SelectedFile, TextSelection};
@@ -556,7 +555,7 @@ impl Engine {
             if self.takes_dropped_files(input, &files) {
                 self.take_files(input, files);
             }
-        } else if let Ok(url) = Url::from_file_path(&files[0].path) {
+        } else if let Some(url) = files[0].address() {
             self.emit(EngineEvent::OpenUrl {
                 url,
                 // (A frame does not give way to the file.)

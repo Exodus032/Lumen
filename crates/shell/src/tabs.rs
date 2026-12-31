@@ -794,6 +794,11 @@ impl TabManager {
         self.tabs.get(self.active)
     }
 
+    /// Where the engines of these tabs come from.
+    pub fn spawner(&self) -> Arc<dyn TabSpawner> {
+        Arc::clone(&self.spawner)
+    }
+
     pub fn history(&self) -> Ref<'_, GlobalHistory> {
         self.history.borrow()
     }
@@ -2989,6 +2994,16 @@ impl TabManager {
                 t.text_input = None;
                 t.popup = None;
                 t.bubble = None;
+                visible
+            }
+            EngineEvent::Pong => false,
+            EngineEvent::PageLost => {
+                // Like one discarded; the one in sight is loaded at once.
+                self.shutdown_tab(idx, EngineCommand::Shutdown);
+                self.tabs[idx].discarded = true;
+                if visible {
+                    self.show(idx, now);
+                }
                 visible
             }
             EngineEvent::HistoryUpdate {

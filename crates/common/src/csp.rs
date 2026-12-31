@@ -712,6 +712,8 @@ pub struct Policy {
     /// As delivered (`originalPolicy`).
     pub text: String,
     pub report_only: bool,
+    /// From a `<meta>`.
+    meta: bool,
     own: Own,
     lists: Vec<(Directive, SourceList)>,
     sandbox: Option<Sandbox>,
@@ -740,6 +742,7 @@ impl Policy {
         let mut out = Policy {
             text: text.to_owned(),
             report_only,
+            meta,
             own: Own::of(url),
             ..Policy::default()
         };
@@ -958,6 +961,121 @@ pub struct Csp {
     notes: Mutex<Vec<String>>,
 }
 
+/// The policies of a [`Csp`] as they were written, for another process that
+/// checks requests with them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CspText {
+    pub policies: Vec<PolicyText>,
+    pub from_header: bool,
+    pub status: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyText {
+    pub text: String,
+    /// Scheme, host and port of where it came from.
+    pub url: String,
+    pub report_only: bool,
+    pub meta: bool,
+    /// Older nodes are not subject to it.
+    pub since: usize,
+}
+
+/// A violation that the other process found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViolationText {
+    /// Which of the [`CspText::policies`].
+    pub policy: usize,
+    pub directive: String,
+    pub blocked: String,
+    pub sample: String,
+    pub source: (String, u32, u32),
+    pub element: Option<u32>,
+    pub message: Option<String>,
+}
+
+impl Csp {
+    pub fn to_text(&self) -> CspText {
+        let policies = self.policies();
+        let policies = policies.iter().map(|a| {
+            let own = &a.policy.own;
+            let port = own.port.map_or_else(String::new, |p| format!(":{p}"));
+            PolicyText {
+                text: a.policy.text.clone(),
+                url: format!("{}://{}{port}/", own.scheme, own.host),
+                report_only: a.policy.report_only,
+                meta: a.policy.meta,
+                since: a.since,
+            }
+        });
+        CspText {
+            policies: policies.collect(),
+            from_header: self.from_header,
+            status: self.status,
+        }
+    }
+
+    /// `None`: some of it is no policy.
+    pub fn from_text(text: &CspText) -> Option<Csp> {
+        let active = text.policies.iter().map(|p| {
+            // (A `file:` or `data:` document has no host.)
+            let url = Url::parse(&p.url)
+                .or_else(|_| Url::parse("about:blank"))
+                .ok()?;
+            let policy = Policy::parse(&p.text, &url, p.report_only, p.meta, &mut Vec::new())?;
+            Some(Active {
+                policy: Arc::new(policy),
+                since: p.since,
+            })
+        });
+        Some(Csp {
+            active: RwLock::new(active.collect::<Option<_>>()?),
+            from_header: text.from_header,
+            status: text.status,
+            ..Csp::default()
+        })
+    }
+
+    /// What was violated since the last call, for the process whose policies
+    /// these are.
+    pub fn take_text(&self) -> Vec<ViolationText> {
+        let violations = std::mem::take(&mut *lock(&self.violations));
+        let policies = self.policies();
+        let which = |p: &Arc<Policy>| policies.iter().position(|a| Arc::ptr_eq(&a.policy, p));
+        let text = |v: Violation| {
+            Some(ViolationText {
+                policy: which(&v.policy)?,
+                directive: v.directive.to_owned(),
+                blocked: v.blocked,
+                sample: v.sample,
+                source: v.source,
+                element: v.element.map(|e| e.index() as u32),
+                message: v.message,
+            })
+        };
+        violations.into_iter().filter_map(text).collect()
+    }
+
+    /// Violations of these policies that the other process found.
+    pub fn violated(&self, found: Vec<ViolationText>) {
+        for v in found {
+            let policy = self.policies().get(v.policy).map(|a| a.policy.clone());
+            let name = |d: &(&'static str, Directive)| (d.0 == v.directive).then_some(d.0);
+            if let (Some(policy), Some(directive)) = (policy, NAMES.iter().find_map(name)) {
+                self.violate(Violation {
+                    policy,
+                    directive,
+                    blocked: v.blocked,
+                    sample: v.sample,
+                    source: v.source,
+                    element: v.element.map(|e| NodeId::from_index(e as usize)),
+                    message: v.message,
+                });
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for Csp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.texts(false)).finish()
@@ -1007,6 +1125,16 @@ impl FetchCheck {
             node: None,
             source: Default::default(),
         }
+    }
+
+    /// Where the parser was, for a copy in another process.
+    pub fn parser_position(&self) -> usize {
+        self.parser
+    }
+
+    /// The copy.
+    pub fn at_position(self, parser: usize) -> FetchCheck {
+        FetchCheck { parser, ..self }
     }
 
     /// Whether the request may go to `url`; `from` is where it was sent

@@ -692,6 +692,8 @@ pub enum EngineCommand {
     /// The user does not wait for the script any longer
     /// ([`EngineEvent::Unresponsive`]).
     GiveUp,
+    /// Whether it still answers ([`EngineEvent::Pong`]).
+    Ping,
     /// Write this in place of the misspelled word clicked last; `None`: the
     /// word is right, look again.
     Respell(Option<String>),
@@ -958,6 +960,8 @@ pub struct PrintJob {
     /// Per page what the browser writes into the margins, on the paper (CSS
     /// px; missing: nothing). The engine leaves it empty.
     pub marks: Vec<DisplayList>,
+    /// The text of these: above left and right, below left and right.
+    pub notes: Vec<[String; 4]>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
     /// Where the document's links are (its px), and where they lead.
@@ -1146,6 +1150,11 @@ pub enum EngineEvent {
     /// A script has been running for long and still does (`true`, repeatedly),
     /// or is through at last. ([`EngineCommand::GiveUp`] ends it.)
     Unresponsive(bool),
+    /// To [`EngineCommand::Ping`].
+    Pong,
+    /// The page is gone and had no part in it (its process has ended): it can
+    /// be loaded again.
+    PageLost,
     /// The icon of a loaded top-level document, again whenever it changes.
     SiteIcon(SiteIconEvent),
     FrameReady(Frame),
@@ -1552,6 +1561,20 @@ pub trait TabSpawner: Send + Sync {
     /// viewport until `Resize`) and return its command channel. Dropping the
     /// sender also ends the engine (like `Shutdown`, without `Exited`).
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand>;
+
+    /// The user clears what these origins stored (`None`: all). (Engines of
+    /// this process are the caller's to see to.)
+    fn clear_storage(&self, _origins: Option<&std::collections::HashSet<String>>) {}
+
+    /// The browser ends: other processes store what is left to store.
+    fn finish(&self) {}
+
+    /// The user's settings ([`crate::prefs::EnginePrefs`]) have changed.
+    fn prefs_changed(&self) {}
+
+    /// The window that a service worker of another process wished for as
+    /// `request`: its tab, if there is one.
+    fn worker_window(&self, _request: u32, _tab: Option<TabId>, _url: &Url) {}
 
     /// [`Self::spawn`] for the tab whose last engine left `window`.
     fn wake(

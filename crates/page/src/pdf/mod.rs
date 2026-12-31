@@ -532,6 +532,7 @@ impl PdfView {
         PrintJob {
             heads: Vec::new(),
             marks: Vec::new(),
+            notes: Vec::new(),
             list: Arc::new(list),
             paper,
             area: Rect::new(0.0, 0.0, paper.width, paper.height),

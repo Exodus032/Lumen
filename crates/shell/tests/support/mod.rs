@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use lumen_common::media::MediaService;
 use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, NamedKey, TabId,
-    TabSpawner,
 };
 use lumen_common::net::Fetcher;
 use lumen_common::{EngineServices, Size, Url};
@@ -61,6 +60,11 @@ impl Page {
     }
 
     fn start(fetcher: Arc<dyn Fetcher>, media: Arc<dyn MediaService>) -> Page {
+        let script = Arc::new(lumen_script::ScriptEngine::new());
+        let fetcher = Arc::new(lumen_script::ServiceWorkerFetcher::new(
+            fetcher,
+            script.service_workers(),
+        ));
         let services = EngineServices {
             fetcher,
             html: Arc::new(lumen_html::Html5everParser::new()),
@@ -69,14 +73,14 @@ impl Page {
             layout: Arc::new(lumen_layout::TaffyLayout::new()),
             display: Arc::new(lumen_paint::Painter::new()),
             images: lumen_shell::isolate::images(env!("CARGO_BIN_EXE_lumen")),
-            script: Some(Arc::new(lumen_script::ScriptEngine::new())),
+            script: Some(script),
             media,
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
             visited: Arc::new(Never),
             prefs: Arc::default(),
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
-        let tx = lumen_page::PageSpawner::new(services).spawn(
+        let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
             TabId(1),
             Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
         );

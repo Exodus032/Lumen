@@ -262,6 +262,11 @@ impl Answerer {
         }
     }
 
+    /// The bare pipes, for another way to talk ([`crate::partner`]).
+    pub fn into_pipes(self) -> (File, File) {
+        (self.pipes.rx, self.pipes.tx)
+    }
+
     /// The next question; `Err` when the browser hung up.
     pub fn question(&mut self) -> io::Result<(u8, Vec<u8>)> {
         self.pipes.receive(MAX_QUESTION)

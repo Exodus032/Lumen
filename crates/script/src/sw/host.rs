@@ -93,6 +93,11 @@ impl ServiceWorkers {
         self.outside().host = Some(host);
     }
 
+    /// For the workers of other processes.
+    pub fn host(&self) -> Option<Arc<dyn ServiceWorkerHost>> {
+        self.outside().host.clone()
+    }
+
     /// Decisions about notifications, and what the user does with them.
     pub(crate) fn set_permissions(&self, store: Arc<PermissionStore>) {
         let manager = self.weak_self();
@@ -495,7 +500,7 @@ pub(super) fn natives<'js>(
     out.set(
         "setPreload",
         Function::new(ctx.clone(), move |reg: u32, enabled: bool| -> bool {
-            let Some((manager, reg)) = own(reg).filter(|(_, reg)| reg.active_or_installed()) else {
+            let Some((manager, reg)) = own(reg).filter(|(_, reg)| reg.has_active_worker()) else {
                 return false;
             };
             reg.state().preload.enabled = enabled;

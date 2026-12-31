@@ -247,6 +247,12 @@ pub trait ScriptService: Send + Sync {
         let _ = origin;
         false
     }
+
+    /// Where the profile keeps what its sites store, for their own processes:
+    /// this one leaves it to them from now on (`None`: nothing is kept).
+    fn hand_over(&self) -> Option<crate::disk::Stores> {
+        None
+    }
 }
 
 /// One child browsing context as script sees it (`window.frames`, named
