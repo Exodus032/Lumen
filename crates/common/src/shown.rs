@@ -313,7 +313,7 @@ pub fn changes(old: &DisplayList, new: &DisplayList, changed: &mut Changed) -> D
 }
 
 /// An area worth a word in the tally.
-const LARGE: f32 = 250_000.0;
+const LARGE: f32 = 60_000.0;
 
 /// So many items are looked through for where two lists go on alike.
 const RESYNC: usize = 160;
