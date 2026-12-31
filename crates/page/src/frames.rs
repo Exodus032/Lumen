@@ -1304,6 +1304,15 @@ impl Engine {
                 self.emit(EngineEvent::PictureInPicture(wanted));
             }
             EngineEvent::FrameFocused => {
+                // (What takes the focus back whenever it loses it would ask
+                // for ever.)
+                let takes = self.state().is_some_and(|s| {
+                    use lumen_common::script::ScriptHost;
+                    s.borrow_mut().frame_takes_focus(element)
+                });
+                if !takes {
+                    return;
+                }
                 self.enter_frame(element);
                 if self.frame_parent.is_some() {
                     self.emit(EngineEvent::FrameFocused);

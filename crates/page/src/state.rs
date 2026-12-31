@@ -4730,6 +4730,11 @@ impl ScriptHost for DocState {
         crate::input::focus_target(&self.doc, &self.styles, node, kind)
     }
 
+    fn frame_takes_focus(&mut self, element: NodeId) -> bool {
+        self.update_style_query();
+        crate::input::frame_takes_focus(&self.doc, &self.styles, element)
+    }
+
     fn set_animation(&mut self, animation: lumen_common::style::ScriptAnimation) {
         if self.styles.engine_data_ref().is_none() {
             // Nothing was styled yet.

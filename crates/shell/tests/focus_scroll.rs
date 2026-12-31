@@ -273,6 +273,31 @@ fn focus_goes_into_frames_and_out_again() {
     page.close();
 }
 
+/// A frame of another origin that nobody sees and that takes the focus back
+/// whenever it loses it (react-focus-lock in a login frame of espn.com) does
+/// not fight for it for ever. What has it afterwards is as in Chromium.
+#[test]
+fn unseen_frames_do_not_fight_for_the_focus() {
+    for (style, active) in [("display:none", "BODY"), ("visibility:hidden", "IFRAME")] {
+        let page = Page::open(&format!(
+            "<!doctype html><body><iframe style='{style}' sandbox=allow-scripts srcdoc=\"<input id=j><script>
+               let blurs = 0; addEventListener('blur', () => {{ blurs++; setTimeout(() => j.focus()) }});
+               onmessage = () => {{ j.focus(); setTimeout(() => parent.postMessage(blurs, '*'), 600) }};
+               parent.postMessage('ready', '*');</script>\"></iframe>"
+        ));
+        page.send(lumen_common::msg::EngineCommand::SetFocus(true));
+        let got = page.run(
+            "const said = () => new Promise(r => onmessage = e => r(e.data));
+             const t = setInterval(() => frames[0].postMessage('go', '*'), 50);
+             let blurs = await said(); clearInterval(t);
+             if (blurs === 'ready') { frames[0].postMessage('go', '*'); blurs = await said(); }
+             return blurs + document.activeElement.tagName;",
+        );
+        assert_eq!(got, format!("0{active}"), "{style}");
+        page.close();
+    }
+}
+
 /// Where the focus goes when a dialog opens: its first element that takes
 /// focus from a click, else itself, shown as a popover as well.
 #[test]
