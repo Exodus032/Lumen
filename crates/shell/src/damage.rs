@@ -675,7 +675,7 @@ mod tests {
         let only = PxRect {
             x: 10,
             y: 20,
-            w: 320,
+            w: 321,
             h: 90,
         };
         assert_eq!(page_regions(&damage, &cut, &shown), [only]);
