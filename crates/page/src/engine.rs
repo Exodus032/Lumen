@@ -1553,11 +1553,15 @@ impl Engine {
                 let result = self
                     .with_script(|script| script.eval_to_string(&source))
                     .unwrap_or_else(|| {
-                        if matches!(self.content, Content::Page(_)) {
-                            Err("JavaScript is disabled".to_owned())
-                        } else {
-                            Err("No document".to_owned())
-                        }
+                        let Some(state) = self.state() else {
+                            return Err("No document".to_owned());
+                        };
+                        let st = state.borrow();
+                        Err(match st.error_page {
+                            // (There are no scripts in it; it says why.)
+                            true => format!("no page: {}", st.doc.text_content(NodeId::ROOT)),
+                            false => "JavaScript is disabled".to_owned(),
+                        })
                     });
                 self.emit(EngineEvent::EvalResult(result));
             }
