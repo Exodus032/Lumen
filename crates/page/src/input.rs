@@ -1370,7 +1370,7 @@ impl Engine {
         let lost = {
             let st = state.borrow();
             let Some(f) = st.doc.focused() else { return };
-            !st.doc.is_connected(f) || !focus_rendered(&st.doc, &st.styles, f)
+            !self.may_keep_focus(&st, f)
         };
         if lost {
             // The `toggle` of what was closed is a task and comes before the
@@ -1391,14 +1391,22 @@ impl Engine {
             }
             let still = {
                 let st = state.borrow();
-                st.doc.focused().is_some_and(|f| {
-                    !st.doc.is_connected(f) || !focus_rendered(&st.doc, &st.styles, f)
-                })
+                st.doc
+                    .focused()
+                    .is_some_and(|f| !self.may_keep_focus(&st, f))
             };
             if still {
                 self.move_focus(None, false);
             }
         }
+    }
+
+    /// Whether the focused element `f` can stay that.
+    fn may_keep_focus(&self, st: &DocState, f: NodeId) -> bool {
+        if self.focus_frame == Some(f) {
+            return frame_takes_focus(&st.doc, &st.styles, f);
+        }
+        st.doc.is_connected(f) && focus_rendered(&st.doc, &st.styles, f)
     }
 
     /// Move focus with `blur`/`focusout` → `focus`/`focusin`; keyboard focus
@@ -1506,17 +1514,33 @@ pub(crate) fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bo
     if crate::forms::kind(doc, f).is_some() && crate::forms::is_disabled(doc, f) {
         return false;
     }
+    displayed_around(doc, styles, f)
+}
+
+/// Whether all flat-tree ancestors of `f` are displayed.
+fn displayed_around(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
     let mut n = doc.flat_parent(f);
     while let Some(a) = n {
         if doc.element(a).is_some() {
             match styles.get(a) {
-                Some(s) if s.display != lumen_common::style::Display::None => {}
+                Some(s) if s.display != Display::None => {}
                 _ => return false,
             }
         }
         n = doc.flat_parent(a);
     }
     true
+}
+
+/// Whether the frame of `element` can have the focus because something in it
+/// does. As in Chromium it may be invisible, but not without a box.
+pub(crate) fn frame_takes_focus(doc: &Document, styles: &StyleMap, element: NodeId) -> bool {
+    doc.is_connected(element)
+        && !crate::focus::behind_modal(doc, element)
+        && styles
+            .get(element)
+            .is_some_and(|s| s.display != Display::None && !s.inert)
+        && displayed_around(doc, styles, element)
 }
 
 /// Whether a rendered image uses the `<map>` of `area`.
