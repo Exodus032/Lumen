@@ -375,6 +375,7 @@ getters(Navigation.prototype, {
   transition() { return transition; },
   activation() {
     if (!activation) {
+      I.loadChunk('perf');
       const type = I.performance.getEntriesByType('navigation')[0].type, entry = first;
       activation = Object.create(NavigationActivation.prototype);
       const navigationType = type === 'reload' ? 'reload' : type === 'back_forward' ? 'traverse' : entry && entry[KEY].index ? 'push' : 'replace';
@@ -412,7 +413,7 @@ I.activationTo = ([navigationType, key, id, url, index, state]) => {
 'use strict';
 {
 const { I, N } = this;
-I.loadChunk('win');
+I.loadChunk('perf');
 // What `PerformanceObserver` reports beyond the timeline: event timing (the
 // `win` chunk records it), the largest paint, layout shifts and long tasks
 // (`page/src/vitals.rs`).

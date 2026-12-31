@@ -37,6 +37,10 @@ use crate::{Clear, Float, FloatDirection};
 /// used both by block layout and by inline formatting contexts (line boxes) which are laid out
 /// externally to Taffy.
 pub fn compute_block_align_content_offset(align_content: AlignContent, free_space: f32) -> f32 {
+    // (Too much content starts at the start unless `unsafe`, as in Chromium.)
+    if free_space <= 0.0 && align_content.safety != AlignmentSafety::Unsafe {
+        return 0.0;
+    }
     let keyword = apply_alignment_fallback(free_space, 1, align_content);
     compute_alignment_offset(free_space, 1, 0.0, keyword, false, true)
 }

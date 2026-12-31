@@ -567,8 +567,13 @@ impl ParserRun {
 
     /// The place in `arrived` of the `async` script to run now, before the
     /// next one of `order`: they run when they arrive, unless the parser has
-    /// not got to them or goes on right away.
+    /// not got to them or goes on right away. Once it is through and nothing
+    /// is deferred, `DOMContentLoaded` comes first (Samsung's videos are made
+    /// in it, for what the `async` ones do with them).
     fn next_async(&self) -> Option<usize> {
+        if self.order.is_empty() && !self.content_loaded && !self.awaits_sheet {
+            return None;
+        }
         let parsing = self.order.front().map(|&next| &self.scripts[next]);
         match parsing.filter(|next| next.blocking()) {
             Some(next) if next.fetched => None,

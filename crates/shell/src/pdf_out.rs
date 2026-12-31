@@ -268,6 +268,7 @@ fn bounds(item: &DisplayItem) -> Option<Rect> {
             let r = grown(rect, blur * 2.0 + spread.max(0.0) + 1.0);
             r.translate(offset.x, offset.y)
         }),
+        DisplayItem::TextStroke { .. } => item.bounds(),
         DisplayItem::Decoration(run) => Some(run.bounds()),
         DisplayItem::PushClipPolygon { points } => {
             let x = points.iter().map(|p| p.x);
@@ -872,6 +873,7 @@ impl<'a, W: Write> Pdf<'a, W> {
                 // (There is nothing below a filter to run it on.)
                 DisplayItem::BackdropFilter { .. } => {}
                 DisplayItem::TextShadow { .. }
+                | DisplayItem::TextStroke { .. }
                 | DisplayItem::BoxShadow { .. }
                 | DisplayItem::Gradient { .. }
                 | DisplayItem::Video { .. }

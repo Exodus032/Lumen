@@ -3447,9 +3447,12 @@ fn overflow_scroll_reserves_a_classic_gutter() {
     let f = frag(&tree, &doc, "sc");
     assert_near(f.rect.width, 200.0);
     // `scroll` reserves gutters on both axes (Chrome on Windows).
-    let (_, client) = tree.scroll_extent(sc).expect("extent");
+    let (scroll, client) = tree.scroll_extent(sc).expect("extent");
     assert_near(client.width, 200.0 - 15.0);
     assert_near(client.height, 100.0 - 15.0);
+    // Nothing lies under them: there is nothing to scroll to.
+    assert_near(scroll.width, client.width);
+    assert_near(scroll.height, client.height);
     // `scrollbar-width: none` reserves nothing.
     let hidden = self::styles(&doc, |id, _, s| {
         if id == "sc" {

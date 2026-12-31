@@ -53,13 +53,13 @@
 //! [`Document::has_shadow_roots`] is false on pages without shadow DOM, and
 //! every flat-tree helper then equals its light-tree counterpart.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Url;
 use crate::csp::{Csp, Directive, FetchCheck, Inline, is_handler_attribute};
 use crate::forms::ControlState;
+use crate::hash::{QuickMap, QuickSet};
 
 pub mod xml;
 pub mod xml_parse;
@@ -705,32 +705,32 @@ pub struct Document {
     top_layer: Vec<TopLayerEntry>,
     /// Sparse form-control state (phase 3); empty (no allocation) on pages
     /// whose controls were never touched.
-    controls: HashMap<NodeId, ControlState>,
+    controls: QuickMap<NodeId, ControlState>,
     /// Host → its shadow root; empty (no allocation) without shadow DOM.
-    shadow_roots: HashMap<NodeId, NodeId>,
+    shadow_roots: QuickMap<NodeId, NodeId>,
     /// The types of the running view transition
     /// (`:active-view-transition-type()`).
     pub view_transition_types: Vec<Box<str>>,
     /// See [`Self::generate`]; empty (no allocation) on most pages.
-    generated: HashMap<NodeId, Vec<NodeId>>,
+    generated: QuickMap<NodeId, Vec<NodeId>>,
     /// What `slot.assign()` gave the slots of trees with manual assignment;
     /// a node is in one list at most.
-    manual_slots: HashMap<NodeId, Vec<NodeId>>,
+    manual_slots: QuickMap<NodeId, Vec<NodeId>>,
     /// `<template>` → its content fragment, and back. The content is a tree
     /// of its own, not connected to the document.
-    template_contents: HashMap<NodeId, NodeId>,
-    template_hosts: HashMap<NodeId, NodeId>,
+    template_contents: QuickMap<NodeId, NodeId>,
+    template_hosts: QuickMap<NodeId, NodeId>,
     /// `nonce` where it differs from the attribute (set by script, or
     /// hidden: see [`Self::hide_nonce`]).
-    nonces: HashMap<NodeId, String>,
+    nonces: QuickMap<NodeId, String>,
     /// See [`Self::image_density`]; absent: 1.
-    image_densities: HashMap<NodeId, f32>,
+    image_densities: QuickMap<NodeId, f32>,
     /// See [`Self::size_source`].
-    size_sources: HashMap<NodeId, NodeId>,
+    size_sources: QuickMap<NodeId, NodeId>,
     /// See [`Self::image_failed`].
-    failed_images: std::collections::HashSet<NodeId>,
+    failed_images: QuickSet<NodeId>,
     /// See [`Self::script_in_order`].
-    ordered_scripts: std::collections::HashSet<NodeId>,
+    ordered_scripts: QuickSet<NodeId>,
     /// See [`Self::set_writing`].
     writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
@@ -749,9 +749,9 @@ pub struct Document {
     /// The same for [`ElementData::is_smil`] elements.
     has_smil: bool,
     /// Values SVG animations give attributes (see [`Self::set_animated`]).
-    animated: HashMap<NodeId, Vec<Attribute>>,
+    animated: QuickMap<NodeId, Vec<Attribute>>,
     /// See [`Self::frames_dragged`].
-    dragged: HashMap<NodeId, crate::frameset::Dragged>,
+    dragged: QuickMap<NodeId, crate::frameset::Dragged>,
     /// See [`Self::may_have_name`]; absent: nothing has a name.
     names: Option<Box<NameFilter>>,
     /// See [`Self::unseen`]: the last node the parser got to and the end of
@@ -816,16 +816,16 @@ impl Document {
             focused: None,
             target: None,
             top_layer: Vec::new(),
-            controls: HashMap::new(),
-            shadow_roots: HashMap::new(),
-            generated: HashMap::new(),
+            controls: QuickMap::default(),
+            shadow_roots: QuickMap::default(),
+            generated: QuickMap::default(),
             view_transition_types: Vec::new(),
-            manual_slots: HashMap::new(),
-            template_contents: HashMap::new(),
-            template_hosts: HashMap::new(),
-            nonces: HashMap::new(),
-            image_densities: HashMap::new(),
-            size_sources: HashMap::new(),
+            manual_slots: QuickMap::default(),
+            template_contents: QuickMap::default(),
+            template_hosts: QuickMap::default(),
+            nonces: QuickMap::default(),
+            image_densities: QuickMap::default(),
+            size_sources: QuickMap::default(),
             failed_images: Default::default(),
             ordered_scripts: Default::default(),
             writing: false,
@@ -837,8 +837,8 @@ impl Document {
             has_base: false,
             has_marquee: false,
             has_smil: false,
-            animated: HashMap::new(),
-            dragged: HashMap::new(),
+            animated: QuickMap::default(),
+            dragged: QuickMap::default(),
             names: None,
             parser: None,
             told: 0,

@@ -301,7 +301,8 @@ function clone(value, transfer, where, source, many) {
 const own = (o, k, value) => { if (k === '__proto__') define(o, k, { __proto__: null, value, writable: true, enumerable: true, configurable: true }); else o[k] = value; };
 const hidden = (o, k, value) => define(o, k, { __proto__: null, value, writable: true, configurable: true });
 const bytesOf = s => new U8(W.fromBase64(s));
-const cryptoKey = () => { if (!I.CryptoKey) I.loadChunk('win'); return I.CryptoKey; };
+const streams = () => { if (!I.streams) I.loadChunk('streams'); return I.streams; };
+const cryptoKey = () => { if (!I.CryptoKey) I.loadChunk('crypto'); return I.CryptoKey; };
 // `ports`: the message's transferred ports by ticket.
 function deserialize(text, ports) {
   const objs = [];
@@ -342,7 +343,7 @@ function deserialize(text, ports) {
       case 'ID': return late(() => { if (!I.ImageData) I.loadChunk('canvas'); return new I.ImageData(de(w[3]), w[1], w[2], { __proto__: null, colorSpace: w[4], pixelFormat: w[5] }); });
       case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3], w[4] !== 0));
       case 'G': {
-        if (!I.geometry) I.loadChunk('dom');
+        if (!I.geometry?.[w[1]]) I.loadChunk('geometry');
         const o = put(create(I.geometry[w[1]].prototype));
         const numbers = l => list(l, de);
         o[KEY] = w[1] === 'DOMQuad' ? list(w[2], p => { const n = numbers(p); return new I.geometry.DOMPoint(n[0], n[1], n[2], n[3]); }) : numbers(w[2]);
@@ -360,7 +361,7 @@ function deserialize(text, ports) {
       case 'port': return put(ports.get(w[1]));
       case 'RS': return put(receiveReadable(w[1]));
       case 'WS': return put(sendWritable(w[1]));
-      case 'TS': return put(I.streams.transformFrom(receiveReadable(w[1]), sendWritable(w[2])));
+      case 'TS': return put(streams().transformFrom(receiveReadable(w[1]), sendWritable(w[2])));
       // The receiving realm binds an OffscreenCanvas to the same bitmap
       // (the canvas store is process-wide).
       case 'oc': if (!I.ocFromTransfer) I.loadChunk('canvas'); return put(I.ocFromTransfer(w[1], w[2], w[3], w[4] !== 0));
@@ -510,7 +511,7 @@ const sayError = (port, e) => { try { say(port, 'error', e); } catch (x) { say(p
 const listen = (port, sink) => { port[KEY].sink = sink; startPort(port, port[KEY]); };
 
 function sendReadable(stream, port) {
-  const S = I.streams, reader = apply(S.getReader, stream, []);
+  const S = streams(), reader = apply(S.getReader, stream, []);
   const cancel = why => ignore(apply(S.cancelReader, reader, [why]));
   listen(port, async m => {
     if (m.t !== 'pull') { cancel(m.v); closePort(port); return; }
@@ -524,7 +525,7 @@ function sendReadable(stream, port) {
 function receiveReadable(ticket) {
   const port = bound(ticket);
   let ctrl, pulled = null;
-  const S = I.streams;
+  const S = streams();
   const stream = new S.ReadableStream({
     __proto__: null,
     start(c) { ctrl = c; },
@@ -539,7 +540,7 @@ function receiveReadable(ticket) {
   return stream;
 }
 function receiveWritable(stream, port) {
-  const S = I.streams, writer = apply(S.getWriter, stream, []);
+  const S = streams(), writer = apply(S.getWriter, stream, []);
   const failed = e => { sayError(port, e); closePort(port); };
   const ready = () => then(apply(S.ready, writer, []), () => say(port, 'pull'), failed);
   ignore(apply(S.closed, writer, []));
@@ -553,7 +554,7 @@ function receiveWritable(stream, port) {
 function sendWritable(ticket) {
   const port = bound(ticket);
   let ctrl, open = null, ready = new P.Promise(resolve => { open = resolve; });
-  const S = I.streams;
+  const S = streams();
   const stream = new S.WritableStream({
     __proto__: null,
     start(c) { ctrl = c; },

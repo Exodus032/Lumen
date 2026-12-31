@@ -186,6 +186,9 @@ fn signature(items: &[DisplayItem]) -> u64 {
             DisplayItem::TextShadow { run, blur, .. } => {
                 (18, run.glyphs.len() as u32, blur.to_bits())
             }
+            DisplayItem::TextStroke { run, width, .. } => {
+                (24, run.glyphs.len() as u32, width.to_bits())
+            }
             DisplayItem::Decoration(run) => (23, run.x.to_bits(), run.baseline.to_bits()),
             DisplayItem::Icon { rect, .. } => (9, rect.x.to_bits(), rect.y.to_bits()),
             DisplayItem::BoxShadow { rect, .. } => (12, rect.x.to_bits(), rect.y.to_bits()),

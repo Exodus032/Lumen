@@ -778,6 +778,14 @@ pub(crate) fn replaced_size(
                         w = (avail - pb.width).max(0.0);
                         h = w / r;
                     }
+                    // (`width: 100%` of what is as wide as this is: the
+                    // sponsors' logos of tailwindcss.com.)
+                    (None, Some(r), AvailableSpace::MaxContent)
+                        if r > 0.0 && pct(style.size.width.into_raw().tag()) =>
+                    {
+                        w = 300.0;
+                        h = w / r;
+                    }
                     _ => {}
                 }
             }
@@ -826,7 +834,8 @@ pub(crate) fn fit_content(
         return out;
     };
     if inputs.known_dimensions.width.is_some()
-        || !tree.node(id).taffy.size.width.is_auto()
+        || !(tree.node(id).taffy.size.width.is_auto()
+            || tree.node(id).taffy.size.width.is_sizing_keyword())
         || out.size.width <= available + 0.01
     {
         return out;

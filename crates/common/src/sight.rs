@@ -358,10 +358,10 @@ impl BoxIndex {
                 let f = &scene.tree.fragments[i];
                 let clips = f.style.clips_contents() && !scene.is_inline(f);
                 let rect = if clips {
-                    scene
-                        .tree
-                        .scroll_client_rect(i)
-                        .unwrap_or_else(|| exact_padding_box(f))
+                    match scene.tree.is_scroll_container(i) {
+                        true => exact_port(f),
+                        false => exact_padding_box(f),
+                    }
                 } else {
                     scene.tree.element_rect(i)
                 };
@@ -599,6 +599,13 @@ fn exact_padding_box(f: &Fragment) -> Rect {
     f.exact_rect().deflate(&f.border)
 }
 
+/// Where the contents of a scroll container show. (Not rounded: a menu
+/// whose items are as high as itself has them all in full.)
+fn exact_port(f: &Fragment) -> Rect {
+    let (bar_x, bar_y) = f.style.scrollbar_gutters();
+    exact_padding_box(f).deflate(&EdgeSizes::new(0.0, bar_x, bar_y, 0.0))
+}
+
 /// The bounds of what `clip-path` and `clip` leave of the box and everything
 /// in it, in its layout coordinates.
 fn own_clip(f: &Fragment) -> Option<Rect> {
@@ -647,9 +654,7 @@ fn contents_clip(scene: &Scene<'_>, i: usize, scroll_margin: &[Margin; 4]) -> Op
         return None;
     }
     if tree.is_scroll_container(i) {
-        let (bar_x, bar_y) = s.scrollbar_gutters();
-        let port = exact_padding_box(f).deflate(&EdgeSizes::new(0.0, bar_x, bar_y, 0.0));
-        return Some(grow(&port, scroll_margin));
+        return Some(grow(&exact_port(f), scroll_margin));
     }
     let both = s.containment.paint;
     let margin = clip_margin(s);

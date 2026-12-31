@@ -53,6 +53,7 @@ impl Hasher for QuickHasher {
 
 /// A table by such keys.
 pub type QuickMap<K, V> = HashMap<K, V, BuildHasherDefault<QuickHasher>>;
+pub type QuickSet<K> = HashSet<K, BuildHasherDefault<QuickHasher>>;
 
 /// The secret of the [`KeyedHasher`]s of this process.
 static KEYS: LazyLock<[u64; 3]> = LazyLock::new(|| {

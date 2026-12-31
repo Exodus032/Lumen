@@ -3,7 +3,9 @@
 {
 const { I, N } = this;
 I.loadChunk('win');
-I.loadChunk('streams');
+// (Streams are made when a body is one, or is read as one.)
+const isStream = I.isStream = v => !!I.streamDisturbed && v instanceof I.ours.ReadableStream;
+const streamOf = I.streamOf = bytes => { I.loadChunk('streams'); return I.streamFromBytes(bytes); };
 const { ID, KEY, EventTarget, Event, ProgressEvent, dispatch, evs, domErr, defineProps, getters, report, illegal } = I;
 const G = globalThis;
 // (Defined by the `win` chunk; workers have none.)
@@ -109,7 +111,7 @@ class Blob {
   text() { return Promise.resolve(N.utf8Decode(toLatin1(this[KEY].bytes), false, false)); }
   arrayBuffer() { const b = this[KEY].bytes; return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.length)); }
   bytes() { return Promise.resolve(this[KEY].bytes.slice()); }
-  stream() { return I.streamFromBytes(this[KEY].bytes); }
+  stream() { return streamOf(this[KEY].bytes); }
   textStream() { return this.stream().pipeThrough(new I.ours.TextDecoderStream()); }
 }
 class File extends Blob {
@@ -380,7 +382,7 @@ const copyHeaders = h => { const to = new Headers(); to[KEY].push(...h[KEY]); to
 // Body extraction: [bytes or string, default content type, ReadableStream?].
 function extractBody(body) {
   if (body == null) return [null, null];
-  if (body instanceof I.ours.ReadableStream) {
+  if (isStream(body)) {
     if (body.locked || I.streamDisturbed(body)) throw new TypeError('The provided ReadableStream is ' + (body.locked ? 'locked' : 'disturbed'));
     return [null, null, body];
   }
@@ -529,9 +531,9 @@ function makeBody(init) {
   if (data == null) return { stream: null, bytes: null, text: null, used: false };
   if (typeof data === 'string') {
     const bytes = utf8(data);
-    return { stream: I.streamFromBytes(bytes), bytes, text: data, used: false };
+    return { stream: streamOf(bytes), bytes, text: data, used: false };
   }
-  return { stream: I.streamFromBytes(data), bytes: data, text: null, used: false };
+  return { stream: streamOf(data), bytes: data, text: null, used: false };
 }
 
 
@@ -717,7 +719,7 @@ I.responseFrom = responseFrom;
 I.preloadedResponse = ({ status, headers, url, body }) => {
   const redirect = status >= 300 && status < 400 && status !== 304;
   const r = responseFrom({ status: redirect ? 0 : status, statusText: '', headers: redirect ? [] : headers, url, type: redirect ? 'opaqueredirect' : 'basic', redirected: false, body: null });
-  if (!redirect) { const bytes = new Uint8Array(body); r[KEY].body = { stream: I.streamFromBytes(bytes), bytes, text: null, used: false }; }
+  if (!redirect) { const bytes = new Uint8Array(body); r[KEY].body = { stream: streamOf(bytes), bytes, text: null, used: false }; }
   return r;
 };
 // A Request built from a native descriptor (a service worker `fetch` event).
@@ -871,7 +873,25 @@ I.fetchFont = url => new Promise((resolve, reject) => {
   pending.set(N.netStart(describe(new Request(url)[KEY], { font: true })), res => (res.error != null ? reject(res.error) : resolve(responseFrom(res))));
 });
 
-// --- XMLHttpRequest ---------------------------------------------------------
+for (const C of [Blob, File, FileReader, FormData, Headers, Request, Response, AbortController, AbortSignal]) if (!Object.hasOwn(C.prototype, Symbol.toStringTag)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+
+I.fileList = fileList;
+I.FileList = FileList;
+for (const C of [AbortSignal, FileReader]) Object.setPrototypeOf(C.prototype, I.handlerProxy);
+// The `win` chunk clones Blob/File values (IndexedDB, `structuredClone`)
+// without knowing the constructors' names.
+I.assign(I, { Blob, File, AbortController, AbortSignal, Headers, Request, Response });
+I.netParts = { METHODS, NO_METHODS, TOKEN, add, charsetOf, decodeAs, describe, extractBody, forbidden, headersFrom, headersWith, joined, makeBody, pending, toLatin1, utf8, flatHeaders };
+({ fetch, Headers, Request, Response, FormData, Blob, File, FileList, FileReader, AbortController, AbortSignal });
+}
+//# chunk xhr
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('net');
+const { KEY, Event, EventTarget, ProgressEvent, dispatch, domErr, defineProps, getters, report, illegal, needArgs, Blob, Headers } = I;
+const { METHODS, NO_METHODS, TOKEN, add, charsetOf, decodeAs, describe, extractBody, forbidden, headersFrom, headersWith, joined, makeBody, pending, toLatin1, utf8 } = I.netParts;
 class XMLHttpRequestEventTarget extends EventTarget { constructor(token = null) { if (token !== KEY) illegal(); super(); } }
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget { constructor() { illegal(); } }
 I.lateHandlers(XMLHttpRequestEventTarget, type => ' loadstart progress abort error load timeout loadend '.includes(` ${type} `));
@@ -998,7 +1018,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (I.ours.Document && body instanceof I.ours.Document) {
       const html = body.contentType === 'text/html';
       ex = [html ? (I.loadChunk('dom'), (body.doctype ? '<!DOCTYPE html>' : '') + (body.documentElement ? body.documentElement.outerHTML : '')) : new I.ours.XMLSerializer().serializeToString(body), html ? 'text/html;charset=UTF-8' : 'application/xml;charset=UTF-8'];
-    } else ex = extractBody(body instanceof I.ours.ReadableStream ? String(body) : body);
+    } else ex = extractBody(I.isStream(body) ? String(body) : body);
     const list = k.headers[KEY], type = joined(list, 'content-type');
     if (ex[1] && type === null) list.push(['content-type', ex[1]]);
     // (Text always goes out as UTF-8, whatever its type says.)
@@ -1104,11 +1124,17 @@ function finish(x, res) {
   if (going(4)) fire(x, 'load', loaded, total);
   if (going(4)) fire(x, 'loadend', loaded, total);
 }
-for (const C of [Blob, File, FileReader, FormData, Headers, Request, Response, AbortController, AbortSignal, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget]) if (!Object.hasOwn(C.prototype, Symbol.toStringTag)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-
-I.fileList = fileList;
-I.FileList = FileList;
-for (const C of [AbortSignal, FileReader, XMLHttpRequestEventTarget]) Object.setPrototypeOf(C.prototype, I.handlerProxy);
+for (const C of [XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget]) if (!Object.hasOwn(C.prototype, Symbol.toStringTag)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+Object.setPrototypeOf(XMLHttpRequestEventTarget.prototype, I.handlerProxy);
+({ XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload });
+}
+//# chunk sched
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('net');
+const { dispatch, defineProps, getters, illegal, AbortController, AbortSignal } = I;
 // Prioritized task scheduling: tasks run as timers (priority only orders
 // nothing here), `yield()` resumes after pending work.
 class TaskSignal extends AbortSignal {
@@ -1171,6 +1197,15 @@ defineProps(Scheduler.prototype, {
 });
 Object.defineProperty(Scheduler.prototype, Symbol.toStringTag, { value: 'Scheduler', configurable: true });
 const scheduler = Object.create(Scheduler.prototype);
+({ TaskSignal, TaskController, Scheduler, scheduler });
+}
+//# chunk cache
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('net');
+const { KEY, domErr, defineProps, illegal, Request, Response } = I, { flatHeaders, headersFrom } = I.netParts;
 // Cache API: process-wide per origin (native storage shared by the page and
 // its service workers, so a worker's caches survive it being stopped and the
 // page and worker see the same entries).
@@ -1185,7 +1220,7 @@ const cacheResponse = row => {
   const bytes = new Uint8Array(row[4]);
   const r = Object.create(Response.prototype);
   r[KEY] = { status: row[1], statusText: row[2], headers: headersFrom(row[3]), url: row[0], type: 'basic', redirected: false,
-             body: { stream: I.streamFromBytes(bytes), bytes, text: null, used: false } };
+             body: { stream: I.streamOf(bytes), bytes, text: null, used: false } };
   return r;
 };
 class Cache {
@@ -1270,11 +1305,7 @@ defineProps(CacheStorage.prototype, {
 });
 const caches = Object.create(CacheStorage.prototype);
 for (const [C, tag] of [[Cache, 'Cache'], [CacheStorage, 'CacheStorage']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-// The `win` chunk clones Blob/File values (IndexedDB, `structuredClone`)
-// without knowing the constructors' names.
-I.Blob = Blob;
-I.File = File;
-({ Cache, CacheStorage, caches, fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, FormData, Blob, File, FileList, FileReader, AbortController, AbortSignal, TaskSignal, TaskController, Scheduler, scheduler });
+({ Cache, CacheStorage, caches });
 }
 //# chunk url
 'use strict';
@@ -1479,6 +1510,9 @@ class MutationObserver {
 I.watchChildren = (el, f) => { new MutationObserver(f).observe(el, { childList: true }); };
 class MutationRecord { constructor() { illegal(); } }
 I.getters(MutationRecord.prototype, Object.fromEntries(['type', 'target', 'addedNodes', 'removedNodes', 'previousSibling', 'nextSibling', 'attributeName', 'attributeNamespace', 'oldValue'].map(k => [k, function () { return this[KEY][k]; }])));
+// (The lists are made when they are read.)
+const nodeList = (k, from) => function () { const f = this[KEY]; return f[k] ??= I.staticList(f[from] || []); };
+I.getters(MutationRecord.prototype, { addedNodes: nodeList('addedNodes', 'added'), removedNodes: nodeList('removedNodes', 'removed') });
 let moQueued = false;
 const pendingMOs = new Set();
 I.notify = (regs, rec) => {
@@ -1487,10 +1521,11 @@ I.notify = (regs, rec) => {
   for (const { mo, opts: o } of regs) wants.set(mo, wants.get(mo) || (rec.type === 'attributes' && o.attributeOldValue) || (rec.type === 'characterData' && o.characterDataOldValue));
   for (const [mo, old] of wants) {
     const copy = Object.create(MutationRecord.prototype);
-    const fields = copy[KEY] = Object.assign({ __proto__: null, previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null }, rec);
-    fields.addedNodes ||= I.staticList([]);
-    fields.removedNodes ||= I.staticList([]);
-    if (!old) fields.oldValue = null;
+    copy[KEY] = {
+      __proto__: null, type: rec.type, target: rec.target, added: rec.added, removed: rec.removed, addedNodes: null, removedNodes: null,
+      previousSibling: rec.previousSibling ?? null, nextSibling: rec.nextSibling ?? null,
+      attributeName: rec.attributeName ?? null, attributeNamespace: rec.attributeNamespace ?? null, oldValue: old ? rec.oldValue ?? null : null,
+    };
     mo[KEY].records.push(copy);
     pendingMOs.add(mo);
   }
@@ -1829,7 +1864,7 @@ class PerformanceObserver {
     if (vital) I.observeVitals(types);
     if (opts.buffered && opts.type !== undefined) {
       const buffered = [];
-      for (const e of vital ? I.vitalEntries(types[0]) : I.performance.getEntriesByType(types[0])) buffered.push(e);
+      for (const e of vital ? I.vitalEntries(types[0]) : (I.loadChunk('perf'), I.performance).getEntriesByType(types[0])) buffered.push(e);
       s.records = s.records.concat(buffered.filter(e => !s.records.includes(e)));
       if (s.records.length) scheduleObservers();
     }
@@ -2342,221 +2377,7 @@ class DOMRect extends DOMRectReadOnly { static fromRect(r = {}) { return new DOM
 for (const [i, k] of ['x', 'y', 'width', 'height'].entries()) {
   Object.defineProperty(DOMRect.prototype, k, { get() { return this[KEY][i]; }, set(v) { this[KEY][i] = +v; }, configurable: true, enumerable: true });
 }
-class DOMPointReadOnly {
-  constructor(x = 0, y = 0, z = 0, w = 1) { this[KEY] = [+x, +y, +z, +w]; }
-  static fromPoint(p) { p = p || {}; return new DOMPointReadOnly(p.x, p.y, p.z, p.w); }
-  matrixTransform(m) {
-    const M = matrixInit(m, "Failed to execute 'matrixTransform' on 'DOMPointReadOnly': "), [x, y, z, w] = this[KEY];
-    return new DOMPoint(
-      M[0] * x + M[4] * y + M[8] * z + M[12] * w, M[1] * x + M[5] * y + M[9] * z + M[13] * w,
-      M[2] * x + M[6] * y + M[10] * z + M[14] * w, M[3] * x + M[7] * y + M[11] * z + M[15] * w);
-  }
-  toJSON() { const { x, y, z, w } = this; return { x, y, z, w }; }
-}
-class DOMPoint extends DOMPointReadOnly { static fromPoint(p = {}) { p = p || {}; return new DOMPoint(p.x, p.y, p.z, p.w); } }
-for (const [i, k] of ['x', 'y', 'z', 'w'].entries()) {
-  Object.defineProperty(DOMPointReadOnly.prototype, k, { get() { return this[KEY][i]; }, configurable: true, enumerable: true });
-  Object.defineProperty(DOMPoint.prototype, k, { get() { return this[KEY][i]; }, set(v) { this[KEY][i] = +v; }, configurable: true, enumerable: true });
-}
-class DOMQuad {
-  constructor(p1, p2, p3, p4) { this[KEY] = [p1, p2, p3, p4].map(p => DOMPoint.fromPoint(p)); }
-  static fromRect(r) { r = r || {}; const x = +r.x || 0, y = +r.y || 0, w = +r.width || 0, h = +r.height || 0; return new DOMQuad({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }); }
-  static fromQuad(q) { q = q || {}; return new DOMQuad(q.p1, q.p2, q.p3, q.p4); }
-  get p1() { return this[KEY][0]; }
-  get p2() { return this[KEY][1]; }
-  get p3() { return this[KEY][2]; }
-  get p4() { return this[KEY][3]; }
-  getBounds() {
-    const xs = this[KEY].map(p => p.x), ys = this[KEY].map(p => p.y);
-    const x = Math.min(...xs), y = Math.min(...ys);
-    return new DOMRect(x, y, Math.max(...xs) - x, Math.max(...ys) - y);
-  }
-  toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
-}
-// DOMMatrix (column-major m11…m44 and `flat`: it is 2D). Animation libraries
-// construct one from a computed transform and decompose it.
-const M44 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
-const M2D = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
-const mat = (values, flat) => Object.assign(values, { flat });
-const flatMat = (a, b, c, d, e, f) => mat([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], true);
-const mul = (a, b) => {
-  const r = new Array(16);
-  for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
-    r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
-  }
-  return mat(r, a.flat && b.flat);
-};
-// (Exact at right angles.)
-const sinCos = deg => (deg % 90 ? [Math.sin(deg * Math.PI / 180), Math.cos(deg * Math.PI / 180)] : [[0, 1], [1, 0], [0, -1], [-1, 0]][((deg / 90) % 4 + 4) % 4]);
-const number = (v, other) => (v === undefined ? other : Number(v));
-const tangent = deg => { const [s, c] = sinCos(deg); return s / c; };
-const spin = (x, y, z, deg) => {
-  const length = Math.hypot(x, y, z), [s, c] = sinCos(deg), t = 1 - c;
-  if (!length) return flatMat(1, 0, 0, 1, 0, 0);
-  x /= length; y /= length; z /= length;
-  return mat([t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
-    t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1], !x && !y);
-};
-const moved = (x, y, z) => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1], !z);
-const around = (m, x, y, z) => (x || y || z ? mul(mul(moved(x, y, z), m), moved(-x, -y, -z)) : m);
-// The matrices to multiply with, by method.
-const MATRIX_OPS = {
-  translate: (x, y, z) => moved(number(x, 0), number(y, 0), number(z, 0)),
-  scale(x, y, z, ox, oy, oz) {
-    x = number(x, 1); y = number(y, x); z = number(z, 1);
-    return around(mat([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1], z === 1), number(ox, 0), number(oy, 0), number(oz, 0));
-  },
-  scale3d(s, ox, oy, oz) { s = number(s, 1); return around(mat([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1], s === 1), number(ox, 0), number(oy, 0), number(oz, 0)); },
-  rotate(x, y, z) {
-    x = number(x, 0);
-    if (y === undefined && z === undefined) return spin(0, 0, 1, x);
-    y = number(y, 0);
-    const about = mul(spin(0, 0, 1, number(z, 0)), y ? spin(0, 1, 0, y) : flatMat(1, 0, 0, 1, 0, 0));
-    return x ? mul(about, spin(1, 0, 0, x)) : about;
-  },
-  rotateFromVector: (x, y) => spin(0, 0, 1, Math.atan2(number(y, 0), number(x, 0)) * 180 / Math.PI),
-  rotateAxisAngle: (x, y, z, deg) => spin(number(x, 0), number(y, 0), number(z, 0), number(deg, 0)),
-  skewX: deg => flatMat(1, 0, tangent(number(deg, 0)), 1, 0, 0),
-  skewY: deg => flatMat(1, tangent(number(deg, 0)), 0, 1, 0, 0),
-  multiply: other => matrixInit(other, "Failed to execute 'multiply' on 'DOMMatrix': "),
-};
-// The inverse; all NaN without one.
-const inverted = m => {
-  if (m.flat) {
-    const a = m[0], b = m[1], c = m[4], d = m[5], e = m[12], f = m[13], det = a * d - b * c;
-    if (!det || !Number.isFinite(det)) return mat(new Array(16).fill(NaN), false);
-    return flatMat(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det);
-  }
-  // Gauss–Jordan on [m | 1], a row per column of `m`.
-  const r = [0, 1, 2, 3].map(i => [0, 1, 2, 3].map(j => m[j * 4 + i]).concat([0, 1, 2, 3].map(j => +(i === j))));
-  for (let i = 0; i < 4; i++) {
-    let p = i;
-    for (let k = i + 1; k < 4; k++) if (Math.abs(r[k][i]) > Math.abs(r[p][i])) p = k;
-    if (!r[p][i]) return mat(new Array(16).fill(NaN), false);
-    [r[i], r[p]] = [r[p], r[i]];
-    const by = r[i][i];
-    r[i] = r[i].map(v => v / by);
-    for (let k = 0; k < 4; k++) if (k !== i && r[k][i]) { const f = r[k][i]; r[k] = r[k].map((v, j) => v - f * r[i][j]); }
-  }
-  const out = [];
-  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) out.push(r[i][4 + j]);
-  return mat(out, false);
-};
-// A transform list with absolute lengths.
-const LENGTHS = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 4 / 3, pc: 16 }, ANGLES = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
-const TRANSFORM_LIST = {
-  translate: ['L', 1, 2, a => MATRIX_OPS.translate(...a)], translatex: ['L', 1, 1, a => MATRIX_OPS.translate(a[0])], translatey: ['L', 1, 1, a => MATRIX_OPS.translate(0, a[0])],
-  translatez: ['L', 1, 1, a => mat(MATRIX_OPS.translate(0, 0, a[0]), false)], translate3d: ['L', 3, 3, a => mat(MATRIX_OPS.translate(...a), false)],
-  scale: ['N', 1, 2, a => MATRIX_OPS.scale(...a)], scalex: ['N', 1, 1, a => MATRIX_OPS.scale(a[0], 1)], scaley: ['N', 1, 1, a => MATRIX_OPS.scale(1, a[0])],
-  scalez: ['N', 1, 1, a => mat(MATRIX_OPS.scale(1, 1, a[0]), false)], scale3d: ['N', 3, 3, a => mat(MATRIX_OPS.scale(...a), false)],
-  rotate: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatez: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatex: ['A', 1, 1, a => spin(1, 0, 0, a[0])], rotatey: ['A', 1, 1, a => spin(0, 1, 0, a[0])],
-  rotate3d: ['NNNA', 4, 4, a => mat(spin(...a), false)],
-  skew: ['A', 1, 2, a => flatMat(1, tangent(a[1] || 0), tangent(a[0]), 1, 0, 0)], skewx: ['A', 1, 1, a => MATRIX_OPS.skewX(a[0])], skewy: ['A', 1, 1, a => MATRIX_OPS.skewY(a[0])],
-  perspective: ['L', 1, 1, a => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, a[0]), 0, 0, 0, 1], false)],
-  matrix: ['N', 6, 6, a => flatMat(...a)], matrix3d: ['N', 16, 16, a => mat(a, false)],
-};
-function parseTransform(text, on) {
-  const s = text.trim(), fail = () => { throw domErr('SyntaxError', `${on}Failed to parse '${text}'.`); };
-  let m = flatMat(1, 0, 0, 1, 0, 0);
-  if (s === '' || s.toLowerCase() === 'none') return m;
-  let rest = s;
-  while (rest) {
-    const head = /^([a-z0-9]+)\(((?:[^()]|\([^()]*\))*)\)\s*/i.exec(rest), f = head && TRANSFORM_LIST[head[1].toLowerCase()];
-    if (!f) fail();
-    const args = head[2].split(',').map((arg, i) => {
-      arg = arg.trim().toLowerCase();
-      const kind = f[0][i] || f[0][0], units = kind === 'L' ? LENGTHS : ANGLES;
-      if (arg.startsWith('calc(')) {
-        I.loadChunk('typed');
-        try { return I.ours.CSSNumericValue.parse(arg).to(kind === 'L' ? 'px' : kind === 'A' ? 'deg' : 'number').value; } catch (_) { fail(); }
-      }
-      const v = /^([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/.exec(arg);
-      if (!v) fail();
-      const n = +v[1], unit = v[2];
-      if (kind === 'N') { if (unit !== '' && unit !== '%') fail(); return unit ? n / 100 : n; }
-      if (unit in units) return n * units[unit];
-      if (unit === '' && n === 0) return 0;
-      if (kind === 'L' && unit !== '' && !(unit in ANGLES)) throw domErr('SyntaxError', `${on}Values must be resolvable at parse time`);
-      return fail();
-    });
-    if (args.length < f[1] || args.length > f[2]) fail();
-    m = mul(m, f[3](args));
-    rest = rest.slice(head[0].length);
-  }
-  return m;
-}
-const matrixValues = (v, on) => {
-  v = Array.from(v, Number);
-  if (v.length === 6) return flatMat(...v);
-  if (v.length === 16) return mat(v, false);
-  throw new TypeError(`${on}The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.`);
-};
-// A `DOMMatrixInit` dictionary.
-function matrixInit(o, on) {
-  if (o == null) return flatMat(1, 0, 0, 1, 0, 0);
-  if (typeof o !== 'object') throw new TypeError(`${on}The provided value is not of type 'DOMMatrixInit'.`);
-  if (KEY in o && o[KEY] && 'flat' in o[KEY]) return mat(o[KEY].slice(), o[KEY].flat);
-  const out = flatMat(1, 0, 0, 1, 0, 0), same = (x, y) => Object.is(x, y) || x === y;
-  for (const [i, k] of M44.entries()) if (o[k] !== undefined) out[i] = Number(o[k]);
-  for (const [k, i] of Object.entries(M2D)) {
-    if (o[k] === undefined) continue;
-    if (o[M44[i]] !== undefined && !same(Number(o[k]), out[i])) throw new TypeError(`${on}Property mismatch on matrix initialization.`);
-    out[i] = Number(o[k]);
-  }
-  const deep = [2, 3, 6, 7, 8, 9, 11, 14].some(i => out[i]) || out[10] !== 1 || out[15] !== 1;
-  if (o.is2D && deep) throw new TypeError(`${on}The is2D member is set to true but the input matrix is a 3d matrix.`);
-  out.flat = o.is2D === undefined ? !deep : !!o.is2D;
-  return out;
-}
-const matrixOf = (C, m) => { const o = Object.create(C.prototype); o[KEY] = m; return o; };
-class DOMMatrixReadOnly {
-  constructor(init) {
-    const on = `Failed to construct '${new.target === DOMMatrixReadOnly ? 'DOMMatrixReadOnly' : 'DOMMatrix'}': `;
-    this[KEY] = init === undefined ? flatMat(1, 0, 0, 1, 0, 0) : init !== null && typeof init === 'object' && typeof init[Symbol.iterator] === 'function' ? matrixValues(init, on)
-      : init !== null && typeof init === 'object' && KEY in init ? matrixInit(init, on) : parseTransform(String(init), on);
-  }
-  static fromMatrix(m) { return matrixOf(DOMMatrixReadOnly, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrixReadOnly': ")); }
-  static fromFloat32Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrixReadOnly': ")); }
-  static fromFloat64Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrixReadOnly': ")); }
-  toString() {
-    const m = this[KEY];
-    if (!m.every(Number.isFinite)) throw domErr('InvalidStateError', "Failed to execute 'toString' on 'DOMMatrixReadOnly': DOMMatrix cannot be serialized with NaN or Infinity values.");
-    return m.flat ? `matrix(${Object.values(M2D).map(i => String(m[i])).join(', ')})` : `matrix3d(${m.map(String).join(', ')})`;
-  }
-  toFloat32Array() { return new Float32Array(this[KEY]); }
-  toFloat64Array() { return new Float64Array(this[KEY]); }
-  toJSON() { const o = {}; for (const k of [...Object.keys(M2D), ...M44, 'is2D', 'isIdentity']) o[k] = this[k]; return o; }
-  transformPoint(p) {
-    const m = this[KEY], x = number(p && p.x, 0), y = number(p && p.y, 0), z = number(p && p.z, 0), w = number(p && p.w, 1);
-    return new DOMPoint(m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w, m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w);
-  }
-  scaleNonUniform(x, y) { return matrixOf(DOMMatrix, mul(this[KEY], MATRIX_OPS.scale(number(x, 1), number(y, 1)))); }
-  flipX() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(-1, 0, 0, 1, 0, 0))); }
-  flipY() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(1, 0, 0, -1, 0, 0))); }
-  inverse() { return matrixOf(DOMMatrix, inverted(this[KEY])); }
-}
-class DOMMatrix extends DOMMatrixReadOnly {
-  static fromMatrix(m) { return matrixOf(DOMMatrix, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrix': ")); }
-  static fromFloat32Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrix': ")); }
-  static fromFloat64Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrix': ")); }
-  invertSelf() { this[KEY] = inverted(this[KEY]); return this; }
-  preMultiplySelf(other) { this[KEY] = mul(matrixInit(other, "Failed to execute 'preMultiplySelf' on 'DOMMatrix': "), this[KEY]); return this; }
-  setMatrixValue(text) { this[KEY] = parseTransform(String(text), "Failed to execute 'setMatrixValue' on 'DOMMatrix': "); return this; }
-}
-for (const [k, op] of Object.entries(MATRIX_OPS)) {
-  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { value: { [k](...a) { return matrixOf(DOMMatrix, mul(this[KEY], op(...a))); } }[k], writable: true, enumerable: true, configurable: true });
-  Object.defineProperty(DOMMatrix.prototype, `${k}Self`, { value: { [`${k}Self`](...a) { this[KEY] = mul(this[KEY], op(...a)); return this; } }[`${k}Self`], writable: true, enumerable: true, configurable: true });
-}
-for (const [k, i] of [...Object.entries(M2D), ...M44.map((n, i) => [n, i])]) {
-  const get = function () { return this[KEY][i]; }, plane = Object.values(M2D).includes(i), rest = i === 10 || i === 15 ? 1 : 0;
-  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get, enumerable: true, configurable: true });
-  Object.defineProperty(DOMMatrix.prototype, k, { get, set(v) { v = Number(v); this[KEY][i] = v; if (!plane && v !== rest) this[KEY].flat = false; }, enumerable: true, configurable: true });
-}
-getters(DOMMatrixReadOnly.prototype, {
-  is2D() { return this[KEY].flat; },
-  isIdentity() { return this[KEY].every((v, i) => v === (i % 5 ? 0 : 1)); },
-});
-I.geometry = { DOMRectReadOnly, DOMRect, DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix };
+I.geometry = { DOMRectReadOnly, DOMRect };
 //# end part
 function rectsOf(id) {
   if (I.flushSheets) I.flushSheets();
@@ -3535,360 +3356,6 @@ htmlClass('HTMLMeterElement', ['meter'], p => reflect(p, [['value', 'value', 'in
 const { adopt, HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, ErrorEvent, PopStateEvent, HashChangeEvent, InputEvent,
   WheelEvent, MessageEvent, ProgressEvent, docScope } = I;
 const Document = Object.getPrototypeOf(HTMLDocument.prototype).constructor;
-// `[families, weight, style]` of a `font` shorthand.
-const fontParts = font => {
-  const style = I.make('i').style;
-  style.font = font;
-  if (!style.fontFamily) throw domErr('SyntaxError', `Could not resolve '${font}' as a font.`);
-  return [style.fontFamily, { normal: 400, bold: 700, bolder: 700, lighter: 100 }[style.fontWeight] || +style.fontWeight || 400, style.fontStyle];
-};
-//# part fonts
-// Script fonts (CSS Font Loading): a face's source (CSS `src` text or font
-// bytes) loads on `load()` (or at once for bytes); the font takes effect
-// for the document or worker once it is loaded and in its `fonts`.
-const faceBody = k => `font-family: ${JSON.stringify(k.family)}; src: ${k.bytes || k.source == null ? 'url(data:,)' : k.source}; font-style: ${k.style}; font-weight: ${k.weight}; unicode-range: ${k.unicodeRange}`;
-const fontFaces = new Set();
-const registerFace = k => { if (k.data && !k.registered) k.registered = N.addFontFace(faceBody(k), k.data); };
-async function loadFace(face) {
-  const k = face[KEY];
-  try {
-    let data = k.bytes;
-    if (!data) {
-      const urls = N.fontFaceUrls(faceBody(k));
-      I.loadChunk('net');
-      if (!urls.length) throw domErr('SyntaxError', 'Could not parse the font source.');
-      for (const u of urls) {
-        try { const r = await I.fetchFont(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
-      }
-      if (!data) throw domErr('NetworkError', 'A network error occurred.');
-    }
-    k.data = data;
-    if (fontFaces.has(face)) registerFace(k);
-    k.status = 'loaded';
-    k.resolve(face);
-  } catch (e) {
-    k.status = 'error';
-    k.reject(e);
-  }
-  if (fontFaces.has(face)) { settledFaces.push(face); noteFonts(); }
-}
-class FontFace {
-  constructor(family, source, descriptors) {
-    if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required.");
-    descriptors = descriptors || {};
-    const bytes = typeof source === 'string' ? null : source instanceof ArrayBuffer || ArrayBuffer.isView(source) ? source : null;
-    const k = this[KEY] = { family: String(family), source: bytes ? null : String(source), bytes, status: 'unloaded',
-      style: descriptors.style || 'normal', weight: descriptors.weight || 'normal',
-      stretch: descriptors.stretch || 'normal', unicodeRange: descriptors.unicodeRange || 'U+0-10FFFF',
-      featureSettings: descriptors.featureSettings || 'normal', variationSettings: descriptors.variationSettings || 'normal',
-      display: descriptors.display || 'auto', ascentOverride: descriptors.ascentOverride || 'normal',
-      descentOverride: descriptors.descentOverride || 'normal', lineGapOverride: descriptors.lineGapOverride || 'normal', sizeAdjust: descriptors.sizeAdjust || '100%' };
-    k.promise = new Promise((res, rej) => { k.resolve = res; k.reject = rej; });
-    // A failed load rejects `loaded` without an unhandled rejection.
-    k.promise.catch(() => {});
-    if (bytes) { k.status = 'loading'; loadFace(this); }
-  }
-  load() {
-    const k = this[KEY];
-    if (k.status === 'unloaded') {
-      if (k.css) {
-        const first = parseInt(k.unicodeRange.slice(2), 16) || 32;
-        N.matchFontFaces(k.family, parseInt(k.weight, 10) || 400, k.style, String.fromCodePoint(first), true);
-        allFaces();
-      } else { k.status = 'loading'; loadFace(this); }
-    }
-    return k.promise;
-  }
-}
-// Descriptors: a value the `@font-face` rule would drop is a syntax error.
-const FACE_FIELDS = { family: 'font-family', style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings', display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override', sizeAdjust: 'size-adjust' };
-getters(FontFace.prototype, Object.fromEntries(Object.keys(FACE_FIELDS).map(k => [k, [function () { return this[KEY][k]; }, function (v) {
-  const s = this[KEY];
-  v = String(v);
-  if (k !== 'family') {
-    const text = v.trim();
-    if (!text || /[;{}]/.test(text)) throw domErr('SyntaxError', `Failed to set the '${k}' property on 'FontFace': Failed to set '${v}' as a property value.`);
-    v = text;
-  }
-  if (s[k] === v) return;
-  s[k] = v;
-  // A face in use is found by the new values.
-  if (s.registered) { s.registered = false; registerFace(s); }
-}]])));
-getters(FontFace.prototype, {
-  status() { return this[KEY].status; },
-  loaded() { return this[KEY].promise; },
-});
-// The document's `@font-face` rules as (CSS-connected) faces, one object
-// per rule, before the script-added ones.
-const cssFaces = new Map();
-const allFaces = () => {
-  const out = [], seen = new Map();
-  for (const [family, style, weight, unicodeRange, status] of N.cssFontFaces()) {
-    let key = family + '|' + style + '|' + weight + '|' + unicodeRange;
-    const n = seen.get(key) || 0;
-    seen.set(key, n + 1);
-    key += '|' + n;
-    let f = cssFaces.get(key);
-    if (!f) {
-      f = Object.create(FontFace.prototype);
-      const k = f[KEY] = { family, style, weight, unicodeRange, stretch: 'normal', featureSettings: 'normal', variationSettings: 'normal',
-        display: 'auto', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal', sizeAdjust: '100%', status: 'unloaded', css: true };
-      k.promise = new Promise((res, rej) => { k.resolve = res; k.reject = rej; });
-      k.promise.catch(() => {});
-      cssFaces.set(key, f);
-    }
-    const k = f[KEY];
-    if (k.status !== status) {
-      k.status = status;
-      if (status === 'loaded') k.resolve(f);
-      if (status === 'error') k.reject(domErr('NetworkError', 'A network error occurred.'));
-      if (status !== 'loading') settledFaces.push(f);
-    }
-    out.push(f);
-  }
-  for (const f of fontFaces) out.push(f);
-  return out;
-};
-const FontFaceSetLoadEvent = I.evClass(Event, 'FontFaceSetLoadEvent', { fontfaces: [] });
-class FontFaceSet extends EventTarget { constructor() { illegal(); } }
-const anyLoading = () => allFaces().some(f => f[KEY].status === 'loading');
-// Faces that loaded or failed since the last `loadingdone`.
-let settledFaces = [];
-// `ready`: a promise, and `done` once it is resolved.
-let fontsReady = null;
-// Tells the page when nothing loads any more.
-const noteFonts = () => {
-  if (anyLoading()) return;
-  const settled = settledFaces;
-  settledFaces = [];
-  if (settled.length) {
-    const tell = (type, status) => {
-      const fontfaces = settled.filter(f => f[KEY].status === status);
-      if (fontfaces.length || type === 'loadingdone') dispatch(fontFaceSet, new FontFaceSetLoadEvent(type, { fontfaces }));
-    };
-    tell('loadingdone', 'loaded');
-    tell('loadingerror', 'error');
-  }
-  if (fontsReady && !fontsReady.done) { fontsReady.done = true; fontsReady.resolve(fontFaceSet); }
-};
-let fontsAsked = false;
-I.fontsChanged = () => { if (fontsAsked) noteFonts(); };
-getters(FontFaceSet.prototype, {
-  status() { return anyLoading() ? 'loading' : 'loaded'; },
-  size() { return N.cssFontFaces().length + fontFaces.size; },
-  ready() {
-    const busy = anyLoading();
-    if (!fontsReady || (fontsReady.done && busy)) {
-      fontsReady = { done: !busy };
-      fontsReady.promise = new Promise(r => { fontsReady.resolve = r; });
-      if (!busy) fontsReady.resolve(fontFaceSet);
-    }
-    return fontsReady.promise;
-  },
-});
-// The faces of the set that `text` in `font` uses.
-const facesFor = (font, text, load) => {
-  const [families, weight, style] = fontParts(String(font));
-  const used = N.matchFontFaces(families, weight, style, text === undefined ? ' ' : String(text), load);
-  const names = families.split(',').map(n => n.trim().replace(/^["']|["']$/g, '').toLowerCase());
-  const faces = allFaces();
-  return used.map(i => faces[i]).concat([...fontFaces].filter(f => names.includes(f[KEY].family.toLowerCase())));
-};
-defineProps(FontFaceSet.prototype, {
-  check(font, text) { return facesFor(font, text, false).every(f => f[KEY].status === 'loaded'); },
-  async load(font, text) { return Promise.all(facesFor(font, text, true).map(f => f[KEY].css ? f[KEY].promise : f.load())); },
-  add(face) {
-    if (!(face instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
-    if (face[KEY].css) return this;
-    fontFaces.add(face);
-    const k = face[KEY];
-    if (k.status === 'loaded') registerFace(k);
-    // Chrome loads an added face when text uses its family; load it now.
-    else if (k.status === 'unloaded') face.load();
-    return this;
-  },
-  delete(face) { return fontFaces.delete(face); },
-  has(face) { return fontFaces.has(face) || (face instanceof FontFace && !!face[KEY].css && allFaces().includes(face)); },
-  clear() { fontFaces.clear(); },
-  forEach(cb, self) { for (const f of allFaces()) cb.call(self, f, f, this); },
-  entries() { return allFaces().map(f => [f, f])[Symbol.iterator](); },
-  keys() { return allFaces()[Symbol.iterator](); },
-  values() { return allFaces()[Symbol.iterator](); },
-});
-Object.defineProperty(FontFaceSet.prototype, Symbol.iterator, { value: FontFaceSet.prototype.values, writable: true, configurable: true });
-Object.defineProperty(FontFaceSet.prototype, Symbol.toStringTag, { value: 'FontFaceSet', configurable: true });
-for (const ev of ['loading', 'loadingdone', 'loadingerror']) {
-  Object.defineProperty(FontFaceSet.prototype, 'on' + ev, I.onAttr(ev));
-}
-const fontFaceSet = Object.create(FontFaceSet.prototype);
-//# end part
-// TreeWalker / NodeIterator (DOM §6.1–6.2) over wrappers.
-const WALK = Symbol('walk');
-function filterNode(w, n) {
-  const s = w[WALK];
-  if (s.active) throw domErr('InvalidStateError', 'The filter is already running.');
-  if (!(s.whatToShow & (1 << (n.nodeType - 1)))) return 3;
-  const f = s.filter;
-  if (f === null) return 1;
-  s.active = true;
-  try { return Number(typeof f === 'function' ? f.call(null, n) : f.acceptNode(n)); } finally { s.active = false; }
-}
-function walkState(C, root, whatToShow, filter) {
-  if (!I.isA(root)) throw new TypeError("parameter 1 is not of type 'Node'.");
-  const w = Object.create(C.prototype);
-  w[WALK] = { root, whatToShow: whatToShow >>> 0, filter: filter == null ? null : filter, active: false, current: root, ref: root, before: true };
-  return w;
-}
-class TreeWalker {
-  constructor() { illegal(); }
-  get root() { return this[WALK].root; }
-  get whatToShow() { return this[WALK].whatToShow; }
-  get filter() { return this[WALK].filter; }
-  get currentNode() { return this[WALK].current; }
-  set currentNode(n) {
-    if (!I.isA(n)) throw new TypeError("Failed to set the 'currentNode' property: not a Node.");
-    this[WALK].current = n;
-  }
-  parentNode() {
-    const s = this[WALK];
-    let n = s.current;
-    while (n && n !== s.root) {
-      n = n.parentNode;
-      if (n && filterNode(this, n) === 1) { s.current = n; return n; }
-    }
-    return null;
-  }
-  _children(first) {
-    const s = this[WALK];
-    let n = first ? s.current.firstChild : s.current.lastChild;
-    while (n) {
-      const r = filterNode(this, n);
-      if (r === 1) { s.current = n; return n; }
-      if (r === 3) {
-        const c = first ? n.firstChild : n.lastChild;
-        if (c) { n = c; continue; }
-      }
-      while (n) {
-        const sib = first ? n.nextSibling : n.previousSibling;
-        if (sib) { n = sib; break; }
-        const p = n.parentNode;
-        if (p === null || p === s.root || p === s.current) return null;
-        n = p;
-      }
-    }
-    return null;
-  }
-  firstChild() { return walker_children.call(this, true); }
-  lastChild() { return walker_children.call(this, false); }
-  _siblings(next) {
-    const s = this[WALK];
-    let n = s.current;
-    if (n === s.root) return null;
-    for (;;) {
-      let sib = next ? n.nextSibling : n.previousSibling;
-      while (sib) {
-        n = sib;
-        const r = filterNode(this, n);
-        if (r === 1) { s.current = n; return n; }
-        sib = next ? n.firstChild : n.lastChild;
-        if (r === 2 || !sib) sib = next ? n.nextSibling : n.previousSibling;
-      }
-      n = n.parentNode;
-      if (n === null || n === s.root) return null;
-      if (filterNode(this, n) === 1) return null;
-    }
-  }
-  nextSibling() { return walker_siblings.call(this, true); }
-  previousSibling() { return walker_siblings.call(this, false); }
-  previousNode() {
-    const s = this[WALK];
-    let n = s.current;
-    while (n !== s.root) {
-      let sib = n.previousSibling;
-      while (sib) {
-        n = sib;
-        let r = filterNode(this, n);
-        while (r !== 2 && n.lastChild) { n = n.lastChild; r = filterNode(this, n); }
-        if (r === 1) { s.current = n; return n; }
-        sib = n.previousSibling;
-      }
-      if (n === s.root || n.parentNode === null) return null;
-      n = n.parentNode;
-      if (filterNode(this, n) === 1) { s.current = n; return n; }
-    }
-    return null;
-  }
-  nextNode() {
-    const s = this[WALK];
-    let n = s.current, r = 1;
-    for (;;) {
-      while (r !== 2 && n.firstChild) {
-        n = n.firstChild;
-        r = filterNode(this, n);
-        if (r === 1) { s.current = n; return n; }
-      }
-      let t = n;
-      for (;;) {
-        if (t === null || t === s.root) return null;
-        if (t.nextSibling) { n = t.nextSibling; break; }
-        t = t.parentNode;
-      }
-      r = filterNode(this, n);
-      if (r === 1) { s.current = n; return n; }
-    }
-  }
-}
-class NodeIterator {
-  constructor() { illegal(); }
-  get root() { return this[WALK].root; }
-  get whatToShow() { return this[WALK].whatToShow; }
-  get filter() { return this[WALK].filter; }
-  get referenceNode() { return this[WALK].ref; }
-  get pointerBeforeReferenceNode() { return this[WALK].before; }
-  _traverse(next) {
-    const s = this[WALK];
-    let n = s.ref, before = s.before;
-    for (;;) {
-      if (next) {
-        if (!before) {
-          let f = n.firstChild;
-          if (!f) {
-            let t = n;
-            for (;;) {
-              if (t === s.root || t === null) { f = null; break; }
-              if (t.nextSibling) { f = t.nextSibling; break; }
-              t = t.parentNode;
-            }
-          }
-          if (!f) return null;
-          n = f;
-        } else before = false;
-      } else if (before) {
-        if (n === s.root) return null;
-        let p = n.previousSibling;
-        if (p) { while (p.lastChild) p = p.lastChild; n = p; } else n = n.parentNode;
-        if (!n) return null;
-      } else before = true;
-      if (filterNode(this, n) === 1) break;
-    }
-    s.ref = n;
-    s.before = before;
-    return n;
-  }
-  nextNode() { return walker_traverse.call(this, true); }
-  previousNode() { return walker_traverse.call(this, false); }
-  detach() {}
-}
-// (Helpers, not members.)
-const { _children: walker_children, _siblings: walker_siblings } = TreeWalker.prototype, { _traverse: walker_traverse } = NodeIterator.prototype;
-delete TreeWalker.prototype._children; delete TreeWalker.prototype._siblings; delete NodeIterator.prototype._traverse;
-I.TreeWalker = TreeWalker;
-I.NodeIterator = NodeIterator;
-function treeWalker(root, whatToShow, filter) { return walkState(TreeWalker, root, whatToShow, filter); }
-function nodeIterator(root, whatToShow, filter) { return walkState(NodeIterator, root, whatToShow, filter); }
-function NodeFilter() { illegal(); }
-for (const [k, value] of Object.entries({ FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 })) Object.defineProperty(NodeFilter, k, { value, enumerable: true });
 
 // A document created by DOMImplementation/DOMParser: a detached fragment
 // holding <html><head><body>, presented through the Document interface.
@@ -4101,7 +3568,7 @@ getters(Document.prototype, {
   webkitIsFullScreen() { return !!this.fullscreenElement; },
   pictureInPictureEnabled() { I.loadChunk('media'); return I.pictureAllowed(); },
   pictureInPictureElement() { return I.pictureOf ? I.pictureOf(this) : null; },
-  fonts() { fontsAsked = true; return fontFaceSet; },
+  fonts() { I.loadChunk('fonts'); return I.fontSet; },
 });
 // Legacy initializers (`document.createEvent('UIEvents').initUIEvent(…)`;
 // defined with `createEvent`, their only common source):
@@ -4137,8 +3604,8 @@ defineProps(Document.prototype, {
     return ev;
   },
   createRange() { const r = new I.ours.Range(); if (this !== document) { r.setStart(this, 0); r.collapse(true); } return r; },
-  createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
-  createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return nodeIterator(root, whatToShow, filter); },
+  createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { I.loadChunk('walker'); return I.treeWalker(root, whatToShow, filter); },
+  createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { I.loadChunk('walker'); return I.nodeIterator(root, whatToShow, filter); },
   importNode(n, deep) {
     if (n instanceof Attr) return I.own(this, n.cloneNode());
     if (I.foreign(n)) return I.importForeign(n);
@@ -4396,7 +3863,7 @@ defineProps(Text.prototype, {
     return rest;
   },
 });
-for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMMatrix, 'DOMMatrix'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [FontFace, 'FontFace'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, cssNamesOf, knownCss, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
 // CSS animations and transitions (`I.motion` in the prelude, and
 // `getAnimations()`): rows [change, node, name, transition, delay, duration,
@@ -4497,7 +3964,606 @@ I.fixLengths(I.ours.Node.prototype, 'lookupNamespaceURI:1 lookupPrefix:1');
 I.fixLengths(I.ours.Document.prototype, 'importNode:1 execCommand:1 queryCommandSupported:1 startViewTransition:0');
 I.fixLengths(Element.prototype, 'animate:1 scroll:0 scrollTo:0 scrollBy:0 scrollIntoView:0 scrollIntoViewIfNeeded:0');
 I.fixLengths(HTMLElement.prototype, 'togglePopover:0');
-({ Attr, NamedNodeMap, DOMTokenList, DOMRectList, FontFaceSetLoadEvent, WebKitCSSMatrix: DOMMatrix, CSSStyleDeclaration, DOMStringMap, DOMRect, DOMRectReadOnly, DOMMatrix, DOMMatrixReadOnly, FontFace, NodeFilter, TreeWalker, NodeIterator, ToggleEvent, DOMImplementation, FontFaceSet, DOMPoint, DOMPointReadOnly, DOMQuad, CDATASection, ProcessingInstruction });
+({ Attr, NamedNodeMap, DOMTokenList, DOMRectList, CSSStyleDeclaration, DOMStringMap, DOMRect, DOMRectReadOnly, ToggleEvent, DOMImplementation, CDATASection, ProcessingInstruction });
+}
+//# chunk geometry
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('dom');
+const { KEY, domErr, getters } = I, { DOMRectReadOnly, DOMRect } = I.geometry;
+//# part geometry
+class DOMPointReadOnly {
+  constructor(x = 0, y = 0, z = 0, w = 1) { this[KEY] = [+x, +y, +z, +w]; }
+  static fromPoint(p) { p = p || {}; return new DOMPointReadOnly(p.x, p.y, p.z, p.w); }
+  matrixTransform(m) {
+    const M = matrixInit(m, "Failed to execute 'matrixTransform' on 'DOMPointReadOnly': "), [x, y, z, w] = this[KEY];
+    return new DOMPoint(
+      M[0] * x + M[4] * y + M[8] * z + M[12] * w, M[1] * x + M[5] * y + M[9] * z + M[13] * w,
+      M[2] * x + M[6] * y + M[10] * z + M[14] * w, M[3] * x + M[7] * y + M[11] * z + M[15] * w);
+  }
+  toJSON() { const { x, y, z, w } = this; return { x, y, z, w }; }
+}
+class DOMPoint extends DOMPointReadOnly { static fromPoint(p = {}) { p = p || {}; return new DOMPoint(p.x, p.y, p.z, p.w); } }
+for (const [i, k] of ['x', 'y', 'z', 'w'].entries()) {
+  Object.defineProperty(DOMPointReadOnly.prototype, k, { get() { return this[KEY][i]; }, configurable: true, enumerable: true });
+  Object.defineProperty(DOMPoint.prototype, k, { get() { return this[KEY][i]; }, set(v) { this[KEY][i] = +v; }, configurable: true, enumerable: true });
+}
+class DOMQuad {
+  constructor(p1, p2, p3, p4) { this[KEY] = [p1, p2, p3, p4].map(p => DOMPoint.fromPoint(p)); }
+  static fromRect(r) { r = r || {}; const x = +r.x || 0, y = +r.y || 0, w = +r.width || 0, h = +r.height || 0; return new DOMQuad({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }); }
+  static fromQuad(q) { q = q || {}; return new DOMQuad(q.p1, q.p2, q.p3, q.p4); }
+  get p1() { return this[KEY][0]; }
+  get p2() { return this[KEY][1]; }
+  get p3() { return this[KEY][2]; }
+  get p4() { return this[KEY][3]; }
+  getBounds() {
+    const xs = this[KEY].map(p => p.x), ys = this[KEY].map(p => p.y);
+    const x = Math.min(...xs), y = Math.min(...ys);
+    return new DOMRect(x, y, Math.max(...xs) - x, Math.max(...ys) - y);
+  }
+  toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
+}
+// DOMMatrix (column-major m11…m44 and `flat`: it is 2D). Animation libraries
+// construct one from a computed transform and decompose it.
+const M44 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
+const M2D = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
+const mat = (values, flat) => Object.assign(values, { flat });
+const flatMat = (a, b, c, d, e, f) => mat([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], true);
+const mul = (a, b) => {
+  const r = new Array(16);
+  for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
+    r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
+  }
+  return mat(r, a.flat && b.flat);
+};
+// (Exact at right angles.)
+const sinCos = deg => (deg % 90 ? [Math.sin(deg * Math.PI / 180), Math.cos(deg * Math.PI / 180)] : [[0, 1], [1, 0], [0, -1], [-1, 0]][((deg / 90) % 4 + 4) % 4]);
+const number = (v, other) => (v === undefined ? other : Number(v));
+const tangent = deg => { const [s, c] = sinCos(deg); return s / c; };
+const spin = (x, y, z, deg) => {
+  const length = Math.hypot(x, y, z), [s, c] = sinCos(deg), t = 1 - c;
+  if (!length) return flatMat(1, 0, 0, 1, 0, 0);
+  x /= length; y /= length; z /= length;
+  return mat([t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+    t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1], !x && !y);
+};
+const moved = (x, y, z) => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1], !z);
+const around = (m, x, y, z) => (x || y || z ? mul(mul(moved(x, y, z), m), moved(-x, -y, -z)) : m);
+// The matrices to multiply with, by method.
+const MATRIX_OPS = {
+  translate: (x, y, z) => moved(number(x, 0), number(y, 0), number(z, 0)),
+  scale(x, y, z, ox, oy, oz) {
+    x = number(x, 1); y = number(y, x); z = number(z, 1);
+    return around(mat([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1], z === 1), number(ox, 0), number(oy, 0), number(oz, 0));
+  },
+  scale3d(s, ox, oy, oz) { s = number(s, 1); return around(mat([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1], s === 1), number(ox, 0), number(oy, 0), number(oz, 0)); },
+  rotate(x, y, z) {
+    x = number(x, 0);
+    if (y === undefined && z === undefined) return spin(0, 0, 1, x);
+    y = number(y, 0);
+    const about = mul(spin(0, 0, 1, number(z, 0)), y ? spin(0, 1, 0, y) : flatMat(1, 0, 0, 1, 0, 0));
+    return x ? mul(about, spin(1, 0, 0, x)) : about;
+  },
+  rotateFromVector: (x, y) => spin(0, 0, 1, Math.atan2(number(y, 0), number(x, 0)) * 180 / Math.PI),
+  rotateAxisAngle: (x, y, z, deg) => spin(number(x, 0), number(y, 0), number(z, 0), number(deg, 0)),
+  skewX: deg => flatMat(1, 0, tangent(number(deg, 0)), 1, 0, 0),
+  skewY: deg => flatMat(1, tangent(number(deg, 0)), 0, 1, 0, 0),
+  multiply: other => matrixInit(other, "Failed to execute 'multiply' on 'DOMMatrix': "),
+};
+// The inverse; all NaN without one.
+const inverted = m => {
+  if (m.flat) {
+    const a = m[0], b = m[1], c = m[4], d = m[5], e = m[12], f = m[13], det = a * d - b * c;
+    if (!det || !Number.isFinite(det)) return mat(new Array(16).fill(NaN), false);
+    return flatMat(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det);
+  }
+  // Gauss–Jordan on [m | 1], a row per column of `m`.
+  const r = [0, 1, 2, 3].map(i => [0, 1, 2, 3].map(j => m[j * 4 + i]).concat([0, 1, 2, 3].map(j => +(i === j))));
+  for (let i = 0; i < 4; i++) {
+    let p = i;
+    for (let k = i + 1; k < 4; k++) if (Math.abs(r[k][i]) > Math.abs(r[p][i])) p = k;
+    if (!r[p][i]) return mat(new Array(16).fill(NaN), false);
+    [r[i], r[p]] = [r[p], r[i]];
+    const by = r[i][i];
+    r[i] = r[i].map(v => v / by);
+    for (let k = 0; k < 4; k++) if (k !== i && r[k][i]) { const f = r[k][i]; r[k] = r[k].map((v, j) => v - f * r[i][j]); }
+  }
+  const out = [];
+  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) out.push(r[i][4 + j]);
+  return mat(out, false);
+};
+// A transform list with absolute lengths.
+const LENGTHS = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 4 / 3, pc: 16 }, ANGLES = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
+const TRANSFORM_LIST = {
+  translate: ['L', 1, 2, a => MATRIX_OPS.translate(...a)], translatex: ['L', 1, 1, a => MATRIX_OPS.translate(a[0])], translatey: ['L', 1, 1, a => MATRIX_OPS.translate(0, a[0])],
+  translatez: ['L', 1, 1, a => mat(MATRIX_OPS.translate(0, 0, a[0]), false)], translate3d: ['L', 3, 3, a => mat(MATRIX_OPS.translate(...a), false)],
+  scale: ['N', 1, 2, a => MATRIX_OPS.scale(...a)], scalex: ['N', 1, 1, a => MATRIX_OPS.scale(a[0], 1)], scaley: ['N', 1, 1, a => MATRIX_OPS.scale(1, a[0])],
+  scalez: ['N', 1, 1, a => mat(MATRIX_OPS.scale(1, 1, a[0]), false)], scale3d: ['N', 3, 3, a => mat(MATRIX_OPS.scale(...a), false)],
+  rotate: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatez: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatex: ['A', 1, 1, a => spin(1, 0, 0, a[0])], rotatey: ['A', 1, 1, a => spin(0, 1, 0, a[0])],
+  rotate3d: ['NNNA', 4, 4, a => mat(spin(...a), false)],
+  skew: ['A', 1, 2, a => flatMat(1, tangent(a[1] || 0), tangent(a[0]), 1, 0, 0)], skewx: ['A', 1, 1, a => MATRIX_OPS.skewX(a[0])], skewy: ['A', 1, 1, a => MATRIX_OPS.skewY(a[0])],
+  perspective: ['L', 1, 1, a => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, a[0]), 0, 0, 0, 1], false)],
+  matrix: ['N', 6, 6, a => flatMat(...a)], matrix3d: ['N', 16, 16, a => mat(a, false)],
+};
+function parseTransform(text, on) {
+  const s = text.trim(), fail = () => { throw domErr('SyntaxError', `${on}Failed to parse '${text}'.`); };
+  let m = flatMat(1, 0, 0, 1, 0, 0);
+  if (s === '' || s.toLowerCase() === 'none') return m;
+  let rest = s;
+  while (rest) {
+    const head = /^([a-z0-9]+)\(((?:[^()]|\([^()]*\))*)\)\s*/i.exec(rest), f = head && TRANSFORM_LIST[head[1].toLowerCase()];
+    if (!f) fail();
+    const args = head[2].split(',').map((arg, i) => {
+      arg = arg.trim().toLowerCase();
+      const kind = f[0][i] || f[0][0], units = kind === 'L' ? LENGTHS : ANGLES;
+      if (arg.startsWith('calc(')) {
+        I.loadChunk('typed');
+        try { return I.ours.CSSNumericValue.parse(arg).to(kind === 'L' ? 'px' : kind === 'A' ? 'deg' : 'number').value; } catch (_) { fail(); }
+      }
+      const v = /^([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/.exec(arg);
+      if (!v) fail();
+      const n = +v[1], unit = v[2];
+      if (kind === 'N') { if (unit !== '' && unit !== '%') fail(); return unit ? n / 100 : n; }
+      if (unit in units) return n * units[unit];
+      if (unit === '' && n === 0) return 0;
+      if (kind === 'L' && unit !== '' && !(unit in ANGLES)) throw domErr('SyntaxError', `${on}Values must be resolvable at parse time`);
+      return fail();
+    });
+    if (args.length < f[1] || args.length > f[2]) fail();
+    m = mul(m, f[3](args));
+    rest = rest.slice(head[0].length);
+  }
+  return m;
+}
+const matrixValues = (v, on) => {
+  v = Array.from(v, Number);
+  if (v.length === 6) return flatMat(...v);
+  if (v.length === 16) return mat(v, false);
+  throw new TypeError(`${on}The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.`);
+};
+// A `DOMMatrixInit` dictionary.
+function matrixInit(o, on) {
+  if (o == null) return flatMat(1, 0, 0, 1, 0, 0);
+  if (typeof o !== 'object') throw new TypeError(`${on}The provided value is not of type 'DOMMatrixInit'.`);
+  if (KEY in o && o[KEY] && 'flat' in o[KEY]) return mat(o[KEY].slice(), o[KEY].flat);
+  const out = flatMat(1, 0, 0, 1, 0, 0), same = (x, y) => Object.is(x, y) || x === y;
+  for (const [i, k] of M44.entries()) if (o[k] !== undefined) out[i] = Number(o[k]);
+  for (const [k, i] of Object.entries(M2D)) {
+    if (o[k] === undefined) continue;
+    if (o[M44[i]] !== undefined && !same(Number(o[k]), out[i])) throw new TypeError(`${on}Property mismatch on matrix initialization.`);
+    out[i] = Number(o[k]);
+  }
+  const deep = [2, 3, 6, 7, 8, 9, 11, 14].some(i => out[i]) || out[10] !== 1 || out[15] !== 1;
+  if (o.is2D && deep) throw new TypeError(`${on}The is2D member is set to true but the input matrix is a 3d matrix.`);
+  out.flat = o.is2D === undefined ? !deep : !!o.is2D;
+  return out;
+}
+const matrixOf = (C, m) => { const o = Object.create(C.prototype); o[KEY] = m; return o; };
+class DOMMatrixReadOnly {
+  constructor(init) {
+    const on = `Failed to construct '${new.target === DOMMatrixReadOnly ? 'DOMMatrixReadOnly' : 'DOMMatrix'}': `;
+    this[KEY] = init === undefined ? flatMat(1, 0, 0, 1, 0, 0) : init !== null && typeof init === 'object' && typeof init[Symbol.iterator] === 'function' ? matrixValues(init, on)
+      : init !== null && typeof init === 'object' && KEY in init ? matrixInit(init, on) : parseTransform(String(init), on);
+  }
+  static fromMatrix(m) { return matrixOf(DOMMatrixReadOnly, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrixReadOnly': ")); }
+  static fromFloat32Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrixReadOnly': ")); }
+  static fromFloat64Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrixReadOnly': ")); }
+  toString() {
+    const m = this[KEY];
+    if (!m.every(Number.isFinite)) throw domErr('InvalidStateError', "Failed to execute 'toString' on 'DOMMatrixReadOnly': DOMMatrix cannot be serialized with NaN or Infinity values.");
+    return m.flat ? `matrix(${Object.values(M2D).map(i => String(m[i])).join(', ')})` : `matrix3d(${m.map(String).join(', ')})`;
+  }
+  toFloat32Array() { return new Float32Array(this[KEY]); }
+  toFloat64Array() { return new Float64Array(this[KEY]); }
+  toJSON() { const o = {}; for (const k of [...Object.keys(M2D), ...M44, 'is2D', 'isIdentity']) o[k] = this[k]; return o; }
+  transformPoint(p) {
+    const m = this[KEY], x = number(p && p.x, 0), y = number(p && p.y, 0), z = number(p && p.z, 0), w = number(p && p.w, 1);
+    return new DOMPoint(m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w, m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w);
+  }
+  scaleNonUniform(x, y) { return matrixOf(DOMMatrix, mul(this[KEY], MATRIX_OPS.scale(number(x, 1), number(y, 1)))); }
+  flipX() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(-1, 0, 0, 1, 0, 0))); }
+  flipY() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(1, 0, 0, -1, 0, 0))); }
+  inverse() { return matrixOf(DOMMatrix, inverted(this[KEY])); }
+}
+class DOMMatrix extends DOMMatrixReadOnly {
+  static fromMatrix(m) { return matrixOf(DOMMatrix, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrix': ")); }
+  static fromFloat32Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrix': ")); }
+  static fromFloat64Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrix': ")); }
+  invertSelf() { this[KEY] = inverted(this[KEY]); return this; }
+  preMultiplySelf(other) { this[KEY] = mul(matrixInit(other, "Failed to execute 'preMultiplySelf' on 'DOMMatrix': "), this[KEY]); return this; }
+  setMatrixValue(text) { this[KEY] = parseTransform(String(text), "Failed to execute 'setMatrixValue' on 'DOMMatrix': "); return this; }
+}
+for (const [k, op] of Object.entries(MATRIX_OPS)) {
+  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { value: { [k](...a) { return matrixOf(DOMMatrix, mul(this[KEY], op(...a))); } }[k], writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(DOMMatrix.prototype, `${k}Self`, { value: { [`${k}Self`](...a) { this[KEY] = mul(this[KEY], op(...a)); return this; } }[`${k}Self`], writable: true, enumerable: true, configurable: true });
+}
+for (const [k, i] of [...Object.entries(M2D), ...M44.map((n, i) => [n, i])]) {
+  const get = function () { return this[KEY][i]; }, plane = Object.values(M2D).includes(i), rest = i === 10 || i === 15 ? 1 : 0;
+  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get, enumerable: true, configurable: true });
+  Object.defineProperty(DOMMatrix.prototype, k, { get, set(v) { v = Number(v); this[KEY][i] = v; if (!plane && v !== rest) this[KEY].flat = false; }, enumerable: true, configurable: true });
+}
+getters(DOMMatrixReadOnly.prototype, {
+  is2D() { return this[KEY].flat; },
+  isIdentity() { return this[KEY].every((v, i) => v === (i % 5 ? 0 : 1)); },
+});
+I.assign(I.geometry, { DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix });
+//# end part
+({ DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix });
+}
+//# chunk fonts
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('dom');
+const { KEY, Event, EventTarget, dispatch, domErr, defineProps, getters, illegal } = I;
+// `[families, weight, style]` of a `font` shorthand.
+const fontParts = font => {
+  const style = I.make('i').style;
+  style.font = font;
+  if (!style.fontFamily) throw domErr('SyntaxError', `Could not resolve '${font}' as a font.`);
+  return [style.fontFamily, { normal: 400, bold: 700, bolder: 700, lighter: 100 }[style.fontWeight] || +style.fontWeight || 400, style.fontStyle];
+};
+//# part fonts
+// Script fonts (CSS Font Loading): a face's source (CSS `src` text or font
+// bytes) loads on `load()` (or at once for bytes); the font takes effect
+// for the document or worker once it is loaded and in its `fonts`.
+const faceBody = k => `font-family: ${JSON.stringify(k.family)}; src: ${k.bytes || k.source == null ? 'url(data:,)' : k.source}; font-style: ${k.style}; font-weight: ${k.weight}; unicode-range: ${k.unicodeRange}`;
+const fontFaces = new Set();
+const registerFace = k => { if (k.data && !k.registered) k.registered = N.addFontFace(faceBody(k), k.data); };
+async function loadFace(face) {
+  const k = face[KEY];
+  try {
+    let data = k.bytes;
+    if (!data) {
+      const urls = N.fontFaceUrls(faceBody(k));
+      I.loadChunk('net');
+      if (!urls.length) throw domErr('SyntaxError', 'Could not parse the font source.');
+      for (const u of urls) {
+        try { const r = await I.fetchFont(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
+      }
+      if (!data) throw domErr('NetworkError', 'A network error occurred.');
+    }
+    k.data = data;
+    if (fontFaces.has(face)) registerFace(k);
+    k.status = 'loaded';
+    k.resolve(face);
+  } catch (e) {
+    k.status = 'error';
+    k.reject(e);
+  }
+  if (fontFaces.has(face)) { settledFaces.push(face); noteFonts(); }
+}
+class FontFace {
+  constructor(family, source, descriptors) {
+    if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required.");
+    descriptors = descriptors || {};
+    const bytes = typeof source === 'string' ? null : source instanceof ArrayBuffer || ArrayBuffer.isView(source) ? source : null;
+    const k = this[KEY] = { family: String(family), source: bytes ? null : String(source), bytes, status: 'unloaded',
+      style: descriptors.style || 'normal', weight: descriptors.weight || 'normal',
+      stretch: descriptors.stretch || 'normal', unicodeRange: descriptors.unicodeRange || 'U+0-10FFFF',
+      featureSettings: descriptors.featureSettings || 'normal', variationSettings: descriptors.variationSettings || 'normal',
+      display: descriptors.display || 'auto', ascentOverride: descriptors.ascentOverride || 'normal',
+      descentOverride: descriptors.descentOverride || 'normal', lineGapOverride: descriptors.lineGapOverride || 'normal', sizeAdjust: descriptors.sizeAdjust || '100%' };
+    k.promise = new Promise((res, rej) => { k.resolve = res; k.reject = rej; });
+    // A failed load rejects `loaded` without an unhandled rejection.
+    k.promise.catch(() => {});
+    if (bytes) { k.status = 'loading'; loadFace(this); }
+  }
+  load() {
+    const k = this[KEY];
+    if (k.status === 'unloaded') {
+      if (k.css) {
+        const first = parseInt(k.unicodeRange.slice(2), 16) || 32;
+        N.matchFontFaces(k.family, parseInt(k.weight, 10) || 400, k.style, String.fromCodePoint(first), true);
+        allFaces();
+      } else { k.status = 'loading'; loadFace(this); }
+    }
+    return k.promise;
+  }
+}
+// Descriptors: a value the `@font-face` rule would drop is a syntax error.
+const FACE_FIELDS = { family: 'font-family', style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings', display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override', sizeAdjust: 'size-adjust' };
+getters(FontFace.prototype, Object.fromEntries(Object.keys(FACE_FIELDS).map(k => [k, [function () { return this[KEY][k]; }, function (v) {
+  const s = this[KEY];
+  v = String(v);
+  if (k !== 'family') {
+    const text = v.trim();
+    if (!text || /[;{}]/.test(text)) throw domErr('SyntaxError', `Failed to set the '${k}' property on 'FontFace': Failed to set '${v}' as a property value.`);
+    v = text;
+  }
+  if (s[k] === v) return;
+  s[k] = v;
+  // A face in use is found by the new values.
+  if (s.registered) { s.registered = false; registerFace(s); }
+}]])));
+getters(FontFace.prototype, {
+  status() { return this[KEY].status; },
+  loaded() { return this[KEY].promise; },
+});
+// The document's `@font-face` rules as (CSS-connected) faces, one object
+// per rule, before the script-added ones.
+const cssFaces = new Map();
+const allFaces = () => {
+  const out = [], seen = new Map();
+  for (const [family, style, weight, unicodeRange, status] of N.cssFontFaces()) {
+    let key = family + '|' + style + '|' + weight + '|' + unicodeRange;
+    const n = seen.get(key) || 0;
+    seen.set(key, n + 1);
+    key += '|' + n;
+    let f = cssFaces.get(key);
+    if (!f) {
+      f = Object.create(FontFace.prototype);
+      const k = f[KEY] = { family, style, weight, unicodeRange, stretch: 'normal', featureSettings: 'normal', variationSettings: 'normal',
+        display: 'auto', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal', sizeAdjust: '100%', status: 'unloaded', css: true };
+      k.promise = new Promise((res, rej) => { k.resolve = res; k.reject = rej; });
+      k.promise.catch(() => {});
+      cssFaces.set(key, f);
+    }
+    const k = f[KEY];
+    if (k.status !== status) {
+      k.status = status;
+      if (status === 'loaded') k.resolve(f);
+      if (status === 'error') k.reject(domErr('NetworkError', 'A network error occurred.'));
+      if (status !== 'loading') settledFaces.push(f);
+    }
+    out.push(f);
+  }
+  for (const f of fontFaces) out.push(f);
+  return out;
+};
+const FontFaceSetLoadEvent = I.evClass(Event, 'FontFaceSetLoadEvent', { fontfaces: [] });
+class FontFaceSet extends EventTarget { constructor() { illegal(); } }
+const anyLoading = () => allFaces().some(f => f[KEY].status === 'loading');
+// Faces that loaded or failed since the last `loadingdone`.
+let settledFaces = [];
+// `ready`: a promise, and `done` once it is resolved.
+let fontsReady = null;
+// Tells the page when nothing loads any more.
+const noteFonts = () => {
+  if (anyLoading()) return;
+  const settled = settledFaces;
+  settledFaces = [];
+  if (settled.length) {
+    const tell = (type, status) => {
+      const fontfaces = settled.filter(f => f[KEY].status === status);
+      if (fontfaces.length || type === 'loadingdone') dispatch(fontFaceSet, new FontFaceSetLoadEvent(type, { fontfaces }));
+    };
+    tell('loadingdone', 'loaded');
+    tell('loadingerror', 'error');
+  }
+  if (fontsReady && !fontsReady.done) { fontsReady.done = true; fontsReady.resolve(fontFaceSet); }
+};
+I.fontsChanged = noteFonts;
+getters(FontFaceSet.prototype, {
+  status() { return anyLoading() ? 'loading' : 'loaded'; },
+  size() { return N.cssFontFaces().length + fontFaces.size; },
+  ready() {
+    const busy = anyLoading();
+    if (!fontsReady || (fontsReady.done && busy)) {
+      fontsReady = { done: !busy };
+      fontsReady.promise = new Promise(r => { fontsReady.resolve = r; });
+      if (!busy) fontsReady.resolve(fontFaceSet);
+    }
+    return fontsReady.promise;
+  },
+});
+// The faces of the set that `text` in `font` uses.
+const facesFor = (font, text, load) => {
+  const [families, weight, style] = fontParts(String(font));
+  const used = N.matchFontFaces(families, weight, style, text === undefined ? ' ' : String(text), load);
+  const names = families.split(',').map(n => n.trim().replace(/^["']|["']$/g, '').toLowerCase());
+  const faces = allFaces();
+  return used.map(i => faces[i]).concat([...fontFaces].filter(f => names.includes(f[KEY].family.toLowerCase())));
+};
+defineProps(FontFaceSet.prototype, {
+  check(font, text) { return facesFor(font, text, false).every(f => f[KEY].status === 'loaded'); },
+  async load(font, text) { return Promise.all(facesFor(font, text, true).map(f => f[KEY].css ? f[KEY].promise : f.load())); },
+  add(face) {
+    if (!(face instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+    if (face[KEY].css) return this;
+    fontFaces.add(face);
+    const k = face[KEY];
+    if (k.status === 'loaded') registerFace(k);
+    // Chrome loads an added face when text uses its family; load it now.
+    else if (k.status === 'unloaded') face.load();
+    return this;
+  },
+  delete(face) { return fontFaces.delete(face); },
+  has(face) { return fontFaces.has(face) || (face instanceof FontFace && !!face[KEY].css && allFaces().includes(face)); },
+  clear() { fontFaces.clear(); },
+  forEach(cb, self) { for (const f of allFaces()) cb.call(self, f, f, this); },
+  entries() { return allFaces().map(f => [f, f])[Symbol.iterator](); },
+  keys() { return allFaces()[Symbol.iterator](); },
+  values() { return allFaces()[Symbol.iterator](); },
+});
+Object.defineProperty(FontFaceSet.prototype, Symbol.iterator, { value: FontFaceSet.prototype.values, writable: true, configurable: true });
+Object.defineProperty(FontFaceSet.prototype, Symbol.toStringTag, { value: 'FontFaceSet', configurable: true });
+for (const ev of ['loading', 'loadingdone', 'loadingerror']) {
+  Object.defineProperty(FontFaceSet.prototype, 'on' + ev, I.onAttr(ev));
+}
+const fontFaceSet = Object.create(FontFaceSet.prototype);
+//# end part
+I.fontSet = fontFaceSet;
+({ FontFace, FontFaceSet, FontFaceSetLoadEvent });
+}
+//# chunk walker
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+const { domErr, illegal } = I;
+// TreeWalker / NodeIterator (DOM §6.1–6.2) over wrappers.
+const WALK = Symbol('walk');
+function filterNode(w, n) {
+  const s = w[WALK];
+  if (s.active) throw domErr('InvalidStateError', 'The filter is already running.');
+  if (!(s.whatToShow & (1 << (n.nodeType - 1)))) return 3;
+  const f = s.filter;
+  if (f === null) return 1;
+  s.active = true;
+  try { return Number(typeof f === 'function' ? f.call(null, n) : f.acceptNode(n)); } finally { s.active = false; }
+}
+function walkState(C, root, whatToShow, filter) {
+  if (!I.isA(root)) throw new TypeError("parameter 1 is not of type 'Node'.");
+  const w = Object.create(C.prototype);
+  w[WALK] = { root, whatToShow: whatToShow >>> 0, filter: filter == null ? null : filter, active: false, current: root, ref: root, before: true };
+  return w;
+}
+class TreeWalker {
+  constructor() { illegal(); }
+  get root() { return this[WALK].root; }
+  get whatToShow() { return this[WALK].whatToShow; }
+  get filter() { return this[WALK].filter; }
+  get currentNode() { return this[WALK].current; }
+  set currentNode(n) {
+    if (!I.isA(n)) throw new TypeError("Failed to set the 'currentNode' property: not a Node.");
+    this[WALK].current = n;
+  }
+  parentNode() {
+    const s = this[WALK];
+    let n = s.current;
+    while (n && n !== s.root) {
+      n = n.parentNode;
+      if (n && filterNode(this, n) === 1) { s.current = n; return n; }
+    }
+    return null;
+  }
+  _children(first) {
+    const s = this[WALK];
+    let n = first ? s.current.firstChild : s.current.lastChild;
+    while (n) {
+      const r = filterNode(this, n);
+      if (r === 1) { s.current = n; return n; }
+      if (r === 3) {
+        const c = first ? n.firstChild : n.lastChild;
+        if (c) { n = c; continue; }
+      }
+      while (n) {
+        const sib = first ? n.nextSibling : n.previousSibling;
+        if (sib) { n = sib; break; }
+        const p = n.parentNode;
+        if (p === null || p === s.root || p === s.current) return null;
+        n = p;
+      }
+    }
+    return null;
+  }
+  firstChild() { return walker_children.call(this, true); }
+  lastChild() { return walker_children.call(this, false); }
+  _siblings(next) {
+    const s = this[WALK];
+    let n = s.current;
+    if (n === s.root) return null;
+    for (;;) {
+      let sib = next ? n.nextSibling : n.previousSibling;
+      while (sib) {
+        n = sib;
+        const r = filterNode(this, n);
+        if (r === 1) { s.current = n; return n; }
+        sib = next ? n.firstChild : n.lastChild;
+        if (r === 2 || !sib) sib = next ? n.nextSibling : n.previousSibling;
+      }
+      n = n.parentNode;
+      if (n === null || n === s.root) return null;
+      if (filterNode(this, n) === 1) return null;
+    }
+  }
+  nextSibling() { return walker_siblings.call(this, true); }
+  previousSibling() { return walker_siblings.call(this, false); }
+  previousNode() {
+    const s = this[WALK];
+    let n = s.current;
+    while (n !== s.root) {
+      let sib = n.previousSibling;
+      while (sib) {
+        n = sib;
+        let r = filterNode(this, n);
+        while (r !== 2 && n.lastChild) { n = n.lastChild; r = filterNode(this, n); }
+        if (r === 1) { s.current = n; return n; }
+        sib = n.previousSibling;
+      }
+      if (n === s.root || n.parentNode === null) return null;
+      n = n.parentNode;
+      if (filterNode(this, n) === 1) { s.current = n; return n; }
+    }
+    return null;
+  }
+  nextNode() {
+    const s = this[WALK];
+    let n = s.current, r = 1;
+    for (;;) {
+      while (r !== 2 && n.firstChild) {
+        n = n.firstChild;
+        r = filterNode(this, n);
+        if (r === 1) { s.current = n; return n; }
+      }
+      let t = n;
+      for (;;) {
+        if (t === null || t === s.root) return null;
+        if (t.nextSibling) { n = t.nextSibling; break; }
+        t = t.parentNode;
+      }
+      r = filterNode(this, n);
+      if (r === 1) { s.current = n; return n; }
+    }
+  }
+}
+class NodeIterator {
+  constructor() { illegal(); }
+  get root() { return this[WALK].root; }
+  get whatToShow() { return this[WALK].whatToShow; }
+  get filter() { return this[WALK].filter; }
+  get referenceNode() { return this[WALK].ref; }
+  get pointerBeforeReferenceNode() { return this[WALK].before; }
+  _traverse(next) {
+    const s = this[WALK];
+    let n = s.ref, before = s.before;
+    for (;;) {
+      if (next) {
+        if (!before) {
+          let f = n.firstChild;
+          if (!f) {
+            let t = n;
+            for (;;) {
+              if (t === s.root || t === null) { f = null; break; }
+              if (t.nextSibling) { f = t.nextSibling; break; }
+              t = t.parentNode;
+            }
+          }
+          if (!f) return null;
+          n = f;
+        } else before = false;
+      } else if (before) {
+        if (n === s.root) return null;
+        let p = n.previousSibling;
+        if (p) { while (p.lastChild) p = p.lastChild; n = p; } else n = n.parentNode;
+        if (!n) return null;
+      } else before = true;
+      if (filterNode(this, n) === 1) break;
+    }
+    s.ref = n;
+    s.before = before;
+    return n;
+  }
+  nextNode() { return walker_traverse.call(this, true); }
+  previousNode() { return walker_traverse.call(this, false); }
+  detach() {}
+}
+// (Helpers, not members.)
+const { _children: walker_children, _siblings: walker_siblings } = TreeWalker.prototype, { _traverse: walker_traverse } = NodeIterator.prototype;
+delete TreeWalker.prototype._children; delete TreeWalker.prototype._siblings; delete NodeIterator.prototype._traverse;
+I.TreeWalker = TreeWalker;
+I.NodeIterator = NodeIterator;
+function treeWalker(root, whatToShow, filter) { return walkState(TreeWalker, root, whatToShow, filter); }
+function nodeIterator(root, whatToShow, filter) { return walkState(NodeIterator, root, whatToShow, filter); }
+function NodeFilter() { illegal(); }
+for (const [k, value] of Object.entries({ FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 })) Object.defineProperty(NodeFilter, k, { value, enumerable: true });
+I.treeWalker = treeWalker;
+I.nodeIterator = nodeIterator;
+({ TreeWalker, NodeIterator, NodeFilter });
 }
 //# chunk media
 'use strict';
@@ -6985,9 +7051,803 @@ const ErrorEvent = evClass(Event, 'ErrorEvent', { message: '', filename: '', lin
 const PromiseRejectionEvent = evClass(Event, 'PromiseRejectionEvent', { promise: null, reason: undefined });
 const PopStateEvent = evClass(Event, 'PopStateEvent', { state: null });
 const HashChangeEvent = evClass(Event, 'HashChangeEvent', { oldURL: '', newURL: '' });
-// Clipboard: `ClipboardEvent.clipboardData` (pasted text from the host
-// during a trusted `paste`; `setData` in a canceled `copy`/`cut` writes the
-// clipboard) and `navigator.clipboard` (writes during user activation).
+const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
+const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
+const DragEvent = evClass(MouseEvent, 'DragEvent', { dataTransfer: null });
+const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', {}, null, { before(args, init) { if (!init || !(KEY in init)) illegal('BeforeUnloadEvent'); } });
+I.BeforeUnloadEvent = BeforeUnloadEvent;
+getters(BeforeUnloadEvent.prototype, { returnValue: [function () { return I.evs(this).$returnValue ?? ''; }, function (v) { I.evs(this).$returnValue = String(v); }] });
+const FormDataEvent = evClass(Event, 'FormDataEvent', { formData: null });
+const MediaQueryListEvent = evClass(Event, 'MediaQueryListEvent', { media: '', matches: false });
+//# part violation
+const SecurityPolicyViolationEvent = evClass(Event, 'SecurityPolicyViolationEvent', { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+// A violation the browser found, at `target`.
+I.violationEvent = (target, init) => {
+  const ev = new SecurityPolicyViolationEvent('securitypolicyviolation', init);
+  I.evs(ev).trusted = true;
+  dispatch(target, ev);
+  // (`ReportingObserver`: the last ones, until the `reporting` chunk asks.)
+  if (I.violated) I.violated(init);
+  else if ((I.violations ||= []).push(init) > 100) I.violations.shift();
+};
+//# end part
+// Members that are not plain fields.
+const constantsOf = (C, values) => { for (const o of [C, C.prototype]) for (const [k, value] of Object.entries(values)) Object.defineProperty(o, k, { value, enumerable: true }); };
+constantsOf(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
+const init = fields => function (...a) { I.loadChunk('dom'); return I.legacyInit(fields).apply(this, a); };
+// (Made by `createEvent` and the browser only.)
+const TextEvent = evClass(UIEvent, 'TextEvent', { data: '' }, null, { before(args, init) { if (!init || !(KEY in init)) illegal('TextEvent'); } });
+defineProps(TextEvent.prototype, { initTextEvent: init(['view', 'data']) });
+I.textInput = (target, data) => {
+  const ev = new TextEvent('textInput', { [KEY]: 1, bubbles: true, cancelable: true, composed: true, view: G, data });
+  I.evs(ev).trusted = true;
+  return dispatch(target, ev);
+};
+defineProps(CompositionEvent.prototype, { initCompositionEvent: init(['view', 'data']) });
+defineProps(StorageEvent.prototype, { initStorageEvent: init(['key', 'oldValue', 'newValue', 'url', 'storageArea']) });
+defineProps(MessageEvent.prototype, { initMessageEvent: init(['data', 'origin', 'lastEventId', 'source', 'ports']) });
+getters(MessageEvent.prototype, { userActivation() { I.evs(this); return null; } });
+getters(PopStateEvent.prototype, { hasUAVisualTransition() { I.evs(this); return false; } });
+// (Chrome gives no `dataTransfer` to edits of plain fields.)
+getters(InputEvent.prototype, { dataTransfer() { return I.evs(this).$dataTransfer ?? null; } });
+defineProps(InputEvent.prototype, { getTargetRanges() { return (I.evs(this).ranges || []).slice(); } });
+class InputDeviceCapabilities {
+  constructor(o) { this[KEY] = !!(o && o.firesTouchEvents); }
+  get firesTouchEvents() { return this[KEY]; }
+}
+Object.defineProperty(InputDeviceCapabilities.prototype, Symbol.toStringTag, { value: 'InputDeviceCapabilities', configurable: true });
+const mouseDevice = new InputDeviceCapabilities();
+getters(UIEvent.prototype, { sourceCapabilities() { return I.evs(this).trusted ? mouseDevice : null; } });
+const boundary = to => function () { const over = /^(mouse|pointer)(over|enter)$/.test(this.type); return over === to ? this.target : this.relatedTarget; };
+getters(I.MouseEvent.prototype, { fromElement: boundary(false), toElement: boundary(true) });
+{
+  // A pen's or finger's angles are not known; samples between frames are
+  // not kept: one event is its only sample.
+  const P = I.PointerEvent.prototype;
+  getters(P, { altitudeAngle() { I.evs(this); return Math.PI / 2; }, azimuthAngle() { I.evs(this); return 0; }, persistentDeviceId() { I.evs(this); return 0; } });
+  defineProps(P, {
+    getCoalescedEvents() { return I.evs(this).trusted && /^pointer(move|rawupdate)$/.test(this.type) ? [this] : []; },
+    getPredictedEvents() { I.evs(this); return []; },
+  });
+}
+// Permissions, media devices, notifications and geolocation live in the
+// `perm` chunk.
+const permChunk = () => (I.loadChunk('perm'), I.perm);
+// The visual viewport is the layout viewport (no pinch zoom).
+class VisualViewport extends EventTarget { constructor() { illegal(); } }
+getters(VisualViewport.prototype, {
+  width() { return N.viewport()[0]; },
+  height() { return N.viewport()[1]; },
+  offsetLeft() { return 0; },
+  offsetTop() { return 0; },
+  pageLeft() { return G.scrollX; },
+  pageTop() { return G.scrollY; },
+  scale() { return 1; },
+});
+for (const ev of ['resize', 'scroll', 'scrollend']) {
+  Object.defineProperty(VisualViewport.prototype, 'on' + ev, I.onAttr(ev));
+}
+const visualViewport = Object.create(VisualViewport.prototype);
+// `screen.orientation`: a landscape desktop display that never rotates.
+class ScreenOrientation extends EventTarget { constructor() { illegal(); } }
+getters(ScreenOrientation.prototype, { type() { return 'landscape-primary'; }, angle() { return 0; } });
+defineProps(ScreenOrientation.prototype, {
+  lock() { return Promise.reject(domErr('NotSupportedError', 'screen.orientation.lock() is not available on this device.')); },
+  unlock() {},
+});
+Object.defineProperty(ScreenOrientation.prototype, 'onchange', I.onAttr('change'));
+const screenOrientation = Object.create(ScreenOrientation.prototype);
+// The deadline of an idle callback started at `start`.
+class IdleDeadline {
+  constructor() { illegal(); }
+  timeRemaining() { return Math.max(0, 50 - (N.now() - this[KEY])); }
+}
+getters(IdleDeadline.prototype, { didTimeout() { return false; } });
+I.idleDeadline = start => { const d = Object.create(IdleDeadline.prototype); d[KEY] = start; return d; };
+class DOMStringList {
+  constructor() { illegal(); }
+  get length() { return this[KEY]; }
+  item(i) { return this[i >>> 0] ?? null; }
+  contains(s) { return Array.prototype.includes.call(this, String(s)); }
+}
+DOMStringList.prototype[Symbol.iterator] = Array.prototype.values;
+I.stringList = strings => {
+  const list = Object.assign(Object.create(DOMStringList.prototype), strings);
+  Object.defineProperty(list, KEY, { value: strings.length });
+  return list;
+};
+for (const [C, tag] of [[IdleDeadline, 'IdleDeadline'], [DOMStringList, 'DOMStringList']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+for (const C of [ScreenOrientation, VisualViewport]) {
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+}
+// Storage
+class Storage {
+  constructor() { illegal(); }
+}
+// (The native quota error becomes a `QuotaExceededError` object.)
+const store = (area, k, v, how) => {
+  try { N.storage(area, 1, k, v); } catch (e) { throw e && e.name === 'QuotaExceededError' ? domErr(e.name, how + e.message) : e; }
+};
+const storageProto = {
+  getItem(k) { needArgs(arguments.length, 1, 'getItem', 'Storage'); return N.storage(this[KEY], 0, String(k), ''); },
+  setItem(k, v) { needArgs(arguments.length, 2, 'setItem', 'Storage'); store(this[KEY], String(k), String(v), ''); },
+  removeItem(k) { needArgs(arguments.length, 1, 'removeItem', 'Storage'); N.storage(this[KEY], 2, String(k), ''); },
+  clear() { N.storage(this[KEY], 3, '', ''); },
+  key(i) { return N.storage(this[KEY], 4, String(i >>> 0), ''); },
+};
+defineProps(Storage.prototype, storageProto);
+Object.defineProperty(Storage.prototype, 'length', { get() { return N.storage(this[KEY], 5, '', ''); }, configurable: true });
+I.loadChunk('util');
+I.nameAccessors(Storage.prototype);
+function makeStorage(area) {
+  const t = Object.create(Storage.prototype);
+  t[KEY] = area;
+  const own = k => typeof k === 'symbol' || k in Storage.prototype || k === KEY;
+  return new Proxy(t, {
+    get(o, k, r) { if (own(k)) return Reflect.get(o, k, o); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : v; },
+    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v), `Failed to set a named property '${String(k)}' on 'Storage': `); return true; },
+    has(o, k) { return own(k) || N.storage(area, 0, String(k), '') !== null; },
+    deleteProperty(o, k) { if (!own(k)) N.storage(area, 2, String(k), ''); return true; },
+    ownKeys() { return N.storage(area, 6, '', ''); },
+    getOwnPropertyDescriptor(o, k) { if (own(k)) return Reflect.getOwnPropertyDescriptor(o, k); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; },
+  });
+}
+let localStorageObj = null, sessionStorageObj = null;
+const storageArea = session => (session ? sessionStorageObj || (sessionStorageObj = makeStorage(1)) : localStorageObj || (localStorageObj = makeStorage(0)));
+// Another same-origin document changed `localStorage`, or one of this tab
+// `sessionStorage` (Rust's hub).
+I.storageEvent = (session, key, oldValue, newValue, url) => {
+  const ev = new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: storageArea(session) });
+  I.evs(ev).trusted = true;
+  dispatch(G, ev);
+};
+// matchMedia
+class MediaQueryList extends EventTarget {
+  constructor() { super(); illegal(); }
+}
+// Lists with listeners are kept (strongly) and re-evaluated after `resize`.
+const mediaLists = new Set();
+getters(MediaQueryList.prototype, {
+  media() { return this[KEY].q; },
+  matches() { return N.matchMedia(this[KEY].q); },
+  onchange: [function () { return getHandler(this, 'change'); }, function (v) { mediaLists.add(this); setHandler(this, 'change', v); }],
+});
+defineProps(MediaQueryList.prototype, {
+  addEventListener(type, cb, ...opts) { mediaLists.add(this); EventTarget.prototype.addEventListener.call(this, type, cb, ...opts); },
+  addListener(cb) { this.addEventListener('change', cb); },
+  removeListener(cb) { this.removeEventListener('change', cb); },
+});
+function checkMediaLists() {
+  I.checkScreen();
+  for (const mql of mediaLists) {
+    const k = mql[KEY];
+    const now = N.matchMedia(k.q);
+    if (now !== k.last) {
+      k.last = now;
+      const ev = new Event('change');
+      Object.defineProperties(ev, { matches: { value: now }, media: { value: k.q } });
+      dispatch(mql, ev);
+    }
+  }
+}
+// window.print() and the browser's print (Ctrl+P): Chrome's modal flow.
+// N.print steps: 0 settings (false: no print now), 1 print media, 2 pages
+// (returns once the print dialog closed, back on screen media).
+let printing = false;
+function printEvent(type) {
+  const ev = new Event(type);
+  I.evs(ev).trusted = true;
+  dispatch(G, ev);
+}
+function printNow() {
+  if (printing || !N.print(0)) return;
+  printing = true;
+  try {
+    printEvent('beforeprint');
+    N.print(1);
+    checkMediaLists();
+  } finally {
+    N.print(2);
+    printing = false;
+  }
+  printEvent('afterprint');
+  checkMediaLists();
+}
+const screen = {};
+// The monitor (not the window: Chrome reports the display; a screen the size
+// of the viewport is a headless-browser tell).
+getters(screen, {
+  width() { return N.screen()[0]; },
+  height() { return N.screen()[1]; },
+  availWidth() { return N.screen()[4]; },
+  availHeight() { return N.screen()[5]; },
+  availLeft() { return N.screen()[2]; },
+  availTop() { return N.screen()[3]; },
+  colorDepth() { return 24; },
+  pixelDepth() { return 24; },
+  orientation() { return screenOrientation; },
+  isExtended() { return N.screens() > 1; },
+});
+// Deep copy for postMessage/structuredClone (plain data, Map/Set/Date/RegExp,
+// ArrayBuffer and views; cycles kept).
+function structuredCloneLite(v, seen = new Map()) {
+  if (v === null || typeof v !== 'object') {
+    if (typeof v === 'function' || typeof v === 'symbol') throw domErr('DataCloneError', `${String(v)} could not be cloned.`);
+    return v;
+  }
+  if (seen.has(v)) return seen.get(v);
+  let out;
+  if (v instanceof Date) out = new Date(v.getTime());
+  else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
+  else if (v instanceof ArrayBuffer) out = v.slice(0);
+  else if (ArrayBuffer.isView(v)) {
+    // Views share one copy of their buffer (DataView has no copy constructor).
+    const buf = structuredCloneLite(v.buffer, seen);
+    out = new v.constructor(buf, v.byteOffset, v instanceof DataView ? v.byteLength : v.length);
+  }
+  else if (v instanceof Map) { out = new Map(); seen.set(v, out); for (const [k, x] of v) out.set(structuredCloneLite(k, seen), structuredCloneLite(x, seen)); return out; }
+  else if (v instanceof Set) { out = new Set(); seen.set(v, out); for (const x of v) out.add(structuredCloneLite(x, seen)); return out; }
+  else if (v instanceof Error) out = new (G[v.name] || Error)(v.message);
+  // Blob/File (the `net` chunk brands their internal record): IndexedDB and
+  // `structuredClone()` copy the bytes into a fresh platform Blob/File.
+  else if (v[KEY] && v[KEY].blob === true) {
+    const k = v[KEY];
+    I.loadChunk('net');
+    out = typeof k.name === 'string' && typeof k.lastModified === 'number'
+      ? new I.File([k.bytes.slice()], k.name, { type: k.type, lastModified: k.lastModified })
+      : new I.Blob([k.bytes.slice()], { type: k.type });
+  }
+  else if (ID in v || typeof v.then === 'function' || (I.ocState && I.ocState(v)) || (I.ImageBitmap && v instanceof I.ImageBitmap)) throw domErr('DataCloneError', 'The object could not be cloned.');
+  else {
+    out = Array.isArray(v) ? [] : {};
+    seen.set(v, out);
+    for (const k of Object.keys(v)) out[k] = structuredCloneLite(v[k], seen);
+    return out;
+  }
+  seen.set(v, out);
+  return out;
+}
+getters(G, {
+  localStorage() { return localStorageObj || (N.storage(0, 5, '', ''), storageArea(false)); },
+  sessionStorage() { return sessionStorageObj || (N.storage(1, 5, '', ''), storageArea(true)); },
+});
+// A `message` event delivered from another realm (frame `postMessage`).
+// `window.open`: the browsing context `target` names, or a new tab with a
+// WindowProxy unless `noopener`/`noreferrer`.
+// `location = …`, a followed link (`anchor`).
+I.navigateTo = (url, replace, anchor) => {
+  url = String(url);
+  if (/^\s*javascript:/i.test(url)) {
+    let code = url.replace(/^\s*javascript:/i, '');
+    try { code = decodeURIComponent(code); } catch (_) {}
+    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
+    I.addTimer(() => { N.evalPass(); I.evaluate(code); }, 0, [], false);
+    return;
+  }
+  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
+  if (N.navigate(url, !!replace, !!anchor)) { I.loadChunk('dom'); I.fragmentNavigated(replace); }
+};
+// `features` as Chromium reads them: whether the window is on its own, without
+// a referrer, and for a small window what is said of its place (else `null`).
+function windowFeatures(features) {
+  const f = { __proto__: null };
+  let ui = false;
+  for (const [, k, v] of String(features ?? '').toLowerCase().matchAll(/([^\s=,]+)(?:\s*=[\s=]*([^\s=,]*))?/g)) {
+    f[k] = !v || v === 'yes' || v === 'true' ? 1 : parseInt(v, 10) || 0;
+    if (k !== 'noopener' && k !== 'noreferrer') ui = true;
+  }
+  const small = f.popup === undefined ? ui && !((f.location || f.toolbar) && f.menubar && f.scrollbars && f.status && f.resizable !== 0) : f.popup;
+  return [f.noopener || f.noreferrer, f.noreferrer, small ? [f.left ?? f.screenx, f.top ?? f.screeny, (f.width ?? f.innerwidth) || NaN, (f.height ?? f.innerheight) || NaN].map(Number) : null];
+}
+// `N.windowPlace`, or a guess.
+I.windowPlace = () => {
+  const p = N.windowPlace();
+  if (p[2]) return p;
+  const v = N.viewport(), o = N.frameParent();
+  return o ? [0, 0, o.outerWidth, o.outerHeight] : [0, 0, v[0], v[1] + 76];
+};
+// `moveTo`, `moveBy`, `resizeTo`, `resizeBy`.
+I.moveWindow = (how, a, b) => {
+  const p = N.windowPlace(), by = how & 1 ? 1 : 0, i = how & 2;
+  if (!p[4] || N.frameIsFrame()) return;
+  p[i] = p[i] * by + (a | 0); p[i + 1] = p[i + 1] * by + (b | 0);
+  N.placeWindow(p[0], p[1], p[2], p[3]);
+};
+I.winOpen = (url, target, features) => {
+  const given = url !== undefined && url !== '';
+  const u = given ? N.callerUrl(String(url)) : 'about:blank';
+  if (u == null) throw domErr('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
+  const t = target === undefined ? '_blank' : String(target);
+  const [alone, quiet, shape] = windowFeatures(features);
+  const name = t === '' || /^_blank$/i.test(t) ? '' : t;
+  if (name) {
+    const found = N.openTarget(given ? u : null, t);
+    if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
+    if (found === -1 || (alone && found !== -2)) return null;
+    if (found !== -2) { I.loadChunk('wc'); return found > 0 ? I.windowOf(found) : I.namedWindow(t); }
+  }
+  if (alone) {
+    if (quiet) N.referWith('no-referrer');
+    N.openWindow(u, name, shape);
+    if (quiet) N.referWith('');
+    return null;
+  }
+  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, name, shape);
+  if (!context) return null;
+  I.loadChunk('wc');
+  return I.windowOf(context);
+};
+// Event interface and init of a trusted page event (prelude
+// `dispatchTrusted`) other than mouse/key.
+I.trustedInit = (kind, type, d, targetId, sp) => {
+  if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
+  if (kind === 'snap') return [SnapEvent, { snapTargetBlock: d.block == null ? null : I.wrap(d.block), snapTargetInline: d.inline == null ? null : I.wrap(d.inline) }];
+  if (kind === 'drag' || kind === 'clipboard') I.loadChunk('drag');
+  if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
+  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, relatedTarget: I.wrap(d.related), dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
+  if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
+  if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
+  if (kind === 'composition') return [CompositionEvent, { data: d.data }];
+  if (kind === 'clipboard') return [I.ClipboardEvent, { clipboardData: I.clipboardData(type) }];
+  if (kind === 'submit' || type === 'submit') return [I.SubmitEvent, { submitter: I.wrap(d.submitter) }];
+  // `<details>` toggled (the page queues it on `open` changes).
+  if (type === 'toggle' && targetId >= 0) { I.loadChunk('dom'); return [I.ToggleEvent, I.toggleInit(targetId)]; }
+  if (type === 'popstate') return [I.PopStateEvent, { state: d.traversal ? I.historyState() : null }];
+  if (type === 'hashchange') return [I.HashChangeEvent, { oldURL: d.oldURL, newURL: d.newURL }];
+  if (type === 'pageshow' || type === 'pagehide') return [I.PageTransitionEvent, {}];
+  if (type === 'beforeunload') return [I.BeforeUnloadEvent, { [KEY]: 1 }];
+  return [I.Event, {}];
+};
+// `window.opener`: `null` disowns it, anything else hides it.
+I.openerGet = () => { const id = N.contextLink(N.context(), 2); return id < 0 ? null : (I.loadChunk('wc'), I.windowOf(id)); };
+I.openerSet = v => { if (v === null) N.disownOpener(); else Object.defineProperty(G, 'opener', { value: v, writable: true, enumerable: true, configurable: true }); };
+I.winDeliverMessage = (wire, origin, from) => {
+  let data = null, ports = [];
+  if (wire !== '') {
+    I.loadChunk('worker');
+    try { ({ data, ports } = I.unpackMessage(wire)); } catch (_) {}
+  }
+  I.loadChunk('wc');
+  const source = I.windowOf(from);
+  const ev = new MessageEvent('message', { [I.KEY]: 1, data, ports, origin: origin || '', source });
+  // Delivered by the browser: trusted, as in Chrome (Turnstile drops
+  // untrusted messages from its widget frame).
+  I.evs(ev).trusted = true;
+  setTimeout(() => dispatch(G, ev), 0);
+};
+defineProps(G, {
+  // (`length` 1 as in Chrome; Turnstile calls it without arguments and
+  // expects the TypeError.)
+  postMessage(data, ...[targetOrigin, transfer]) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+    let origin = targetOrigin;
+    let transferList = transfer;
+    if (targetOrigin && typeof targetOrigin === 'object') {
+      origin = targetOrigin.targetOrigin === undefined ? '*' : String(targetOrigin.targetOrigin);
+      transferList = targetOrigin.transfer === undefined ? transfer : targetOrigin.transfer;
+    }
+    if (transferList && typeof transferList === 'object' && typeof transferList[Symbol.iterator] !== 'function' && !Array.isArray(transferList) && 'transfer' in transferList) {
+      transferList = transferList.transfer;
+    }
+    const own = N.origin();
+    // `targetOrigin` filters (HTML §9.4.3): '*' or '/' always match, a URL
+    // must have this window's origin; the event's origin is the sender's.
+    let wanted = true;
+    if (origin !== undefined && origin !== null) {
+      const t = String(origin);
+      if (t !== '*' && t !== '/') {
+        let to;
+        try { to = new URL(t).origin; } catch (_) { throw domErr('SyntaxError', `Failed to execute 'postMessage' on 'Window': Invalid target origin '${t}' in a call to 'postMessage'.`); }
+        wanted = to === own;
+      }
+    }
+    let payload = data;
+    let ports = [];
+    if ((transferList !== undefined && transferList !== null) || (data !== null && /^[ofs]/.test(typeof data) && typeof data !== 'string')) {
+      I.loadChunk('worker');
+      const got = I.cloneMessage(data, transferList, "'postMessage' on 'Window'", wanted);
+      if (got) ({ data: payload, ports } = got);
+    }
+    if (!wanted) return;
+    // Called from another realm of this runtime (`iframe.contentWindow.
+    // postMessage` from the parent): the source is that realm's window.
+    const source = N.entryWindow() || G;
+    const ev = new MessageEvent('message', { [I.KEY]: 1, data: payload, ports, origin: own, source });
+    I.evs(ev).trusted = true;
+    setTimeout(() => dispatch(G, ev), 0);
+  },
+  matchMedia(q) {
+    needArgs(arguments.length, 1, 'matchMedia', 'Window');
+    const mql = Object.create(MediaQueryList.prototype);
+    mql[KEY] = { q: String(q), last: N.matchMedia(String(q)) };
+    return mql;
+  },
+  // The `range` chunk owns the Selection.
+  getSelection() { I.loadChunk('range'); return I.selection; },
+  structuredClone(v, options = undefined) { needArgs(arguments.length, 1, 'structuredClone', 'Window'); I.loadChunk('worker'); return I.structuredClone(v, options, "'structuredClone' on 'Window'"); },
+});
+class Location {
+  constructor() { illegal(); }
+}
+const location = N.markLink(Object.create(Location.prototype));
+let ancestorOrigins = null;
+Object.defineProperty(location, 'valueOf', { value: Object.prototype.valueOf });
+Object.defineProperty(location, 'ancestorOrigins', { get() { return ancestorOrigins ??= I.stringList(N.ancestorOrigins()); }, enumerable: true });
+for (const part of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+  Object.defineProperty(location, part, {
+    get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
+    set: part === 'origin' ? undefined : function (v) {
+      if (part === 'href') { navigate(N.resolve(String(v)) ?? String(v), false); return; }
+      let h = N.urlSet(N.docUrl(), part, String(v));
+      // (No fragment would be a reload; an empty one stays in the document.)
+      if (part === 'hash' && h && !h.includes('#')) { if (!N.urlParse(N.docUrl(), null)[10]) return; h += '#'; }
+      // (Setting the current hash does nothing, not even scroll.)
+      if (h && (part !== 'hash' || h !== N.docUrl())) navigate(h, false);
+    },
+    enumerable: true,
+  });
+}
+defineProps(location, {
+  assign(url) { navigate(N.resolve(String(url)) ?? String(url), false); },
+  reload() { if (!I.reloadHook || I.reloadHook()) N.historyGo(0); },
+  replace(url) { navigate(N.resolve(String(url)) ?? String(url), true); },
+  toString() { return N.docUrl(); },
+});
+Object.defineProperty(location, Symbol.toPrimitive, { value: undefined });
+let stateCache = { json: undefined, value: null };
+function historyState() {
+  const json = N.historyState();
+  if (json !== stateCache.json) stateCache = { json, value: json == null ? null : JSON.parse(json) };
+  return stateCache.value;
+}
+class History {
+  constructor() { illegal(); }
+}
+const history = Object.create(History.prototype);
+getters(history, {
+  length() { return N.historyLength(); },
+  state() { return historyState(); },
+  scrollRestoration: [function () { return N.historyManual(null) ? 'manual' : 'auto'; }, function (v) { if (v === 'auto' || v === 'manual') N.historyManual(v === 'manual'); }],
+});
+const serializeState = (state, on) => {
+  if (state === undefined || state === null) return null;
+  let json;
+  const check = (_, v) => { if (typeof v === 'function' || typeof v === 'symbol') throw domErr('DataCloneError', `${on}${String(v)} could not be cloned.`); return v; };
+  try { json = JSON.stringify(state, check); } catch (e) { throw e instanceof DOMException ? e : domErr('DataCloneError', `${on}The state object could not be cloned: ${e.message}`); }
+  return json === undefined ? null : json;
+};
+I.serializeState = serializeState;
+const writeState = (state, url, replace) => {
+  const json = serializeState(state, `Failed to execute '${replace ? 'replace' : 'push'}State' on 'History': `);
+  url = url == null ? null : String(url);
+  if (I.navigateHook) { const to = url === null ? N.docUrl() : N.resolve(url); if (to !== null && !I.navigateHook(to, replace, json)) return; }
+  N.pushState(json, url, replace);
+  stateCache = { json: undefined, value: null };
+  if (I.navigated) I.navigated(replace ? 'replace' : 'push');
+};
+const traverse = delta => { if (!I.traverseHook || !I.traverseHook(delta)) N.historyGo(delta); };
+defineProps(history, {
+  pushState(state, title, url) { needArgs(arguments.length, 2, 'pushState', 'History'); writeState(state, url, false); },
+  replaceState(state, title, url) { needArgs(arguments.length, 2, 'replaceState', 'History'); writeState(state, url, true); },
+  back() { traverse(-1); },
+  forward() { traverse(1); },
+  go(delta) { traverse(delta | 0); },
+});
+getters(G, {
+  location: [function () { return location; }, function (v) { location.href = v; }],
+  history() { return history; },
+});
+Object.defineProperty(G, 'location', { configurable: false });
+for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+// (`windowProperties` below.)
+const gopd = Object.getOwnPropertyDescriptor;
+const UA = N.userAgent();
+// The traps of `Object.getPrototypeOf(Window.prototype)`.
+{
+  const { get, has } = Reflect;
+  const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
+  const no = () => false;
+  I.windowProperties = {
+    __proto__: null,
+    get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
+    has(t, k) { return has(t, k) || named(k) !== undefined; },
+    getOwnPropertyDescriptor(t, k) {
+      const value = has(t, k) ? undefined : named(k);
+      return value === undefined ? gopd(t, k) : { value, writable: true, enumerable: false, configurable: true };
+    },
+    defineProperty: no, deleteProperty: no, preventExtensions: no,
+    setPrototypeOf(t, v) { return v === EventTarget.prototype; },
+  };
+}
+const PRIVACY = N.privacy();
+const LANG = N.language ? N.language() : 'en-US';
+// Pages served the Chrome-shaped UA (net.rs site interventions) get the rest
+// of Chrome's shape too: `vendor`, `userAgentData`, `window.chrome`.
+const CHROME_MAJOR = (/ Chrome\/(\d+)/.exec(UA) || [])[1];
+// `navigator.plugins`/`mimeTypes`: the lists HTML fixes for browsers that
+// show PDFs themselves, empty when the user has them downloaded.
+const PDF_VIEWER = (PRIVACY & 4) !== 0;
+class PluginArray { constructor() { illegal(); } }
+class MimeTypeArray { constructor() { illegal(); } }
+class Plugin { constructor() { illegal(); } }
+class MimeType { constructor() { illegal(); } }
+for (const C of [PluginArray, MimeTypeArray, Plugin]) {
+  defineProps(C.prototype, {
+    item(index) { needArgs(arguments.length, 1, 'item', C.name); return this[KEY].list[index >>> 0] ?? null; },
+    namedItem(name) { needArgs(arguments.length, 1, 'namedItem', C.name); name = String(name); return this[KEY].list.find(e => (e[KEY].type ?? e[KEY].name) === name) ?? null; },
+  });
+  if (C === PluginArray) defineProps(C.prototype, { refresh() {} });
+  Object.defineProperty(C.prototype, 'length', { get() { return this[KEY].list.length; }, enumerable: true, configurable: true });
+  Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
+}
+getters(Plugin.prototype, { name() { return this[KEY].name; }, filename() { return 'internal-pdf-viewer'; }, description() { return 'Portable Document Format'; } });
+getters(MimeType.prototype, { type() { return this[KEY].type; }, suffixes() { return 'pdf'; }, description() { return 'Portable Document Format'; }, enabledPlugin() { return pluginArray[0]; } });
+for (const [C, tag] of [[PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray'], [Plugin, 'Plugin'], [MimeType, 'MimeType']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+// (Indexed members are enumerable, named ones are not.)
+const pluginList = (C, list, state) => {
+  const o = Object.create(C.prototype);
+  o[KEY] = { ...state, list };
+  list.forEach((e, i) => Object.defineProperty(o, i, { value: e, enumerable: true, configurable: true }));
+  for (const e of list) Object.defineProperty(o, e[KEY].type ?? e[KEY].name, { value: e, configurable: true });
+  return o;
+};
+const pdfTypes = !PDF_VIEWER ? [] : ['application/pdf', 'text/pdf'].map(type => { const m = Object.create(MimeType.prototype); m[KEY] = { type }; return m; });
+const mimeTypeArray = pluginList(MimeTypeArray, pdfTypes);
+const pluginArray = pluginList(PluginArray, !PDF_VIEWER ? [] : ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'].map(name => pluginList(Plugin, pdfTypes, { name })));
+//# part uadata
+class NavigatorUAData { constructor() { illegal(); } }
+let uaData = null;
+if (CHROME_MAJOR) {
+  // Chrome's brand list (`GenerateBrandVersionList`, seeded by the major
+  // version), the same one `Sec-CH-UA` sends (`CHROME_UA_BRANDS`).
+  const seed = +CHROME_MAJOR, order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][seed % 6], chars = ' (:-./);=?_';
+  const greaseBrand = 'Not' + chars[seed % 11] + 'A' + chars[(seed + 1) % 11] + 'Brand', list = [];
+  list[order[0]] = [greaseBrand, ['8', '99', '24'][seed % 3]];
+  list[order[1]] = ['Chromium', CHROME_MAJOR];
+  list[order[2]] = ['Google Chrome', CHROME_MAJOR];
+  const brands = Object.freeze(list.map(([brand, version]) => Object.freeze({ brand, version })));
+  getters(NavigatorUAData.prototype, { brands() { return brands; }, mobile() { return false; }, platform() { return 'Windows'; } });
+  defineProps(NavigatorUAData.prototype, {
+    getHighEntropyValues(hints) {
+      const full = CHROME_MAJOR + '.0.0.0';
+      const all = { architecture: 'x86', bitness: '64', formFactors: ['Desktop'], fullVersionList: brands.map(b => ({ brand: b.brand, version: b.brand === greaseBrand ? b.version + '.0.0.0' : full })), model: '', platformVersion: '15.0.0', uaFullVersion: full, wow64: false };
+      const out = { brands: [...brands], mobile: false, platform: 'Windows' };
+      for (const h of Array.from(hints || [], String)) if (h in all) out[h] = all[h];
+      return Promise.resolve(out);
+    },
+    toJSON() { return { brands: [...brands], mobile: false, platform: 'Windows' }; },
+  });
+  Object.defineProperty(NavigatorUAData.prototype, Symbol.toStringTag, { value: 'NavigatorUAData', configurable: true });
+  uaData = Object.create(NavigatorUAData.prototype);
+  //# end part
+  // `window.chrome` of a page (no extension APIs): Chrome's three members.
+  const t0 = Date.now() / 1000;
+  I.chromeObj = {
+    loadTimes() { return { requestTime: t0, startLoadTime: t0, commitLoadTime: t0, finishDocumentLoadTime: t0, finishLoadTime: t0, firstPaintTime: t0, firstPaintAfterLoadTime: 0, navigationType: 'Other', wasFetchedViaSpdy: true, wasNpnNegotiated: true, npnNegotiatedProtocol: 'h2', wasAlternateProtocolAvailable: false, connectionInfo: 'h2' }; },
+    csi() { return { startE: Math.round(t0 * 1000), onloadT: Math.round(t0 * 1000), pageT: N.now(), tran: 15 }; },
+    app: {
+      isInstalled: false,
+      InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+      RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+      getDetails() { return null; },
+      getIsInstalled() { return false; },
+      installState(cb) { if (typeof cb === 'function') setTimeout(() => cb('not_installed'), 0); },
+      runningState() { return 'cannot_run'; },
+    },
+  };
+}
+const deviceApis = () => { I.loadChunk('device'); return I.deviceApis(); };
+const legacyMedia = (...a) => { I.loadChunk('device'); return I.legacyMedia(...a); };
+const navigatorMembers = {
+  userAgent: UA,
+  appVersion: UA.slice(8),
+  appName: 'Netscape',
+  appCodeName: 'Mozilla',
+  product: 'Gecko',
+  productSub: '20030107',
+  vendor: CHROME_MAJOR ? 'Google Inc.' : '',
+  vendorSub: '',
+  platform: 'Win32',
+  language: LANG,
+  languages: Object.freeze([LANG, LANG.split('-')[0]]),
+  onLine: true,
+  cookieEnabled: true,
+  doNotTrack: PRIVACY & 1 ? '1' : null,
+  globalPrivacyControl: (PRIVACY & 2) !== 0,
+  hardwareConcurrency: N.cpus(),
+  maxTouchPoints: 0,
+  pdfViewerEnabled: PDF_VIEWER,
+  plugins: pluginArray,
+  mimeTypes: mimeTypeArray,
+  webdriver: false,
+  javaEnabled() { return false; },
+  getGamepads() { return []; },
+  sendBeacon(url, data) { needArgs(arguments.length, 1, 'sendBeacon', 'Navigator'); I.loadChunk('net'); return I.beacon(url, data); },
+  vibrate() { return false; },
+  registerProtocolHandler() {},
+  get clipboard() { I.loadChunk('device'); return I.clipboard; },
+  get serviceWorker() { N.storage(0, 8, '', ''); I.loadChunk('sw'); return I.serviceWorker; },
+  get permissions() { return permChunk().permissions; },
+  get deviceMemory() { return N.deviceMemory(); },
+  get connection() { return deviceApis().connection; },
+  get mediaSession() { return deviceApis().mediaSession; },
+  get locks() { return deviceApis().locks; },
+  get userActivation() { return deviceApis().userActivation; },
+  get geolocation() { return permChunk().geolocation; },
+  get credentials() { return deviceApis().credentials; },
+  get mediaCapabilities() { return deviceApis().mediaCapabilities; },
+  get wakeLock() { return deviceApis().wakeLock; },
+  get scheduling() { return deviceApis().scheduling; },
+  getUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'getUserMedia', c, ok, err); },
+  webkitGetUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'webkitGetUserMedia', c, ok, err); },
+  getBattery() { return Promise.resolve(deviceApis().battery); },
+  canShare() { return false; },
+  share() { return Promise.reject(domErr('NotAllowedError', 'Must be handling a user gesture to perform a share request.')); },
+  get mediaDevices() { return permChunk().mediaDevices(); },
+  get storage() { return storageManager; },
+  get webkitTemporaryStorage() { return temporaryQuota; },
+  get webkitPersistentStorage() { return persistentQuota; },
+};
+if (uaData) navigatorMembers.userAgentData = uaData;
+if (G.isSecureContext) navigatorMembers.requestMediaKeySystemAccess = async function requestMediaKeySystemAccess(keySystem, supportedConfigurations) { I.loadChunk('eme'); return I.eme.request(arguments); };
+//# part storage
+class StorageManager { constructor() { illegal(); } }
+defineProps(StorageManager.prototype, {
+  estimate() {
+    const u = N.storageUsage(), usageDetails = {};
+    if (u[0]) usageDetails.indexedDB = u[0];
+    if (u[1]) usageDetails.caches = u[1];
+    return Promise.resolve({ quota: 2147483648, usage: u[0] + u[1], usageDetails });
+  },
+  persist() { return Promise.resolve(permChunk().persist()); },
+  persisted() { return Promise.resolve(permChunk().persisted()); },
+  getDirectory() { return Promise.reject(domErr('SecurityError', 'Storage directory access is denied.')); },
+});
+Object.defineProperty(StorageManager.prototype, Symbol.toStringTag, { value: 'StorageManager', configurable: true });
+const storageManager = Object.create(StorageManager.prototype);
+//# end part
+// Chrome's deprecated `DeprecatedStorageQuota` objects (scripts probe
+// `queryUsageAndQuota`; a normal profile reports the `estimate()` quota).
+const storageQuota = quota => {
+  const o = {
+    queryUsageAndQuota(ok, err) { I.later(() => { if (typeof ok === 'function') ok(0, quota); }, 0); },
+    requestQuota(size, ok, err) { I.later(() => { if (typeof ok === 'function') ok(Math.min(Number(size) || 0, quota)); }, 0); },
+  };
+  Object.defineProperty(o, Symbol.toStringTag, { value: 'DeprecatedStorageQuota', configurable: true });
+  return o;
+};
+const temporaryQuota = storageQuota(2147483648);
+const persistentQuota = storageQuota(0);
+// --- Interface objects of the window singletons --------------------------
+class Navigator { constructor() { illegal(); } }
+class Screen extends EventTarget { constructor() { illegal(); } }
+getters(Screen.prototype, { onchange: [function () { return getHandler(this, 'change'); }, function (f) { setHandler(this, 'change', f); }] });
+// `change` when the display is another one (looked for when the window is
+// resized, which follows).
+const display = () => [...N.screen(), N.screens()].join();
+let shownOn = display();
+I.checkScreen = () => {
+  const now = display();
+  if (now === shownOn) return;
+  shownOn = now;
+  const ev = new Event('change');
+  I.evs(ev).trusted = true;
+  dispatch(screen, ev);
+};
+for (const [C, tag] of [[Navigator, 'Navigator'], [Screen, 'Screen']]) {
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+}
+// WebIDL layout: the members are accessors/methods of Navigator.prototype
+// and the instance owns nothing (`Object.getOwnPropertyNames(navigator)` is
+// empty in Chrome; own properties are a well-known automation tell); the
+// getters throw "Illegal invocation" off a navigator.
+const navigatorObj = Object.create(Navigator.prototype);
+const navigatorProxy = I.navigatorProxy;
+for (const k of Reflect.ownKeys(navigatorMembers)) {
+  const d = Object.getOwnPropertyDescriptor(navigatorMembers, k);
+  let desc;
+  if (d.get) desc = { get: d.get, enumerable: true, configurable: true };
+  else if (typeof d.value === 'function') desc = { value: d.value, writable: true, enumerable: true, configurable: true };
+  else {
+    const v = d.value;
+    const get = Object.getOwnPropertyDescriptor({ get [k]() { if (this !== navigatorObj && this !== navigatorProxy) throw new TypeError('Illegal invocation'); return v; } }, k).get;
+    desc = { get, enumerable: true, configurable: true };
+  }
+  Object.defineProperty(Navigator.prototype, k, desc);
+}
+I.fixLengths(Navigator.prototype, 'sendBeacon:1 vibrate:1 registerProtocolHandler:2');
+// Event timing: how long trusted events took until the next frame. Entries
+// are made (`vitals` chunk) only for slow events, the first input and
+// observers; counting them costs one map update.
+class EventCounts { constructor() { illegal('EventCounts'); } }
+const COUNTED = 'auxclick click contextmenu dblclick mousedown mouseenter mouseleave mouseout mouseover mouseup pointerover pointerenter pointerdown pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchcancel keydown keypress keyup beforeinput input compositionstart compositionupdate compositionend dragstart dragend dragenter dragleave dragover drop'.split(' ');
+{
+  const counts = new Map(COUNTED.map(t => [t, 0]));
+  const eventCounts = Object.create(EventCounts.prototype);
+  getters(EventCounts.prototype, { size() { return counts.size; } });
+  defineProps(EventCounts.prototype, {
+    entries() { return counts.entries(); }, keys() { return counts.keys(); }, values() { return counts.values(); },
+    get(k) { needArgs(arguments.length, 1, 'get', 'EventCounts'); return counts.get(String(k)); }, has(k) { needArgs(arguments.length, 1, 'has', 'EventCounts'); return counts.has(String(k)); },
+    forEach(f, self) { counts.forEach((v, k) => f.call(self, v, k, this)); },
+  });
+  Object.defineProperty(EventCounts.prototype, Symbol.iterator, { value: EventCounts.prototype.entries, writable: true, configurable: true });
+  Object.defineProperty(EventCounts.prototype, Symbol.toStringTag, { value: 'EventCounts', configurable: true });
+  const T = I.eventTiming = { counts: eventCounts, first: null, slow: [], interactions: 0, notify: null, lastInput: 0, entry: null };
+  const FIRST = /^(pointerdown|mousedown|click|keydown)$/;
+  const POINTERS = { mousedown: 'pointerdown', mouseup: 'pointerup', mouseover: 'pointerover', mouseout: 'pointerout', mouseenter: 'pointerenter', mouseleave: 'pointerleave' };
+  // Ids of one press share a number; it grows by 7, as in Chrome.
+  let id = 100 + Math.floor(Math.random() * 9900), waiting = [];
+  const interaction = name => {
+    if (name === 'pointerdown' || name === 'keydown') { T.interactions++; return id += 7; }
+    return name === 'pointerup' || name === 'click' || name === 'keyup' ? T.interactions ? id : 0 : 0;
+  };
+  // Durations end with the frame that shows the result, or with the
+  // handlers when nothing changed; in steps of 8 ms.
+  const finish = shown => {
+    const list = waiting;
+    waiting = [];
+    for (const r of list) {
+      r.duration = Math.round(Math.max(0, (shown || r.end) - r.start) / 8) * 8;
+      const slow = r.duration >= 104 && T.slow.length < 150;
+      if (slow) T.slow.push(r);
+      if ((slow || T.notify && r.duration >= 16) && T.notify) T.notify(T.entry(r));
+      if (!T.first && FIRST.test(r.name)) {
+        T.first = { ...r, type: 'first-input', entry: null };
+        if (T.notify) T.notify(T.entry(T.first));
+      }
+    }
+  };
+  I.frameSent = () => finish(N.now());
+  const dispatchTrusted = I.dispatchTrusted;
+  I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+    if (!counts.has(type)) return dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    const start = N.now(), target = targetId < 0 ? null : I.wrap(targetId);
+    const result = dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    const end = N.now();
+    if (type === 'mousedown' || type === 'keydown') T.lastInput = start;
+    if (!waiting.length) { N.frameWant(); I.addTimer(() => finish(0), 50, [], false); }
+    for (const name of POINTERS[type] ? [POINTERS[type], type] : [type]) {
+      counts.set(name, counts.get(name) + 1);
+      if (waiting.length < 200) waiting.push({ name, type: 'event', start, begin: start, end, duration: 0, cancelable, target, interactionId: interaction(name), entry: null });
+    }
+    return result;
+  };
+}
+// Chrome keeps the singletons' members on their interface prototypes
+// (`Object.getOwnPropertyNames(screen)` is empty; scripts read
+// `Screen.prototype.width`).
+const toProto = (o, proto) => {
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(o))) {
+    Object.defineProperty(proto, k, Object.assign(d, { enumerable: true }));
+    delete o[k];
+  }
+  Object.setPrototypeOf(o, proto);
+};
+I.toProto = toProto;
+toProto(screen, Screen.prototype);
+toProto(history, History.prototype);
+I.navigator = navigatorObj;
+
+I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
+  FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
+Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
+const webkitFrames = { webkitRequestAnimationFrame(callback) { return I.requestFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
+({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen,
+  SnapEvent, EventCounts, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent,
+  AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent,
+  ScreenOrientation, StorageManager });
+}
+//# chunk drag
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('win');
+const { ID, KEY, defineProps, getters } = I;
+const forms = () => I.F || (I.F = N.forms());
+// `ClipboardEvent.clipboardData` (pasted text from the host during a trusted
+// `paste`; `setData` in a canceled `copy`/`cut` writes the clipboard) and
+// the data of drags.
 class DataTransfer {
   constructor() { this[KEY] = { items: new Map(), paste: false }; }
 }
@@ -7113,83 +7973,19 @@ defineProps(DataTransfer.prototype, {
     if (k.drag && k.mode === 'rw') forms().dragImage(I.idOf(image), Math.trunc(+x) || 0, Math.trunc(+y) || 0);
   },
 });
-const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
-const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
-const DragEvent = evClass(MouseEvent, 'DragEvent', { dataTransfer: null });
-const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', {}, null, { before(args, init) { if (!init || !(KEY in init)) illegal('BeforeUnloadEvent'); } });
-I.BeforeUnloadEvent = BeforeUnloadEvent;
-getters(BeforeUnloadEvent.prototype, { returnValue: [function () { return I.evs(this).$returnValue ?? ''; }, function (v) { I.evs(this).$returnValue = String(v); }] });
-const FormDataEvent = evClass(Event, 'FormDataEvent', { formData: null });
-const MediaQueryListEvent = evClass(Event, 'MediaQueryListEvent', { media: '', matches: false });
-//# part violation
-const SecurityPolicyViolationEvent = evClass(Event, 'SecurityPolicyViolationEvent', { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
-// A violation the browser found, at `target`.
-I.violationEvent = (target, init) => {
-  const ev = new SecurityPolicyViolationEvent('securitypolicyviolation', init);
-  I.evs(ev).trusted = true;
-  dispatch(target, ev);
-  // (`ReportingObserver`: the last ones, until the `reporting` chunk asks.)
-  if (I.violated) I.violated(init);
-  else if ((I.violations ||= []).push(init) > 100) I.violations.shift();
-};
-//# end part
-// Members that are not plain fields.
-const constantsOf = (C, values) => { for (const o of [C, C.prototype]) for (const [k, value] of Object.entries(values)) Object.defineProperty(o, k, { value, enumerable: true }); };
-constantsOf(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
-const init = fields => function (...a) { I.loadChunk('dom'); return I.legacyInit(fields).apply(this, a); };
-// (Made by `createEvent` and the browser only.)
-const TextEvent = evClass(UIEvent, 'TextEvent', { data: '' }, null, { before(args, init) { if (!init || !(KEY in init)) illegal('TextEvent'); } });
-defineProps(TextEvent.prototype, { initTextEvent: init(['view', 'data']) });
-I.textInput = (target, data) => {
-  const ev = new TextEvent('textInput', { [KEY]: 1, bubbles: true, cancelable: true, composed: true, view: G, data });
-  I.evs(ev).trusted = true;
-  return dispatch(target, ev);
-};
-defineProps(CompositionEvent.prototype, { initCompositionEvent: init(['view', 'data']) });
-defineProps(StorageEvent.prototype, { initStorageEvent: init(['key', 'oldValue', 'newValue', 'url', 'storageArea']) });
-defineProps(MessageEvent.prototype, { initMessageEvent: init(['data', 'origin', 'lastEventId', 'source', 'ports']) });
-getters(MessageEvent.prototype, { userActivation() { I.evs(this); return null; } });
-getters(PopStateEvent.prototype, { hasUAVisualTransition() { I.evs(this); return false; } });
-// (Chrome gives no `dataTransfer` to edits of plain fields.)
-getters(InputEvent.prototype, { dataTransfer() { return I.evs(this).$dataTransfer ?? null; } });
-defineProps(InputEvent.prototype, { getTargetRanges() { return (I.evs(this).ranges || []).slice(); } });
-class InputDeviceCapabilities {
-  constructor(o) { this[KEY] = !!(o && o.firesTouchEvents); }
-  get firesTouchEvents() { return this[KEY]; }
+I.clipboardData = type => { const d = new DataTransfer(); d[KEY].paste = type === 'paste'; return d; };
+I.clipboardCommit = ev => { const d = ev.clipboardData; const t = d && d[KEY] && d[KEY].items.get('text/plain'); if (t !== undefined) forms().writeClipboard(t); };
+({ DataTransfer });
 }
-Object.defineProperty(InputDeviceCapabilities.prototype, Symbol.toStringTag, { value: 'InputDeviceCapabilities', configurable: true });
-const mouseDevice = new InputDeviceCapabilities();
-getters(UIEvent.prototype, { sourceCapabilities() { return I.evs(this).trusted ? mouseDevice : null; } });
-const boundary = to => function () { const over = /^(mouse|pointer)(over|enter)$/.test(this.type); return over === to ? this.target : this.relatedTarget; };
-getters(I.MouseEvent.prototype, { fromElement: boundary(false), toElement: boundary(true) });
+//# chunk device
+'use strict';
 {
-  // A pen's or finger's angles are not known; samples between frames are
-  // not kept: one event is its only sample.
-  const P = I.PointerEvent.prototype;
-  getters(P, { altitudeAngle() { I.evs(this); return Math.PI / 2; }, azimuthAngle() { I.evs(this); return 0; }, persistentDeviceId() { I.evs(this); return 0; } });
-  defineProps(P, {
-    getCoalescedEvents() { return I.evs(this).trusted && /^pointer(move|rawupdate)$/.test(this.type) ? [this] : []; },
-    getPredictedEvents() { I.evs(this); return []; },
-  });
-}
-// Permissions, media devices, notifications and geolocation live in the
-// `perm` chunk.
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('win');
+const { KEY, Event, EventTarget, dispatch, domErr, defineProps, getters, illegal, getHandler, setHandler, evClass, needArgs } = I;
+const forms = () => I.F || (I.F = N.forms());
 const permChunk = () => (I.loadChunk('perm'), I.perm);
-// The visual viewport is the layout viewport (no pinch zoom).
-class VisualViewport extends EventTarget { constructor() { illegal(); } }
-getters(VisualViewport.prototype, {
-  width() { return N.viewport()[0]; },
-  height() { return N.viewport()[1]; },
-  offsetLeft() { return 0; },
-  offsetTop() { return 0; },
-  pageLeft() { return G.scrollX; },
-  pageTop() { return G.scrollY; },
-  scale() { return 1; },
-});
-for (const ev of ['resize', 'scroll', 'scrollend']) {
-  Object.defineProperty(VisualViewport.prototype, 'on' + ev, I.onAttr(ev));
-}
-const visualViewport = Object.create(VisualViewport.prototype);
 // `documentPictureInPicture`: a small window on top of the others, whose
 // document this one fills. There is one at a time, and it goes with the page.
 class DocumentPictureInPicture extends EventTarget { constructor() { throw new TypeError("Failed to construct 'DocumentPictureInPicture': Illegal constructor"); } }
@@ -7248,15 +8044,6 @@ defineProps(DocumentPictureInPicture.prototype, {
   },
 });
 for (const C of [DocumentPictureInPicture, DocumentPictureInPictureEvent]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-// `screen.orientation`: a landscape desktop display that never rotates.
-class ScreenOrientation extends EventTarget { constructor() { illegal(); } }
-getters(ScreenOrientation.prototype, { type() { return 'landscape-primary'; }, angle() { return 0; } });
-defineProps(ScreenOrientation.prototype, {
-  lock() { return Promise.reject(domErr('NotSupportedError', 'screen.orientation.lock() is not available on this device.')); },
-  unlock() {},
-});
-Object.defineProperty(ScreenOrientation.prototype, 'onchange', I.onAttr('change'));
-const screenOrientation = Object.create(ScreenOrientation.prototype);
 // Speech synthesis with no voices (Chrome's answer before voices load; the
 // utterance ends with a `synthesis-unavailable` error).
 class SpeechSynthesis extends EventTarget { constructor() { illegal(); } }
@@ -7283,7 +8070,6 @@ for (const ev of ['start', 'end', 'error', 'pause', 'resume', 'mark', 'boundary'
   Object.defineProperty(SpeechSynthesisUtterance.prototype, 'on' + ev, I.onAttr(ev));
 }
 const speechSynthesis = Object.create(SpeechSynthesis.prototype);
-// `window.external` and the bar props (`locationbar.visible` …).
 const speechInit = { utterance: null, charIndex: 0, charLength: 0, elapsedTime: 0, name: '' };
 const speechEvent = (Base, name, fields, ...needed) => {
   return evClass(Base, name, fields, null, { before(args, init) {
@@ -7292,35 +8078,13 @@ const speechEvent = (Base, name, fields, ...needed) => {
 };
 const SpeechSynthesisEvent = speechEvent(Event, 'SpeechSynthesisEvent', speechInit, 'utterance');
 const SpeechSynthesisErrorEvent = speechEvent(SpeechSynthesisEvent, 'SpeechSynthesisErrorEvent', { error: '' }, 'utterance', 'error');
-// The deadline of an idle callback started at `start`.
-class IdleDeadline {
-  constructor() { illegal(); }
-  timeRemaining() { return Math.max(0, 50 - (N.now() - this[KEY])); }
-}
-getters(IdleDeadline.prototype, { didTimeout() { return false; } });
-I.idleDeadline = start => { const d = Object.create(IdleDeadline.prototype); d[KEY] = start; return d; };
-class DOMStringList {
-  constructor() { illegal(); }
-  get length() { return this[KEY]; }
-  item(i) { return this[i >>> 0] ?? null; }
-  contains(s) { return Array.prototype.includes.call(this, String(s)); }
-}
-DOMStringList.prototype[Symbol.iterator] = Array.prototype.values;
-I.stringList = strings => {
-  const list = Object.assign(Object.create(DOMStringList.prototype), strings);
-  Object.defineProperty(list, KEY, { value: strings.length });
-  return list;
-};
-for (const [C, tag] of [[IdleDeadline, 'IdleDeadline'], [DOMStringList, 'DOMStringList']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+// `window.external` and the bar props (`locationbar.visible` …).
 class External { constructor() { illegal(); } }
 defineProps(External.prototype, { AddSearchProvider() {}, IsSearchProviderInstalled() {} });
 const external = Object.create(External.prototype);
 class BarProp { constructor() { illegal(); } }
 getters(BarProp.prototype, { visible() { return !N.windowPlace()[4]; } });
 const barProp = Object.create(BarProp.prototype);
-for (const C of [ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, External, BarProp, VisualViewport]) {
-  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-}
 // --- Device and session APIs of `navigator` (desktop Chrome's answers) ----
 //# part connection
 class NetworkInformation extends EventTarget { constructor() { illegal(); } }
@@ -7428,7 +8192,7 @@ defineProps(CredentialsContainer.prototype, {
   create() { return Promise.reject(domErr('NotSupportedError', 'The user agent does not support public key credentials.')); },
   preventSilentAccess() { return Promise.resolve(); },
 });
-const legacyMedia = (got, name, c, ok, err) => {
+I.legacyMedia = (got, name, c, ok, err) => {
   needArgs(got, 3, name, 'Navigator');
   for (const [i, f] of [[2, ok], [3, err]]) if (typeof f !== 'function') throw new TypeError(`Failed to execute '${name}' on 'Navigator': parameter ${i} is not of type 'Function'.`);
   if (!G.isSecureContext) { I.later(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
@@ -7523,7 +8287,7 @@ for (const C of [NetworkInformation, MediaMetadata, MediaSession, Lock, LockMana
 for (const ev of ['change']) Object.defineProperty(NetworkInformation.prototype, 'on' + ev, I.onAttr(ev));
 for (const ev of ['chargingchange', 'chargingtimechange', 'dischargingtimechange', 'levelchange']) Object.defineProperty(BatteryManager.prototype, 'on' + ev, I.onAttr(ev));
 let deviceApiObjs = null;
-const deviceApis = () => deviceApiObjs || (deviceApiObjs = (() => {
+I.deviceApis = () => deviceApiObjs || (deviceApiObjs = (() => {
   const make = (C, k) => { const o = Object.create(C.prototype); if (k) o[KEY] = k; return o; };
   return {
     connection: make(NetworkInformation),
@@ -7604,8 +8368,6 @@ defineProps(CookieStore.prototype, {
 Object.defineProperty(CookieStore.prototype, 'onchange', I.onAttr('change'));
 for (const C of [CookieStore, CookieChangeEvent]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
 const cookieStore = Object.create(CookieStore.prototype);
-I.clipboardData = type => { const d = new DataTransfer(); d[KEY].paste = type === 'paste'; return d; };
-I.clipboardCommit = ev => { const d = ev.clipboardData; const t = d && d[KEY] && d[KEY].items.get('text/plain'); if (t !== undefined) forms().writeClipboard(t); };
 class Clipboard extends EventTarget { constructor() { illegal(); } }
 Object.defineProperty(Clipboard.prototype, Symbol.toStringTag, { value: 'Clipboard', configurable: true });
 const clipboard = Object.create(Clipboard.prototype);
@@ -7616,115 +8378,18 @@ defineProps(Clipboard.prototype, {
   read() { return permChunk().clipboardRead(true); },
 });
 I.clipboard = clipboard;
-const viewportProp = i => () => N.viewport()[i];
-// Storage
-class Storage {
-  constructor() { illegal(); }
+({ DocumentPictureInPicture, DocumentPictureInPictureEvent, documentPictureInPicture, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard,
+  NetworkInformation, MediaMetadata, MediaSession, Lock, LockManager, UserActivation, BatteryManager, CredentialsContainer, MediaCapabilities, WakeLock, Scheduling, CookieStore, CookieChangeEvent, cookieStore });
 }
-// (The native quota error becomes a `QuotaExceededError` object.)
-const store = (area, k, v, how) => {
-  try { N.storage(area, 1, k, v); } catch (e) { throw e && e.name === 'QuotaExceededError' ? domErr(e.name, how + e.message) : e; }
-};
-const storageProto = {
-  getItem(k) { needArgs(arguments.length, 1, 'getItem', 'Storage'); return N.storage(this[KEY], 0, String(k), ''); },
-  setItem(k, v) { needArgs(arguments.length, 2, 'setItem', 'Storage'); store(this[KEY], String(k), String(v), ''); },
-  removeItem(k) { needArgs(arguments.length, 1, 'removeItem', 'Storage'); N.storage(this[KEY], 2, String(k), ''); },
-  clear() { N.storage(this[KEY], 3, '', ''); },
-  key(i) { return N.storage(this[KEY], 4, String(i >>> 0), ''); },
-};
-defineProps(Storage.prototype, storageProto);
-Object.defineProperty(Storage.prototype, 'length', { get() { return N.storage(this[KEY], 5, '', ''); }, configurable: true });
-I.loadChunk('util');
-I.nameAccessors(Storage.prototype);
-function makeStorage(area) {
-  const t = Object.create(Storage.prototype);
-  t[KEY] = area;
-  const own = k => typeof k === 'symbol' || k in Storage.prototype || k === KEY;
-  return new Proxy(t, {
-    get(o, k, r) { if (own(k)) return Reflect.get(o, k, o); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : v; },
-    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v), `Failed to set a named property '${String(k)}' on 'Storage': `); return true; },
-    has(o, k) { return own(k) || N.storage(area, 0, String(k), '') !== null; },
-    deleteProperty(o, k) { if (!own(k)) N.storage(area, 2, String(k), ''); return true; },
-    ownKeys() { return N.storage(area, 6, '', ''); },
-    getOwnPropertyDescriptor(o, k) { if (own(k)) return Reflect.getOwnPropertyDescriptor(o, k); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; },
-  });
-}
-let localStorageObj = null, sessionStorageObj = null;
-const storageArea = session => (session ? sessionStorageObj || (sessionStorageObj = makeStorage(1)) : localStorageObj || (localStorageObj = makeStorage(0)));
-// Another same-origin document changed `localStorage`, or one of this tab
-// `sessionStorage` (Rust's hub).
-I.storageEvent = (session, key, oldValue, newValue, url) => {
-  const ev = new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: storageArea(session) });
-  I.evs(ev).trusted = true;
-  dispatch(G, ev);
-};
-// matchMedia
-class MediaQueryList extends EventTarget {
-  constructor() { super(); illegal(); }
-}
-// Lists with listeners are kept (strongly) and re-evaluated after `resize`.
-const mediaLists = new Set();
-getters(MediaQueryList.prototype, {
-  media() { return this[KEY].q; },
-  matches() { return N.matchMedia(this[KEY].q); },
-  onchange: [function () { return getHandler(this, 'change'); }, function (v) { mediaLists.add(this); setHandler(this, 'change', v); }],
-});
-defineProps(MediaQueryList.prototype, {
-  addEventListener(type, cb, ...opts) { mediaLists.add(this); EventTarget.prototype.addEventListener.call(this, type, cb, ...opts); },
-  addListener(cb) { this.addEventListener('change', cb); },
-  removeListener(cb) { this.removeEventListener('change', cb); },
-});
-function checkMediaLists() {
-  I.checkScreen();
-  for (const mql of mediaLists) {
-    const k = mql[KEY];
-    const now = N.matchMedia(k.q);
-    if (now !== k.last) {
-      k.last = now;
-      const ev = new Event('change');
-      Object.defineProperties(ev, { matches: { value: now }, media: { value: k.q } });
-      dispatch(mql, ev);
-    }
-  }
-}
-// window.print() and the browser's print (Ctrl+P): Chrome's modal flow.
-// N.print steps: 0 settings (false: no print now), 1 print media, 2 pages
-// (returns once the print dialog closed, back on screen media).
-let printing = false;
-function printEvent(type) {
-  const ev = new Event(type);
-  I.evs(ev).trusted = true;
-  dispatch(G, ev);
-}
-function printNow() {
-  if (printing || !N.print(0)) return;
-  printing = true;
-  try {
-    printEvent('beforeprint');
-    N.print(1);
-    checkMediaLists();
-  } finally {
-    N.print(2);
-    printing = false;
-  }
-  printEvent('afterprint');
-  checkMediaLists();
-}
-const screen = {};
-// The monitor (not the window: Chrome reports the display; a screen the size
-// of the viewport is a headless-browser tell).
-getters(screen, {
-  width() { return N.screen()[0]; },
-  height() { return N.screen()[1]; },
-  availWidth() { return N.screen()[4]; },
-  availHeight() { return N.screen()[5]; },
-  availLeft() { return N.screen()[2]; },
-  availTop() { return N.screen()[3]; },
-  colorDepth() { return 24; },
-  pixelDepth() { return 24; },
-  orientation() { return screenOrientation; },
-  isExtended() { return N.screens() > 1; },
-});
+//# chunk crypto
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('win');
+const { KEY, domErr, defineProps, getters, illegal } = I;
+class Crypto { constructor() { illegal(); } }
+Object.defineProperty(Crypto.prototype, Symbol.toStringTag, { value: 'Crypto', configurable: true });
 //# part crypto
 const crypto = {
   getRandomValues(a) {
@@ -8130,6 +8795,16 @@ const derive = (alg, baseKey, bits, usage) => {
 };
 I.CryptoKey = CryptoKey;
 //# end part
+I.toProto(crypto, Crypto.prototype);
+({ Crypto, crypto, CryptoKey, SubtleCrypto });
+}
+//# chunk css
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('win');
+const { needArgs } = I;
 const CSS = {
   get highlights() { I.loadChunk('highlight'); return I.highlights; },
   // Evaluated like the style sheets' `@supports` (what Lumen renders).
@@ -8160,203 +8835,14 @@ const CSS = {
 for (const k of 'number percent em ex ch ic rem lh rlh cap rex rch ric rcap vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm in pt pc px Q deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' ')) {
   Object.defineProperty(CSS, k, { value: { [k](value) { I.loadChunk('typed'); return I.cssUnit(k, arguments); } }[k], writable: true, enumerable: true, configurable: true });
 }
-// Deep copy for postMessage/structuredClone (plain data, Map/Set/Date/RegExp,
-// ArrayBuffer and views; cycles kept).
-function structuredCloneLite(v, seen = new Map()) {
-  if (v === null || typeof v !== 'object') {
-    if (typeof v === 'function' || typeof v === 'symbol') throw domErr('DataCloneError', `${String(v)} could not be cloned.`);
-    return v;
-  }
-  if (seen.has(v)) return seen.get(v);
-  let out;
-  if (v instanceof Date) out = new Date(v.getTime());
-  else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
-  else if (v instanceof ArrayBuffer) out = v.slice(0);
-  else if (ArrayBuffer.isView(v)) {
-    // Views share one copy of their buffer (DataView has no copy constructor).
-    const buf = structuredCloneLite(v.buffer, seen);
-    out = new v.constructor(buf, v.byteOffset, v instanceof DataView ? v.byteLength : v.length);
-  }
-  else if (v instanceof Map) { out = new Map(); seen.set(v, out); for (const [k, x] of v) out.set(structuredCloneLite(k, seen), structuredCloneLite(x, seen)); return out; }
-  else if (v instanceof Set) { out = new Set(); seen.set(v, out); for (const x of v) out.add(structuredCloneLite(x, seen)); return out; }
-  else if (v instanceof Error) out = new (G[v.name] || Error)(v.message);
-  // Blob/File (the `net` chunk brands their internal record): IndexedDB and
-  // `structuredClone()` copy the bytes into a fresh platform Blob/File.
-  else if (v[KEY] && v[KEY].blob === true) {
-    const k = v[KEY];
-    I.loadChunk('net');
-    out = typeof k.name === 'string' && typeof k.lastModified === 'number'
-      ? new I.File([k.bytes.slice()], k.name, { type: k.type, lastModified: k.lastModified })
-      : new I.Blob([k.bytes.slice()], { type: k.type });
-  }
-  else if (ID in v || typeof v.then === 'function' || (I.ocState && I.ocState(v)) || (I.ImageBitmap && v instanceof I.ImageBitmap)) throw domErr('DataCloneError', 'The object could not be cloned.');
-  else {
-    out = Array.isArray(v) ? [] : {};
-    seen.set(v, out);
-    for (const k of Object.keys(v)) out[k] = structuredCloneLite(v[k], seen);
-    return out;
-  }
-  seen.set(v, out);
-  return out;
+({ CSS });
 }
-getters(G, {
-  localStorage() { return localStorageObj || (N.storage(0, 5, '', ''), storageArea(false)); },
-  sessionStorage() { return sessionStorageObj || (N.storage(1, 5, '', ''), storageArea(true)); },
-});
-// A `message` event delivered from another realm (frame `postMessage`).
-// `window.open`: the browsing context `target` names, or a new tab with a
-// WindowProxy unless `noopener`/`noreferrer`.
-// `location = …`, a followed link (`anchor`).
-I.navigateTo = (url, replace, anchor) => {
-  url = String(url);
-  if (/^\s*javascript:/i.test(url)) {
-    let code = url.replace(/^\s*javascript:/i, '');
-    try { code = decodeURIComponent(code); } catch (_) {}
-    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
-    I.addTimer(() => { N.evalPass(); I.evaluate(code); }, 0, [], false);
-    return;
-  }
-  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
-  if (N.navigate(url, !!replace, !!anchor)) { I.loadChunk('dom'); I.fragmentNavigated(replace); }
-};
-// `features` as Chromium reads them: whether the window is on its own, without
-// a referrer, and for a small window what is said of its place (else `null`).
-function windowFeatures(features) {
-  const f = { __proto__: null };
-  let ui = false;
-  for (const [, k, v] of String(features ?? '').toLowerCase().matchAll(/([^\s=,]+)(?:\s*=[\s=]*([^\s=,]*))?/g)) {
-    f[k] = !v || v === 'yes' || v === 'true' ? 1 : parseInt(v, 10) || 0;
-    if (k !== 'noopener' && k !== 'noreferrer') ui = true;
-  }
-  const small = f.popup === undefined ? ui && !((f.location || f.toolbar) && f.menubar && f.scrollbars && f.status && f.resizable !== 0) : f.popup;
-  return [f.noopener || f.noreferrer, f.noreferrer, small ? [f.left ?? f.screenx, f.top ?? f.screeny, (f.width ?? f.innerwidth) || NaN, (f.height ?? f.innerheight) || NaN].map(Number) : null];
-}
-// `N.windowPlace`, or a guess.
-I.windowPlace = () => {
-  const p = N.windowPlace();
-  if (p[2]) return p;
-  const v = N.viewport(), o = N.frameParent();
-  return o ? [0, 0, o.outerWidth, o.outerHeight] : [0, 0, v[0], v[1] + 76];
-};
-// `moveTo`, `moveBy`, `resizeTo`, `resizeBy`.
-I.moveWindow = (how, a, b) => {
-  const p = N.windowPlace(), by = how & 1 ? 1 : 0, i = how & 2;
-  if (!p[4] || N.frameIsFrame()) return;
-  p[i] = p[i] * by + (a | 0); p[i + 1] = p[i + 1] * by + (b | 0);
-  N.placeWindow(p[0], p[1], p[2], p[3]);
-};
-I.winOpen = (url, target, features) => {
-  const given = url !== undefined && url !== '';
-  const u = given ? N.callerUrl(String(url)) : 'about:blank';
-  if (u == null) throw domErr('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
-  const t = target === undefined ? '_blank' : String(target);
-  const [alone, quiet, shape] = windowFeatures(features);
-  const name = t === '' || /^_blank$/i.test(t) ? '' : t;
-  if (name) {
-    const found = N.openTarget(given ? u : null, t);
-    if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
-    if (found === -1 || (alone && found !== -2)) return null;
-    if (found !== -2) { I.loadChunk('wc'); return found > 0 ? I.windowOf(found) : I.namedWindow(t); }
-  }
-  if (alone) {
-    if (quiet) N.referWith('no-referrer');
-    N.openWindow(u, name, shape);
-    if (quiet) N.referWith('');
-    return null;
-  }
-  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, name, shape);
-  if (!context) return null;
-  I.loadChunk('wc');
-  return I.windowOf(context);
-};
-// Event interface and init of a trusted page event (prelude
-// `dispatchTrusted`) other than mouse/key.
-I.trustedInit = (kind, type, d, targetId, sp) => {
-  if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
-  if (kind === 'snap') return [SnapEvent, { snapTargetBlock: d.block == null ? null : I.wrap(d.block), snapTargetInline: d.inline == null ? null : I.wrap(d.inline) }];
-  if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
-  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, relatedTarget: I.wrap(d.related), dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
-  if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
-  if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
-  if (kind === 'composition') return [CompositionEvent, { data: d.data }];
-  if (kind === 'clipboard') return [I.ClipboardEvent, { clipboardData: I.clipboardData(type) }];
-  if (kind === 'submit' || type === 'submit') return [I.SubmitEvent, { submitter: I.wrap(d.submitter) }];
-  // `<details>` toggled (the page queues it on `open` changes).
-  if (type === 'toggle' && targetId >= 0) { I.loadChunk('dom'); return [I.ToggleEvent, I.toggleInit(targetId)]; }
-  if (type === 'popstate') return [I.PopStateEvent, { state: d.traversal ? I.historyState() : null }];
-  if (type === 'hashchange') return [I.HashChangeEvent, { oldURL: d.oldURL, newURL: d.newURL }];
-  if (type === 'pageshow' || type === 'pagehide') return [I.PageTransitionEvent, {}];
-  if (type === 'beforeunload') return [I.BeforeUnloadEvent, { [KEY]: 1 }];
-  return [I.Event, {}];
-};
-// `window.opener`: `null` disowns it, anything else hides it.
-I.openerGet = () => { const id = N.contextLink(N.context(), 2); return id < 0 ? null : (I.loadChunk('wc'), I.windowOf(id)); };
-I.openerSet = v => { if (v === null) N.disownOpener(); else Object.defineProperty(G, 'opener', { value: v, writable: true, enumerable: true, configurable: true }); };
-I.winDeliverMessage = (wire, origin, from) => {
-  let data = null, ports = [];
-  if (wire !== '') {
-    I.loadChunk('worker');
-    try { ({ data, ports } = I.unpackMessage(wire)); } catch (_) {}
-  }
-  I.loadChunk('wc');
-  const source = I.windowOf(from);
-  const ev = new MessageEvent('message', { [I.KEY]: 1, data, ports, origin: origin || '', source });
-  // Delivered by the browser: trusted, as in Chrome (Turnstile drops
-  // untrusted messages from its widget frame).
-  I.evs(ev).trusted = true;
-  setTimeout(() => dispatch(G, ev), 0);
-};
-defineProps(G, {
-  // (`length` 1 as in Chrome; Turnstile calls it without arguments and
-  // expects the TypeError.)
-  postMessage(data, ...[targetOrigin, transfer]) {
-    if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
-    let origin = targetOrigin;
-    let transferList = transfer;
-    if (targetOrigin && typeof targetOrigin === 'object') {
-      origin = targetOrigin.targetOrigin === undefined ? '*' : String(targetOrigin.targetOrigin);
-      transferList = targetOrigin.transfer === undefined ? transfer : targetOrigin.transfer;
-    }
-    if (transferList && typeof transferList === 'object' && typeof transferList[Symbol.iterator] !== 'function' && !Array.isArray(transferList) && 'transfer' in transferList) {
-      transferList = transferList.transfer;
-    }
-    const own = N.origin();
-    // `targetOrigin` filters (HTML §9.4.3): '*' or '/' always match, a URL
-    // must have this window's origin; the event's origin is the sender's.
-    let wanted = true;
-    if (origin !== undefined && origin !== null) {
-      const t = String(origin);
-      if (t !== '*' && t !== '/') {
-        let to;
-        try { to = new URL(t).origin; } catch (_) { throw domErr('SyntaxError', `Failed to execute 'postMessage' on 'Window': Invalid target origin '${t}' in a call to 'postMessage'.`); }
-        wanted = to === own;
-      }
-    }
-    let payload = data;
-    let ports = [];
-    if ((transferList !== undefined && transferList !== null) || (data !== null && /^[ofs]/.test(typeof data) && typeof data !== 'string')) {
-      I.loadChunk('worker');
-      const got = I.cloneMessage(data, transferList, "'postMessage' on 'Window'", wanted);
-      if (got) ({ data: payload, ports } = got);
-    }
-    if (!wanted) return;
-    // Called from another realm of this runtime (`iframe.contentWindow.
-    // postMessage` from the parent): the source is that realm's window.
-    const source = N.entryWindow() || G;
-    const ev = new MessageEvent('message', { [I.KEY]: 1, data: payload, ports, origin: own, source });
-    I.evs(ev).trusted = true;
-    setTimeout(() => dispatch(G, ev), 0);
-  },
-  matchMedia(q) {
-    needArgs(arguments.length, 1, 'matchMedia', 'Window');
-    const mql = Object.create(MediaQueryList.prototype);
-    mql[KEY] = { q: String(q), last: N.matchMedia(String(q)) };
-    return mql;
-  },
-  // The `range` chunk owns the Selection.
-  getSelection() { I.loadChunk('range'); return I.selection; },
-  structuredClone(v, options = undefined) { needArgs(arguments.length, 1, 'structuredClone', 'Window'); I.loadChunk('worker'); return I.structuredClone(v, options, "'structuredClone' on 'Window'"); },
-});
+//# chunk console
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+const { ID } = I;
 // Console formatting never runs page code (Chrome with devtools closed
 // does not look at console arguments at all): accessors are not called,
 // `toString`/`valueOf` and proxy traps are not involved, nodes and errors
@@ -8364,7 +8850,8 @@ defineProps(G, {
 // objects with getters (`id`, `stack`, `toString`) and treat a call as
 // "devtools open" (Cloudflare Turnstile then fails).
 const gopd = Object.getOwnPropertyDescriptor, gpo = Object.getPrototypeOf;
-const errorStack = gopd(new Error(), 'stack').get;
+// (An error of the engine: the page may have replaced `Error`.)
+const errorStack = (() => { try { return null.x; } catch (e) { return gopd(e, 'stack').get; } })();
 const isProxyFree = v => { try { return !N.isProxy(v); } catch (_) { return false; } };
 // The value of property `k` found on `o` or its prototypes if it is a data
 // property (the platform's own `stack` getter is called too); else undefined.
@@ -8487,87 +8974,12 @@ function formatArgs(args) {
   for (; i < args.length; i++) out += ' ' + inspect(args[i], 2, true);
   return out;
 }
-class Location {
-  constructor() { illegal(); }
-}
-const location = N.markLink(Object.create(Location.prototype));
-let ancestorOrigins = null;
-Object.defineProperty(location, 'valueOf', { value: Object.prototype.valueOf });
-Object.defineProperty(location, 'ancestorOrigins', { get() { return ancestorOrigins ??= I.stringList(N.ancestorOrigins()); }, enumerable: true });
-for (const part of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
-  Object.defineProperty(location, part, {
-    get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
-    set: part === 'origin' ? undefined : function (v) {
-      if (part === 'href') { navigate(N.resolve(String(v)) ?? String(v), false); return; }
-      let h = N.urlSet(N.docUrl(), part, String(v));
-      // (No fragment would be a reload; an empty one stays in the document.)
-      if (part === 'hash' && h && !h.includes('#')) { if (!N.urlParse(N.docUrl(), null)[10]) return; h += '#'; }
-      // (Setting the current hash does nothing, not even scroll.)
-      if (h && (part !== 'hash' || h !== N.docUrl())) navigate(h, false);
-    },
-    enumerable: true,
-  });
-}
-defineProps(location, {
-  assign(url) { navigate(N.resolve(String(url)) ?? String(url), false); },
-  reload() { if (!I.reloadHook || I.reloadHook()) N.historyGo(0); },
-  replace(url) { navigate(N.resolve(String(url)) ?? String(url), true); },
-  toString() { return N.docUrl(); },
-});
-Object.defineProperty(location, Symbol.toPrimitive, { value: undefined });
-let stateCache = { json: undefined, value: null };
-function historyState() {
-  const json = N.historyState();
-  if (json !== stateCache.json) stateCache = { json, value: json == null ? null : JSON.parse(json) };
-  return stateCache.value;
-}
-class History {
-  constructor() { illegal(); }
-}
-const history = Object.create(History.prototype);
-getters(history, {
-  length() { return N.historyLength(); },
-  state() { return historyState(); },
-  scrollRestoration: [function () { return N.historyManual(null) ? 'manual' : 'auto'; }, function (v) { if (v === 'auto' || v === 'manual') N.historyManual(v === 'manual'); }],
-});
-const serializeState = (state, on) => {
-  if (state === undefined || state === null) return null;
-  let json;
-  const check = (_, v) => { if (typeof v === 'function' || typeof v === 'symbol') throw domErr('DataCloneError', `${on}${String(v)} could not be cloned.`); return v; };
-  try { json = JSON.stringify(state, check); } catch (e) { throw e instanceof DOMException ? e : domErr('DataCloneError', `${on}The state object could not be cloned: ${e.message}`); }
-  return json === undefined ? null : json;
-};
-I.serializeState = serializeState;
-const writeState = (state, url, replace) => {
-  const json = serializeState(state, `Failed to execute '${replace ? 'replace' : 'push'}State' on 'History': `);
-  url = url == null ? null : String(url);
-  if (I.navigateHook) { const to = url === null ? N.docUrl() : N.resolve(url); if (to !== null && !I.navigateHook(to, replace, json)) return; }
-  N.pushState(json, url, replace);
-  stateCache = { json: undefined, value: null };
-  if (I.navigated) I.navigated(replace ? 'replace' : 'push');
-};
-const traverse = delta => { if (!I.traverseHook || !I.traverseHook(delta)) N.historyGo(delta); };
-defineProps(history, {
-  pushState(state, title, url) { needArgs(arguments.length, 2, 'pushState', 'History'); writeState(state, url, false); },
-  replaceState(state, title, url) { needArgs(arguments.length, 2, 'replaceState', 'History'); writeState(state, url, true); },
-  back() { traverse(-1); },
-  forward() { traverse(1); },
-  go(delta) { traverse(delta | 0); },
-});
-getters(G, {
-  location: [function () { return location; }, function (v) { location.href = v; }],
-  history() { return history; },
-});
-Object.defineProperty(G, 'location', { configurable: false });
-for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History'], [DataTransfer, 'DataTransfer']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-// console, navigator and performance (the prelude exposes lazy proxies;
-// building them here keeps an empty context free of their code).
 const consoleState = { counts: new Map(), timers: new Map(), group: 0 };
 function consoleArgs(args) {
   const pad = '  '.repeat(consoleState.group);
   const plain = !(typeof args[0] === 'string' && args[0].includes('%')) && args.every(a => a === null || (typeof a !== 'object' && typeof a !== 'function' && typeof a !== 'symbol'));
   if (plain) return pad + args.map(a => (Object.is(a, -0) ? '-0' : typeof a === 'bigint' ? a + 'n' : String(a))).join(' ');
-  return pad + I.formatArgs(args);
+  return pad + formatArgs(args);
 }
 const SAY_LEVEL = { debug: 0, log: 1, info: 2, warn: 3, error: 4 };
 const say = (level, args) => N.console(level, consoleArgs(args));
@@ -8595,221 +9007,18 @@ const consoleObj = {
   profileEnd() {},
   timeStamp() {},
 };
-const UA = N.userAgent();
-// The traps of `Object.getPrototypeOf(Window.prototype)`.
+I.assign(I, { console: consoleObj, inspect });
+({});
+}
+//# chunk perf
+'use strict';
 {
-  const { get, has } = Reflect;
-  const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
-  const no = () => false;
-  I.windowProperties = {
-    __proto__: null,
-    get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
-    has(t, k) { return has(t, k) || named(k) !== undefined; },
-    getOwnPropertyDescriptor(t, k) {
-      const value = has(t, k) ? undefined : named(k);
-      return value === undefined ? gopd(t, k) : { value, writable: true, enumerable: false, configurable: true };
-    },
-    defineProperty: no, deleteProperty: no, preventExtensions: no,
-    setPrototypeOf(t, v) { return v === EventTarget.prototype; },
-  };
-}
-const PRIVACY = N.privacy();
-const LANG = N.language ? N.language() : 'en-US';
-// Pages served the Chrome-shaped UA (net.rs site interventions) get the rest
-// of Chrome's shape too: `vendor`, `userAgentData`, `window.chrome`.
-const CHROME_MAJOR = (/ Chrome\/(\d+)/.exec(UA) || [])[1];
-// `navigator.plugins`/`mimeTypes`: the lists HTML fixes for browsers that
-// show PDFs themselves, empty when the user has them downloaded.
-const PDF_VIEWER = (PRIVACY & 4) !== 0;
-class PluginArray { constructor() { illegal(); } }
-class MimeTypeArray { constructor() { illegal(); } }
-class Plugin { constructor() { illegal(); } }
-class MimeType { constructor() { illegal(); } }
-for (const C of [PluginArray, MimeTypeArray, Plugin]) {
-  defineProps(C.prototype, {
-    item(index) { needArgs(arguments.length, 1, 'item', C.name); return this[KEY].list[index >>> 0] ?? null; },
-    namedItem(name) { needArgs(arguments.length, 1, 'namedItem', C.name); name = String(name); return this[KEY].list.find(e => (e[KEY].type ?? e[KEY].name) === name) ?? null; },
-  });
-  if (C === PluginArray) defineProps(C.prototype, { refresh() {} });
-  Object.defineProperty(C.prototype, 'length', { get() { return this[KEY].list.length; }, enumerable: true, configurable: true });
-  Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
-}
-getters(Plugin.prototype, { name() { return this[KEY].name; }, filename() { return 'internal-pdf-viewer'; }, description() { return 'Portable Document Format'; } });
-getters(MimeType.prototype, { type() { return this[KEY].type; }, suffixes() { return 'pdf'; }, description() { return 'Portable Document Format'; }, enabledPlugin() { return pluginArray[0]; } });
-for (const [C, tag] of [[PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray'], [Plugin, 'Plugin'], [MimeType, 'MimeType']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-// (Indexed members are enumerable, named ones are not.)
-const pluginList = (C, list, state) => {
-  const o = Object.create(C.prototype);
-  o[KEY] = { ...state, list };
-  list.forEach((e, i) => Object.defineProperty(o, i, { value: e, enumerable: true, configurable: true }));
-  for (const e of list) Object.defineProperty(o, e[KEY].type ?? e[KEY].name, { value: e, configurable: true });
-  return o;
-};
-const pdfTypes = !PDF_VIEWER ? [] : ['application/pdf', 'text/pdf'].map(type => { const m = Object.create(MimeType.prototype); m[KEY] = { type }; return m; });
-const mimeTypeArray = pluginList(MimeTypeArray, pdfTypes);
-const pluginArray = pluginList(PluginArray, !PDF_VIEWER ? [] : ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'].map(name => pluginList(Plugin, pdfTypes, { name })));
-//# part uadata
-class NavigatorUAData { constructor() { illegal(); } }
-let uaData = null;
-if (CHROME_MAJOR) {
-  // Chrome's brand list (`GenerateBrandVersionList`, seeded by the major
-  // version), the same one `Sec-CH-UA` sends (`CHROME_UA_BRANDS`).
-  const seed = +CHROME_MAJOR, order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][seed % 6], chars = ' (:-./);=?_';
-  const greaseBrand = 'Not' + chars[seed % 11] + 'A' + chars[(seed + 1) % 11] + 'Brand', list = [];
-  list[order[0]] = [greaseBrand, ['8', '99', '24'][seed % 3]];
-  list[order[1]] = ['Chromium', CHROME_MAJOR];
-  list[order[2]] = ['Google Chrome', CHROME_MAJOR];
-  const brands = Object.freeze(list.map(([brand, version]) => Object.freeze({ brand, version })));
-  getters(NavigatorUAData.prototype, { brands() { return brands; }, mobile() { return false; }, platform() { return 'Windows'; } });
-  defineProps(NavigatorUAData.prototype, {
-    getHighEntropyValues(hints) {
-      const full = CHROME_MAJOR + '.0.0.0';
-      const all = { architecture: 'x86', bitness: '64', formFactors: ['Desktop'], fullVersionList: brands.map(b => ({ brand: b.brand, version: b.brand === greaseBrand ? b.version + '.0.0.0' : full })), model: '', platformVersion: '15.0.0', uaFullVersion: full, wow64: false };
-      const out = { brands: [...brands], mobile: false, platform: 'Windows' };
-      for (const h of Array.from(hints || [], String)) if (h in all) out[h] = all[h];
-      return Promise.resolve(out);
-    },
-    toJSON() { return { brands: [...brands], mobile: false, platform: 'Windows' }; },
-  });
-  Object.defineProperty(NavigatorUAData.prototype, Symbol.toStringTag, { value: 'NavigatorUAData', configurable: true });
-  uaData = Object.create(NavigatorUAData.prototype);
-  //# end part
-  // `window.chrome` of a page (no extension APIs): Chrome's three members.
-  const t0 = Date.now() / 1000;
-  I.chromeObj = {
-    loadTimes() { return { requestTime: t0, startLoadTime: t0, commitLoadTime: t0, finishDocumentLoadTime: t0, finishLoadTime: t0, firstPaintTime: t0, firstPaintAfterLoadTime: 0, navigationType: 'Other', wasFetchedViaSpdy: true, wasNpnNegotiated: true, npnNegotiatedProtocol: 'h2', wasAlternateProtocolAvailable: false, connectionInfo: 'h2' }; },
-    csi() { return { startE: Math.round(t0 * 1000), onloadT: Math.round(t0 * 1000), pageT: N.now(), tran: 15 }; },
-    app: {
-      isInstalled: false,
-      InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-      RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-      getDetails() { return null; },
-      getIsInstalled() { return false; },
-      installState(cb) { if (typeof cb === 'function') setTimeout(() => cb('not_installed'), 0); },
-      runningState() { return 'cannot_run'; },
-    },
-  };
-}
-const navigatorMembers = {
-  userAgent: UA,
-  appVersion: UA.slice(8),
-  appName: 'Netscape',
-  appCodeName: 'Mozilla',
-  product: 'Gecko',
-  productSub: '20030107',
-  vendor: CHROME_MAJOR ? 'Google Inc.' : '',
-  vendorSub: '',
-  platform: 'Win32',
-  language: LANG,
-  languages: Object.freeze([LANG, LANG.split('-')[0]]),
-  onLine: true,
-  cookieEnabled: true,
-  doNotTrack: PRIVACY & 1 ? '1' : null,
-  globalPrivacyControl: (PRIVACY & 2) !== 0,
-  hardwareConcurrency: N.cpus(),
-  maxTouchPoints: 0,
-  pdfViewerEnabled: PDF_VIEWER,
-  plugins: pluginArray,
-  mimeTypes: mimeTypeArray,
-  webdriver: false,
-  javaEnabled() { return false; },
-  getGamepads() { return []; },
-  sendBeacon(url, data) { needArgs(arguments.length, 1, 'sendBeacon', 'Navigator'); I.loadChunk('net'); return I.beacon(url, data); },
-  vibrate() { return false; },
-  registerProtocolHandler() {},
-  get clipboard() { return I.clipboard; },
-  get serviceWorker() { N.storage(0, 8, '', ''); I.loadChunk('sw'); return I.serviceWorker; },
-  get permissions() { return permChunk().permissions; },
-  get deviceMemory() { return N.deviceMemory(); },
-  get connection() { return deviceApis().connection; },
-  get mediaSession() { return deviceApis().mediaSession; },
-  get locks() { return deviceApis().locks; },
-  get userActivation() { return deviceApis().userActivation; },
-  get geolocation() { return permChunk().geolocation; },
-  get credentials() { return deviceApis().credentials; },
-  get mediaCapabilities() { return deviceApis().mediaCapabilities; },
-  get wakeLock() { return deviceApis().wakeLock; },
-  get scheduling() { return deviceApis().scheduling; },
-  getUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'getUserMedia', c, ok, err); },
-  webkitGetUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'webkitGetUserMedia', c, ok, err); },
-  getBattery() { return Promise.resolve(deviceApis().battery); },
-  canShare() { return false; },
-  share() { return Promise.reject(domErr('NotAllowedError', 'Must be handling a user gesture to perform a share request.')); },
-  get mediaDevices() { return permChunk().mediaDevices(); },
-  get storage() { return storageManager; },
-  get webkitTemporaryStorage() { return temporaryQuota; },
-  get webkitPersistentStorage() { return persistentQuota; },
-};
-if (uaData) navigatorMembers.userAgentData = uaData;
-if (G.isSecureContext) navigatorMembers.requestMediaKeySystemAccess = async function requestMediaKeySystemAccess(keySystem, supportedConfigurations) { I.loadChunk('eme'); return I.eme.request(arguments); };
-//# part storage
-class StorageManager { constructor() { illegal(); } }
-defineProps(StorageManager.prototype, {
-  estimate() {
-    const u = N.storageUsage(), usageDetails = {};
-    if (u[0]) usageDetails.indexedDB = u[0];
-    if (u[1]) usageDetails.caches = u[1];
-    return Promise.resolve({ quota: 2147483648, usage: u[0] + u[1], usageDetails });
-  },
-  persist() { return Promise.resolve(permChunk().persist()); },
-  persisted() { return Promise.resolve(permChunk().persisted()); },
-  getDirectory() { return Promise.reject(domErr('SecurityError', 'Storage directory access is denied.')); },
-});
-Object.defineProperty(StorageManager.prototype, Symbol.toStringTag, { value: 'StorageManager', configurable: true });
-const storageManager = Object.create(StorageManager.prototype);
-//# end part
-// Chrome's deprecated `DeprecatedStorageQuota` objects (scripts probe
-// `queryUsageAndQuota`; a normal profile reports the `estimate()` quota).
-const storageQuota = quota => {
-  const o = {
-    queryUsageAndQuota(ok, err) { I.later(() => { if (typeof ok === 'function') ok(0, quota); }, 0); },
-    requestQuota(size, ok, err) { I.later(() => { if (typeof ok === 'function') ok(Math.min(Number(size) || 0, quota)); }, 0); },
-  };
-  Object.defineProperty(o, Symbol.toStringTag, { value: 'DeprecatedStorageQuota', configurable: true });
-  return o;
-};
-const temporaryQuota = storageQuota(2147483648);
-const persistentQuota = storageQuota(0);
-// --- Interface objects of the window singletons --------------------------
-class Navigator { constructor() { illegal(); } }
-class Screen extends EventTarget { constructor() { illegal(); } }
-getters(Screen.prototype, { onchange: [function () { return getHandler(this, 'change'); }, function (f) { setHandler(this, 'change', f); }] });
-// `change` when the display is another one (looked for when the window is
-// resized, which follows).
-const display = () => [...N.screen(), N.screens()].join();
-let shownOn = display();
-I.checkScreen = () => {
-  const now = display();
-  if (now === shownOn) return;
-  shownOn = now;
-  const ev = new Event('change');
-  I.evs(ev).trusted = true;
-  dispatch(screen, ev);
-};
-class Crypto { constructor() { illegal(); } }
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('win');
+const { KEY, Event, EventTarget, dispatch, domErr, defineProps, getters, illegal, getHandler, setHandler, needArgs } = I;
 class Performance extends EventTarget { constructor() { illegal(); } }
-for (const [C, tag] of [[Navigator, 'Navigator'], [Screen, 'Screen'], [Crypto, 'Crypto'], [Performance, 'Performance']]) {
-  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-}
-// WebIDL layout: the members are accessors/methods of Navigator.prototype
-// and the instance owns nothing (`Object.getOwnPropertyNames(navigator)` is
-// empty in Chrome; own properties are a well-known automation tell); the
-// getters throw "Illegal invocation" off a navigator.
-const navigatorObj = Object.create(Navigator.prototype);
-const navigatorProxy = I.navigatorProxy;
-for (const k of Reflect.ownKeys(navigatorMembers)) {
-  const d = Object.getOwnPropertyDescriptor(navigatorMembers, k);
-  let desc;
-  if (d.get) desc = { get: d.get, enumerable: true, configurable: true };
-  else if (typeof d.value === 'function') desc = { value: d.value, writable: true, enumerable: true, configurable: true };
-  else {
-    const v = d.value;
-    const get = Object.getOwnPropertyDescriptor({ get [k]() { if (this !== navigatorObj && this !== navigatorProxy) throw new TypeError('Illegal invocation'); return v; } }, k).get;
-    desc = { get, enumerable: true, configurable: true };
-  }
-  Object.defineProperty(Navigator.prototype, k, desc);
-}
-I.fixLengths(Navigator.prototype, 'sendBeacon:1 vibrate:1 registerProtocolHandler:2');
+Object.defineProperty(Performance.prototype, Symbol.toStringTag, { value: 'Performance', configurable: true });
 // --- User timing (`performance.mark/measure`) ------------------------------
 //# part performance
 const PE = Symbol('perf-entry');
@@ -9127,87 +9336,8 @@ function clearEntries(type, name) {
   }
 }
 //# end part
-// Event timing: how long trusted events took until the next frame. Entries
-// are made (`vitals` chunk) only for slow events, the first input and
-// observers; counting them costs one map update.
-class EventCounts { constructor() { illegal('EventCounts'); } }
-const COUNTED = 'auxclick click contextmenu dblclick mousedown mouseenter mouseleave mouseout mouseover mouseup pointerover pointerenter pointerdown pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchcancel keydown keypress keyup beforeinput input compositionstart compositionupdate compositionend dragstart dragend dragenter dragleave dragover drop'.split(' ');
-{
-  const counts = new Map(COUNTED.map(t => [t, 0]));
-  const eventCounts = Object.create(EventCounts.prototype);
-  getters(EventCounts.prototype, { size() { return counts.size; } });
-  defineProps(EventCounts.prototype, {
-    entries() { return counts.entries(); }, keys() { return counts.keys(); }, values() { return counts.values(); },
-    get(k) { needArgs(arguments.length, 1, 'get', 'EventCounts'); return counts.get(String(k)); }, has(k) { needArgs(arguments.length, 1, 'has', 'EventCounts'); return counts.has(String(k)); },
-    forEach(f, self) { counts.forEach((v, k) => f.call(self, v, k, this)); },
-  });
-  Object.defineProperty(EventCounts.prototype, Symbol.iterator, { value: EventCounts.prototype.entries, writable: true, configurable: true });
-  Object.defineProperty(EventCounts.prototype, Symbol.toStringTag, { value: 'EventCounts', configurable: true });
-  const T = I.eventTiming = { counts: eventCounts, first: null, slow: [], interactions: 0, notify: null, lastInput: 0, entry: null };
-  const FIRST = /^(pointerdown|mousedown|click|keydown)$/;
-  const POINTERS = { mousedown: 'pointerdown', mouseup: 'pointerup', mouseover: 'pointerover', mouseout: 'pointerout', mouseenter: 'pointerenter', mouseleave: 'pointerleave' };
-  // Ids of one press share a number; it grows by 7, as in Chrome.
-  let id = 100 + Math.floor(Math.random() * 9900), waiting = [];
-  const interaction = name => {
-    if (name === 'pointerdown' || name === 'keydown') { T.interactions++; return id += 7; }
-    return name === 'pointerup' || name === 'click' || name === 'keyup' ? T.interactions ? id : 0 : 0;
-  };
-  // Durations end with the frame that shows the result, or with the
-  // handlers when nothing changed; in steps of 8 ms.
-  const finish = shown => {
-    const list = waiting;
-    waiting = [];
-    for (const r of list) {
-      r.duration = Math.round(Math.max(0, (shown || r.end) - r.start) / 8) * 8;
-      const slow = r.duration >= 104 && T.slow.length < 150;
-      if (slow) T.slow.push(r);
-      if ((slow || T.notify && r.duration >= 16) && T.notify) T.notify(T.entry(r));
-      if (!T.first && FIRST.test(r.name)) {
-        T.first = { ...r, type: 'first-input', entry: null };
-        if (T.notify) T.notify(T.entry(T.first));
-      }
-    }
-  };
-  I.frameSent = () => finish(N.now());
-  const dispatchTrusted = I.dispatchTrusted;
-  I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
-    if (!counts.has(type)) return dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
-    const start = N.now(), target = targetId < 0 ? null : I.wrap(targetId);
-    const result = dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
-    const end = N.now();
-    if (type === 'mousedown' || type === 'keydown') T.lastInput = start;
-    if (!waiting.length) { N.frameWant(); I.addTimer(() => finish(0), 50, [], false); }
-    for (const name of POINTERS[type] ? [POINTERS[type], type] : [type]) {
-      counts.set(name, counts.get(name) + 1);
-      if (waiting.length < 200) waiting.push({ name, type: 'event', start, begin: start, end, duration: 0, cancelable, target, interactionId: interaction(name), entry: null });
-    }
-    return result;
-  };
-}
-// Chrome keeps the singletons' members on their interface prototypes
-// (`Object.getOwnPropertyNames(screen)` is empty; scripts read
-// `Screen.prototype.width`).
-const toProto = (o, proto) => {
-  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(o))) {
-    Object.defineProperty(proto, k, Object.assign(d, { enumerable: true }));
-    delete o[k];
-  }
-  Object.setPrototypeOf(o, proto);
-};
-toProto(screen, Screen.prototype);
-toProto(crypto, Crypto.prototype);
-toProto(history, History.prototype);
-I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: performanceObj });
-
-I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
-  FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
-Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
-const webkitFrames = { webkitRequestAnimationFrame(callback) { return I.requestFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
-({ DocumentPictureInPicture, DocumentPictureInPictureEvent, documentPictureInPicture, CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
-  SnapEvent, EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
-  AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
-  ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
-  NetworkInformation, MediaMetadata, MediaSession, Lock, LockManager, UserActivation, BatteryManager, CredentialsContainer, MediaCapabilities, WakeLock, Scheduling });
+I.performance = performanceObj;
+({ Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming, PerformanceServerTiming, PerformanceElementTiming, PerformanceTiming, PerformanceNavigation });
 }
 //# chunk perm
 'use strict';
@@ -11380,7 +11510,8 @@ function docFinish() {
 // Script may keep it and use it later: it becomes the real one then.
 function legacyWindow(frame) {
   const none = { postMessage() {}, parent: G, top: G, opener: null, closed: false, length: 0, location: { replace() {}, assign() {}, set href(_) {} }, focus() {}, blur() {}, close() {}, document: undefined };
-  const w = {}, slot = windowSlot(frame);
+  // (A proxy: `N.becomeWindow` takes no plain object.)
+  const w = new Proxy({}, { __proto__: null }), slot = windowSlot(frame);
   const now = k => { if (slot.win) frameWindow(frame); return slot.win ? none[k] : w[k]; };
   for (const k in none) Object.defineProperty(w, k, { get() { return now(k); }, set(v) { now(k); if (!slot.win) w[k] = v; }, enumerable: true });
   w.frames = w; w.window = w; w.self = w;
@@ -14061,8 +14192,10 @@ function loadData(data) {
 const refresh = data => { if (!data.txs && N.idbGen(data.name) !== data.gen) loadData(data); };
 function persist(k) {
   const data = k.data, version = k.versionchange ? k.db[KEY].version : data.version;
+  // (One put is all most transactions do; of the same record only the last one still waiting is written.)
+  const [op] = k.ops, slot = k.ops.length === 1 && op[0] === 'p' && (typeof op[2] === 'string' || typeof op[2] === 'number') ? `${op[1]}\n${typeof op[2]}\n${op[2]}` : '';
   let r;
-  try { r = N.idbAppend(data.name, data.gen, version, ser(['L', k.ops])); } catch (_) { return; }
+  try { r = N.idbAppend(data.name, data.gen, version, ser(['L', k.ops]), slot); } catch (_) { return; }
   data.gen = r[1] ? -1 : r[0];
   if (!r[2]) return;
   const stores = [];
@@ -17273,6 +17406,7 @@ function clipboardCommand(type) {
   if (!N.activation()[1]) return false;
   const [control, text] = selectedText(), r = range();
   const at = control || (r ? r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentNode : document.body);
+  I.loadChunk('drag');
   const ev = new I.ours.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true, clipboardData: I.clipboardData(type) });
   ev[EV].trusted = true;
   if (!I.dispatch(at || document, ev)) { I.clipboardCommit(ev); return true; }

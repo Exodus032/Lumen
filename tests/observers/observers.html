@@ -232,6 +232,8 @@ const cases = [
   ['io visibility', box('width:100px;height:50px') + box('width:100px;height:50px;opacity:.5', '', 'u') + box('width:100px;height:50px', '', 'v') + box('position:absolute;left:50px;top:120px;width:100px;height:10px;background:red', '', 'w') + box('width:100px;height:50px;transform:rotate(3deg)', '', 'x') + box('margin-top:20px;width:100px;height:50px;transform:translateX(5px)', '', 'y') + box('width:100px;height:50px;transform:scale(.5)', '', 's') + box('width:100px;height:50px;transform:scale(1.2,1)', '', 'q') + box('width:100px;height:50px;filter:blur(1px)', '', 'z'),
     IO({ trackVisibility: true, delay: 100 }, '#t,#u,#v,#x,#y,#z,#s,#q', e => `${e.target.id} ${e.isIntersecting} ${e.isVisible}`), async () => { $('#w').remove(); await new Promise(r => setTimeout(r, 250)); }],
   ['io untracked visibility', box('width:100px;height:50px'), IO({}, '#t', e => String(e.isVisible))],
+  // (Premier League's menu puts what is not in it in full under "More".)
+  ['io root between pixels', box('position:absolute;left:.3px;top:56.8px;width:100.4px;height:46.4px;overflow:hidden', box('height:100%'), 'r'), IO(() => ({ root: $('#r') }), '#t')],
   // --- in frames ---
   ...[['same origin', '', ''], ['cross origin', 'sandbox="allow-scripts"', '']].flatMap(([kind, sandbox]) => [
     ['io implicit root in a frame of the ' + kind, '', log => inFrame(log, sandbox, 'top:500px;left:20px;width:300px;height:200px;border:0', '{}'), () => { $('iframe').style.top = '590px'; }, () => { $('iframe').style.top = '700px'; }],

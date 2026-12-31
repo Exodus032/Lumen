@@ -6,6 +6,14 @@ use crate::style::CalcHandle;
 use crate::style::{Dimension, LengthPercentage, LengthPercentageAuto};
 use crate::style_helpers::TaffyZero;
 
+/// A share of `dim` (Lumen patch: in whole 64ths of a pixel and never more than its share, as in
+/// browsers, so that six columns of `16.6667%` have room beside each other).
+#[inline]
+pub(crate) fn share(dim: f32, percent: f32) -> f32 {
+    let v = dim * percent * 64.0;
+    if v.abs() < 4_194_304.0 { (v + if v < 0.0 { -0.02 } else { 0.02 }).trunc() / 64.0 } else { v / 64.0 }
+}
+
 /// Trait to encapsulate behaviour where we need to resolve from a
 /// potentially context-dependent size or dimension into
 /// a context-independent size or dimension.
@@ -32,7 +40,7 @@ impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentage {
     fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> Option<f32> {
         match self.0.tag() {
             CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            CompactLength::PERCENT_TAG => context.map(|dim| share(dim, self.0.value())),
             #[cfg(feature = "calc")]
             _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
             _ => unreachable!(),
@@ -47,7 +55,7 @@ impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentageAuto {
         match self.0.tag() {
             CompactLength::AUTO_TAG => None,
             CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            CompactLength::PERCENT_TAG => context.map(|dim| share(dim, self.0.value())),
             #[cfg(feature = "calc")]
             _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
             _ => unreachable!(),
@@ -65,7 +73,7 @@ impl MaybeResolve<Option<f32>, Option<f32>> for Dimension {
             // The content keyword is only valid for flex-basis. In any other context it behaves as auto.
             CompactLength::CONTENT_TAG => None,
             CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            CompactLength::PERCENT_TAG => context.map(|dim| share(dim, self.0.value())),
             #[cfg(feature = "calc")]
             _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
             // Intrinsic sizing keywords cannot be resolved to a definite size out of context.

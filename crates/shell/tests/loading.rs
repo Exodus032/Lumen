@@ -542,6 +542,33 @@ fn async_scripts_run_when_they_arrive() {
     assert_eq!(order, ["early", "slow", "inline", "late", "defer", "ready"]);
 }
 
+/// An `async` script the parser gets to last is behind `DOMContentLoaded`,
+/// also when it is there already.
+#[test]
+fn async_scripts_at_the_end_run_after_the_document_is_ready() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script>document.addEventListener('DOMContentLoaded', () => console.log('ready'))</script>
+                 <script src=slow.js></script>
+                 <script async src=late.js></script>",
+            ),
+            ("late.js", "text/javascript", "console.log('late')"),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+        ],
+        &["slow.js"],
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    tab.answer("slow.js");
+    tab.until("loaded");
+    let order: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| ["slow", "late", "ready"].contains(l))
+        .collect();
+    assert_eq!(order, ["slow", "ready", "late"]);
+}
+
 /// A deferred script that `document.write` adds runs after the document's
 /// blocking ones.
 #[test]
