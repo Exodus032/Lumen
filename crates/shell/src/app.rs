@@ -39,7 +39,7 @@ use crate::chrome::{
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
-use crate::damage::{PageShown, page_regions, uncover};
+use crate::damage::{PageShown, page_areas, uncover};
 use crate::dialog::{Dialog, DialogInput};
 use crate::downloads::{
     self, BubbleHit, BubbleLayout, Download, DownloadEvent, DownloadState, Downloads,
@@ -4437,7 +4437,8 @@ impl App {
                 .collect();
             let now = Instant::now();
             let mut changed = None;
-            let regions = match (&self.page_shown, frame) {
+            let mut areas = Vec::new();
+            let mut regions = match (&self.page_shown, frame) {
                 (Some((old_list, old)), Some((new_list, _)))
                     if plan == Redraw::Page && old.same_place(&shown) =>
                 {
@@ -4446,7 +4447,8 @@ impl App {
                     if !Arc::ptr_eq(old_list, new_list) {
                         damage = damage.and(changes(old_list, new_list, items));
                     }
-                    let mut regions = page_regions(&damage, list, &shown);
+                    let mut regions;
+                    (regions, areas) = page_areas(&damage, list, &shown);
                     uncover(&mut regions, &self.covered, &covered);
                     regions
                 }
@@ -4473,16 +4475,22 @@ impl App {
             let counted = lumen_common::tally::start();
             match changed {
                 Some(changed) => {
-                    let areas: Vec<Rect> = regions.iter().map(px).collect();
-                    let moving = self.movers.step(changed, now);
-                    self.rasterizer.rasterize_moving(
+                    let parts: Vec<Rect> = regions.iter().map(px).collect();
+                    let moving = self.movers.step(changed, &areas, now);
+                    let more = self.rasterizer.rasterize_moving(
                         list,
                         &*self.text,
                         &mut target,
                         &page,
-                        &areas,
+                        &parts,
                         &moving,
                     );
+                    regions.extend(more.iter().map(|r| PxRect {
+                        x: r.x as u32,
+                        y: r.y as u32,
+                        w: r.width as u32,
+                        h: r.height as u32,
+                    }));
                 }
                 None => {
                     self.movers.clear();

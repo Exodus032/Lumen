@@ -45,6 +45,9 @@ pub(crate) enum Asked {
     Node(NodeId),
     /// Where any box is.
     Boxes,
+    /// How large boxes are, and how far something is scrolled: what hidden
+    /// animations move has no part in it.
+    Sizes,
 }
 
 struct Target {
@@ -125,7 +128,8 @@ impl MotionPlan {
             stale |= t.motion.fresh || t.motion.end.is_some_and(|e| e <= now);
             Some(t.motion.node)
         };
-        let nodes: Vec<NodeId> = if self.targets.is_empty() {
+        let nodes: Vec<NodeId> = if self.targets.is_empty() || asked == Asked::Sizes {
+            // (What changes layout always shows.)
             return Vec::new();
         } else if self.singles >= MAX_SINGLES + self.targets.len() / PER_SINGLE {
             // A loop over many elements: all at once is cheaper.
@@ -139,7 +143,6 @@ impl MotionPlan {
                 })
                 .collect()
         } else {
-            // What changes layout always shows.
             let moving = |t: &&mut Target| t.motion.transform.is_some();
             let targets = self.targets.iter_mut().filter(moving);
             targets.filter_map(advance).collect()
@@ -480,6 +483,7 @@ mod tests {
         assert_eq!(ask(&mut plan, shown, later), []);
         assert_eq!(ask(&mut plan, other, later), [other]);
         plan.new_task();
+        assert_eq!(plan.take_behind(Asked::Sizes, &doc, later), []);
         assert_eq!(ask(&mut plan, inner, later), [outer]);
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use lumen_common::display::{DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::geom::{Point, Rect, Size};
-use lumen_common::layout::{ImageMap, LayoutInput, LayoutTree};
+use lumen_common::layout::{GeometryTables, ImageMap, LayoutInput, LayoutTree};
 use lumen_common::msg::{
     DialogReply, Disposition, EngineCommand, EngineEvent, EventSink, Frame, InputEvent, LoadKind,
     PrintSettings, SessionEntry, TabId, TabMemory,
@@ -2601,7 +2601,7 @@ impl Engine {
         Laps::lap(&mut laps, "before painting");
         let patched = match shown {
             Some(list) => Some(list),
-            None => self.patched_list(&st.layout, roots, &repainted),
+            None => self.patched_list(&st.layout, &st.geometry, roots, &repainted),
         };
         let reused = patched.is_some();
         let mut list = match patched {
@@ -2681,6 +2681,7 @@ impl Engine {
     fn patched_list(
         &self,
         tree: &LayoutTree,
+        geometry: &GeometryTables,
         roots: Option<Vec<NodeId>>,
         repainted: &[Repaint],
     ) -> Option<DisplayList> {
@@ -2695,7 +2696,7 @@ impl Engine {
         let previous = self.last_list.as_ref()?;
         self.services
             .display
-            .patch(tree, previous, &roots, repainted)
+            .patch(tree, geometry, previous, &roots, repainted)
     }
 
     fn send_frame(&mut self, list: DisplayList, document_size: Size) {

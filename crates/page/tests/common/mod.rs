@@ -649,6 +649,7 @@ impl DisplayListBuilder for FakeDisplay {
     fn patch(
         &self,
         tree: &LayoutTree,
+        _geometry: &lumen_common::layout::GeometryTables,
         _list: &DisplayList,
         roots: &[NodeId],
         _repainted: &[lumen_common::display::Repaint],

@@ -63,7 +63,35 @@ const SPARE_PIXELS: u64 = 64 * 64;
 /// sharp ones to the nearest), clipped to the page area, apart from each
 /// other.
 pub(crate) fn page_regions(damage: &Damage, list: &DisplayList, shown: &PageShown) -> Vec<PxRect> {
-    let Some(rects) = damage.settle(&backdrops(list), shown.scroll) else {
+    regions_of(damage.settle(&backdrops(list), shown.scroll), shown)
+}
+
+/// [`page_regions`] without what shows a change through a backdrop filter,
+/// for [`Rasterizer::rasterize_moving`], and which item changed where.
+///
+/// [`Rasterizer::rasterize_moving`]: lumen_common::display::Rasterizer::rasterize_moving
+pub(crate) fn page_areas(
+    damage: &Damage,
+    list: &DisplayList,
+    shown: &PageShown,
+) -> (Vec<PxRect>, Vec<(u32, Rect)>) {
+    if list.remote.is_some() {
+        // (Painted elsewhere, where nobody asks which.)
+        return (page_regions(damage, list, shown), Vec::new());
+    }
+    let placed = damage.placed(shown.scroll);
+    let rect = |r: PxRect| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+    let areas = match &placed {
+        None => vec![(0, rect(shown.dest))],
+        Some(rects) => (damage.areas.iter().zip(rects))
+            .filter_map(|(a, r)| Some((a.item, rect(device_rect(*r, shown)?))))
+            .collect(),
+    };
+    (regions_of(placed, shown), areas)
+}
+
+fn regions_of(rects: Option<Vec<(Rect, bool)>>, shown: &PageShown) -> Vec<PxRect> {
+    let Some(rects) = rects else {
         return vec![shown.dest];
     };
     let mut out: Vec<PxRect> = Vec::new();
@@ -149,10 +177,20 @@ mod tests {
 
     use lumen_common::display::{CornerRadii, DisplayItem, FrameContentRef, ImageTiling};
     use lumen_common::geom::Size;
-    use lumen_common::shown::{Area, Changed, Live, Movers, changes, list_damage};
+    use lumen_common::shown::{self, Area, Changed, Live, Movers, changes};
     use lumen_common::style::Color;
 
     use super::*;
+
+    /// Without telling which items.
+    fn list_damage(old: &DisplayList, new: &DisplayList) -> Damage {
+        unnamed(shown::list_damage(old, new))
+    }
+
+    fn unnamed(mut damage: Damage) -> Damage {
+        damage.areas.iter_mut().for_each(|a| a.item = 0);
+        damage
+    }
 
     fn rect_item(x: f32, y: f32, w: f32, h: f32) -> DisplayItem {
         DisplayItem::Rect {
@@ -177,6 +215,7 @@ mod tests {
             rect,
             fixed,
             sharp: false,
+            item: 0,
         }
     }
 
@@ -551,7 +590,7 @@ mod tests {
             at(&[rect])
         );
         assert_eq!(
-            live.damage(&list, t0, &mut Changed::default()),
+            unnamed(live.damage(&list, t0, &mut Changed::default())),
             Damage::default()
         );
     }
@@ -593,14 +632,14 @@ mod tests {
         let now = Instant::now();
         let live = Live::of(&page, now);
         assert_eq!(
-            live.damage(&page, now, &mut Changed::default()),
+            unnamed(live.damage(&page, now, &mut Changed::default())),
             Damage::default()
         );
         assert!(!live.moved(&page, VIEW));
 
         still.serial.store(1, Ordering::Relaxed);
         assert_eq!(
-            live.damage(&page, now, &mut Changed::default()),
+            unnamed(live.damage(&page, now, &mut Changed::default())),
             sharp(at(&[rect]))
         );
         assert!(live.moved(&page, VIEW));
@@ -616,7 +655,7 @@ mod tests {
         let live = Live::of(&pinned, now);
         still.serial.store(2, Ordering::Relaxed);
         assert_eq!(
-            live.damage(&pinned, now, &mut Changed::default()),
+            unnamed(live.damage(&pinned, now, &mut Changed::default())),
             sharp(fixed(rect))
         );
         assert!(live.moved(&pinned, Rect::new(0.0, 900.0, 800.0, 600.0)));
@@ -796,7 +835,7 @@ mod tests {
             moved_on,
         };
         let step = |movers: &mut Movers, changed, at| {
-            let m = movers.step(changed, at);
+            let m = movers.step(changed, &[], at);
             (m.page, m.items.to_vec(), m.now.to_vec())
         };
         let (page, items, now) = step(&mut movers, of(&[7, 3, 7], false), t0);

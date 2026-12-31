@@ -339,7 +339,7 @@ impl DocState {
     /// box hit (beside or between its lines). `None` when the box hit has
     /// no text.
     pub(crate) fn caret_at(&self, pos: Point, scroll: Point) -> Option<Boundary> {
-        let hit = self.layout.hit_test_detail(pos, scroll)?;
+        let hit = self.layout.hit_test_detail(pos, scroll, &self.geometry)?;
         let frags = &self.layout.fragments;
         let local = hit.local;
         let mut best: Option<(f32, f32, usize)> = None;
@@ -1322,7 +1322,7 @@ impl Engine {
                     let frags = st.text_fragments();
                     let colors = |n: NodeId| st.selection_colors(Some(n));
                     st.range_spans(start, end, true, &frags, &colors, &mut spans);
-                    let p = st.layout.hit_test_detail(pos, self.scroll);
+                    let p = st.layout.hit_test_detail(pos, self.scroll, &st.geometry);
                     p.is_some_and(|h| {
                         spans.iter().any(|s| {
                             s.fragment as usize == h.fragment.index()
