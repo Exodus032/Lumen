@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::display::DisplayList;
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Size, Url};
 
 struct Never;
@@ -112,7 +112,7 @@ fn run(seed: u32, steps: u32) {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
@@ -175,6 +175,11 @@ fn run(seed: u32, steps: u32) {
 
 #[test]
 fn incremental_results_equal_fresh_ones() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let env = |name: &str, default: u32| {
         std::env::var(name)
             .ok()

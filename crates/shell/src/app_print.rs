@@ -169,7 +169,7 @@ impl App {
             let url = self.tabs.tabs().iter().find(|t| t.id() == open.preview.tab);
             let url = url.map(|t| t.url().to_string()).unwrap_or_default();
             let date = listing::short_date(crate::autofill::now_secs(), sys::local_utc_offset());
-            job.marks = preview::marks(&job, &date, &url, &*self.text, &self.fonts);
+            preview::dress(&mut job, &date, &url, &*self.text, &self.fonts.small);
         }
         open.preview.set_job(Arc::new(job));
     }
@@ -368,6 +368,7 @@ impl App {
         job.heads = pages.iter().map(|&i| job.heads[i]).collect();
         if !job.marks.is_empty() {
             job.marks = pages.iter().map(|&i| job.marks[i].clone()).collect();
+            job.notes = pages.iter().map(|&i| job.notes[i].clone()).collect();
         }
         self.printing.active = Some(ActiveJob {
             tab: open.preview.tab,

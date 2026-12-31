@@ -10,6 +10,11 @@ use lumen_media::webaudio::decode::decode;
 
 #[test]
 fn decoding_goes_on_here_and_the_console_says_so() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let decoders = lumen_shell::isolate::start("no such folder/lumen.exe".into());
     let page = support::Page::open("<p>text");
     let picture = include_bytes!("../../paint/tests/fixtures/red_8x8.jpg");

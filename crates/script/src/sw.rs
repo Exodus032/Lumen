@@ -46,6 +46,8 @@ use lumen_common::net::{
 };
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
+use lumen_common::disk::disk;
+
 use crate::hub::{OriginKey, Parcel};
 use crate::natives::{Nullable, js_bytes};
 use crate::shared::Shared;
@@ -606,7 +608,7 @@ impl ServiceWorkers {
         let Some(path) = path else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = (disk().read(&path).ok()).and_then(|b| String::from_utf8(b).ok()) else {
             return;
         };
         let mut state = self.inner.lock().unwrap();
@@ -671,6 +673,14 @@ impl ServiceWorkers {
         self.services.lock().unwrap().clone()
     }
 
+    /// Another process has the workers of its site now: this one forgets its
+    /// own. Where they are listed.
+    pub(crate) fn hand_over(&self) -> Option<PathBuf> {
+        let path = self.persist.lock().unwrap().take();
+        self.inner.lock().unwrap().regs.clear();
+        path
+    }
+
     fn persist_path(&self) -> Option<PathBuf> {
         self.persist.lock().unwrap().clone()
     }
@@ -679,9 +689,6 @@ impl ServiceWorkers {
         let Some(path) = self.persist_path() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         let text: String = state
             .regs
             .iter()
@@ -698,7 +705,7 @@ impl ServiceWorkers {
                 )
             })
             .collect();
-        let _ = std::fs::write(path, text);
+        let _ = disk().write(&path, text.as_bytes());
     }
 
     // --- registrations ---------------------------------------------------
@@ -1216,6 +1223,17 @@ impl ServiceWorkers {
             .cloned()
     }
 
+    /// What the worker `request` belongs to has to say about it, if there is
+    /// one: for a document that another process asks for.
+    pub fn document(
+        &self,
+        request: &Request,
+        services: &EngineServices,
+    ) -> std::result::Result<Option<Response>, lumen_common::Error> {
+        self.set_services(services);
+        self.dispatch(request)
+    }
+
     fn dispatch(
         &self,
         request: &Request,
@@ -1427,6 +1445,13 @@ impl Registration {
         let state = self.state();
         state.active || state.phase == Phase::Activating
     }
+
+    /// `registration.active` is there: from the worker's `activate` event on.
+    /// (Which it may be in before it is known here.)
+    fn has_active_worker(&self) -> bool {
+        let state = self.state();
+        state.active || matches!(state.phase, Phase::Installed | Phase::Activating)
+    }
 }
 
 /// The document or worker a subresource request belongs to. A `blob:` worker
@@ -1597,6 +1622,9 @@ fn max_scope(response: &Response, url: &Url) -> String {
 /// A [`Fetcher`] that lets active service workers handle requests first.
 pub struct ServiceWorkerFetcher {
     inner: Arc<dyn Fetcher>,
+    /// Somebody else asks the workers about documents
+    /// ([`ServiceWorkers::document`]).
+    parts_only: bool,
     sw: Arc<ServiceWorkers>,
 }
 
@@ -1611,7 +1639,29 @@ impl ServiceWorkerFetcher {
     /// `sw`'s workers, everything else goes to `inner`.
     pub fn new(inner: Arc<dyn Fetcher>, sw: Arc<ServiceWorkers>) -> ServiceWorkerFetcher {
         sw.set_base_fetcher(inner.clone());
-        ServiceWorkerFetcher { inner, sw }
+        ServiceWorkerFetcher {
+            inner,
+            parts_only: false,
+            sw,
+        }
+    }
+
+    /// … but for documents, which `inner` asks the workers about itself.
+    pub fn for_parts(inner: Arc<dyn Fetcher>, sw: Arc<ServiceWorkers>) -> ServiceWorkerFetcher {
+        ServiceWorkerFetcher {
+            parts_only: true,
+            ..ServiceWorkerFetcher::new(inner, sw)
+        }
+    }
+
+    fn dispatch(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<Option<Response>, lumen_common::Error> {
+        if self.parts_only && request.destination.is_navigation() {
+            return Ok(None);
+        }
+        self.sw.dispatch(request)
     }
 
     pub fn service_workers(&self) -> &Arc<ServiceWorkers> {
@@ -1621,7 +1671,7 @@ impl ServiceWorkerFetcher {
 
 impl Fetcher for ServiceWorkerFetcher {
     fn fetch(&self, request: &Request) -> std::result::Result<Response, lumen_common::Error> {
-        if let Some(response) = self.sw.dispatch(request)? {
+        if let Some(response) = self.dispatch(request)? {
             return Ok(response);
         }
         self.inner.fetch(request)
@@ -1632,7 +1682,7 @@ impl Fetcher for ServiceWorkerFetcher {
         request: &Request,
         out: &mut dyn FetchStream,
     ) -> std::result::Result<(), lumen_common::Error> {
-        if let Some(response) = self.sw.dispatch(request)? {
+        if let Some(response) = self.dispatch(request)? {
             let head = ResponseHead {
                 url: response.url,
                 status: response.status,

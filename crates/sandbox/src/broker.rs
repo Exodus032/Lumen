@@ -63,6 +63,10 @@ const MITIGATIONS: u64 = 1 // data is not run
     | 1 << 56 // none written by low-integrity programs,
     | 1 << 60; // System32's first
 
+/// A site's process compiles WebAssembly: a thread there may let itself off
+/// the rule about code made at run time (`..._ALWAYS_ON_ALLOW_OPT_OUT`).
+const THREADS_MAY_MAKE_CODE: u64 = 3 << 36;
+
 /// `PROCESS_CREATION_MITIGATION_POLICY2_*`: shadow stacks, also for modules
 /// that do not say they are ready for them (as `lumen.exe`, whose linker
 /// cannot).
@@ -72,13 +76,16 @@ const MITIGATIONS_2: u64 = 3 << 28;
 /// twice; the largest video frames 20 MB each.
 const MEMORY: usize = 3 << 30;
 
+/// … and all pages of a site together.
+const SITE_MEMORY: usize = 8 << 30;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// One running helper process.
-struct Helper {
-    process: Contained,
+pub(crate) struct Helper {
+    pub(crate) process: Contained,
     control: Mutex<File>,
     /// The questions under way, and at which look they were asked.
     asked: Mutex<Vec<(u64, u64)>>,
@@ -89,7 +96,7 @@ struct Helper {
 }
 
 impl Helper {
-    fn start(program: &Path, role: Role) -> io::Result<Helper> {
+    pub(crate) fn start(program: &Path, role: Role) -> io::Result<Helper> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let (theirs, ours) = sys::pipe()?;
         // One container per process: they have nothing in common.
@@ -105,8 +112,16 @@ impl Helper {
             theirs,
             &container,
             &Limits {
-                mitigations: [MITIGATIONS, MITIGATIONS_2],
-                memory: MEMORY,
+                mitigations: match role {
+                    // (WebAssembly leaves many calls at once when something
+                    // is thrown, which shadow stacks take for an attack.)
+                    Role::Site => [MITIGATIONS | THREADS_MAY_MAKE_CODE, 0],
+                    _ => [MITIGATIONS, MITIGATIONS_2],
+                },
+                memory: match role {
+                    Role::Site => SITE_MEMORY,
+                    _ => MEMORY,
+                },
             },
         )?;
         Ok(Helper {
@@ -124,6 +139,12 @@ impl Helper {
 
     /// Start a thread over there that answers.
     fn converse(&self) -> io::Result<Asker> {
+        let (rx, tx) = self.pipes()?;
+        Ok(Asker::new(rx, tx))
+    }
+
+    /// Start a thread over there with the other ends of these.
+    pub(crate) fn pipes(&self) -> io::Result<(File, File)> {
         let (their_rx, tx) = sys::pipe()?;
         let (rx, their_tx) = sys::pipe()?;
         let mut order = [0; 16];
@@ -131,7 +152,7 @@ impl Helper {
         order[..8].copy_from_slice(&sys::give_pipe(their_rx, process)?.to_le_bytes());
         order[8..].copy_from_slice(&sys::give_pipe(their_tx, process)?.to_le_bytes());
         lock(&self.control).write_all(&order)?;
-        Ok(Asker::new(rx, tx))
+        Ok((rx, tx))
     }
 }
 

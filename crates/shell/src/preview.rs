@@ -16,7 +16,7 @@ use lumen_common::geom::Size;
 use lumen_common::image::ImageRef;
 use lumen_common::msg::{Key, NamedKey, PrintJob, PrintSettings, TabId};
 use lumen_common::style::{BorderStyle, Color, ObjectFit};
-use lumen_common::text::TextSystem;
+use lumen_common::text::{FontDescriptor, TextSystem};
 use lumen_common::{EdgeSizes, Edges, Point, Rect};
 
 use crate::chrome::{
@@ -1124,20 +1124,31 @@ fn draw_control(
 
 /// Date and title above, address and page number below each page of `job`,
 /// where the margins have room for them.
-pub fn marks(
-    job: &PrintJob,
+pub fn dress(
+    job: &mut PrintJob,
     date: &str,
     url: &str,
     text: &dyn TextSystem,
-    fonts: &Fonts,
-) -> Vec<DisplayList> {
-    let mut font = fonts.small.clone();
+    font: &FontDescriptor,
+) {
+    let total = job.pages.len();
+    let note = |i: usize| {
+        let number = format!("{}/{total}", i + 1);
+        [date, &job.title, url, &number].map(str::to_owned)
+    };
+    job.notes = (0..total).map(note).collect();
+    job.marks = marks(job, text, font);
+}
+
+/// [`PrintJob::marks`] for its notes.
+pub fn marks(job: &PrintJob, text: &dyn TextSystem, font: &FontDescriptor) -> Vec<DisplayList> {
+    let mut font = font.clone();
     font.size = 8.0 * 96.0 / 72.0;
     let (paper, area) = (job.paper, job.area);
     let (left, right) = (area.x.max(20.0), area.max_x().min(paper.width - 20.0));
     let line_h = font.size * 1.4;
     let below = paper.height - area.max_y();
-    let mut one = |i: usize| {
+    let one = |[date, title, url, number]: &[String; 4]| {
         let mut list = DisplayList::new(paper, Color::TRANSPARENT);
         let mut row = |y: f32, start: &str, end: &str| {
             let end = ellipsize(text, end, &font, (right - left) * 0.7);
@@ -1147,15 +1158,14 @@ pub fn marks(
             push_shaped(&mut list, &end, &font, right - end.width, r, Color::BLACK);
         };
         if area.y >= line_h + 4.0 {
-            row((area.y - line_h) / 2.0, date, &job.title);
+            row((area.y - line_h) / 2.0, date, title);
         }
         if below >= line_h + 4.0 {
-            let number = format!("{}/{}", i + 1, job.pages.len());
-            row(paper.height - (below + line_h) / 2.0, url, &number);
+            row(paper.height - (below + line_h) / 2.0, url, number);
         }
         list
     };
-    (0..job.pages.len()).map(&mut one).collect()
+    job.notes.iter().map(one).collect()
 }
 
 #[cfg(test)]
@@ -1173,6 +1183,7 @@ mod tests {
                 .collect(),
             heads: Vec::new(),
             marks: Vec::new(),
+            notes: Vec::new(),
             title: "T".into(),
             links: Vec::new(),
         })

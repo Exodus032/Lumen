@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use lumen_common::display::DisplayItem;
 use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, MouseButton, TabId,
-    TabSpawner,
 };
 use lumen_common::style::Color;
 use lumen_common::{EngineServices, Point, Size, Url};
@@ -50,7 +49,7 @@ impl Page {
             prefs: Arc::default(),
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
-        let tx = lumen_page::PageSpawner::new(services).spawn(
+        let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
             TabId(1),
             Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
         );
@@ -200,6 +199,11 @@ fn drag_selects_across_blocks_and_copies_rendered_text() {
 /// text and the selected glyphs in white.
 #[test]
 fn select_all_paints_the_highlight() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let page = Page::open();
     page.ctrl('a');
     assert!(page.title("sel \"The").is_some());
@@ -226,6 +230,11 @@ fn select_all_paints_the_highlight() {
 /// the nearest element that has them).
 #[test]
 fn author_selection_colors_paint_the_highlight() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let page = Page::open_html(&PAGE.replace(
         "<p id='p1'>",
         "<style>p::selection{background:rgb(255,0,0);color:rgb(0,0,255)}</style><p id='p1'>",
@@ -326,6 +335,11 @@ fn right_click_requests_a_context_menu() {
 /// the active match.
 #[test]
 fn find_highlights_steps_and_selects_the_active_match() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let page = Page::open();
     let find = |query: &str, next: bool, forward: bool| {
         page.tx
@@ -625,6 +639,11 @@ fn html_drag_and_drop_moves_data_to_the_drop_target() {
 /// ends with `compositionend`.
 #[test]
 fn contenteditable_ime_composition_matches_chrome() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     use lumen_common::msg::NamedKey;
     let page = Page::open_html(
         "<body style='margin:20px'><div id='ed' contenteditable style='width:400px;font:16px Arial;color:rgb(10,20,30)'>ab</div><script>let L=[];const sel=()=>{const g=getSelection();return g.anchorOffset+'-'+g.focusOffset};for(const t of ['keydown','keyup','compositionstart','compositionupdate','compositionend','beforeinput','input'])ed.addEventListener(t,e=>{L.push([t,e.key,e.keyCode,e.data===undefined?'':JSON.stringify(e.data),e.inputType,e.isComposing,e.cancelable,JSON.stringify(ed.textContent),sel()].join(','));if(t==='compositionend'){document.title='log '+L.join(';');L=[]}});document.title='ready'</script>",

@@ -1,0 +1,401 @@
+//! The life of a site's process: engines for its tabs, a painter, and the
+//! browser for everything else.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lumen_common::disk::{self, Stores};
+use lumen_common::display::{GapSheet, Rasterizer};
+use lumen_common::msg::*;
+use lumen_common::net::{Destination, Fetcher, Request};
+use lumen_common::prefs::EnginePrefs;
+use lumen_common::text::TextSystem;
+use lumen_common::web_storage::SessionStorage;
+use lumen_common::{EngineServices, Url};
+use lumen_page::abroad::{self, Abroad, Word};
+use lumen_sandbox::partner::{Inbox, Outbox};
+
+use crate::fetch::{Bytes, RemoteFetcher, Send};
+use crate::frames::NUMBERS;
+use crate::keep::{self, Remote};
+use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
+use crate::paint::Painter;
+use crate::wire::{Origins, decode, encode};
+use crate::workers::{Served, Wish};
+
+/// Called when something has happened.
+pub type Waker = Arc<dyn Fn() + std::marker::Send + Sync>;
+
+/// Takes the number of a wish, the engine of the tab and its address.
+pub type WindowOpened = Box<dyn Fn(u32, Option<TabId>, &Url)>;
+
+/// Asks the service workers.
+pub type Serve = Arc<dyn Fn(&Request) -> Served + std::marker::Send + Sync>;
+
+/// What the engines of this process are made of.
+pub struct Crew {
+    pub spawner: Arc<dyn TabSpawner>,
+    pub rasterizer: Arc<dyn Rasterizer>,
+    pub text: Arc<dyn TextSystem>,
+    pub prefs: Arc<EnginePrefs>,
+    /// Has the painter told when a video has a new picture.
+    pub on_video: Box<dyn FnOnce(Waker)>,
+    /// For the engines of frames of pages elsewhere.
+    pub services: EngineServices,
+    /// Forget what these origins stored (`None`: all).
+    pub clear: Box<dyn Fn(Option<HashSet<String>>)>,
+    /// Write what is still to be stored.
+    pub finish: Box<dyn Fn()>,
+    /// Ask the service workers about a document. Takes as long as they do.
+    pub serve: Serve,
+    /// The window a worker wished for ([`Wish::Open`]).
+    pub window_opened: WindowOpened,
+    /// Write a job as a PDF file, with its notes in the margins.
+    pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
+}
+
+/// Takes what service workers want from the browser.
+pub type OnWish = Arc<dyn Fn(Wish) + std::marker::Send + Sync>;
+
+/// The way to the windows and frames of other processes.
+struct Way {
+    send: Send<FromSite>,
+    sheet: Arc<GapSheet>,
+}
+
+impl Abroad for Way {
+    fn say(&self, word: Word) {
+        (self.send)(FromSite::Word(word));
+    }
+
+    fn sheet(&self) -> Arc<GapSheet> {
+        Arc::clone(&self.sheet)
+    }
+}
+
+type Engines = Arc<Mutex<HashMap<u64, std::sync::mpsc::Sender<EngineCommand>>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the engines' events go.
+struct Sink {
+    send: Send<FromSite>,
+    painter: Painter,
+    engines: Engines,
+    own: Arc<Own>,
+}
+
+/// The numbers of printed documents begin here.
+pub const PRINTED: u64 = 1 << 62;
+
+/// What all sinks of a process share.
+#[derive(Default)]
+struct Own {
+    /// The session storage of the window that opens next.
+    copied: Mutex<Option<SessionStorage>>,
+    /// Documents on their way to paper, by the numbers of their pages.
+    printed: Mutex<HashMap<u64, PrintJob>>,
+    /// Discarded windows that others know, by their numbers.
+    asleep: Mutex<HashMap<u64, SleepingWindow>>,
+}
+
+impl Sink {
+    /// The browser hears what pages store for the session of `tab`.
+    fn follow(&self, tab: u64, storage: &SessionStorage) {
+        let send = Arc::clone(&self.send);
+        storage.watch(Box::new(move |key, steps| {
+            let key = key.to_owned();
+            send(FromSite::Session { tab, key, steps });
+        }));
+    }
+}
+
+impl EventSink for Sink {
+    fn send(&self, tab: TabId, event: EngineEvent) {
+        let send = |message| {
+            (self.send)(message);
+        };
+        match event {
+            EngineEvent::FrameReady(frame) => self.painter.show(tab, frame),
+            EngineEvent::OpenPopup {
+                window,
+                shape,
+                url,
+                post,
+                initiator,
+                sandbox,
+            } => {
+                let opened = window.tab;
+                if let Some(storage) = lock(&self.own.copied).take() {
+                    self.follow(opened.0, &storage);
+                }
+                send(FromSite::Opened(Box::new(Opened {
+                    by: tab.0,
+                    tab: opened.0,
+                    shape,
+                    url,
+                    post,
+                    initiator,
+                    sandbox,
+                })));
+                // (Its events come from here on, those that waited first.)
+                let sink = Arc::new(Sink {
+                    send: Arc::clone(&self.send),
+                    painter: self.painter.clone(),
+                    engines: Arc::clone(&self.engines),
+                    own: Arc::clone(&self.own),
+                });
+                let commands = window.attach(sink);
+                lock(&self.engines).insert(opened.0, commands);
+            }
+            // (No window of another process shows its video yet.)
+            EngineEvent::PictureInPicture(Some(_)) => {
+                let engine = lock(&self.engines).get(&tab.0).cloned();
+                if let Some(engine) = engine {
+                    let news = PictureInPictureNews::Refused;
+                    let _ = engine.send(EngineCommand::PictureInPicture(news));
+                }
+            }
+            EngineEvent::CopiedSession(storage) => {
+                *lock(&self.own.copied) = Some(storage);
+            }
+            EngineEvent::Asleep(window) => {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let token = NEXT.fetch_add(1, Ordering::Relaxed);
+                lock(&self.own.asleep).insert(token, window);
+                send(FromSite::Asleep { tab: tab.0, token });
+            }
+            event if crosses(&event) => {
+                if matches!(event, EngineEvent::Exited) {
+                    lock(&self.engines).remove(&tab.0);
+                }
+                send(FromSite::Event { tab: tab.0, event });
+            }
+            EngineEvent::PrintJob(job) => {
+                static NEXT: AtomicU64 = AtomicU64::new(PRINTED);
+                let page = NEXT.fetch_add(1, Ordering::Relaxed);
+                self.painter.show(
+                    TabId(page),
+                    Frame {
+                        display_list: Arc::clone(&job.list),
+                        document_size: job.list.size,
+                        generation: 0,
+                    },
+                );
+                let printed = Box::new(Printed::of(&job));
+                lock(&self.own.printed).insert(page, *job);
+                let (tab, job) = (tab.0, printed);
+                send(FromSite::Print { tab, page, job });
+            }
+            EngineEvent::DisplayCapture(request) => {
+                request
+                    .answer
+                    .give(Err(lumen_common::display_capture::Refusal::Denied));
+            }
+            event => {
+                let name = format!("{event:?}");
+                let name = name.split(['(', ' ']).next().unwrap_or_default();
+                eprintln!("lumen: {name} does not leave its process");
+            }
+        }
+    }
+}
+
+/// Serve the browser until it is gone. `local` fetches what needs no rights;
+/// `make` builds the engines.
+pub fn run(
+    outbox: Outbox,
+    inbox: Inbox,
+    local: Arc<dyn Fetcher>,
+    make: impl FnOnce(&Settings, Arc<dyn Fetcher>, Stores, OnWish) -> Crew,
+) {
+    let origins = Arc::new(Origins::new(false));
+    let mut next = {
+        let (origins, mut inbox) = (Arc::clone(&origins), inbox);
+        move || -> Option<ToSite> { decode(&inbox.receive().ok()?, &origins).ok() }
+    };
+    let Some(ToSite::Start(settings)) = next() else {
+        return;
+    };
+    let send: Send<FromSite> = {
+        let origins = Arc::clone(&origins);
+        Arc::new(move |message| outbox.send(encode(&message, &origins)))
+    };
+    let fetcher = {
+        let send = Arc::clone(&send);
+        RemoteFetcher::new(
+            settings.site.clone(),
+            local,
+            Arc::new(move |ask| send(FromSite::Net(ask))),
+        )
+    };
+    let sheet = Arc::<GapSheet>::default();
+    let way = Way {
+        send: Arc::clone(&send),
+        sheet: Arc::clone(&sheet),
+    };
+    abroad::install(Arc::new(way), settings.first);
+    // Answers are read here, whatever the engines and the thread that serves
+    // them wait for.
+    let (to, messages) = channel();
+    {
+        let fetcher = Arc::clone(&fetcher);
+        let reading = std::thread::Builder::new()
+            .name("lumen-site-in".to_owned())
+            .stack_size(512 << 10)
+            .spawn(move || {
+                while let Some(message) = next() {
+                    match message {
+                        ToSite::Net(tell) => fetcher.told(tell),
+                        message => {
+                            if to.send(message).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                fetcher.over();
+            });
+        if reading.is_err() {
+            return;
+        }
+    }
+    let remote = Arc::new(Remote(Arc::clone(&fetcher)));
+    disk::install(Arc::clone(&remote) as _);
+    lumen_common::spelling::install(Some(Arc::clone(&remote) as _));
+    {
+        let fetcher = Arc::clone(&fetcher);
+        lumen_common::forms::set_lender(Box::new(move |name| {
+            let url = Url::parse(name).map_err(std::io::Error::other)?;
+            let request = Request::get(url, Destination::Other);
+            let file = fetcher.fetch(&request).map_err(std::io::Error::other)?;
+            Ok(file.body)
+        }));
+    }
+    lumen_common::permissions::number_from(u64::from(settings.first >> NUMBERS) << 32);
+    let stores = keep::stores(remote, settings.incognito, settings.kept);
+    let permissions = Arc::clone(&stores.permissions);
+    let wish = {
+        let send = Arc::clone(&send);
+        Arc::new(move |wish| {
+            send(FromSite::Wish(wish));
+        })
+    };
+    let crew = make(&settings, Arc::clone(&fetcher) as _, stores, wish);
+    let painter = {
+        let send = Arc::clone(&send);
+        let news = Arc::new(move |news| send(FromSite::Paint(news)));
+        match Painter::start(crew.rasterizer, crew.text, news, Arc::clone(&sheet)) {
+            Ok(painter) => painter,
+            Err(_) => return,
+        }
+    };
+    let moved = painter.clone();
+    (crew.on_video)(Arc::new(move || moved.moved()));
+    let engines = Engines::default();
+    let sink = Arc::new(Sink {
+        send,
+        painter: painter.clone(),
+        engines: Arc::clone(&engines),
+        own: Arc::default(),
+    });
+    for message in messages {
+        match message {
+            // (Read above.)
+            ToSite::Start(_) | ToSite::Net(_) => return,
+            ToSite::Prefs(prefs) => crew.prefs.set(prefs),
+            ToSite::Open { tab } => {
+                let commands = crew.spawner.spawn(TabId(tab), Arc::clone(&sink) as _);
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Command { tab, command } => {
+                // (The painter hears of it here, however busy the engine is.)
+                match &command {
+                    EngineCommand::Resize { viewport, .. } => {
+                        painter.resized(TabId(tab), *viewport);
+                    }
+                    EngineCommand::ScrollPosition(to) => painter.scrolled(TabId(tab), *to),
+                    EngineCommand::SetVisible(visible) => {
+                        painter.set_visible(TabId(tab), *visible);
+                    }
+                    EngineCommand::SetSessionStorage(storage) => sink.follow(tab, storage),
+                    _ => {}
+                }
+                let engine = lock(&engines).get(&tab).cloned();
+                if let Some(engine) = engine {
+                    let _ = engine.send(command);
+                }
+            }
+            ToSite::Forget { tab } => {
+                lock(&sink.own.printed).remove(&tab);
+                painter.gone(TabId(tab));
+            }
+            ToSite::Pdf { order, page, job } => {
+                let whole = lock(&sink.own.printed).get(&page).cloned();
+                let file = whole.map(|whole| {
+                    let mut job = job.job(whole.list);
+                    job.links = whole.links;
+                    (crew.pdf)(job)
+                });
+                let file = Bytes(file.unwrap_or_default());
+                (sink.send)(FromSite::Pdf { order, file });
+            }
+            ToSite::Paint(paint) => painter.paint(paint),
+            ToSite::Frame { tab, start } => {
+                let services = crew.services.clone();
+                let commands = abroad::open(services, *start, TabId(tab), Arc::clone(&sink) as _);
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Window {
+                tab,
+                id,
+                windows,
+                initial,
+            } => {
+                let services = crew.services.clone();
+                let window = (id, windows, initial);
+                let commands =
+                    abroad::open_window(services, window, TabId(tab), Arc::clone(&sink) as _);
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Wake { tab, token } => {
+                let window = lock(&sink.own.asleep).remove(&token);
+                let sink = Arc::clone(&sink) as _;
+                let commands = match window {
+                    Some(window) => crew.spawner.wake(&window, TabId(tab), sink),
+                    None => crew.spawner.spawn(TabId(tab), sink),
+                };
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Forsake(token) => drop(lock(&sink.own.asleep).remove(&token)),
+            ToSite::Word(word) => abroad::hear(word),
+            ToSite::Site(event) => permissions.tell(&event),
+            ToSite::Clear(origins) => (crew.clear)(origins.map(|o| o.into_iter().collect())),
+            ToSite::Serve { id, request } => {
+                let (serve, send) = (Arc::clone(&crew.serve), Arc::clone(&sink.send));
+                let started = std::thread::Builder::new()
+                    .name("lumen-sw-document".to_owned())
+                    .stack_size(256 << 10)
+                    .spawn(move || {
+                        let served = serve(&request);
+                        send(FromSite::Served { id, served });
+                    });
+                if started.is_err() {
+                    let served = Served::Passes;
+                    (sink.send)(FromSite::Served { id, served });
+                }
+            }
+            ToSite::WindowOpened { request, tab, url } => {
+                (crew.window_opened)(request, tab.map(TabId), &url);
+            }
+            ToSite::Finish => {
+                (crew.finish)();
+                (sink.send)(FromSite::Finished);
+            }
+        }
+    }
+}

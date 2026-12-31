@@ -5,6 +5,8 @@
 #![deny(unsafe_code)]
 
 mod body;
+#[allow(unsafe_code)]
+mod code;
 mod engine;
 #[allow(unsafe_code)]
 mod heap;

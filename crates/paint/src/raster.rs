@@ -1368,7 +1368,7 @@ fn cover_in(items: &[DisplayItem], mut space: Space, area: IRect) -> Option<(usi
                     && content
                         .snapshot()
                         .0
-                        .is_some_and(|list| list.background.a == 255)
+                        .is_some_and(|list| list.background.a == 255 && list.gap.is_none())
             }
             DisplayItem::Video {
                 rect,
@@ -1550,6 +1550,22 @@ impl Ctx<'_> {
         let bounds = frame.snap();
         let area = bounds.intersect(clip.rect);
         if area.is_empty() {
+            return;
+        }
+        if let Some(gap) = &list.gap {
+            if let Some(color) = gap.sheet.filling() {
+                self.fill_irect(clip, area, color);
+            }
+            gap.sheet.saw(lumen_common::display::GapSeen {
+                frame: gap.frame,
+                x: area.x0.max(0) as u32,
+                y: area.y0.max(0) as u32,
+                width: (area.x1 - area.x0.max(0)).max(0) as u32,
+                height: (area.y1 - area.y0.max(0)).max(0) as u32,
+                left: rect.x * self.scale + self.ox,
+                top: rect.y * self.scale + self.oy,
+                fixed: self.fixed_depth > 0,
+            });
             return;
         }
         let saved = (
@@ -2906,14 +2922,18 @@ impl Ctx<'_> {
             radii.iter().map(side).fold(0.0, f32::max)
         };
         let reach = reach.bounds();
+        // (The blur also spreads what lies beside the area into it.)
+        let beside = |from: i32, to: i32, least: i32, most: i32| {
+            ((from - pad).max(least), (to + pad).min(most))
+        };
         let xs = ShadowAxis::new(
-            (area.x0, area.x1),
+            beside(area.x0, area.x1, reach.x0, reach.x1),
             (reach.x0, reach.x1),
             edges().map(|(r, radii)| (r.x0, r.x1, widest(radii, |c| c.0))),
             pad + 2,
         );
         let ys = ShadowAxis::new(
-            (area.y0, area.y1),
+            beside(area.y0, area.y1, reach.y0, reach.y1),
             (reach.y0, reach.y1),
             edges().map(|(r, radii)| (r.y0, r.y1, widest(radii, |c| c.1))),
             pad + 2,
@@ -6514,6 +6534,54 @@ mod tests {
         paint(scratch, items, w, h, scale);
     }
 
+    /// A box above and left of what is painted still throws its shadow there.
+    #[test]
+    fn shadows_reach_in_from_outside() {
+        let mut list = DisplayList::new(lumen_common::geom::Size::new(200.0, 300.0), Color::WHITE);
+        for radii in [CornerRadii::default(), CornerRadii::uniform(12.0)] {
+            list.items = vec![DisplayItem::BoxShadow {
+                rect: Rect::new(20.0, 20.0, 100.0, 80.0),
+                radii,
+                color: Color::rgb(0, 0, 0),
+                offset: Point::ZERO,
+                blur: 40.0,
+                spread: 0.0,
+                inset: false,
+            }];
+            let paint = |x: u32, y: u32, w: u32, h: u32| {
+                let mut pixels = vec![0u32; (w * h) as usize];
+                let mut target = FrameBufferMut {
+                    width: w,
+                    height: h,
+                    pixels: &mut pixels,
+                };
+                let params = RasterParams {
+                    dest: Rect::new(0.0, 0.0, w as f32, h as f32),
+                    scroll: Point::new(x as f32, y as f32),
+                    scale: 1.0,
+                    fixed_offset: Point::ZERO,
+                };
+                let text = lumen_common::fakes::FixedWidthText;
+                rasterize(&mut Scratch::default(), &list, &text, &mut target, &params);
+                pixels
+            };
+            let whole = paint(0, 0, 200, 300);
+            for (x, y, w, h) in [(0, 101, 200, 99), (121, 0, 79, 300), (125, 105, 40, 40)] {
+                let part = paint(x, y, w, h);
+                assert!(
+                    part.iter().any(|p| *p & 0xFF < 0xF0),
+                    "a shadow at {x}, {y}"
+                );
+                for (at, pixel) in part.iter().enumerate() {
+                    let (px, py) = (x + at as u32 % w, y + at as u32 / w);
+                    let there = whole[(py * 200 + px) as usize];
+                    let near = |s: u32| (pixel >> s & 0xFF).abs_diff(there >> s & 0xFF) <= 1;
+                    assert!(near(0) && near(8) && near(16), "{px}, {py}");
+                }
+            }
+        }
+    }
+
     fn pixels(scratch: &mut Scratch, items: Vec<DisplayItem>, w: u32, h: u32) -> Vec<u32> {
         paint(scratch, items, w, h, 1.0)
     }
@@ -6526,6 +6594,8 @@ mod tests {
         scale: f32,
     ) -> Vec<u32> {
         let list = DisplayList {
+            remote: None,
+            gap: None,
             items,
             size: lumen_common::geom::Size::new(w as f32, h as f32),
             background: Color::WHITE,

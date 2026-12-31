@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Size, Url};
 
 struct Never;
@@ -235,7 +235,7 @@ impl Tab {
             prefs: Arc::default(),
         };
         let (sink, events) = std::sync::mpsc::channel();
-        let commands = lumen_page::PageSpawner::new(services)
+        let commands = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"))
             .spawn(TabId(1), Arc::new(lumen_common::fakes::ChannelSink(sink)));
         let tab = Tab {
             commands,
