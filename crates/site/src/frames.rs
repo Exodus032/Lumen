@@ -1118,22 +1118,23 @@ impl Nest {
         &self,
         target: &mut FrameBufferMut<'_>,
         params: &InlayParams,
+        parts: &[Rect],
         under: Color,
     ) -> bool {
-        let (view, scroll) = {
+        let (view, scroll, size) = {
             let state = lock(&self.state);
-            (state.view.clone(), state.scroll)
+            (state.view.clone(), state.scroll, state.start.viewport)
         };
         // (Nothing there yet: white, as an empty frame.)
         let Some(view) = view else { return true };
-        let shift = Point::new(-params.left / params.scale, -params.top / params.scale);
-        let params = RasterParams {
-            dest: Rect::new(0.0, 0.0, target.width as f32, target.height as f32),
-            scroll: Point::new(scroll.x + shift.x, scroll.y + shift.y),
-            scale: params.scale,
-            fixed_offset: shift,
+        let InlayParams { left, top, scale } = *params;
+        let page = RasterParams {
+            dest: Rect::new(left, top, size.width * scale, size.height * scale),
+            scroll,
+            scale,
+            fixed_offset: Point::ZERO,
         };
-        view.draw(target, &params, under)
+        view.draw(target, &page, parts, under)
     }
 
     /// `parts` of what the frame shows is different.
@@ -1396,6 +1397,7 @@ impl Tenant for Nest {
             | EngineEvent::ContextMenu(_)
             | EngineEvent::Download(_)
             | EngineEvent::Notification(_)
+            | EngineEvent::DisplayCapture(_)
             | EngineEvent::HistoryTraverse(_)
             | EngineEvent::EvalResult(_) => route.emit(event),
             EngineEvent::Exited => {
@@ -1554,10 +1556,11 @@ impl Inlay for Inlays {
         frame: u32,
         target: &mut FrameBufferMut<'_>,
         params: &InlayParams,
+        parts: &[Rect],
         under: Color,
     ) -> bool {
         self.nest(frame)
-            .is_none_or(|n| n.draw(target, params, under))
+            .is_none_or(|n| n.draw(target, params, parts, under))
     }
 }
 

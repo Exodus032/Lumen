@@ -45,6 +45,58 @@ unsafe extern "C" {
         argv: *mut qjs::JSValueConst,
     ) -> qjs::JSValue;
     fn JS_AskOtherRealms(ctx: *mut qjs::JSContext, question: qjs::JSValueConst) -> qjs::JSValue;
+    fn JS_NewNodeTable(
+        ctx: *mut qjs::JSContext,
+        doc: u32,
+        id: qjs::JSValueConst,
+        owner: qjs::JSValueConst,
+    ) -> qjs::JSValue;
+    fn JS_NewNodeWrapper(
+        ctx: *mut qjs::JSContext,
+        table: qjs::JSValueConst,
+        proto: qjs::JSValueConst,
+        id: u32,
+    ) -> qjs::JSValue;
+}
+
+/// The table of the wrappers of document `doc`, which have their node's number
+/// and their document under the symbols `id` and `owner`.
+pub(crate) fn node_table<'js>(doc: u32, id: &Value<'js>, owner: &Value<'js>) -> Result<Value<'js>> {
+    let ctx = id.ctx();
+    // SAFETY: a live context and values, which the call only borrows; the
+    // result is an owned value of `ctx`.
+    unsafe {
+        let raw = JS_NewNodeTable(ctx.as_raw().as_ptr(), doc, id.as_raw(), owner.as_raw());
+        owned(ctx, raw)
+    }
+}
+
+/// A new wrapper with prototype `proto` for the detached node `id`, in `table`.
+pub(crate) fn new_wrapper<'js>(
+    table: &Value<'js>,
+    proto: &Value<'js>,
+    id: u32,
+) -> Result<Value<'js>> {
+    let ctx = table.ctx();
+    // SAFETY: as above; the engine checks that `table` is one.
+    unsafe {
+        let raw = JS_NewNodeWrapper(ctx.as_raw().as_ptr(), table.as_raw(), proto.as_raw(), id);
+        owned(ctx, raw)
+    }
+}
+
+/// The value the engine gave, or the exception it left pending.
+///
+/// # Safety
+/// `raw` is an owned value of `ctx`.
+unsafe fn owned<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Result<Value<'js>> {
+    // SAFETY: the caller's.
+    unsafe {
+        if qjs::JS_IsException(raw) {
+            return Err(Error::Exception);
+        }
+        Ok(Value::from_raw(ctx.clone(), raw))
+    }
 }
 
 /// Install `hook` as the hook of this realm, document `doc`; nodes name their

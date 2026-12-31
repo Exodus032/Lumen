@@ -1630,7 +1630,7 @@ I.svgFilterClass = name => FILTERS[`SVGFE${name.slice(2)}Element`];
 {
 // What other same-origin realms ask of this one (`JS_SetRealmHook`).
 const { I, N } = this;
-const { ID, OWNER, DOCID, CACHE, LS, wrap, table, weakIds, listenerIds, registry, Text, DocumentFragment, Node, Comment } = I;
+const { ID, OWNER, DOCID, CACHE, LS, wrap, nodes: T, Text, DocumentFragment, Node, Comment } = I;
 
 // Cross-document move (adoptNode / appendChild of a node from another
 // same-origin realm): clone into this document, detach the source subtree,
@@ -1638,21 +1638,14 @@ const { ID, OWNER, DOCID, CACHE, LS, wrap, table, weakIds, listenerIds, registry
 // Chrome; the prototypes' functions belong to the realm that made the node
 // and are replaced per call by this realm's (`twinOf`, patched QuickJS).
 function reown(w, newId) {
-  const old = w[ID];
   w[ID] = newId;
   w[OWNER] = DOCID;
-  // `old` numbers a node of the other document: this table's entry under
-  // it (if any) is another node's unless it is this wrapper.
-  const e = table.get(old);
-  if (e && I.wrapperIn(e) === w) { I.letGo(e); table.delete(old); }
-  // Registered like `adopt` (the page must know the node is wrapped, or
+  // Known like `adopt` does it (the page must know the node is wrapped, or
   // a detached subtree holding it could be recycled under the wrapper).
-  const entry = { id: newId, s: w, r: null };
-  registry.register(w, entry);
   N.wrap(newId);
-  table.set(newId, entry);
+  T.put(newId, w, true);
   I.dirty(newId);
-  if (w[LS]) listenerIds.add(newId);
+  if (w[LS]) { N.hears(newId); I.heardElsewhere(); }
   N.markAdopted(w);
 }
 I.adoptOther = node => {
@@ -1667,11 +1660,8 @@ I.adoptOther = node => {
 function handOver(ids) {
   I.mark();
   return ids.map(id => {
-    const w = wrap(id), e = table.get(id);
-    if (e) I.letGo(e);
-    table.delete(id);
-    weakIds.delete(id);
-    listenerIds.delete(id);
+    const w = wrap(id);
+    T.drop(id);
     if (!w || w[OWNER] !== DOCID) return null;
     I.leaveTree(w);
     // Objects made for the old id (`childNodes`, `style`, …).
