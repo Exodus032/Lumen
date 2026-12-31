@@ -29,6 +29,7 @@ use lumen_common::display::{
 use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect};
 use lumen_common::style::MaskComposite;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -53,6 +54,8 @@ use tiny_skia::{
     SweepGradient, Transform,
 };
 
+mod glass;
+mod shadows;
 mod kept;
 
 pub(crate) use kept::rasterize_moving;
@@ -999,7 +1002,8 @@ fn draw_part(
             return;
         }
     }
-    let cover = ctx.cover(&list.items);
+    let glass = kept.and_then(|k| k.covering(full));
+    let cover = ctx.cover(&list.items).max(glass);
     ctx.bare = cover.is_some();
     if cover.is_none() {
         let bg = opaque_over_white(list.background);
@@ -1011,7 +1015,7 @@ fn draw_part(
     let hidden = cover.unwrap_or(0);
     match kept {
         None => ctx.draw_from(&list.items, hidden),
-        Some(kept) => ctx.draw_steps(&list.items, kept, hidden),
+        Some(kept) => ctx.draw_steps(&list.items, list.items.len(), kept, hidden),
     }
     let mask = ctx.finish();
     scratch.keep_mask(mask);
@@ -1066,6 +1070,7 @@ impl Scratch {
             fixed_origin: fixed,
             fixed_depth: 0,
             bare: false,
+            glass: (&[], &[]),
             text,
         }
     }
@@ -1183,6 +1188,8 @@ struct Ctx<'a> {
     fixed_depth: u32,
     /// The background was left out: an item covers it.
     bare: bool,
+    /// What the backdrop filters of a list make of the page, if known.
+    glass: (&'a [DisplayItem], &'a [glass::Glass]),
     text: &'a dyn TextSystem,
 }
 
@@ -1661,7 +1668,10 @@ impl Ctx<'_> {
                 DisplayItem::PushFilter { ops, bounds } => self.push_filter(ops, bounds),
                 DisplayItem::PushClipPolygon { points } => self.push_clip_polygon(points),
                 DisplayItem::BackdropFilter { rect, radii, ops } => {
-                    self.backdrop_filter(clip, rect, radii, ops)
+                    let (list, glass) = self.glass;
+                    let region = clip.rect.intersect(self.map(rect).bounds());
+                    let known = glass.iter().find(|g| g.is(item, list, region));
+                    self.backdrop_filter(clip, rect, radii, ops, known)
                 }
                 DisplayItem::TextShadow {
                     run,
@@ -1888,7 +1898,15 @@ impl Ctx<'_> {
     /// `backdrop-filter`: filter the pixels painted so far inside `rect`
     /// (within the clip) in place; outside rounded corners they keep their
     /// value (coverage-blended).
-    fn backdrop_filter(&mut self, clip: Clip, rect: &Rect, radii: &CornerRadii, ops: &[FilterOp]) {
+    /// `known`: the outcome.
+    fn backdrop_filter(
+        &mut self,
+        clip: Clip,
+        rect: &Rect,
+        radii: &CornerRadii,
+        ops: &[FilterOp],
+        known: Option<&glass::Glass>,
+    ) {
         let r = self.map(rect);
         let region = clip.rect.intersect(r.bounds());
         if region.is_empty() {
@@ -1900,21 +1918,26 @@ impl Ctx<'_> {
         );
         let stride = self.pixmap.width() as usize * 4;
         let x0 = region.x0 as usize * 4;
-        let mut buf = Vec::with_capacity(w * h * 4);
-        {
+        let mut buf = Vec::new();
+        if known.is_none() {
+            buf.reserve_exact(w * h * 4);
             let data = self.pixmap.data_mut();
             for y in region.y0 as usize..region.y1 as usize {
                 buf.extend_from_slice(&data[y * stride + x0..y * stride + x0 + w * 4]);
             }
+            let at = self.page_at(region.x0, region.y0);
+            apply_filters(&mut buf, w, h, ops, self.scale, at);
         }
-        let at = self.page_at(region.x0, region.y0);
-        apply_filters(&mut buf, w, h, ops, self.scale, at);
         let shape =
             (!radii.is_zero()).then(|| RoundedShape::new(r, scaled_radii(radii, self.scale, &r)));
         // One mask row indexed by pixmap x (the shape's coordinates).
         let mut cov = vec![255u8; region.x1 as usize];
         let data = self.pixmap.data_mut();
-        for (row, y) in buf.chunks_exact(w * 4).zip(region.y0..) {
+        for y in region.y0..region.y1 {
+            let row = match known {
+                Some(glass) => glass.row(y, region.x0, region.x1),
+                None => &buf[(y - region.y0) as usize * w * 4..][..w * 4],
+            };
             let dst = &mut data[y as usize * stride + x0..y as usize * stride + x0 + w * 4];
             match &shape {
                 None => dst.copy_from_slice(row),
@@ -2118,6 +2141,7 @@ impl Ctx<'_> {
             fixed_origin: (-x0, -y0),
             fixed_depth: 0,
             bare: false,
+            glass: (&[], &[]),
             text: self.text,
         };
         inner.draw_items(items);
@@ -2969,7 +2993,7 @@ impl Ctx<'_> {
             }
         }
         if sigma >= 0.5 {
-            blur_coverage(mask.data_mut(), w, h, sigma);
+            shadows::blur(mask.data_mut(), w, h, sigma);
         }
         if !inset {
             // An outer shadow is drawn outside the border box only (CSS
@@ -3571,7 +3595,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        blur_coverage(&mut cov, w, h, sigma);
+        shadows::blur(&mut cov, w, h, sigma);
         let shaped = self.shape_clipped(clip, area);
         if shaped && !self.ensure_mask(clip) {
             return;
@@ -5532,23 +5556,14 @@ pub(crate) fn apply_filters(
             ref op => {
                 let m = color_matrix(op);
                 for p in buf.chunks_exact_mut(4) {
-                    let a = p[3];
-                    if a == 0 {
-                        continue;
-                    }
-                    let af = f32::from(a) / 255.0;
-                    let (r, g, b) = (
-                        f32::from(p[0]) / 255.0 / af,
-                        f32::from(p[1]) / 255.0 / af,
-                        f32::from(p[2]) / 255.0 / af,
-                    );
+                    // (Of premultiplied values only the constant part of the
+                    // matrix has to be multiplied.)
+                    let [r, g, b, a] = [p[0], p[1], p[2], p[3]].map(f32::from);
                     let out = |row: [f32; 4]| {
-                        let v = row[0] * r + row[1] * g + row[2] * b + row[3];
-                        (v.clamp(0.0, 1.0) * af * 255.0).round() as u8
+                        let v = row[0] * r + row[1] * g + row[2] * b + row[3] * a;
+                        (v.clamp(0.0, a) + 0.5) as u8
                     };
-                    p[0] = out(m[0]);
-                    p[1] = out(m[1]);
-                    p[2] = out(m[2]);
+                    (p[0], p[1], p[2]) = (out(m[0]), out(m[1]), out(m[2]));
                 }
             }
         }
@@ -5835,7 +5850,7 @@ fn color_matrix(op: &FilterOp) -> [[f32; 4]; 3] {
     }
 }
 
-/// How many pixels per axis [`blur_reduced`] averages into one: what keeps
+/// How many pixels per axis [`Reduced`] averages into one: what keeps
 /// at least 4 samples per standard deviation.
 fn blur_step(sigma: f32) -> usize {
     let mut step = 1;
@@ -5845,75 +5860,128 @@ fn blur_step(sigma: f32) -> usize {
     step
 }
 
-/// [`blur_rgba`] of a wide blur, which leaves nothing smaller than `step`
-/// pixels to see: the average of each `step × step` block is blurred and
-/// interpolated between the block centers.
-fn blur_reduced(buf: &mut [u8], w: usize, h: usize, sigma: f32, step: usize) {
-    if w == 0 || h == 0 {
-        return;
+/// A wide blur of `w`×`h` pixels, which leaves nothing smaller than `step`
+/// of them to see: the average of each `step × step` block is blurred and
+/// interpolated between the block centers. Averages are in 1/256.
+struct Reduced {
+    w: usize,
+    h: usize,
+    sigma: f32,
+    step: usize,
+    /// In blocks.
+    width: usize,
+    height: usize,
+}
+
+impl Reduced {
+    /// `None`: the blur is not wide.
+    fn new(w: usize, h: usize, sigma: f32) -> Option<Reduced> {
+        let step = blur_step(sigma);
+        (step > 1 && w > 0 && h > 0).then(|| Reduced {
+            w,
+            h,
+            sigma,
+            step,
+            width: w.div_ceil(step),
+            height: h.div_ceil(step),
+        })
     }
-    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
-    // Averages in 1/256.
-    let mut small = Vec::with_capacity(sw * sh);
-    let mut sums = vec![[0u32; 4]; sw];
-    for rows in buf.chunks(w * 4 * step) {
-        sums.fill([0; 4]);
-        let height = rows.len() / (w * 4);
-        for row in rows.chunks_exact(w * 4) {
-            for (sum, block) in sums.iter_mut().zip(row.chunks(step * 4)) {
-                for p in block.chunks_exact(4) {
-                    for k in 0..4 {
-                        sum[k] += u32::from(p[k]);
+
+    /// The averages of the blocks that the columns `xs` and rows `ys`, whole
+    /// blocks, make; `row` has these columns of a row.
+    fn average<'r>(
+        &self,
+        xs: Range<usize>,
+        ys: Range<usize>,
+        row: impl Fn(usize) -> &'r [u8],
+        out: &mut [[u16; 4]],
+    ) {
+        let step = self.step;
+        let first = xs.start / step;
+        let mut sums = vec![[0u32; 4]; xs.len().div_ceil(step)];
+        for top in ys.clone().step_by(step) {
+            let rows = top..(top + step).min(ys.end);
+            sums.fill([0; 4]);
+            for y in rows.clone() {
+                let row = &row(y)[..xs.len() * 4];
+                for (sum, block) in sums.iter_mut().zip(row.chunks(step * 4)) {
+                    for p in block.as_chunks::<4>().0 {
+                        for k in 0..4 {
+                            sum[k] += u32::from(p[k]);
+                        }
                     }
                 }
             }
-        }
-        small.extend(sums.iter().enumerate().map(|(i, sum)| {
-            let n = (height * step.min(w - i * step)) as u32;
-            sum.map(|v| (v * 256 / n) as u16)
-        }));
-    }
-    // Averaging and interpolating blur by `step² / 4` already.
-    let step_f = step as f32;
-    let variance = (sigma / step_f).powi(2) - 0.25;
-    // Three boxes of odd widths whose variances add up to it.
-    let ideal = (4.0 * variance + 1.0).sqrt();
-    // (Wider ones change nothing more, and their sums must fit.)
-    let narrow = (((ideal - 1.0) / 2.0) as usize).clamp(1, 4096);
-    let wl = (2 * narrow + 1) as f32;
-    let narrow_boxes = ((12.0 * variance - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0))
-        .round()
-        .clamp(0.0, 3.0) as usize;
-    let mut line = Vec::with_capacity(sw.max(sh));
-    for pass in 0..3 {
-        let r = narrow + usize::from(pass >= narrow_boxes);
-        for y in 0..sh {
-            box_blur_line(&mut small, y * sw, 1, sw, r, &mut line);
-        }
-        for x in 0..sw {
-            box_blur_line(&mut small, x, sw, sh, r, &mut line);
+            let line = &mut out[top / step * self.width + first..];
+            for (i, (sum, out)) in sums.iter().zip(line).enumerate() {
+                let n = (rows.len() * step.min(xs.len() - i * step)) as u32;
+                *out = sum.map(|v| (v * 256 / n) as u16);
+            }
         }
     }
-    // The two samples around pixel `i` and the second one's weight in 1/256.
-    let around = |i: usize, len: usize| {
-        let at = ((i as f32 + 0.5) / step_f - 0.5).clamp(0.0, (len - 1) as f32);
-        let lo = at as usize;
-        (lo, (lo + 1).min(len - 1), ((at - lo as f32) * 256.0) as u32)
-    };
-    let mix = |a: u32, b: u32, t: u32| (a * (256 - t) + b * t) >> 8;
-    let columns: Vec<_> = (0..w).map(|x| around(x, sw)).collect();
-    let mut line = vec![[0u64; 2]; sw];
-    for (y, row) in buf.chunks_exact_mut(w * 4).enumerate() {
-        let (y0, y1, t) = around(y, sh);
-        for (x, out) in line.iter_mut().enumerate() {
-            let (a, b) = (small[y0 * sw + x], small[y1 * sw + x]);
-            *out = paired(std::array::from_fn(|k| {
-                mix(u32::from(a[k]), u32::from(b[k]), t)
-            }));
+
+    fn blur(&self, small: &mut [[u16; 4]]) {
+        let (sw, sh) = (self.width, self.height);
+        // Averaging and interpolating blur by `step² / 4` already.
+        let variance = (self.sigma / self.step as f32).powi(2) - 0.25;
+        // Three boxes of odd widths whose variances add up to it.
+        let ideal = (4.0 * variance + 1.0).sqrt();
+        // (Wider ones change nothing more, and their sums must fit.)
+        let narrow = (((ideal - 1.0) / 2.0) as usize).clamp(1, 4096);
+        let wl = (2 * narrow + 1) as f32;
+        let narrow_boxes = ((12.0 * variance - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0))
+            .round()
+            .clamp(0.0, 3.0) as usize;
+        let mut line = Vec::with_capacity(sw.max(sh));
+        for pass in 0..3 {
+            let r = narrow + usize::from(pass >= narrow_boxes);
+            for y in 0..sh {
+                box_blur_line(small, y * sw, 1, sw, r, &mut line);
+            }
+            for x in 0..sw {
+                box_blur_line(small, x, sw, sh, r, &mut line);
+            }
         }
-        for (p, &(x0, x1, t)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-            *p = between(line[x0], line[x1], t);
+    }
+
+    /// The pixels in the columns `xs` and rows `ys`.
+    fn expand(&self, small: &[[u16; 4]], xs: Range<usize>, ys: Range<usize>, out: &mut [u8]) {
+        let (sw, sh, step) = (self.width, self.height, self.step as f32);
+        // The two samples around pixel `i` and the second one's weight in 1/256.
+        let around = |i: usize, len: usize| {
+            let at = ((i as f32 + 0.5) / step - 0.5).clamp(0.0, (len - 1) as f32);
+            let lo = at as usize;
+            (lo, (lo + 1).min(len - 1), ((at - lo as f32) * 256.0) as u32)
+        };
+        let mix = |a: u32, b: u32, t: u32| (a * (256 - t) + b * t) >> 8;
+        let columns: Vec<_> = xs.map(|x| around(x, sw)).collect();
+        let (Some(first), Some(last)) = (columns.first(), columns.last()) else {
+            return;
+        };
+        let used = first.0..=last.1;
+        let mut line = vec![[0u64; 2]; sw];
+        for (y, row) in ys.zip(out.chunks_exact_mut(columns.len() * 4)) {
+            let (y0, y1, t) = around(y, sh);
+            for x in used.clone() {
+                let (a, b) = (small[y0 * sw + x], small[y1 * sw + x]);
+                line[x] = paired(std::array::from_fn(|k| {
+                    mix(u32::from(a[k]), u32::from(b[k]), t)
+                }));
+            }
+            for (p, &(x0, x1, t)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                *p = between(line[x0], line[x1], t);
+            }
         }
+    }
+
+    /// Blur the rows of `buf`.
+    fn apply(&self, buf: &mut [u8]) {
+        let (w, h) = (self.w, self.h);
+        let mut small = vec![[0; 4]; self.width * self.height];
+        let row = |y: usize| &buf[y * w * 4..(y + 1) * w * 4];
+        self.average(0..w, 0..h, row, &mut small);
+        self.blur(&mut small);
+        self.expand(&small, 0..w, 0..h, buf);
     }
 }
 
@@ -5967,9 +6035,8 @@ fn box_blur_line(
 
 /// Gaussian-ish blur of each channel of a premultiplied RGBA buffer.
 fn blur_rgba(buf: &mut [u8], w: usize, h: usize, sigma: f32) {
-    let step = blur_step(sigma);
-    if step > 1 {
-        return blur_reduced(buf, w, h, sigma, step);
+    if let Some(blur) = Reduced::new(w, h, sigma) {
+        return blur.apply(buf);
     }
     let mut channel = vec![0u8; w * h];
     for k in 0..4 {

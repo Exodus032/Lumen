@@ -81,7 +81,12 @@ record!(Look {
     mixed
 });
 record!(Damage { all, areas });
-record!(Area { rect, fixed, sharp });
+record!(Area {
+    rect,
+    fixed,
+    sharp,
+    item
+});
 
 /// Memory for pixels: its name in the page's process, and its size in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -586,6 +591,7 @@ impl View {
             rect,
             fixed,
             sharp: false,
+            item: 0,
         };
         let areas = match parts {
             None => vec![area(seen)],
@@ -1352,6 +1358,7 @@ mod tests {
                     rect,
                     fixed: false,
                     sharp: false,
+                    item: 0,
                 })
                 .collect(),
         };

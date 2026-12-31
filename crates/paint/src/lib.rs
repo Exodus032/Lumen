@@ -38,7 +38,7 @@ use lumen_common::display::{
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect};
 use lumen_common::image::{DecodedImage, ImageDecoder};
-use lumen_common::layout::LayoutTree;
+use lumen_common::layout::{GeometryTables, LayoutTree};
 use lumen_common::text::TextSystem;
 
 pub use builder::{ACCENT_DARK, ACCENT_LIGHT, DARK_CANVAS};
@@ -136,11 +136,12 @@ impl DisplayListBuilder for Painter {
     fn patch(
         &self,
         tree: &LayoutTree,
+        geometry: &GeometryTables,
         list: &DisplayList,
         roots: &[NodeId],
         repainted: &[Repaint],
     ) -> Option<DisplayList> {
-        builder::patch(tree, list, roots, repainted)
+        builder::patch(tree, geometry, list, roots, repainted)
     }
 }
 
@@ -167,12 +168,15 @@ impl Rasterizer for Painter {
         page: &RasterParams,
         regions: &[Rect],
         moving: &Moving<'_>,
-    ) {
+    ) -> Vec<Rect> {
         if let Some(remote) = &list.remote {
-            return (regions.iter()).for_each(|&dest| remote.paint(target, &page.part(dest)));
+            for &dest in regions {
+                remote.paint(target, &page.part(dest));
+            }
+            return Vec::new();
         }
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        raster::rasterize_moving(&mut scratch, list, text, target, page, regions, moving);
+        raster::rasterize_moving(&mut scratch, list, text, target, page, regions, moving)
     }
 
     fn rest(&self) {

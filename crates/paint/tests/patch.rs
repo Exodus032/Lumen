@@ -11,7 +11,8 @@ use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Rect, Size};
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::{
-    Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
+    Fragment, FragmentId, FragmentKind, GeometryTables, LayoutTree, PositionedGlyph, TextFragment,
+    Widget,
 };
 use lumen_common::style::{
     BlendMode, BorderStyle, Color, ColorStop, ComputedStyle, CornerRadius, Display, FilterOp,
@@ -557,7 +558,9 @@ fn patched_list_equals_fresh_build() {
             cases += usize::from(repainted.is_empty());
             let tree = flatten(&doc);
             let fresh = fresh_build(&painter, &tree);
-            if let Some(work) = painter.patch(&tree, &list, &roots, &repainted) {
+            if let Some(work) =
+                painter.patch(&tree, &GeometryTables::default(), &list, &roots, &repainted)
+            {
                 if repainted.is_empty() {
                     patched_count += 1;
                 } else {
@@ -620,7 +623,13 @@ fn patchable() -> (Spec, Spec, Vec<NodeId>) {
         };
         let list = painter.build(&flatten(&doc));
         if painter
-            .patch(&flatten(&edited), &list, &[root], &[])
+            .patch(
+                &flatten(&edited),
+                &GeometryTables::default(),
+                &list,
+                &[root],
+                &[],
+            )
             .is_some()
         {
             return (doc, edited, vec![root]);
@@ -643,19 +652,31 @@ fn declines_lists_it_did_not_paint_last() {
     }
     .document();
     let _ = painter.build(&flatten(&other));
-    assert!(painter.patch(&new_tree, &list, &roots, &[]).is_none());
+    assert!(
+        painter
+            .patch(&new_tree, &GeometryTables::default(), &list, &roots, &[])
+            .is_none()
+    );
 
     // Nothing was built on this thread.
     let list = painter.build(&flatten(&doc));
     let declined = std::thread::scope(|s| {
-        s.spawn(|| painter.patch(&new_tree, &list, &roots, &[]).is_none())
-            .join()
-            .unwrap()
+        s.spawn(|| {
+            painter
+                .patch(&new_tree, &GeometryTables::default(), &list, &roots, &[])
+                .is_none()
+        })
+        .join()
+        .unwrap()
     });
     assert!(declined);
 
     // A root without a fragment.
     let list = painter.build(&flatten(&doc));
     let gone = [NodeId::from_index(999_999)];
-    assert!(painter.patch(&new_tree, &list, &gone, &[]).is_none());
+    assert!(
+        painter
+            .patch(&new_tree, &GeometryTables::default(), &list, &gone, &[])
+            .is_none()
+    );
 }

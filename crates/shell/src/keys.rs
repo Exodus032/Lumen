@@ -567,7 +567,11 @@ mod tests {
             (ch("T"), ctrl_shift, Route::Shell(Action::ReopenTab)),
             (ch("t"), ctrl, Route::Shell(Action::NewTab)),
             (ch("R"), ctrl_shift, Route::Shell(Action::HardReload)),
-            (Key::Named(NamedKey::F5), ctrl, Route::Shell(Action::HardReload)),
+            (
+                Key::Named(NamedKey::F5),
+                ctrl,
+                Route::Shell(Action::HardReload),
+            ),
             (
                 Key::Named(NamedKey::F5),
                 shift,

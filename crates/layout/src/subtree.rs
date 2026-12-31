@@ -29,6 +29,8 @@
 //!
 //! [`LayoutEngine::relayout_subtrees`]: lumen_common::layout::LayoutEngine::relayout_subtrees
 
+use std::sync::Arc;
+
 use lumen_common::dom::{Document, Namespace, NodeId as DomId};
 use lumen_common::geom::EdgeSizes;
 use lumen_common::layout::{
@@ -373,6 +375,8 @@ const MAX_TRIES: usize = 4;
 
 /// Changes in more places than this are not looked at one by one.
 const MAX_PATCHES: usize = 128;
+/// Patches of more fragments are not compared with what was there.
+const MAX_COMPARED: usize = 32;
 
 /// Bring `tree` up to date after the changes `dirty`: each change that lies
 /// inside a recorded box whose relayout leaves everything outside it as it
@@ -455,13 +459,35 @@ fn relayout(
         .collect();
     drop(keeper);
     let within = done.iter().map(|d| d.0).collect();
+    // (A clock writes the time it already shows: nobody has to look again.)
+    let mut same = true;
     for (el, range, mut out) in done {
         let records = std::mem::take(&mut out.records);
-        let gone = splice(tree, range, out);
+        same &= range.len() <= MAX_COMPARED
+            && out.frags.len() == range.len()
+            && out.grid_tracks.is_empty();
+        let old = same.then(|| tree.fragments[range.clone()].to_vec());
+        let gone = splice(tree, range.clone(), out);
+        same = old.is_some_and(|old| old.iter().zip(&tree.fragments[range]).all(alike));
         memo.update(doc, &gone, Some(el), records);
+    }
+    if same {
+        return Relayout::Same;
     }
     emit::measure(tree, input.viewport);
     Relayout::Within(within)
+}
+
+/// Whether two fragments differ in nothing but the text node they show.
+fn alike((a, b): (&Fragment, &Fragment)) -> bool {
+    let text = matches!(a.kind, FragmentKind::Text(_));
+    (a.node == b.node || text && a.node.is_some() == b.node.is_some())
+        && a.rect == b.rect
+        && a.sub == b.sub
+        && a.children == b.children
+        && (&a.border, &a.padding, &a.margin) == (&b.border, &b.padding, &b.margin)
+        && a.kind == b.kind
+        && (Arc::ptr_eq(&a.style, &b.style) || a.style == b.style)
 }
 
 /// The patches for `roots` (disjoint subtrees), or `None` if some change

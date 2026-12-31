@@ -39,7 +39,8 @@ use std::vec::IntoIter;
 use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect, Size};
-use lumen_common::layout::{Fragment, FragmentKind, LayoutTree};
+use lumen_common::layout::{Fragment, FragmentKind, GeometryTables, LayoutTree};
+use lumen_common::planes::Planes;
 use lumen_common::style::{BackgroundClip, BlendMode, Color, Float, Position};
 
 use super::{
@@ -204,6 +205,7 @@ fn signature(items: &[DisplayItem]) -> u64 {
 /// `DisplayListBuilder::patch` for `lumen-paint`; see the module docs.
 pub(crate) fn patch(
     tree: &LayoutTree,
+    geometry: &GeometryTables,
     list: &DisplayList,
     roots: &[NodeId],
     repainted: &[Repaint],
@@ -211,7 +213,7 @@ pub(crate) fn patch(
     let Some(table) = LAST.with(|l| l.borrow_mut().take()) else {
         decline!("no table");
     };
-    let Some((builder, plan)) = plan(&table, tree, list, roots, repainted) else {
+    let Some((builder, plan)) = plan(&table, (tree, geometry), list, roots, repainted) else {
         decline!("{} roots, {repainted:?}", roots.len());
     };
     let (list, table) = apply(table, builder, plan, list);
@@ -262,7 +264,7 @@ struct Plan {
 /// builder for them; `None` when the patch cannot be exact.
 fn plan<'t>(
     table: &Table,
-    tree: &'t LayoutTree,
+    (tree, geometry): (&'t LayoutTree, &'t GeometryTables),
     list: &DisplayList,
     roots: &[NodeId],
     repainted: &[Repaint],
@@ -272,7 +274,7 @@ fn plan<'t>(
         decline!();
     }
     let n = tree.fragments.len();
-    let mut b = Builder::new(tree, root);
+    let mut b = Builder::new(tree, root, geometry);
 
     // Each root's first (pre-order: its box) fragment.
     let mut first: Vec<Option<u32>> = vec![None; roots.len()];
@@ -317,12 +319,12 @@ fn plan<'t>(
         *n = (n.0 | r.restacked, n.1 & r.own);
     }
     // A scene paints as a whole: planes change places with their depth.
-    let scenes = b.planes.as_ref().map_or(0, |p| p.scene_count());
+    let scenes = b.planes.map_or(0, Planes::scene_count);
     if scenes != table.scenes {
         decline!();
     }
     for path in &mut found {
-        let planes = b.planes.as_ref().filter(|_| scenes > 0);
+        let planes = b.planes.filter(|_| scenes > 0);
         let root = planes.and_then(|p| path.iter().position(|&i| p.scene_of(i).is_some()));
         if let Some(k) = root {
             path.truncate(k + 1);
@@ -370,7 +372,7 @@ fn plan<'t>(
             path.pop();
         }
         if scenes > 0
-            && let Some(planes) = &b.planes
+            && let Some(planes) = b.planes
             && let Some(k) = path.iter().position(|&i| planes.scene_of(i).is_some())
         {
             path.truncate(k + 1);
@@ -1058,7 +1060,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         DisplayList::new(Size::new(0.0, 0.0), Color::TRANSPARENT),
     );
     // `plan` saw as many scenes as before.
-    let scenes = s.b.planes.as_ref().map_or(0, |p| p.scene_count());
+    let scenes = s.b.planes.map_or(0, Planes::scene_count);
     let table = Table::new(&list, frags, units, pushes, scenes);
     (list, table)
 }

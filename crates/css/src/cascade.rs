@@ -513,6 +513,35 @@ struct Matches {
     /// The parent's custom properties and what the rules make of them,
     /// unless they read attributes or siblings.
     customs: Option<(Arc<CustomMap>, Arc<CustomMap>)>,
+    /// The style without the animations, if only these change it.
+    before: Option<Arc<Before>>,
+}
+
+/// An element whose animations set nothing but [`moves_only`]: its style as
+/// far as it is without them, for the next frame, and what it was made of.
+struct Before {
+    parent: Option<Arc<ComputedStyle>>,
+    above: Aux,
+    customs: Arc<CustomMap>,
+    aux: Aux,
+    cq: Option<(f32, f32)>,
+    /// See [`Ctx::runs`].
+    runs: Runs,
+    size_dep: bool,
+    style: ComputedStyle,
+    flags: Flags,
+    /// What values of the keyframes, by address (`runs` holds them), come to.
+    values: Known,
+}
+
+type Known = std::sync::Mutex<Vec<(usize, Option<MotionValue>)>>;
+
+/// The keyframes of the running animations; whether there are transitions.
+type Runs = (Vec<Arc<[Keyframe]>>, bool);
+
+/// Nothing else of a style depends on it.
+fn moves_only(prop: MotionProp) -> bool {
+    prop == MotionProp::Opacity || prop.transform_part().is_some()
 }
 
 fn sheet_key(sheets: &[&Sheet]) -> Vec<usize> {
@@ -977,6 +1006,7 @@ pub(crate) fn run(
         matches: RefCell::new(matches),
         reuse: Cell::new(false),
         keep: Cell::new(false),
+        quick: Cell::new(false),
         conditional: Cell::new(false),
     };
     if incremental
@@ -1651,8 +1681,14 @@ impl<'a> Traversal<'a> {
                 }
             }
         }
-        let mut stack: Vec<Frame> = doc
+        let mut stack: Vec<Frame> = if self.tick {
+            self.outermost_marked(styles, &dirty_below)
+        } else {
+            Vec::new()
+        };
+        let whole = doc
             .children(doc.root())
+            .filter(|_| !self.tick)
             .map(|id| Frame {
                 id,
                 depth: 0,
@@ -1662,8 +1698,8 @@ impl<'a> Traversal<'a> {
                 parent_aux: NameSet::NONE,
                 force: force_all,
                 visited: false,
-            })
-            .collect();
+            });
+        stack.extend(whole);
         stack.reverse();
         let mut children = Vec::new();
         let counted = lumen_common::tally::start();
@@ -1676,14 +1712,14 @@ impl<'a> Traversal<'a> {
             let Some(el) = doc.element(id) else { continue };
             let parent = f.parent;
             let mark = self.marks.as_ref().map_or(0, |m| m[id.index()]);
-            let old = styles.get(id).cloned();
             let visited = f.visited || is_visited_link(el);
             // Children of an element whose custom properties / grid line
             // names changed depend on them only through `var()`, named grid
             // lines or their own custom properties.
             let reads = f.parent_aux.meets(self.reads(id))
                 || (!f.parent_aux.is_empty() && self.store.contains_key(&id));
-            let need = f.force || f.parent_changed || reads || mark != 0 || old.is_none();
+            let need =
+                f.force || f.parent_changed || reads || mark != 0 || styles.get(id).is_none();
             if !need
                 && f.parent_aux.is_empty()
                 && !dirty_below.get(id.index()).copied().unwrap_or(true)
@@ -1691,6 +1727,7 @@ impl<'a> Traversal<'a> {
                 // Nothing below can change.
                 continue;
             }
+            let old = styles.get(id).cloned();
             while path.last().is_some_and(|&(n, _)| Some(n) != parent) {
                 path.pop();
             }
@@ -1710,7 +1747,7 @@ impl<'a> Traversal<'a> {
             let mut aux_changed = f.parent_aux;
             let mut child_force = f.force || mark & D_SUBTREE != 0;
             // (Pseudo-elements that are nodes match with their element.)
-            let generated_force = need && doc.has_flat_tree();
+            let mut generated_force = need && doc.has_flat_tree();
             let style = if need {
                 let paux = match parent {
                     Some(p) => self.aux_of(p),
@@ -1736,6 +1773,8 @@ impl<'a> Traversal<'a> {
                     &paux,
                     visited,
                 );
+                let quick = self.ctx.quick.get();
+                generated_force &= !quick;
                 if let Some(old) = old.as_ref().filter(|_| new.display == Display::None)
                     && hides_later(id, old, &new, &mut motion.borrow_mut())
                 {
@@ -1765,7 +1804,8 @@ impl<'a> Traversal<'a> {
                     }
                     self.ctx.root_line_height.set(lh);
                 }
-                if !self.ctx.typed_customs.is_empty()
+                if !quick
+                    && !self.ctx.typed_customs.is_empty()
                     && let Some(items) = new.transitions.as_deref()
                     && old.as_ref().is_some_and(|o| o.display != Display::None)
                 {
@@ -1829,8 +1869,15 @@ impl<'a> Traversal<'a> {
                         new
                     }
                 };
-                self.update_pseudo(id, el, f.tree, &style, &aux, styles);
-                if self.ctx.box_rules || style.appearance == Appearance::Base || doc.has_flat_tree()
+                // (What moves an element is not inherited.)
+                let quick = quick && !changed;
+                if !quick || motion.borrow().has_pseudo(id) {
+                    self.update_pseudo(id, el, f.tree, &style, &aux, styles);
+                }
+                if !quick
+                    && (self.ctx.box_rules
+                        || style.appearance == Appearance::Base
+                        || doc.has_flat_tree())
                 {
                     let kinds = self.ctx.box_kinds(id, el, f.tree, &style, styles);
                     if !kinds.is_empty() || !doc.generated(id).is_empty() {
@@ -1839,7 +1886,9 @@ impl<'a> Traversal<'a> {
                 }
                 let reads = self.ctx.reads.get();
                 self.set_reads(id, reads);
-                if self.ctx.tree_dep.get() {
+                if quick {
+                    // (These were noted with the whole style.)
+                } else if self.ctx.tree_dep.get() {
                     self.tree_deps.insert(id);
                 } else if !self.tree_deps.is_empty() {
                     self.tree_deps.remove(&id);
@@ -1854,7 +1903,12 @@ impl<'a> Traversal<'a> {
             } else {
                 old.expect("checked above")
             };
-            if style.display != Display::None && f.depth < MAX_DEPTH {
+            let below = changed
+                || child_force
+                || generated_force
+                || !aux_changed.is_empty()
+                || dirty_below.get(id.index()).copied().unwrap_or(true);
+            if (below || !self.tick) && style.display != Display::None && f.depth < MAX_DEPTH {
                 children.clear();
                 element_children(doc, id, &mut children);
                 if !children.is_empty() {
@@ -1895,6 +1949,44 @@ impl<'a> Traversal<'a> {
                 format!("elements styled from {name}.{class} (mark {mark}, variables {vars})")
             });
         }
+    }
+
+    /// The styled elements with a mark and none above them, in tree order:
+    /// where a tick, which changes nothing else, begins.
+    fn outermost_marked(&self, styles: &StyleMap, dirty_below: &[bool]) -> Vec<Frame> {
+        let doc = self.ctx.doc;
+        let marks = self.marks.as_deref().unwrap_or_default();
+        let marked = |id: NodeId| marks.get(id.index()).is_some_and(|&m| m != 0);
+        let mut out = Vec::new();
+        for (i, _) in marks.iter().enumerate().filter(|(_, m)| **m != 0) {
+            let id = NodeId::from_index(i);
+            if doc.element(id).is_none() || styles.get(id).is_none() {
+                continue;
+            }
+            let (mut depth, mut visited, mut inside) = (0, false, false);
+            let mut above = parent_element(doc, id);
+            while let Some(a) = above {
+                depth += 1;
+                inside |= marked(a);
+                visited |= doc.element(a).is_some_and(is_visited_link);
+                above = parent_element(doc, a);
+            }
+            if inside {
+                continue;
+            }
+            out.push(Frame {
+                id,
+                depth,
+                parent: parent_element(doc, id),
+                tree: doc.containing_shadow_root(id),
+                parent_changed: false,
+                parent_aux: NameSet::NONE,
+                force: false,
+                visited,
+            });
+        }
+        debug_assert!(out.is_empty() || !dirty_below.is_empty());
+        out
     }
 
     /// Record `id`'s recomputed aux data (its parent's is `paux`) in the
@@ -3160,6 +3252,8 @@ struct Ctx<'a> {
     /// it is to be kept there.
     reuse: Cell<bool>,
     keep: Cell<bool>,
+    /// The style of the element at hand came from its [`Before`].
+    quick: Cell<bool>,
     /// Whether a rule matches that was looked at depends on more than what
     /// marks an element when it changes: on custom properties around it, on
     /// what is in the top layer.
@@ -3739,6 +3833,13 @@ impl<'a> Ctx<'a> {
         STYLED.with(|c| c.set(c.get() + 1));
         self.has_starting.set(false);
         self.tree_dep.set(false);
+        self.quick.set(false);
+        if self.keep.get()
+            && !self.starting.get()
+            && let Some(found) = self.moved_on(id, el, styles, parent, paux)
+        {
+            return found;
+        }
         if !Arc::ptr_eq(&self.query_customs.borrow(), &paux.customs) {
             *self.query_customs.borrow_mut() = paux.customs.clone();
         }
@@ -3767,6 +3868,7 @@ impl<'a> Ctx<'a> {
                         pseudos: None,
                         starting: self.has_starting.get(),
                         customs: None,
+                        before: None,
                     };
                     self.matches.borrow_mut().insert(id, matches);
                 }
@@ -3839,7 +3941,11 @@ impl<'a> Ctx<'a> {
         let is_root = self.doc.node(id).parent() == Some(NodeId::ROOT);
         let parent_style: &ComputedStyle = parent.map_or(initial_style(), |p| p.told());
         let grid_parent = paux.grid.as_deref();
-        let (mut style, grid) = Builder::new(
+        let painted_parent = parent.filter(|p| p.unvisited.is_some());
+        let runs = (animated && keep && visited_buf.is_none() && painted_parent.is_none())
+            .then(|| self.runs(id.into()))
+            .flatten();
+        let mut builder = Builder::new(
             parent_style,
             is_root,
             self,
@@ -3849,8 +3955,12 @@ impl<'a> Ctx<'a> {
             None,
             grid_parent,
             cq,
-        )
-        .build(&matched);
+        );
+        builder.keep = runs.is_some();
+        builder.build_only(&matched);
+        let before = builder.before.take();
+        let own_customs = customs.clone();
+        let (mut style, grid) = builder.finish();
         self.position_tries(&mut style, |block| {
             let mut matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
             matched.push(Matched {
@@ -3875,7 +3985,6 @@ impl<'a> Ctx<'a> {
             self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq, id);
         }
         // The colors in a visited link: painted, never told to scripts.
-        let painted_parent = parent.filter(|p| p.unvisited.is_some());
         if visited_buf.is_some() || painted_parent.is_some() {
             let vbuf = visited_buf.as_ref().unwrap_or(&buf);
             let vmatched = self.matched(vbuf, hints.as_ref(), inline_block.as_ref());
@@ -3928,7 +4037,108 @@ impl<'a> Ctx<'a> {
             self.cache.insert(k, (style.clone(), aux.clone(), sized));
         }
         self.size_dep.set(self.size_dep.get() || matching_sized);
+        if let (Some(runs), Some(before)) = (runs, before)
+            && !self.tree_dep.get()
+            && (style.anchor.is_none() || self.tries.is_empty())
+            && let Some(m) = self.matches.borrow_mut().get_mut(&id)
+        {
+            let (style, flags) = *before;
+            m.before = Some(Arc::new(Before {
+                parent: parent.cloned(),
+                above: paux.clone(),
+                customs: own_customs,
+                aux: aux.clone(),
+                cq,
+                runs,
+                size_dep: self.size_dep.get(),
+                style,
+                flags,
+                values: Known::default(),
+            }));
+        }
         (style, aux)
+    }
+
+    /// The running animations of `subject`; `None` if they set more than
+    /// [`moves_only`].
+    fn runs(&self, subject: Subject) -> Option<Runs> {
+        let motion = self.motion.borrow();
+        let named = motion.anims.get(&subject).into_iter().flatten();
+        let mut all: Vec<Arc<[Keyframe]>> = Vec::new();
+        for a in named {
+            all.push(self.keyframes.get(&*a.name)?.frames.clone());
+        }
+        let scripted = motion.scripted.get(&subject).into_iter().flatten();
+        all.extend(scripted.map(|s| s.frames.clone()));
+        let blocks = all.iter().flat_map(|f| f.iter()).map(|f| &f.block);
+        let mut moves = blocks.map(|b| {
+            b.customs.is_empty()
+                && b.others.is_empty()
+                && (b.decls.iter()).all(|d| motion_prop_for(d.prop).is_some_and(moves_only))
+        });
+        let trans = motion.trans.get(&subject);
+        let still = trans
+            .into_iter()
+            .flatten()
+            .all(|t| moves_only(t.prop) && t.progress(motion.now).is_some());
+        (moves.all(|m| m) && still).then_some((all, trans.is_some()))
+    }
+
+    /// The style of `id` from what it is without its animations, if nothing
+    /// but these changed since the last frame.
+    fn moved_on(
+        &self,
+        id: NodeId,
+        el: &ElementData,
+        styles: &StyleMap,
+        parent: Option<&Arc<ComputedStyle>>,
+        paux: &Aux,
+    ) -> Option<(Arc<ComputedStyle>, Aux)> {
+        let before = self.matches.borrow().get(&id)?.before.clone()?;
+        let same = |a: &Option<Arc<GridNames>>, b: &Option<Arc<GridNames>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let cq = self.cq_ref(styles, id);
+        let (runs, trans) = self.runs(id.into())?;
+        let fits = match (&before.parent, parent) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        } && Arc::ptr_eq(&before.above.customs, &paux.customs)
+            && same(&before.above.grid, &paux.grid)
+            && before.cq == cq
+            && before.runs.1 == trans
+            && before.runs.0.len() == runs.len()
+            && (before.runs.0.iter().zip(&runs)).all(|(a, b)| Arc::ptr_eq(a, b));
+        if !fits {
+            return None;
+        }
+        let mut b = Builder {
+            parent: parent.map_or(initial_style(), |p| p.told()),
+            is_root: self.doc.node(id).parent() == Some(NodeId::ROOT),
+            ctx: self,
+            customs: &before.customs,
+            id,
+            el,
+            pseudo: None,
+            parent_grid: paux.grid.as_deref(),
+            s: before.style.clone(),
+            f: before.flags.clone(),
+            used_attr: Cell::new(false),
+            cq,
+            only_colors: false,
+            keep: false,
+            before: None,
+            values: Some(&before.values),
+        };
+        let playing = b.playing();
+        b.apply_motion(&playing);
+        self.reads.set(NameSet::ALL);
+        self.size_dep.set(before.size_dep);
+        self.quick.set(true);
+        Some((Arc::new(b.finish().0), before.aux.clone()))
     }
 
     /// Pseudo-element styles of `id` that exist per the `StyleMap`
@@ -4774,6 +4984,7 @@ impl CustomResolver<'_> {
 // ---------------------------------------------------------------------------
 
 /// Per-element state not representable in `ComputedStyle` while building it.
+#[derive(Clone)]
 struct Flags {
     /// Border color sides still at their initial `currentColor`.
     border_color_current: [bool; 4],
@@ -4831,6 +5042,11 @@ struct Builder<'b, 'a> {
     /// Only the colors `:visited` may set are wanted: nothing of it is
     /// noted for animations and transitions.
     only_colors: bool,
+    /// Wanted: the style before the animations.
+    keep: bool,
+    before: Option<Box<(ComputedStyle, Flags)>>,
+    /// See [`Before::values`].
+    values: Option<&'b Known>,
 }
 
 /// `style` painted in the colors of `visited`.
@@ -5548,6 +5764,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             used_attr: Cell::new(false),
             cq,
             only_colors: false,
+            keep: false,
+            before: None,
+            values: None,
         }
     }
 
@@ -5864,6 +6083,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             && !NATIVE_LOOK_PROPS
                 .iter()
                 .any(|&p| matches!(winners[p as usize], Some((_, origin, _)) if origin > 0));
+        if self.keep {
+            self.before = Some(Box::new((self.s.clone(), self.f.clone())));
+        }
         self.apply_motion(&playing);
     }
 
@@ -6721,7 +6943,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             let own = || self.own_motion_value(mprop, false);
             let value = |v: Option<(&Value, bool)>| match v {
                 Some((v, add)) => {
-                    let v = self.motion_keyframe_value(prop, mprop, v)?;
+                    let v = self.known_keyframe_value(prop, mprop, v)?;
                     if add { own()?.plus(v) } else { Some(v) }
                 }
                 None => own(),
@@ -6734,6 +6956,26 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         }
         out
+    }
+
+    /// [`Self::motion_keyframe_value`], found out once.
+    fn known_keyframe_value(
+        &self,
+        prop: Prop,
+        mprop: MotionProp,
+        v: &Value,
+    ) -> Option<MotionValue> {
+        let Some(values) = self.values else {
+            return self.motion_keyframe_value(prop, mprop, v);
+        };
+        let at = std::ptr::from_ref(v) as usize;
+        let mut values = values.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, value)) = values.iter().find(|(a, _)| *a == at) {
+            return value.clone();
+        }
+        let value = self.motion_keyframe_value(prop, mprop, v);
+        values.push((at, value.clone()));
+        value
     }
 
     /// A keyframe declaration's value as an interpolable value.
@@ -9682,6 +9924,49 @@ mod tests {
     /// The frames of an animation use the rules matched for the first one,
     /// until something else changes what matches; and always compute what a
     /// style from scratch is.
+    #[test]
+    fn frames_of_moving_elements_are_as_styled_anew() {
+        let css = "@property --t { syntax: '<length>'; inherits: true; initial-value: 0px } \
+             @keyframes go { from { transform: translateX(var(--far)) rotate(0deg); opacity: 0 } \
+               50% { opacity: var(--half) } to { transform: scale(2); opacity: 1 } } \
+             @keyframes hue { to { background-color: lime } } \
+             :root { --far: 5em; --half: .8; --t: 2em } \
+             #x { font-size: 20px; animation: go 1s linear both; border: 1px solid; margin: 1em; \
+                  scale: 1.5; transition: opacity 1s } \
+             #x.late { animation: go 1s linear, hue 1s linear } \
+             #x::before { content: 'a'; opacity: inherit; width: 3em } #x i { opacity: inherit }";
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        for class in ["", "late"] {
+            // Frame by frame and at once: the same.
+            let at = |steps: &[u64]| {
+                advance(0);
+                let (engine, mut doc, sheets, x) = motion_fixture(css);
+                doc.set_attribute(x, "class", class);
+                let input = motion_input(&doc, &sheets, &media);
+                let mut map = engine.compute_styles(&input);
+                engine.tick_motion(&input, &mut map, None);
+                for &ms in steps {
+                    advance(ms);
+                    engine.tick_motion(&input, &mut map, None);
+                }
+                let of = |s: &Arc<ComputedStyle>| (**s).clone();
+                let before = map.pseudo(x, PseudoElement::Before).map(of);
+                (of(map.get(x).unwrap()), before)
+            };
+            let stepped = at(&[100, 100, 150, 250, 300]);
+            assert_eq!(stepped, at(&[900]), "{class}");
+            assert!(stepped.0.opacity > 0.9 && stepped.0.transform.is_some());
+            // Over: what is left is the style with the last keyframe.
+            assert_eq!(at(&[500, 400, 200, 100]), at(&[1200]), "{class}");
+        }
+    }
+
     #[test]
     fn frames_match_rules_once() {
         advance(0);

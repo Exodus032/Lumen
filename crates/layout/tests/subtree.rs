@@ -167,7 +167,7 @@ impl Page {
             assert_eq!(self.tree, before, "a refusal must leave the tree untouched");
             self.tree = full;
         }
-        matches!(done, Relayout::Within(_))
+        matches!(done, Relayout::Within(_) | Relayout::Same)
     }
 }
 
@@ -523,4 +523,33 @@ fn in_flow_relayout_refuses_what_crosses_the_box() {
         ".m { columns: 2 }",
         &format!(r#"<div class="m">{item}</div>"#),
     );
+}
+
+#[test]
+fn the_same_text_written_again_changes_nothing() {
+    let mut page = Page::load(
+        "<!doctype html><style>#c { position: absolute; width: 90.5px }</style>\
+         <p>before <div id=c><span id=t>0:05</span></div><p>after",
+    );
+    let write = |page: &mut Page, text: &str| {
+        let t = page.el("t");
+        let old = page.doc.children(t).next().unwrap();
+        page.doc.detach(old);
+        page.doc.append_text(t, text);
+        page.styles = styles(&page.doc);
+        let images = ImageMap::new();
+        let input = input(&page.doc, &page.styles, &images);
+        let dirty = LayoutDirty {
+            roots: &[t],
+            touched: None,
+        };
+        let done = TaffyLayout::new().relayout_subtrees(&input, &mut page.tree, dirty);
+        // (The text node is the new one all the same.)
+        assert_eq!(page.tree, TaffyLayout::new().layout(&input));
+        done
+    };
+    assert_eq!(write(&mut page, "0:05"), Relayout::Same);
+    assert!(matches!(write(&mut page, "0:06"), Relayout::Within(_)));
+    assert!(matches!(write(&mut page, "10:06"), Relayout::Within(_)));
+    assert_eq!(write(&mut page, "10:06"), Relayout::Same);
 }
