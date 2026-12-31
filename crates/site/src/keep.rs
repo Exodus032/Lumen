@@ -3,6 +3,7 @@
 //! asks ([`Remote`]), the browser looks whether it may, and answers
 //! ([`Keeper`]).
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::Range;
@@ -18,6 +19,7 @@ use lumen_common::spelling::{self, Spelling};
 
 use crate::fetch::{Bytes, RemoteFetcher};
 use crate::guard::{Site, speaks_for};
+use crate::live::{Shelf, Tap, Taps};
 use crate::{choice, plain, record};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -48,6 +50,12 @@ pub enum Want {
         timeout: Option<Duration>,
     },
     Devices,
+    /// Say when a device comes or goes ([`crate::live::Live::Devices`]).
+    WatchDevices,
+    /// What this camera offers.
+    Formats(String),
+    /// Open a camera or microphone.
+    Capture(CaptureRequest),
     Clipboard,
     /// Its files are named after this origin too.
     Know(String),
@@ -93,6 +101,9 @@ choice!(Want {
     13 => Misspelled(a),
     14 => Meant(a),
     15 => Learn(a),
+    16 => WatchDevices,
+    17 => Formats(a),
+    18 => Capture(a),
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +112,8 @@ pub enum Got {
     State(PermissionState),
     Position(Result<Position, GeoError>),
     Devices(Vec<MediaDevice>),
+    Formats(Vec<CameraFormat>),
+    Tap(Tap),
     Text(Option<String>),
     Bytes(Bytes),
     Files(Vec<FileEntry>),
@@ -124,6 +137,8 @@ choice!(Got {
     9 => Failed(a),
     10 => Ranges(a),
     11 => Words(a),
+    12 => Formats(a),
+    13 => Tap(a),
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,7 +189,7 @@ choice!(SiteEvent {
 // --- the site's process ------------------------------------------------------
 
 /// Everything the browser keeps, asked for over the pipe.
-pub struct Remote(pub Arc<RemoteFetcher>);
+pub struct Remote(pub Arc<RemoteFetcher>, pub Arc<Taps>);
 
 impl Remote {
     fn file(&self, want: Want) -> io::Result<Got> {
@@ -289,6 +304,33 @@ impl DeviceServices for Remote {
         self.0.want(Want::Devices, Box::new(then));
     }
 
+    fn camera_formats(&self, id: &str, done: FormatsCallback) {
+        let then = move |got| match got {
+            Got::Formats(formats) => done(formats),
+            _ => done(Vec::new()),
+        };
+        self.0.want(Want::Formats(id.to_owned()), Box::new(then));
+    }
+
+    fn capture(&self, request: CaptureRequest, done: CaptureCallback) {
+        let taps = Arc::clone(&self.1);
+        let then = move |got| match got {
+            Got::Tap(tap) => done(Ok(taps.source(tap))),
+            Got::Failed(why) => done(Err(why)),
+            _ => done(Err("capture is not available".to_owned())),
+        };
+        self.0.want(Want::Capture(request), Box::new(then));
+    }
+
+    fn watch_media_devices(
+        &self,
+        changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Any + Send>> {
+        let guard = self.1.watch(changed);
+        self.0.want(Want::WatchDevices, Box::new(drop));
+        Some(guard)
+    }
+
     fn read_clipboard(&self, done: ClipboardCallback) {
         let then = move |got| match got {
             Got::Text(text) => done(text),
@@ -369,6 +411,9 @@ pub struct Keeper {
     stores: Option<Stores>,
     speakers: Speakers,
     answer: Arc<dyn Fn(u64, Got) + Send + Sync>,
+    shelf: Arc<Shelf>,
+    /// The process is told of new devices as long as this is there.
+    watch: Mutex<Option<Box<dyn Any + Send>>>,
     /// Work on files, in its order, on a thread of its own.
     files: Mutex<Option<Sender<(u64, Want)>>>,
 }
@@ -382,12 +427,15 @@ impl Keeper {
         stores: Option<Stores>,
         speakers: Speakers,
         answer: Arc<dyn Fn(u64, Got) + Send + Sync>,
+        shelf: Arc<Shelf>,
     ) -> Keeper {
         Keeper {
             site,
             stores,
             speakers,
             answer,
+            shelf,
+            watch: Mutex::default(),
             files: Mutex::default(),
         }
     }
@@ -463,6 +511,44 @@ impl Keeper {
                     done(Got::Devices(devices));
                 };
                 stores.devices.media_devices(Box::new(then));
+            }
+            Want::WatchDevices => {
+                let mut watch = lock(&self.watch);
+                if watch.is_none() {
+                    let shelf = Arc::downgrade(&self.shelf);
+                    let changed = move || {
+                        if let Some(shelf) = shelf.upgrade() {
+                            shelf.devices_changed();
+                        }
+                    };
+                    *watch = stores.devices.watch_media_devices(Arc::new(changed));
+                }
+                done(Got::Done);
+            }
+            Want::Formats(id) => {
+                if !self.granted(stores, PermissionName::Camera) {
+                    return done(Got::Formats(Vec::new()));
+                }
+                let then = move |formats| done(Got::Formats(formats));
+                stores.devices.camera_formats(&id, Box::new(then));
+            }
+            Want::Capture(request) => {
+                let name = match &request {
+                    CaptureRequest::Camera { .. } => PermissionName::Camera,
+                    CaptureRequest::Microphone { .. } => PermissionName::Microphone,
+                };
+                if !self.granted(stores, name) {
+                    return done(Got::Failed("Permission denied".to_owned()));
+                }
+                let shelf = Arc::downgrade(&self.shelf);
+                let then = move |source: CaptureResult| {
+                    done(match (source, shelf.upgrade()) {
+                        (Ok(source), Some(shelf)) => Got::Tap(shelf.add(&source, true)),
+                        (Err(why), _) => Got::Failed(why),
+                        (Ok(_), None) => Got::Nothing,
+                    });
+                };
+                stores.devices.capture(request, Box::new(then));
             }
             Want::Clipboard => {
                 if !self.granted(stores, PermissionName::ClipboardRead) {
@@ -699,6 +785,9 @@ impl Shelves {
             | Want::NoNotes(_)
             | Want::Position { .. }
             | Want::Devices
+            | Want::WatchDevices
+            | Want::Formats(_)
+            | Want::Capture(_)
             | Want::Clipboard
             | Want::Misspelled(_)
             | Want::Meant(_)
@@ -887,7 +976,8 @@ mod tests {
         // A frame of its site in a page of `top.test`.
         let speakers: Speakers = Arc::new(|_| vec!["https://top.test".to_owned()]);
         let answer = Arc::new(move |_, got| lock(&out).push(got));
-        let keeper = Keeper::new(site, Some(stores), speakers, answer);
+        let shelf = Shelf::new(Arc::new(|_| true), Box::new(|| {}));
+        let keeper = Keeper::new(site, Some(stores), speakers, answer, shelf);
         let ask = |want: Want| {
             keeper.wanted(1, want);
             lock(&said).pop().unwrap()

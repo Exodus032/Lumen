@@ -1752,39 +1752,12 @@ pub(crate) fn subject_keys<'a>(compound: &'a [Simple], keys: &mut Vec<ElementKey
     })
 }
 
-/// The bucket key of a selector (from its subject compound) for rule indexing.
-pub(crate) enum BucketKey<'a> {
-    Id(&'a str),
-    Class(&'a str),
-    Tag(&'a str),
-    Universal,
-}
-
 impl Selector {
     /// The subject compound can match a shadow host (`:host`, `:host()`,
     /// `:host-context()`): only those selectors of a shadow tree's rules
     /// apply to its host.
     pub fn subject_has_host(&self) -> bool {
         self.compounds[0].iter().any(mentions_host)
-    }
-
-    /// Most selective key of the subject compound.
-    pub fn bucket_key(&self) -> BucketKey<'_> {
-        let subject = &self.compounds[0];
-        let mut key = BucketKey::Universal;
-        for s in subject.iter() {
-            match s {
-                Simple::Id(id) => return BucketKey::Id(id),
-                Simple::Class(c) if !matches!(key, BucketKey::Class(_)) => {
-                    key = BucketKey::Class(c)
-                }
-                Simple::Tag { lower, .. } if matches!(key, BucketKey::Universal) => {
-                    key = BucketKey::Tag(lower)
-                }
-                _ => {}
-            }
-        }
-        key
     }
 
     /// True if the selector can never match (e.g. an unsupported

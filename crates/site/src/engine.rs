@@ -20,6 +20,7 @@ use lumen_sandbox::partner::{Inbox, Outbox};
 use crate::fetch::{Bytes, RemoteFetcher, Send};
 use crate::frames::NUMBERS;
 use crate::keep::{self, Remote};
+use crate::live::{Hold, Taps};
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
 use crate::paint::Painter;
 use crate::wire::{Origins, decode, encode};
@@ -93,8 +94,8 @@ struct Sink {
 pub const PRINTED: u64 = 1 << 62;
 
 /// What all sinks of a process share.
-#[derive(Default)]
 struct Own {
+    taps: Arc<Taps>,
     /// The session storage of the window that opens next.
     copied: Mutex<Option<SessionStorage>>,
     /// Documents on their way to paper, by the numbers of their pages.
@@ -192,9 +193,7 @@ impl EventSink for Sink {
                 send(FromSite::Print { tab, page, job });
             }
             EngineEvent::DisplayCapture(request) => {
-                request
-                    .answer
-                    .give(Err(lumen_common::display_capture::Refusal::Denied));
+                (self.own.taps).share(tab.0, request.origin, request.options, request.answer);
             }
             event => {
                 let name = format!("{event:?}");
@@ -239,11 +238,25 @@ pub fn run(
         sheet: Arc::clone(&sheet),
     };
     abroad::install(Arc::new(way), settings.first);
+    let taps = {
+        let send = Arc::clone(&send);
+        Taps::new(Arc::new(move |hold| send(FromSite::Hold(hold))))
+    };
+    {
+        let send = Arc::clone(&send);
+        lumen_common::capture_use::listen(move |tab, uses| {
+            send(FromSite::Hold(Hold::Uses {
+                tab: tab.0,
+                camera: uses.camera,
+                microphone: uses.microphone,
+            }));
+        });
+    }
     // Answers are read here, whatever the engines and the thread that serves
     // them wait for.
     let (to, messages) = channel();
     {
-        let fetcher = Arc::clone(&fetcher);
+        let (fetcher, live_in) = (Arc::clone(&fetcher), Arc::clone(&taps));
         let reading = std::thread::Builder::new()
             .name("lumen-site-in".to_owned())
             .stack_size(512 << 10)
@@ -251,6 +264,7 @@ pub fn run(
                 while let Some(message) = next() {
                     match message {
                         ToSite::Net(tell) => fetcher.told(tell),
+                        ToSite::Live(live) => live_in.told(live),
                         message => {
                             if to.send(message).is_err() {
                                 break;
@@ -264,7 +278,7 @@ pub fn run(
             return;
         }
     }
-    let remote = Arc::new(Remote(Arc::clone(&fetcher)));
+    let remote = Arc::new(Remote(Arc::clone(&fetcher), Arc::clone(&taps)));
     disk::install(Arc::clone(&remote) as _);
     lumen_common::spelling::install(Some(Arc::clone(&remote) as _));
     {
@@ -301,12 +315,17 @@ pub fn run(
         send,
         painter: painter.clone(),
         engines: Arc::clone(&engines),
-        own: Arc::default(),
+        own: Arc::new(Own {
+            taps,
+            copied: Mutex::default(),
+            printed: Mutex::default(),
+            asleep: Mutex::default(),
+        }),
     });
     for message in messages {
         match message {
             // (Read above.)
-            ToSite::Start(_) | ToSite::Net(_) => return,
+            ToSite::Start(_) | ToSite::Net(_) | ToSite::Live(_) => return,
             ToSite::Prefs(prefs) => crew.prefs.set(prefs),
             ToSite::Open { tab } => {
                 let commands = crew.spawner.spawn(TabId(tab), Arc::clone(&sink) as _);

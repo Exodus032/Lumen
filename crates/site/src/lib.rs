@@ -12,6 +12,7 @@
 //! - [`engine`]: the life of a site's process; [`process`] is the browser's
 //!   end of it.
 //! - [`sites`]: which process a tab is in.
+//! - [`live`]: cameras, microphones and shared displays.
 //! - [`message`]: what they say to each other.
 //! - [`wire`]: values as bytes; what cannot be is refused when it is read.
 //! - [`types`]: the types of `lumen-common` in messages.
@@ -23,6 +24,7 @@ pub mod fetch;
 pub mod frames;
 pub mod guard;
 pub mod keep;
+pub mod live;
 pub mod message;
 pub mod paint;
 #[cfg(windows)]
