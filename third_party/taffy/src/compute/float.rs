@@ -892,7 +892,9 @@ impl FloatIntrinsicWidthCalculator {
         }
         let mut total = width + margins[0] + margins[1];
         if beside && !matches!(self.available_width, AvailableSpace::MinContent) {
-            total = width + self.side_sums[0].max(margins[0]) + self.side_sums[1].max(margins[1]);
+            // (A negative margin counts where no float is.)
+            let side = |float: f32, margin: f32| if float > 0.0 { float.max(margin) } else { margin };
+            total = width + side(self.side_sums[0], margins[0]) + side(self.side_sums[1], margins[1]);
         }
         self.widest = self.widest.max(width + margins[0] + margins[1]);
         self.contribution = self.contribution.max(total);

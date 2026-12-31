@@ -171,6 +171,8 @@ enum Op {
     TextMask(usize),
     /// One `text-shadow` layer's color.
     TextShadow(Color),
+    /// `-webkit-text-stroke`.
+    TextStroke(Color, f32),
     /// `filter` layer with its bounds.
     Filter(Rect),
     /// `backdrop-filter` over this rect.
@@ -202,6 +204,7 @@ fn ops(list: &DisplayList) -> Vec<Op> {
             DisplayItem::Video { rect, .. } => Op::Video(*rect),
             DisplayItem::Frame { rect, .. } => Op::Frame(*rect),
             DisplayItem::TextShadow { color, .. } => Op::TextShadow(*color),
+            DisplayItem::TextStroke { color, width, .. } => Op::TextStroke(*color, *width),
             DisplayItem::PushTextMask { runs } => {
                 Op::TextMask(runs.iter().map(|r| r.glyphs.len()).sum())
             }
@@ -2832,6 +2835,32 @@ fn outline_paints_outside_the_border_box() {
             RED,
             lumen_common::style::BorderStyle::Dashed
         )
+    );
+}
+
+/// Text without a fill still has its `-webkit-text-stroke` (videojs.org).
+#[test]
+fn transparent_text_shows_its_stroke() {
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let mut style = ComputedStyle {
+        display: Display::Block,
+        color: RED,
+        text_fill_color: Some(Color::TRANSPARENT),
+        ..ComputedStyle::default()
+    };
+    style.set_property_text("-webkit-text-stroke-width", true, Some("1.5px".into()));
+    let div = tb.block(Some(html), style.clone(), r(0.0, 0.0, 100.0, 20.0));
+    tb.text(div, style.clone(), 12.0, 30.0);
+    style.set_property_text(
+        "-webkit-text-stroke-color",
+        true,
+        Some("rgba(0, 0, 255, 1)".into()),
+    );
+    tb.text(div, style, 12.0, 30.0);
+    assert_eq!(
+        ops(&tb.build()),
+        [Op::TextStroke(RED, 1.5), Op::TextStroke(BLUE, 1.5)]
     );
 }
 

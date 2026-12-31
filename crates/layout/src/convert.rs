@@ -87,6 +87,16 @@ impl Conv<'_> {
             LengthPercentageAuto::MinContent => taffy::Dimension::min_content(),
             LengthPercentageAuto::MaxContent => taffy::Dimension::max_content(),
             LengthPercentageAuto::FitContent => taffy::Dimension::fit_content(),
+            // (Nothing to do to it: GitLab's panels.)
+            LengthPercentageAuto::Size(SizeBasis::Auto, f)
+                if f.min_px <= 0.0
+                    && (CalcLength {
+                        min_px: f32::NEG_INFINITY,
+                        ..f
+                    }) == CalcLength::linear(0.0, 1.0) =>
+            {
+                taffy::Dimension::auto()
+            }
             // (`BoxTree::compute_node` does the calculation.)
             // Such a size is none to stretch.
             LengthPercentageAuto::Size(SizeBasis::Auto, _) => taffy::Dimension::fit_content(),

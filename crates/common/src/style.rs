@@ -3461,6 +3461,32 @@ impl ComputedStyle {
         Some(&texts[i].text)
     }
 
+    /// `-webkit-text-stroke`: how wide and in which color the outlines of
+    /// the glyphs are drawn.
+    pub fn text_stroke(&self) -> Option<(f32, Color)> {
+        let width = self.property_text("-webkit-text-stroke-width")?;
+        let width: f32 = width.strip_suffix("px")?.parse().ok()?;
+        if width <= 0.0 {
+            return None;
+        }
+        // (Computed: `rgb()` or `rgba()`.)
+        let color = || {
+            let text = self.property_text("-webkit-text-stroke-color")?;
+            let (_, list) = text.strip_suffix(')')?.split_once('(')?;
+            let mut parts = list.split(',').map(|p| p.trim().parse::<f32>().ok());
+            let (r, g, b) = (parts.next()??, parts.next()??, parts.next()??);
+            let a = parts.next().flatten().unwrap_or(1.0);
+            let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+            Some(Color {
+                r: byte(r),
+                g: byte(g),
+                b: byte(b),
+                a: byte(a * 255.0),
+            })
+        };
+        Some((width, color().unwrap_or(self.color)))
+    }
+
     /// Sets or clears the [`PropertyText`] of `name`.
     pub fn set_property_text(
         &mut self,

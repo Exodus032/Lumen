@@ -373,6 +373,7 @@ fn mask_layers_are_composited() {
             repeat_x: true,
             repeat_y: true,
         },
+        radii: CornerRadii::ZERO,
         composite,
     };
     fn solid_gradient() -> Gradient {
@@ -410,6 +411,28 @@ fn mask_layers_are_composited() {
     assert_eq!(draw(MaskComposite::Add), [false, true, true]);
     assert_eq!(draw(MaskComposite::Intersect), [false, false, true]);
     assert_eq!(draw(MaskComposite::Subtract), [false, false, false]);
+
+    // The frame of a round box is round inside, too.
+    let mut layers = [
+        layer(Rect::new(12.0, 12.0, 26.0, 26.0), MaskComposite::Exclude),
+        layer(Rect::new(10.0, 10.0, 30.0, 30.0), MaskComposite::Add),
+    ];
+    layers[0].radii = CornerRadii::uniform(13.0);
+    layers[1].radii = CornerRadii::uniform(15.0);
+    let buf = render(
+        vec![
+            DisplayItem::PushMaskLayers {
+                layers: layers.into(),
+            },
+            rect(0.0, 0.0, 50.0, 50.0, Color::rgb(200, 0, 0)),
+            DisplayItem::PopClip,
+        ],
+        50,
+        50,
+    );
+    let red = [(11, 11), (25, 11), (15, 15), (18, 18)];
+    let red = red.map(|(x, y)| channels(buf.at(x, y))[1] < 128);
+    assert_eq!(red, [false, true, true, false]);
 }
 
 /// An SVG filter draws in its region around the box, in the page's px at

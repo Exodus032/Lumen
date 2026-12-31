@@ -523,8 +523,8 @@ impl<'a> Emitter<'a> {
             && subtree::is_boundary_kind(&node.kind)
             && let Some(fixed_height) = bx.boundary(el)
         {
-            // Content-independent geometry: the snapped box full layout
-            // would emit, and its height only if that is fixed too.
+            // Content-independent geometry: the box full layout would
+            // emit, and its height only if that is fixed too.
             let frame = Frame::new(&fragment, &node.style, fixed_height);
             if let Some(out) =
                 subtree::layout_boundary(bx.input(), el, &frame, self.keeper, self.old)
