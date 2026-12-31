@@ -3025,8 +3025,10 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+/* Lumen patch: JS_EnqueueJob() that throws nothing without memory: the
+   exception's object could start a collection. */
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                          int argc, JSValueConst *argv)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -3034,7 +3036,7 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 
     assert(!rt->in_free);
 
-    e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
+    e = js_malloc_rt(rt, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
         return -1;
     e->ctx = JS_DupContext(ctx); /* Lumen patch: its last function may go before */
@@ -3044,6 +3046,16 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
+    return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    if (js_enqueue_job(ctx, job_func, argc, argv)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
     return 0;
 }
 
@@ -6739,11 +6751,13 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     } else {
         /* only resize the properties */
         list_del(&sh->header.link);
-        sh_alloc = js_realloc(ctx, get_alloc_from_shape(sh),
-                              get_shape_size(new_hash_size, new_size));
+        sh_alloc = js_realloc_rt(ctx->rt, get_alloc_from_shape(sh),
+                                 get_shape_size(new_hash_size, new_size));
         if (unlikely(!sh_alloc)) {
-            /* insert again in the GC list */
+            /* insert again in the GC list (Lumen patch: before the error,
+               whose object may start a collection) */
             list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
+            JS_ThrowOutOfMemory(ctx);
             return -1;
         }
         sh = get_shape_from_alloc(sh_alloc, new_hash_size);
@@ -44773,7 +44787,7 @@ static int bc_atom_to_idx(BCWriterState *s, uint32_t *pres, JSAtom atom)
         if (js_resize_array(s->ctx, (void **)&s->atom_to_idx,
                             sizeof(s->atom_to_idx[0]), &s->atom_to_idx_size,
                             atom + 1))
-            return -1;
+            goto fail;
         /* XXX: could add a specific js_resize_array() function to do it */
         for(i = old_size; i < s->atom_to_idx_size; i++)
             s->atom_to_idx[i] = 0;
@@ -44790,6 +44804,8 @@ static int bc_atom_to_idx(BCWriterState *s, uint32_t *pres, JSAtom atom)
     *pres = v;
     return 0;
  fail:
+    /* (Lumen patch: most callers only ask the buffer at the end) */
+    dbuf_set_error(&s->dbuf);
     *pres = 0;
     return -1;
 }
@@ -68925,6 +68941,7 @@ static JSValue js_dataview_getValue(JSContext *ctx,
                                     int argc, JSValueConst *argv, int class_id)
 {
     JSTypedArray *ta;
+    JSObject *p;
     JSArrayBuffer *abuf;
     bool littleEndian, is_swap;
     int size;
@@ -68932,9 +68949,10 @@ static JSValue js_dataview_getValue(JSContext *ctx,
     uint32_t v;
     uint64_t pos;
 
-    ta = JS_GetOpaque2(ctx, this_obj, JS_CLASS_DATAVIEW);
-    if (!ta)
+    p = get_dataview(ctx, this_obj);
+    if (!p)
         return JS_EXCEPTION;
+    ta = p->u.array.typed_array;
     size = 1 << typed_array_size_log2(class_id);
     if (js_to_index(ctx, &pos, argv[0], "Offset is outside the bounds of the DataView"))
         return JS_EXCEPTION;
@@ -69038,6 +69056,7 @@ static JSValue js_dataview_setValue(JSContext *ctx,
                                     int argc, JSValueConst *argv, int class_id)
 {
     JSTypedArray *ta;
+    JSObject *p;
     JSArrayBuffer *abuf;
     bool littleEndian, is_swap;
     int size;
@@ -69047,9 +69066,10 @@ static JSValue js_dataview_setValue(JSContext *ctx,
     uint64_t pos;
     JSValueConst val;
 
-    ta = JS_GetOpaque2(ctx, this_obj, JS_CLASS_DATAVIEW);
-    if (!ta)
+    p = get_dataview(ctx, this_obj);
+    if (!p)
         return JS_EXCEPTION;
+    ta = p->u.array.typed_array;
     abuf = ta->buffer->u.array_buffer;
     if (abuf->immutable)
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
@@ -70320,7 +70340,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
                 JSValueConst args[2];
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
-                JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
+                js_enqueue_job(fre->ctx, js_finrec_job, 2, args);
             }
             js_finrec_free(rt, fre);
             break;
