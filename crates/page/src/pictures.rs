@@ -72,7 +72,7 @@ fn distance(rect: &Rect, view: &Rect) -> f32 {
     ))
 }
 
-/// The pictures `list` draws, with `view` of the document in the viewport.
+/// The pictures `list` draws by their [`holder`], with `view` of the document in the viewport.
 fn wants(list: &DisplayList, view: Rect, scale: f32) -> HashMap<*const (), Want<'_>> {
     let mut found: HashMap<*const (), Want<'_>> = HashMap::new();
     let on_screen = Rect::new(0.0, 0.0, view.width, view.height);
@@ -87,7 +87,7 @@ fn wants(list: &DisplayList, view: Rect, scale: f32) -> HashMap<*const (), Want<
                 .map_or(0, |s| s.level_for(drawn.0 * scale, drawn.1 * scale));
             let distance = distance(area, within);
             found
-                .entry(Arc::as_ptr(image).cast())
+                .entry(holder(image))
                 .and_modify(|w: &mut Want<'_>| {
                     w.level = w.level.min(level);
                     w.distance = w.distance.min(distance);
@@ -164,6 +164,15 @@ fn near_videos(list: Option<&DisplayList>, view: Rect) -> HashSet<*const ()> {
         }
     }
     near
+}
+
+/// What has the pixels of `image`: pictures that share it need the same.
+pub(crate) fn holder(image: &ImageRef) -> *const () {
+    match (&image.stored, &image.animation) {
+        (Some(stored), _) => Arc::as_ptr(stored).cast(),
+        (_, Some(animation)) => Arc::as_ptr(animation).cast(),
+        _ => Arc::as_ptr(image).cast(),
+    }
 }
 
 /// Whether its pixels can come and go.
@@ -314,7 +323,7 @@ impl Engine {
         }
         let mut due: Option<Instant> = None;
         for image in st.pictures() {
-            let keep = keep.get(&Arc::as_ptr(image).cast()).copied();
+            let keep = keep.get(&holder(image)).copied();
             let next = match (&image.stored, &image.animation) {
                 (Some(stored), _) => stored.trim(keep, now, rest),
                 (_, Some(animation)) if keep.is_none() => animation.rest(now, rest),

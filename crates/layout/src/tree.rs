@@ -299,6 +299,8 @@ pub(crate) struct BoxTree {
     pub holds_all: Option<NodeId>,
     /// The box whose own size `calc-size()` is being asked for.
     measuring: Option<NodeId>,
+    /// Boxes whose `max-width` depends on their contents, until it is known.
+    limited: Vec<NodeId>,
     /// Some `text-box-trim` trims a line inside a descendant block: how
     /// that block lays out depends on its ancestors.
     pub trims_across: bool,
@@ -318,8 +320,63 @@ pub(crate) fn calc_handle(calcs: &mut Vec<CalcLength>, c: CalcLength) -> CalcHan
 
 impl BoxTree {
     pub fn push(&mut self, node: BoxNode) -> NodeId {
+        let limited = matches!(
+            node.style.max_width,
+            LengthPercentageAuto::MinContent
+                | LengthPercentageAuto::MaxContent
+                | LengthPercentageAuto::FitContent
+        );
         self.nodes.push(node);
-        NodeId::from(self.nodes.len() - 1)
+        let id = NodeId::from(self.nodes.len() - 1);
+        if limited {
+            self.limited.push(id);
+        }
+        id
+    }
+
+    /// `max-width: max-content` and the like, which taffy does not have:
+    /// measured before anything is laid out.
+    fn measure_limits(&mut self) {
+        // (Those inside first.)
+        for id in std::mem::take(&mut self.limited).into_iter().rev() {
+            let node = self.node_mut(id);
+            let least = node.style.max_width == LengthPercentageAuto::MinContent;
+            let width = std::mem::replace(&mut node.taffy.size.width, taffy::Dimension::auto());
+            let space = if least {
+                AvailableSpace::MinContent
+            } else {
+                AvailableSpace::MaxContent
+            };
+            let inputs = TaffyInput {
+                run_mode: RunMode::ComputeSize,
+                sizing_mode: taffy::SizingMode::InherentSize,
+                axis: taffy::RequestedAxis::Horizontal,
+                known_dimensions: taffy::Size::NONE,
+                parent_size: taffy::Size::NONE,
+                available_space: taffy::Size {
+                    width: space,
+                    height: AvailableSpace::MaxContent,
+                },
+                ..TaffyInput::HIDDEN
+            };
+            let mut max = self.compute_node(id, inputs, None).size.width;
+            let calc = |v, b| self.resolve_calc_value(v, b);
+            let node = self.node(id);
+            if node.taffy.box_sizing == taffy::BoxSizing::ContentBox {
+                max -= node
+                    .taffy
+                    .padding
+                    .resolve_or_zero(None, calc)
+                    .horizontal_axis_sum()
+                    + (node.taffy.border)
+                        .resolve_or_zero(None, calc)
+                        .horizontal_axis_sum();
+            }
+            let node = self.node_mut(id);
+            node.taffy.size.width = width;
+            node.taffy.max_size.width = taffy::LengthPercentageAuto::length(max.max(0.0));
+            self.clear_layout_cache(id);
+        }
     }
 
     #[inline]
@@ -389,6 +446,9 @@ impl BoxTree {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             return taffy::compute_hidden_layout(self, id);
         }
+        if !self.limited.is_empty() {
+            self.measure_limits();
+        }
         let mut inputs = inputs;
         // Inline-size containment (`container-type: inline-size`):
         // the box's min/max-content width ignores its contents (CSS
@@ -398,7 +458,11 @@ impl BoxTree {
         if inputs.known_dimensions.width.is_none()
             && self.nodes[usize::from(id)].style.containment.inline_size
             && !self.nodes[usize::from(id)].style.containment.size
-            && self.nodes[usize::from(id)].taffy.size.width.is_auto()
+            && (self.nodes[usize::from(id)].taffy.size.width)
+                .maybe_resolve(inputs.parent_size.width, |v, b| {
+                    self.resolve_calc_value(v, b)
+                })
+                .is_none()
         {
             let style = &self.nodes[usize::from(id)].taffy;
             let parent = inputs.parent_size.width;
@@ -510,6 +574,19 @@ impl BoxTree {
             }
             if inputs.run_mode == RunMode::PerformLayout {
                 tree.nodes[idx].first_baseline = output.baselines.first;
+                if tree.nodes[idx].center_content && output.baselines != taffy::Baselines::NONE {
+                    // Its text moves down with its content.
+                    let style = &tree.nodes[idx].taffy;
+                    let calc = |v, b| tree.resolve_calc_value(v, b);
+                    let parent = inputs.parent_size.width;
+                    let border = style.border.resolve_or_zero(parent, calc);
+                    let padding = style.padding.resolve_or_zero(parent, calc);
+                    let down =
+                        crate::emit::centering(tree, id, output.size.height, border, padding);
+                    for at in [&mut output.baselines.first, &mut output.baselines.last] {
+                        *at = at.map(|b| b + down);
+                    }
+                }
                 compute_oof_layout(tree, id, &mut output);
                 // Boxes positioned against inline containing blocks inside this IFC.
                 if let BoxKind::Inline(ic) = &tree.nodes[idx].kind

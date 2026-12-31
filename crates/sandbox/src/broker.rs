@@ -22,9 +22,9 @@ use crate::{Failure, HELPER_ARG, Role};
 /// An idle helper stays this long.
 const IDLE: Duration = Duration::from_secs(20);
 
-/// The graphics driver in it takes 80 MB, and starts beside the video while
-/// that plays without: it goes sooner.
-const IDLE_VIDEO: Duration = Duration::from_secs(4);
+/// With a graphics driver in it (80 MB) it goes sooner. (It starts beside the
+/// video while that plays without; WebGL contexts live longer than that.)
+const IDLE_DRIVER: Duration = Duration::from_secs(4);
 
 /// A question without an answer after [`keep`] looked this often (a minute):
 /// the helper hangs. Not a time: the computer may have slept meanwhile.
@@ -205,6 +205,13 @@ impl Session {
             asker.pixels(len, out, |section| {
                 section.give(Some(&helper.process.process))
             })
+        })
+    }
+
+    /// The next pixels of the last answer: as many as `out` has room for.
+    pub fn pixels_to(&mut self, out: &mut [u8]) -> Result<(), Failure> {
+        self.timed(|asker, helper| {
+            asker.pixels_to(out, |section| section.give(Some(&helper.process.process)))
         })
     }
 
@@ -408,7 +415,7 @@ impl Broker {
             state.used = Some(Instant::now());
         }
         let idle = match self.role {
-            Role::Video => IDLE_VIDEO,
+            Role::Video | Role::Webgl => IDLE_DRIVER,
             _ => IDLE,
         };
         let unused = state.used.map_or(idle, |used| used.elapsed());

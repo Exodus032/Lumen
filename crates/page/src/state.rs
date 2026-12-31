@@ -428,6 +428,8 @@ pub(crate) struct DocState {
     pub tasks: VecDeque<Task>,
     /// Tasks for elements behind a script the parser waits for.
     pub(crate) unreached_tasks: Vec<Task>,
+    /// Inserted module scripts whose imports are on their way.
+    pub(crate) waiting_modules: Vec<ReadyScript>,
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
@@ -498,6 +500,7 @@ pub(crate) struct DocState {
     /// change: the painted highlight spans are recomputed when the pair
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
+    pub(crate) moves: crate::anchoring::Moves,
     pub highlight_epoch: u64,
     /// Bumped whenever a box may show elsewhere: layouts, scrolling,
     /// transforms, clips, the frame's place.
@@ -539,6 +542,9 @@ pub(crate) struct DocState {
     pub(crate) askers: Vec<crate::host::HostLink>,
     /// Scripts `document.write` made (for content security policies).
     written_scripts: HashSet<NodeId>,
+    /// External scripts that run in the order they were inserted in
+    /// ([`Document::script_in_order`]), with what became of their fetch.
+    ordered_scripts: VecDeque<(NodeId, Option<Task>)>,
     /// `integrity` of module scripts by URL, from the import maps.
     pub(crate) module_integrity: HashMap<String, String>,
     /// Navigations of frames without an engine yet.
@@ -638,35 +644,15 @@ impl DocState {
         self.with_block_in_inline_boxes(node, rects)
     }
 
-    /// An inline element's client rects also cover the block-level children
+    /// An inline element's client rects also cover the block-level boxes
     /// it contains, each as wide as the anonymous block-in-inline box around
     /// it (its block container's content box), and drop the empty line
     /// fragments around them (Chrome: a custom element left `display:
     /// inline` around its `<header>` measures the header; Microsoft's nav
     /// sized its overflow menu from a 0 px wrapper).
     pub(crate) fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
-        use lumen_common::style::{Display, Position};
-        let inline = |id: NodeId| {
-            self.styles
-                .get(id)
-                .is_some_and(|s| s.display == Display::Inline)
-        };
-        if !inline(node) {
-            return own;
-        }
-        let blocks: Vec<NodeId> = self
-            .doc
-            .flat_children(node)
-            .filter(|&c| {
-                self.styles.get(c).is_some_and(|s| {
-                    !s.display.is_inline_level()
-                        && s.display != Display::None
-                        && s.display != Display::Contents
-                        && s.float == lumen_common::style::Float::None
-                        && !matches!(s.position, Position::Absolute | Position::Fixed)
-                })
-            })
-            .collect();
+        let inline = |id: NodeId| self.is_inline(id);
+        let blocks = self.blocks_in_inline(node);
         if blocks.is_empty() {
             return own;
         }
@@ -674,8 +660,28 @@ impl DocState {
         let container =
             std::iter::successors(self.doc.flat_parent(node), |&p| self.doc.flat_parent(p))
                 .find(|&p| !inline(p))
-                .and_then(|p| self.layout.first_fragment_for(p))
-                .map(|f| f.content_box());
+                .and_then(|p| {
+                    let content = self.layout.first_fragment_for(p)?;
+                    let shown = self
+                        .layout
+                        .document_rects_in(
+                            p,
+                            self.styles.get(p),
+                            self.viewport.scroll,
+                            &self.geometry,
+                        )
+                        .into_iter()
+                        .next()?;
+                    // (Transforms move and scale it like the box itself.)
+                    let (own, content) = (content.rect, content.content_box());
+                    let scale = if own.width > 0.0 {
+                        shown.width / own.width
+                    } else {
+                        1.0
+                    };
+                    let x = shown.x + (content.x - own.x) * scale;
+                    Some(Rect::new(x, 0.0, content.width * scale, 0.0))
+                });
         let mut out: Vec<Rect> = own.into_iter().filter(|r| r.width > 0.0).collect();
         for b in blocks {
             for r in self.layout.document_rects_in(
@@ -691,6 +697,44 @@ impl DocState {
             }
         }
         out
+    }
+
+    fn is_inline(&self, node: NodeId) -> bool {
+        self.styles
+            .get(node)
+            .is_some_and(|s| s.display == lumen_common::style::Display::Inline)
+    }
+
+    /// The blocks inside the inline element `node`, also those in inline boxes
+    /// and `display: contents` (such as a slot) inside it.
+    fn blocks_in_inline(&self, node: NodeId) -> Vec<NodeId> {
+        use lumen_common::style::{Display, Float, Position};
+        let mut blocks: Vec<NodeId> = Vec::new();
+        if !self.is_inline(node) {
+            return blocks;
+        }
+        let mut inner: Vec<NodeId> = self.doc.flat_children(node).collect();
+        inner.reverse();
+        while let Some(c) = inner.pop() {
+            let Some(s) = self.styles.get(c) else {
+                continue;
+            };
+            if s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed)
+            {
+                continue;
+            }
+            match s.display {
+                Display::Inline | Display::Contents => {
+                    let at = inner.len();
+                    inner.extend(self.doc.flat_children(c));
+                    inner[at..].reverse();
+                }
+                Display::None => {}
+                display if display.is_inline_level() => {}
+                _ => blocks.push(c),
+            }
+        }
+        blocks
     }
 
     /// A document whose first styles were computed with change tracking off;
@@ -820,6 +864,7 @@ impl DocState {
             links,
             tasks: VecDeque::new(),
             unreached_tasks: Vec::new(),
+            waiting_modules: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
             smil_seen: 0,
@@ -854,6 +899,7 @@ impl DocState {
             viewer: None,
             icons: crate::icons::Icons::new(),
             layout_epoch: 0,
+            moves: Default::default(),
             geometry_epoch: 0,
             observed: Default::default(),
             sight: None,
@@ -868,7 +914,7 @@ impl DocState {
             snap_events: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
-            loader: Loader::new(parts.fetch),
+            loader: Loader::new(parts.fetch, parts.wake.clone()),
             wake: parts.wake,
             place: parts.place,
             engines: parts.engines,
@@ -877,6 +923,7 @@ impl DocState {
             askers: Vec::new(),
             module_integrity: HashMap::new(),
             written_scripts: HashSet::new(),
+            ordered_scripts: VecDeque::new(),
             early_openings: Vec::new(),
             leaving: Default::default(),
             user_activated: false,
@@ -1031,6 +1078,9 @@ impl DocState {
         if asked.is_some() {
             self.fit_frame();
         }
+        if self.at_rest(asked) {
+            return;
+        }
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
         let why = (*crate::engine::TRACE_ENGINE).then(|| {
@@ -1068,6 +1118,23 @@ impl DocState {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    /// Whether every style is what it was after the last update: scripts ask
+    /// far more often than anything changes.
+    fn at_rest(&mut self, asked: Option<Asked>) -> bool {
+        self.collect_changes();
+        let changed = self.restyle_all
+            || self.sheets_dirty
+            || self.sheets_changed
+            || self.containers_changed
+            || self.pending.overflowed
+            || !self.pending.is_empty();
+        let waiting = !self.styles.all_taken()
+            || !self.animated.is_empty()
+            || self.doc.top_layer().iter().any(|e| e.leaves);
+        let framed = asked.is_none() && self.viewport.visible;
+        !changed && !waiting && self.motion_plan.at_rest(framed)
     }
 
     /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).
@@ -1296,6 +1363,7 @@ impl DocState {
             return;
         }
         self.note_style_scans(&changes);
+        self.note_moves(&changes);
         self.take_transition_changes(&mut changes);
         if changes.is_empty() {
             return;
@@ -1474,6 +1542,18 @@ impl DocState {
     /// normally converges because containers are size-contained).
     pub fn flush_layout(&mut self) {
         self.settle_insertions();
+        if !self.layout_dirty {
+            return;
+        }
+        let anchor = self.find_anchor();
+        self.layout_now();
+        match anchor {
+            Some(anchor) => self.hold_anchor(anchor),
+            None => self.moves = Default::default(),
+        }
+    }
+
+    fn layout_now(&mut self) {
         for pass in 0..CONTAINER_PASSES {
             if !self.layout_dirty {
                 return;
@@ -2062,6 +2142,15 @@ impl DocState {
         if roots.is_empty() {
             return;
         }
+        // Scripts start in the order they were inserted in, which is not
+        // that of the document (loaders put each before the last one).
+        for change in &log.changes {
+            if let DomChange::Inserted { node } = change
+                && self.doc.element(*node).is_some_and(|e| e.is_script())
+            {
+                self.script_candidate(*node);
+            }
+        }
         let gone = |f: &FillsScreen| !self.doc.is_connected(f.node);
         if self.full.as_ref().is_some_and(gone) {
             self.full = None;
@@ -2430,9 +2519,12 @@ impl DocState {
         }
         self.started.remove(&node);
         self.written_scripts.remove(&node);
+        self.ordered_scripts.retain(|(n, _)| *n != node);
+        self.run_ordered_scripts();
         self.links.remove(&node);
         self.link_events.remove(&node);
         self.forms.purge(node);
+        self.waiting_modules.retain(|script| script.node != node);
         self.tasks.retain(|task| match task {
             Task::Event(EventTarget::Node(n), _) => *n != node,
             Task::Script(script) => script.node != node,
@@ -2497,6 +2589,7 @@ impl DocState {
             return;
         };
         let src = el.script_src().map(str::to_owned);
+        let in_order = !el.has_attr("async") && self.doc.script_in_order(node);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -2526,6 +2619,9 @@ impl DocState {
             {
                 Some(url) => {
                     fetch.map_integrity(kind, &url, &self.module_integrity);
+                    if in_order {
+                        self.ordered_scripts.push_back((node, None));
+                    }
                     self.loader.push(
                         Target::Script {
                             node,
@@ -2559,6 +2655,14 @@ impl DocState {
                     external: false,
                 }));
             }
+        }
+    }
+
+    /// Those of the scripts that run in order whose turn it is.
+    fn run_ordered_scripts(&mut self) {
+        while let Some((_, Some(_))) = self.ordered_scripts.front() {
+            let next = self.ordered_scripts.pop_front();
+            self.tasks.extend(next.and_then(|(_, task)| task));
         }
     }
 
@@ -2799,7 +2903,7 @@ impl DocState {
                     }
                 }
                 (Target::Script { node, kind, url }, Payload::Script(source)) => {
-                    self.tasks.push_back(match source {
+                    let task = match source {
                         Some(source) => Task::Script(ReadyScript {
                             node,
                             kind,
@@ -2812,7 +2916,15 @@ impl DocState {
                             EventTarget::Node(node),
                             DomEvent::simple("error", false, false),
                         ),
-                    });
+                    };
+                    let mut ordered = self.ordered_scripts.iter_mut();
+                    match ordered.find(|(n, _)| *n == node) {
+                        Some(waiting) => {
+                            waiting.1 = Some(task);
+                            self.run_ordered_scripts();
+                        }
+                        None => self.tasks.push_back(task),
+                    }
                 }
                 (
                     Target::Sheet {
@@ -3911,7 +4023,7 @@ impl DocState {
     pub fn set_scroll_offset(&mut self, element: NodeId, to: Point) -> Option<Point> {
         self.update_style_query();
         self.flush_layout();
-        let range = self.layout.scroll_range(element)?;
+        let range = self.layout.scroll_range_in(element, &self.geometry)?;
         let to = Point::new(to.x.clamp(0.0, range.x), to.y.clamp(0.0, range.y));
         let current = self.layout.scroll.offset(element);
         if to == current {
@@ -3950,12 +4062,29 @@ impl DocState {
     /// Scroll `from`'s nearest scroll-container ancestors by `(dx, dy)`,
     /// innermost first (overscroll chaining; `overscroll-behavior:
     /// contain|none` stops it). Returns the part no scroller applied.
-    pub fn scroll_chain(&mut self, from: NodeId, mut dx: f32, mut dy: f32) -> (f32, f32) {
-        self.update_style_query();
-        self.flush_layout();
+    pub fn scroll_chain(&mut self, from: NodeId, dx: f32, dy: f32) -> (f32, f32) {
         if dx == 0.0 && dy == 0.0 {
             return (0.0, 0.0);
         }
+        self.scroll_chain_by(from, |_| (dx, dy))
+    }
+
+    /// [`Self::scroll_chain`] by what `step` says for a container of this
+    /// height (`None`: the document, what is returned).
+    pub fn scroll_chain_by(
+        &mut self,
+        from: NodeId,
+        step: impl Fn(Option<f32>) -> (f32, f32),
+    ) -> (f32, f32) {
+        self.update_style_query();
+        self.flush_layout();
+        let (mut stopped_x, mut stopped_y) = (false, false);
+        let masked = |(dx, dy): (f32, f32), stopped_x, stopped_y| {
+            (
+                if stopped_x { 0.0 } else { dx },
+                if stopped_y { 0.0 } else { dy },
+            )
+        };
         let chain: Vec<NodeId> = crate::input::event_path(&self.doc, from)
             .filter(|&n| self.doc.node(n).is_element())
             .collect();
@@ -3963,7 +4092,7 @@ impl DocState {
             if !self.layout.scroll_overflow.contains_key(&el) {
                 continue;
             }
-            let Some(range) = self.layout.scroll_range(el) else {
+            let Some(range) = self.layout.scroll_range_in(el, &self.geometry) else {
                 continue;
             };
             // `overflow: hidden` scrolls only programmatically (CSS Overflow
@@ -3986,6 +4115,9 @@ impl DocState {
                 });
             // A non-user-scrollable axis consumes nothing: the delta passes
             // on to the outer scrollers and the document.
+            let height = self.layout.scroll_extent_in(el, &self.geometry);
+            let height = height.map(|(_, c)| c.height);
+            let (dx, dy) = masked(step(height), stopped_x, stopped_y);
             let offset = self.layout.scroll.offset(el);
             let nx = if user_x {
                 (offset.x + dx).clamp(0.0, range.x)
@@ -3997,8 +4129,6 @@ impl DocState {
             } else {
                 offset.y
             };
-            dx -= nx - offset.x;
-            dy -= ny - offset.y;
             if nx != offset.x || ny != offset.y {
                 self.set_scroll_offset(el, Point::new(nx, ny));
                 self.user_scrolled.push(el);
@@ -4008,17 +4138,10 @@ impl DocState {
                 // popup's list does not scroll the page below it).
                 return (0.0, 0.0);
             }
-            if stop_x {
-                dx = 0.0;
-            }
-            if stop_y {
-                dy = 0.0;
-            }
-            if dx == 0.0 && dy == 0.0 {
-                break;
-            }
+            stopped_x |= stop_x;
+            stopped_y |= stop_y;
         }
-        (dx, dy)
+        masked(step(None), stopped_x, stopped_y)
     }
 
     /// The scroll containers that move `element` (innermost first): those
@@ -4028,7 +4151,12 @@ impl DocState {
     /// scrolls it too.
     fn containing_scrollers(&self, element: NodeId) -> Option<(Vec<NodeId>, bool)> {
         let fragments = &self.layout.fragments;
-        let own = fragments.iter().position(|f| f.node == Some(element))?;
+        let first = |node: NodeId| fragments.iter().position(|f| f.node == Some(node));
+        // (A link around nothing but blocks has no fragment of its own.)
+        let own = first(element).or_else(|| {
+            let blocks = self.blocks_in_inline(element);
+            blocks.into_iter().find_map(first)
+        })?;
         let mut parent = vec![usize::MAX; fragments.len()];
         for (i, f) in fragments.iter().enumerate() {
             for c in f.children.iter().filter(|c| c.index() > i) {
@@ -4090,18 +4218,17 @@ impl DocState {
             .get(element)
             .map(|s| scroll_sides(s, "margin", Size::ZERO))
             .unwrap_or_default();
+        let mut boxes = vec![element];
+        boxes.extend(self.blocks_in_inline(element));
         let painted = |st: &DocState| {
-            let rects = st.layout.visual_rects(element);
-            rects
-                .into_iter()
-                .reduce(|a, b| a.union(&b))
-                .map(|r| r.inflate(&margin))
+            let rects = boxes.iter().flat_map(|&b| st.layout.visual_rects(b));
+            rects.reduce(|a, b| a.union(&b)).map(|r| r.inflate(&margin))
         };
         let (scrollers, document) = self.containing_scrollers(element)?;
         for el in scrollers {
             let (Some((_, client)), Some(range), Some(port), Some(rect)) = (
-                self.layout.scroll_extent(el),
-                self.layout.scroll_range(el),
+                self.layout.scroll_extent_in(el, &self.geometry),
+                self.layout.scroll_range_in(el, &self.geometry),
                 self.layout.visual_rect(el),
                 painted(self),
             ) else {
@@ -4331,7 +4458,7 @@ impl ScriptHost for DocState {
         .map(|(source, _)| source.url.to_string())
     }
 
-    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::ElementImage> {
         self.pictures_used = true;
         DocState::image_pixels(self, element)
     }
@@ -4367,7 +4494,7 @@ impl ScriptHost for DocState {
         if !self.doc.is_connected(element) {
             return None;
         }
-        match pseudo {
+        let style = match pseudo {
             None => self.styles.get(element).cloned().or_else(|| {
                 // Inside `display: none`: computed on demand, like Chrome.
                 if !self.doc.node(element).is_element() {
@@ -4386,7 +4513,9 @@ impl ScriptHost for DocState {
                     .undisplayed_style(&input, &mut self.styles, element)
             }),
             Some(which) => self.styles.pseudo(element, which).cloned(),
-        }
+        }?;
+        // (Not which links were visited.)
+        Some(style.unvisited.clone().unwrap_or(style))
     }
 
     fn view_transition(
@@ -4470,26 +4599,10 @@ impl ScriptHost for DocState {
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
         }
-
-        if self.layout.has_sticky()
-            && let Some(shifts) = self.layout.sticky_shifts()
-        {
-            let mut parent = vec![usize::MAX; shifts.len()];
-            for (i, f) in self.layout.fragments.iter().enumerate() {
-                for c in &f.children {
-                    if let Some(p) = parent.get_mut(c.index()) {
-                        *p = i;
-                    }
-                }
-            }
-            let mut i = first;
-            while let Some(shift) = shifts.get(i) {
-                for r in [&mut rect, &mut padding] {
-                    r.x += shift.x;
-                    r.y += shift.y;
-                }
-                i = parent[i];
-            }
+        let moved = self.layout.sticky_offset(first, &self.geometry);
+        for r in [&mut rect, &mut padding] {
+            r.x += moved.x;
+            r.y += moved.y;
         }
         Some((rect, padding))
     }
@@ -4724,6 +4837,8 @@ impl ScriptHost for DocState {
 
     fn hit_test(&mut self, point: Point) -> Option<NodeId> {
         self.update_style_query();
+        // (Its shapes as they are now, not as last painted.)
+        self.check_svgs();
         self.flush_layout();
         let node = self.hit_node(point, self.viewport.scroll)?;
         Some(self.doc.originating_element(node))
@@ -4931,6 +5046,11 @@ impl ScriptHost for DocState {
 
     fn settle_viewport(&mut self) {
         self.fit_frame();
+        // (A layout may scroll along with what it moves, see `anchoring`.)
+        if self.viewport.scroll.y > 0.0 {
+            self.update_style_query();
+            self.flush_layout();
+        }
     }
 
     fn next_window(&mut self, name: &str, shape: Option<PopupShape>) {
@@ -5249,6 +5369,51 @@ impl ScriptHost for DocState {
             self.fit_select(element);
         }
         changed
+    }
+
+    fn edit_control(&mut self, element: NodeId, command: &str, text: &str) -> bool {
+        use crate::controls::{deletion, insertion, max_length};
+        self.sync_forms_around(element);
+        // (Script may have focused it only now; a change event some other
+        // control is owed waits for the end of the task.)
+        let session = self.forms.session.as_ref();
+        if self.doc.focused() == Some(element)
+            && session.is_none_or(|s| s.element != element && !s.edited)
+        {
+            self.reconcile_focus();
+        }
+        if !self.is_editable_text(element) {
+            return false;
+        }
+        let (value, sel) = self.text_state(element);
+        let edit = match command {
+            "historyUndo" => return self.step_history(element, false),
+            "historyRedo" => return self.step_history(element, true),
+            "deleteContentBackward" => deletion(&value, sel, true, false),
+            "deleteContentForward" => deletion(&value, sel, false, false),
+            _ => {
+                let text = text.replace("\r\n", "\n");
+                let text = match self.doc.element(element).is_some_and(|e| e.is("textarea")) {
+                    true => text,
+                    false => text.replace(['\r', '\n'], " "),
+                };
+                insertion(max_length(self, element), text)(&value, sel)
+            }
+        };
+        let Some((range, text)) = edit else {
+            return false;
+        };
+        self.apply_edit(element, range, &text, false);
+        true
+    }
+
+    fn control_edits(&mut self, element: NodeId) -> [bool; 3] {
+        self.sync_forms_around(element);
+        let step = |redo| self.can_step_history(element, redo);
+        match self.is_editable_text(element) {
+            true => [true, step(false), step(true)],
+            false => [false; 3],
+        }
     }
 
     fn set_checked(&mut self, element: NodeId, checked: bool) {

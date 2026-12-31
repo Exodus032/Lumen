@@ -741,18 +741,26 @@ fn presentation(
             put(name, &v);
         }
     }
-    // (A shape that is not painted but takes the pointer has to be there.)
-    if matches!((s.fill, s.stroke), (SvgPaint::None, SvgPaint::None))
-        && !matches!(
-            s.pointer_events,
-            PointerEvents::Auto
-                | PointerEvents::None
-                | PointerEvents::VisiblePainted
-                | PointerEvents::Painted
-        )
-    {
+    // (A shape or outline that is not painted but takes the pointer has to be
+    // there.)
+    let unpainted = !matches!(
+        s.pointer_events,
+        PointerEvents::Auto
+            | PointerEvents::None
+            | PointerEvents::VisiblePainted
+            | PointerEvents::Painted
+    );
+    if unpainted && s.fill == SvgPaint::None && s.stroke == SvgPaint::None {
         put("fill", &"#000");
         put("fill-opacity", &"0");
+    }
+    let outline = !matches!(
+        s.pointer_events,
+        PointerEvents::Fill | PointerEvents::VisibleFill
+    );
+    if unpainted && outline && s.stroke == SvgPaint::None {
+        put("stroke", &"#000");
+        put("stroke-opacity", &"0");
     }
     if let Some(w) = s.stroke_width
         && (s.stroke_width != from.stroke_width || said("stroke-width"))

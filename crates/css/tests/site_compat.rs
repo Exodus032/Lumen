@@ -585,6 +585,119 @@ fn slotted_children_get_slotted_rules_from_the_assigning_root() {
     );
 }
 
+/// A component that hands its slot on to a component inside: the `::slotted()`
+/// rules of both apply to what is assigned, the outer one's winning over
+/// ids of the inner one's (Microsoft's carousel in its `store-layout`).
+#[test]
+fn slotted_rules_reach_through_nested_slots() {
+    let mut doc = page(|b| {
+        b.open("x-outer", &[("id", "outer")])
+            .open("i", &[("id", "item")])
+            .close()
+            .close()
+    });
+    let open = || ShadowRootData {
+        mode: ShadowRootMode::Open,
+        ..ShadowRootData::default()
+    };
+    let outer = find(&doc, "outer");
+    let outer_root = doc.attach_shadow(outer, open()).unwrap();
+    let inner = el(&mut doc, outer_root, "x-inner", &[]);
+    let slot = el(&mut doc, inner, "slot", &[]);
+    let inner_root = doc.attach_shadow(inner, open()).unwrap();
+    el(&mut doc, inner_root, "slot", &[]);
+
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let sheet = |css: &str| vec![engine.parse_stylesheet(css, &base, &[])];
+    let scoped = vec![
+        ScopedSheets {
+            scope: outer_root,
+            sheets: sheet("::slotted(i) { color: rgb(7,7,7) }"),
+        },
+        ScopedSheets {
+            scope: inner_root,
+            sheets: sheet(
+                "::slotted(#item) { color: rgb(1,2,3); font-weight: 700 }
+                 ::slotted(:not([slot])) { display: grid }",
+            ),
+        },
+    ];
+    let map = engine.compute_styles(&StyleInput {
+        document: &doc,
+        author_sheets: &[],
+        scoped_sheets: &scoped,
+        media: &media(),
+        text: &FixedWidthText,
+        container_sizes: &NO_SIZES,
+    });
+    let item = map.get(find(&doc, "item")).unwrap();
+    assert_eq!(item.font_weight, FontWeight(700), "the inner tree's rule");
+    assert_eq!(item.color, Color::rgb(7, 7, 7), "the outer tree wins");
+    assert_eq!(
+        map.get(slot).unwrap().display,
+        lumen_common::style::Display::Contents,
+        "a slot passed on is not itself slotted"
+    );
+}
+
+/// `::part()` in the tree of the part itself (`:host::part()`, Microsoft's
+/// cards) and further out than the tree around its host (`exportparts`).
+#[test]
+fn parts_match_in_their_own_tree_and_where_they_are_exported() {
+    let mut doc = page(|b| b.open("x-outer", &[("id", "outer"), ("wide", "")]).close());
+    let open = || ShadowRootData {
+        mode: ShadowRootMode::Open,
+        ..ShadowRootData::default()
+    };
+    let outer = find(&doc, "outer");
+    let outer_root = doc.attach_shadow(outer, open()).unwrap();
+    let exports = [("exportparts", "title: heading, foot")];
+    let inner = el(&mut doc, outer_root, "x-inner", &exports);
+    let inner_root = doc.attach_shadow(inner, open()).unwrap();
+    let title = el(&mut doc, inner_root, "b", &[("part", "title")]);
+    let foot = el(&mut doc, inner_root, "b", &[("part", "foot")]);
+
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let sheet = |css: &str| vec![engine.parse_stylesheet(css, &base, &[])];
+    let scoped = [
+        ScopedSheets {
+            scope: outer_root,
+            sheets: sheet(
+                ":host([wide])::part(heading) { order: 3 } :host::part(title) { order: 9 }
+                 :host::part(foot) { z-index: 4 }",
+            ),
+        },
+        ScopedSheets {
+            scope: inner_root,
+            sheets: sheet(
+                ":host::part(title) { flex-grow: 2; order: 1 } ::part(foot) { flex-grow: 7 }
+                 :host([wide])::part(foot) { flex-grow: 8 }",
+            ),
+        },
+    ];
+    let author = sheet(
+        "x-outer::part(heading) { flex-shrink: 5 } x-outer::part(title) { flex-shrink: 6 }
+         x-outer::part(foot) { z-index: 5 }",
+    );
+    let map = engine.compute_styles(&StyleInput {
+        document: &doc,
+        author_sheets: &author,
+        scoped_sheets: &scoped,
+        media: &media(),
+        text: &FixedWidthText,
+        container_sizes: &NO_SIZES,
+    });
+    let title = map.get(title).unwrap();
+    assert_eq!(title.flex_grow, 2.0, ":host::part() of its own tree");
+    assert_eq!(title.order, 3, "the tree around its host, by its new name");
+    assert_eq!(title.flex_shrink, 5.0, "the document, by its new name");
+    let foot = map.get(foot).unwrap();
+    assert_eq!(foot.flex_grow, 0.0, "a host is only `:host` in its tree");
+    assert_eq!(foot.z_index, Some(5), "the outermost tree wins");
+}
+
 /// A shadow root (and its scoped sheet) that appears after the first compute
 /// must be picked up by the next incremental restyle: the host's subtree is
 /// restyled with the new group's rules.

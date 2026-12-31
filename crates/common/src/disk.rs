@@ -41,8 +41,13 @@ pub trait Disk: Send + Sync {
     /// a torn one.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 
-    /// Add `bytes` at its end; an empty or new file gets `start` first.
-    fn append(&self, path: &Path, start: &[u8], bytes: &[u8]) -> io::Result<()>;
+    /// Write a file that nothing names before it is whole: a crash may leave
+    /// a part of it. (Sites store hundreds at once, and [`Disk::write`] costs
+    /// three times as much.)
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+
+    /// Add `parts` at its end; an empty or new file gets `start` first.
+    fn append(&self, path: &Path, start: &[u8], parts: &[&[u8]]) -> io::Result<()>;
 
     fn cut(&self, path: &Path, len: u64) -> io::Result<()>;
 
@@ -80,7 +85,21 @@ impl Disk for Own {
         result
     }
 
-    fn append(&self, path: &Path, start: &[u8], bytes: &[u8]) -> io::Result<()> {
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let written = match std::fs::write(path, bytes) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                std::fs::write(path, bytes)
+            }
+            other => other,
+        };
+        if written.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        written
+    }
+
+    fn append(&self, path: &Path, start: &[u8], parts: &[&[u8]]) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -91,7 +110,7 @@ impl Disk for Own {
         if f.metadata()?.len() == 0 {
             f.write_all(start)?;
         }
-        f.write_all(bytes)
+        parts.iter().try_for_each(|part| f.write_all(part))
     }
 
     fn cut(&self, path: &Path, len: u64) -> io::Result<()> {

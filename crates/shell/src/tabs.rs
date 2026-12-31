@@ -2043,11 +2043,11 @@ impl TabManager {
         }
     }
 
-    /// Reload the active tab bypassing the cache, keeping the scroll offset
-    /// (a page produced by a POST asks "Resend form data?" first).
-    pub fn reload(&mut self) {
+    /// Reload the active tab, keeping the scroll offset (a page produced by a
+    /// POST asks "Resend form data?" first).
+    pub fn reload(&mut self, kind: LoadKind) {
         if self.active < self.tabs.len() {
-            self.reload_tab(self.active, LoadKind::Reload);
+            self.reload_tab(self.active, kind);
         }
     }
 
@@ -2945,7 +2945,9 @@ impl TabManager {
                 if t.loading {
                     t.pending_scroll = Some(p);
                 }
-                t.scroll = t.clamp(p, viewport);
+                // (It may lie below the end of the frame here: what was added
+                // to the page and scrolled to comes with the next one.)
+                t.scroll = Point::new(p.x.max(0.0), p.y.max(0.0));
                 visible
             }
             EngineEvent::EvalResult(_) => false,
@@ -4375,7 +4377,7 @@ mod tests {
             "new navigation drops the forward branch"
         );
 
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         h.loaded();
         assert!(h.commands(tab).contains(&EngineCommand::Navigate {
             url: u("https://d.test/"),
@@ -4915,7 +4917,7 @@ mod tests {
         let positions = |h: &Harness| h.count(a, |c| matches!(c, EngineCommand::ScrollPosition(_)));
         assert_eq!(positions(&h), 2, "0 for the new document, then 100");
         // A new document gets its offset again, even if unchanged.
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         h.mgr.flush_scroll();
         h.loaded();
         h.mgr.flush_scroll();
@@ -5314,7 +5316,7 @@ mod tests {
                 from("https://a.test/")
             )
         ));
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         h.loaded();
         assert!(h.saw(
             tab,
@@ -5425,7 +5427,7 @@ mod tests {
         assert_eq!(h.navigations(a), 2);
 
         // Reload asks; Cancel stays (no navigation, the engine hears nothing).
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         let d = h.mgr.dialog().expect("resend confirm");
         assert_eq!(d.title(), "Resend form data?");
         assert!(d.can_cancel());
@@ -5441,7 +5443,7 @@ mod tests {
         );
 
         // OK re-posts the kept body.
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         let ok = h.mgr.dialog().unwrap().accept();
         h.mgr.answer_dialog(ok);
         assert!(h.saw(a, &nav("https://f.test/", LoadKind::Reload, Some(&post))));
@@ -5475,7 +5477,7 @@ mod tests {
             replace: true,
             state: None,
         });
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         assert!(h.mgr.dialog().is_none());
     }
 
@@ -5493,7 +5495,7 @@ mod tests {
         );
         h.loaded();
         assert_eq!(h.mgr.active().unwrap().session().current().post, None);
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         assert!(h.mgr.dialog().is_none(), "nothing to resend");
         assert!(h.saw(a, &nav("https://big.test/", LoadKind::Reload, None)));
         h.loaded();
@@ -5514,7 +5516,7 @@ mod tests {
         );
         h.loaded();
         assert_eq!(h.mgr.active().unwrap().session().current().post, None);
-        h.mgr.reload();
+        h.mgr.reload(LoadKind::Reload);
         assert!(h.mgr.dialog().is_none());
     }
 

@@ -1458,10 +1458,19 @@ impl LayoutTree {
         node: NodeId,
         geometry: &GeometryTables,
     ) -> Option<(Size, Size)> {
-        let overflow = *self.scroll_overflow.get(&node)?;
+        if !self.scroll_overflow.contains_key(&node) {
+            return None;
+        }
         let i = geometry
             .fragments_of(self, node)
             .find(|&i| matches!(self.fragments[i].kind, FragmentKind::Box))?;
+        self.scroll_extent_at(i)
+    }
+
+    /// [`Self::scroll_extent`] of the scroll container whose box is fragment
+    /// `i`, without a search for it.
+    pub fn scroll_extent_at(&self, i: usize) -> Option<(Size, Size)> {
+        let overflow = *self.scroll_overflow.get(&self.fragments[i].node?)?;
         let client_rect = self.scroll_client_rect(i)?;
         let client = client_rect.size();
         // Overflow measured from the padding-box origin, never below the
@@ -1495,7 +1504,12 @@ impl LayoutTree {
     /// The scroll range of inner scroll-container `node`: the largest
     /// `(scrollLeft, scrollTop)`.
     pub fn scroll_range(&self, node: NodeId) -> Option<Point> {
-        let (scroll, client) = self.scroll_extent(node)?;
+        self.scroll_range_in(node, &GeometryTables::default())
+    }
+
+    /// [`Self::scroll_range`] with derived tables computed for this tree.
+    pub fn scroll_range_in(&self, node: NodeId, geometry: &GeometryTables) -> Option<Point> {
+        let (scroll, client) = self.scroll_extent_in(node, geometry)?;
         Some(Point::new(
             (scroll.width - client.width).max(0.0),
             (scroll.height - client.height).max(0.0),
@@ -1700,6 +1714,31 @@ impl LayoutTree {
         let mut out = Vec::new();
         self.sticky_deltas(&parent, &mut out)?;
         Some(out)
+    }
+
+    /// How far the sticky boxes around fragment `i`, and itself, moved it.
+    pub fn sticky_offset(&self, i: usize, geometry: &GeometryTables) -> Point {
+        let table = geometry.sticky.get_or_init(|| {
+            let shifts = self.sticky_shifts()?;
+            let mut parent = vec![u32::MAX; shifts.len()];
+            for (i, f) in self.fragments.iter().enumerate() {
+                for c in &f.children {
+                    if let Some(p) = parent.get_mut(c.index()) {
+                        *p = i as u32;
+                    }
+                }
+            }
+            Some((shifts, parent))
+        });
+        let mut offset = Point::ZERO;
+        if let Some((shifts, parent)) = table {
+            let mut i = i;
+            while let Some(shift) = shifts.get(i) {
+                offset = Point::new(offset.x + shift.x, offset.y + shift.y);
+                i = parent[i] as usize;
+            }
+        }
+        offset
     }
 
     /// Fill `out` with the sticky displacement of every fragment (zero for
@@ -2643,6 +2682,8 @@ pub struct GeometryTables {
     maps: std::cell::OnceCell<(Option<Vec<AxisTransform>>, Option<Planes>)>,
     shifts: std::cell::OnceCell<Option<Vec<Point>>>,
     fixed: std::cell::OnceCell<Option<Vec<bool>>>,
+    /// [`LayoutTree::sticky_shifts`], and the parent of each fragment.
+    sticky: std::cell::OnceCell<Option<(Vec<Point>, Vec<u32>)>>,
     overflow: std::cell::OnceCell<Vec<Rect>>,
 }
 
@@ -2728,6 +2769,7 @@ impl GeometryTables {
         GeometryTables {
             shifts: self.shifts,
             fixed: self.fixed,
+            sticky: self.sticky,
             ..GeometryTables::default()
         }
     }

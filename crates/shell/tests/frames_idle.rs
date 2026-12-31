@@ -18,7 +18,8 @@ impl lumen_common::dom::VisitedLinks for Never {
 
 /// The page's own realm has no timer or request running: after `ready`,
 /// only the worker of the blank frame and the isolated frame act, both
-/// after a while.
+/// after a while. What the frame far below waits for (a frame, a paint) does
+/// not come before somebody scrolls there.
 const PAGE: &str = r#"<body><script>
 window.got = [];
 const f = document.createElement('iframe');
@@ -34,6 +35,15 @@ addEventListener('message', e => arrived(e.data));
 const g = document.createElement('iframe');
 g.src = 'data:text/html,<script>setTimeout(() => parent.postMessage("isolated", "*"), 3000)<\/script>';
 document.body.appendChild(g);
+const far = document.createElement('iframe');
+far.style.cssText = 'position:absolute;top:5000px';
+far.src = `data:text/html,<p>x<script>
+  const again = () => requestAnimationFrame(again);
+  again();
+  new IntersectionObserver(() => {}, { trackVisibility: true, delay: 100 }).observe(document.querySelector('p'));
+  setTimeout(() => document.querySelector('p').append('more'), 500);
+<\/script>`;
+document.body.appendChild(far);
 document.title = 'ready';
 </script>"#;
 
@@ -88,6 +98,7 @@ fn idle_same_origin_frames_do_not_spin() {
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
+    tx.send(EngineCommand::SetVisible(true)).unwrap();
     tx.send(EngineCommand::Resize {
         viewport: Size::new(800.0, 600.0),
         scale: 1.0,

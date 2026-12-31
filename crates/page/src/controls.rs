@@ -99,6 +99,27 @@ pub(crate) fn insertion(
     }
 }
 
+/// What Backspace (`backward`) or Delete takes away: the selection, else a
+/// character or (`word`) a word.
+pub(crate) fn deletion(
+    value: &str,
+    sel: TextSelection,
+    backward: bool,
+    word: bool,
+) -> Option<(Range<usize>, String)> {
+    if !sel.is_collapsed() {
+        return Some((sel.start as usize..sel.end as usize, String::new()));
+    }
+    let at = sel.start as usize;
+    let range = match (backward, word) {
+        (true, false) => editing::prev_char(value, at)..at,
+        (true, true) => editing::prev_word(value, at)..at,
+        (false, false) => at..editing::next_grapheme(value, at),
+        (false, true) => at..editing::next_word(value, at),
+    };
+    (!range.is_empty()).then_some((range, String::new()))
+}
+
 /// The nearest caret stop at/after (`forward`) or at/before `target`.
 fn snap(
     g: Option<&lumen_common::layout::TextControlGeometry>,
@@ -419,7 +440,13 @@ impl Engine {
                     );
                 } else {
                     self.implicit_submission(el);
+                    if kind == Kind::Input(InputType::Search) {
+                        self.fire(el, "search", true, false, EventDetail::None);
+                    }
                 }
+            }
+            Key::Named(NamedKey::Escape) if kind == Kind::Input(InputType::Search) => {
+                self.clear_search(el);
             }
             Key::Character(c) if ctrl => match c.to_ascii_lowercase() {
                 'a' => {
@@ -540,20 +567,23 @@ impl Engine {
             (false, false) => InputKind::DeleteContentForward,
             (false, true) => InputKind::DeleteWordForward,
         };
-        let op = move |value: &str, sel: TextSelection| {
-            if !sel.is_collapsed() {
-                return Some((sel.start as usize..sel.end as usize, String::new()));
-            }
-            let at = sel.start as usize;
-            let range = match (backward, word) {
-                (true, false) => editing::prev_char(value, at)..at,
-                (true, true) => editing::prev_word(value, at)..at,
-                (false, false) => at..editing::next_grapheme(value, at),
-                (false, true) => at..editing::next_word(value, at),
-            };
-            (!range.is_empty()).then_some((range, String::new()))
-        };
+        let op = |value: &str, sel: TextSelection| deletion(value, sel, backward, word);
         self.edit(el, kind, None, &op, false);
+    }
+
+    /// Escape empties a search field.
+    fn clear_search(&mut self, el: NodeId) {
+        let Some(state) = self.state() else { return };
+        {
+            let mut st = state.borrow_mut();
+            let len = st.text_state(el).0.len();
+            if len == 0 || !st.is_editable_text(el) {
+                return;
+            }
+            st.apply_edit(el, 0..len, "", false);
+        }
+        self.fire(el, "input", true, false, EventDetail::None);
+        self.fire(el, "search", true, false, EventDetail::None);
     }
 
     fn history(&mut self, el: NodeId, redo: bool) {

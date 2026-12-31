@@ -1180,10 +1180,181 @@ fn accessors_take_the_windows_objects() {
     check(
         &mut f,
         &[
-            ("[read(Navigator, 'language', navigator) === navigator.language, read(Navigator, 'languages', navigator).length > 0, read(Navigator, 'webdriver', navigator), read(Navigator, 'userAgent', clientInformation) === navigator.userAgent].join()", "true,true,false,true"),
-            ("[read(Screen, 'width', screen) === screen.width, read(Performance, 'timeOrigin', performance) === performance.timeOrigin, typeof read(History, 'length', history), read(Document, 'readyState', document), typeof read(Storage, 'length', localStorage)].join()", "true,true,number,loading,number"),
-            ("read(Navigator, 'language', {})", "TypeError: Illegal invocation"),
-            ("read(Navigator, 'language', Navigator.prototype)", "TypeError: Illegal invocation"),
+            (
+                "[read(Navigator, 'language', navigator) === navigator.language, read(Navigator, 'languages', navigator).length > 0, read(Navigator, 'webdriver', navigator), read(Navigator, 'userAgent', clientInformation) === navigator.userAgent].join()",
+                "true,true,false,true",
+            ),
+            (
+                "[read(Screen, 'width', screen) === screen.width, read(Performance, 'timeOrigin', performance) === performance.timeOrigin, typeof read(History, 'length', history), read(Document, 'readyState', document), typeof read(Storage, 'length', localStorage)].join()",
+                "true,true,number,loading,number",
+            ),
+            (
+                "read(Navigator, 'language', {})",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "read(Navigator, 'language', Navigator.prototype)",
+                "TypeError: Illegal invocation",
+            ),
         ],
+    );
+}
+
+/// What the document and elements find past the layers of their prototype
+/// chains, which most lookups cross without script.
+#[test]
+fn prototype_layers_keep_their_members() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run(
+        "document.body.innerHTML = '<img name=pic><form name=onfoo></form><div id=d class=\"a b\\nc\" data-ab-c=1></div>';
+         const d = document.getElementById('d');
+         HTMLDocument.prototype.later = 1; Element.prototype.mine = 2; EventTarget.prototype.deep = 3;
+         let put; Object.defineProperty(Node.prototype, 'putter', { set(v) { put = [this === d, v].join(); }, configurable: true });
+         const seen = []; d.onclick = e => seen.push(e.type); d.click(); d.expando = 4; d.putter = 5;",
+    );
+    check(
+        &mut f,
+        &[
+            ("document.pic === document.images[0]", "true"),
+            (
+                "['pic' in document, 'nothing' in document, document.nothing].join()",
+                "true,false,",
+            ),
+            (
+                "[document.later, d.mine, d.deep, document.deep].join()",
+                "1,2,3,3",
+            ),
+            (
+                "[seen, d.expando, put, Object.hasOwn(d, 'putter')].join()",
+                "click,4,true,5,false",
+            ),
+            (
+                "['onclick' in d, 'onnothing' in d, d.onclick === null, d.onnothing].join()",
+                "true,false,false,",
+            ),
+            (
+                "[d.getRootNode() === document, d.cloneNode().getRootNode().id, d.closest('body') === document.body, d.closest('p')].join()",
+                "true,d,true,",
+            ),
+            (
+                "d.closest('')",
+                "SyntaxError: Failed to execute 'closest' on 'Element': The provided selector is empty.",
+            ),
+            (
+                "['a', 'b', 'c', 'b c', '', 'A'].map(c => d.classList.contains(c)).join()",
+                "true,true,true,false,false,false",
+            ),
+            (
+                "[d.attributes.length, d.attributes[1].name, (d.setAttribute('x', 1), d.attributes.length), d.hasAttribute('X')].join()",
+                "3,class,4,true",
+            ),
+        ],
+    );
+}
+
+/// Writes to `style` change one declaration of the attribute, whoever wrote
+/// the others.
+#[test]
+fn inline_style_writes_keep_the_other_declarations() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("document.body.innerHTML = '<p style=\"color: red; foo: 1; width: 1px\"></p><p></p>'; const [a, b] = document.querySelectorAll('p');");
+    check(
+        &mut f,
+        &[
+            (
+                "(a.style.width = '2px', a.getAttribute('style'))",
+                "color: red; width: 2px;",
+            ),
+            (
+                "(b.style.setProperty('--x', '{ a: b }'), b.style.setProperty('width', '3px', 'important'), b.getAttribute('style'))",
+                "--x: { a: b }; width: 3px !important;",
+            ),
+            (
+                "(a.setAttribute('style', 'width: 7px'), [a.style.width, a.style.color, b.style.width].join())",
+                "7px,,3px",
+            ),
+            (
+                "(a.style.width = '8px; color: red', a.style.foo = 1, a.style.setProperty('foo', 1), a.getAttribute('style'))",
+                "width: 7px",
+            ),
+            ("(a.style.width = '', a.getAttribute('style'))", ""),
+            (
+                "['width' in a.style, 'webkitLineClamp' in a.style, 'fooo' in a.style, 'WebkitFoo' in a.style].join()",
+                "true,true,false,false",
+            ),
+            (
+                "getComputedStyle(a).setProperty('width', '1px')",
+                "NoModificationAllowedError: Failed to execute 'setProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'width' property is read-only.",
+            ),
+        ],
+    );
+}
+
+/// `document.featurePolicy` and that of a frame (values from Chromium).
+#[test]
+fn feature_policies_tell_what_is_allowed() {
+    let mut f = fixture();
+    assert_eq!(
+        f.eval(
+            "(() => { const f = document.createElement('iframe'); f.allow = \"camera 'none'; geolocation *\"; document.body.append(f);
+             const p = document.featurePolicy, q = f.featurePolicy, o = location.origin;
+             return [String(p), p === document.featurePolicy, p.allowsFeature('camera'), p.allowsFeature('nope'), p.allowsFeature('camera', 'https://b.test'),
+               p.allowsFeature('camera', o), p.allowsFeature('sync-xhr', 'https://b.test'), p.getAllowlistForFeature('camera') == o,
+               p.getAllowlistForFeature('nope').length, p.getAllowlistForFeature('gamepad'), q.allowsFeature('camera'), q.allowsFeature('geolocation'),
+               q.getAllowlistForFeature('geolocation') == o, q.getAllowlistForFeature('fullscreen') == o, p.features().includes('autoplay')].join(); })()"
+        ),
+        "[object FeaturePolicy],true,true,false,false,true,true,true,0,*,false,true,true,true,true"
+    );
+}
+
+/// What script finds on host objects beside their own members: the methods of
+/// every object (`dataset.hasOwnProperty` in Adobe's components), indexes and
+/// names in `for … in`, nothing under names that are no property. (Values
+/// from Chromium.)
+#[test]
+fn host_objects_answer_like_objects() {
+    let mut f = fixture();
+    f.eval(
+        "document.body.innerHTML = '<form id=fo data-a-b=1><input name=i></form><p id=a class=\"x y\"></p><style>b{color:red}</style>'",
+    );
+    let mut check = |code: &str, expected: &str| {
+        let got = f.eval(&format!(
+            "(() => {{ const p = document.getElementById('a'), fo = document.getElementById('fo'), rule = document.styleSheets[0].cssRules[0], all = o => {{ const n = []; for (const k in o) n.push(k); return n.join(); }}; {code} }})()"
+        ));
+        assert_eq!(got, expected, "{code}");
+    };
+    check(
+        "const d = fo.dataset; return [d.hasOwnProperty('aB'), d.hasOwnProperty('x'), 'toString' in d, d.x, d.constructor.name, d.__proto__ === DOMStringMap.prototype].join()",
+        "true,false,true,,DOMStringMap,true",
+    );
+    check(
+        "return all(document.body.children)",
+        "0,1,2,length,item,namedItem",
+    );
+    check(
+        "return [Object.keys(document.body.children), Object.getOwnPropertyNames(document.body.children), Object.keys(fo.elements), Object.keys(document.forms), Object.keys(fo)].join('|')",
+        "0,1,2|0,1,2,fo,a|0,i|0|0",
+    );
+    check(
+        "return [Object.keys(p.classList), Object.keys(document.styleSheets[0].cssRules), 1 in p.classList, 2 in p.classList].join('|')",
+        "0,1|0|true|false",
+    );
+    check(
+        "const s = p.style, t = k => typeof s[k]; return ['nope', 'MozTransform', 'webkitTransform', 'WebkitTransform', 'msTransform', '-webkit-transform', '--x', '0', 'background-color', 'cssFloat'].map(t).join()",
+        "undefined,undefined,string,string,undefined,string,undefined,undefined,string,string",
+    );
+    check(
+        "const s = p.style; s.zz = 5; s.MozTransform = 'x'; const was = [s.zz, s.MozTransform, s.cssText]; delete s.zz; return [...was, s.zz].join()",
+        "5,x,,",
+    );
+    check(
+        "const s = rule.style; s.width = '3px'; return [String(s), s instanceof CSSStyleDeclaration, s[0], s[1], s[2], typeof s.nope, s.color, rule.cssText].join()",
+        "[object CSSStyleDeclaration],true,color,width,,undefined,red,b { color: red; width: 3px; }",
+    );
+    check(
+        "navigator.zz = 1; const gone = delete navigator.zz; return [gone, navigator.zz].join()",
+        "true,",
     );
 }

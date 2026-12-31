@@ -84,6 +84,7 @@
 mod a11y;
 pub mod abroad;
 mod address;
+mod anchoring;
 mod autofill;
 mod boxes;
 mod canvas;

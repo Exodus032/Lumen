@@ -284,6 +284,7 @@ impl SegmentParser {
                 keyframe: frame.keyframe,
                 data: frame.data.clone(),
                 crypt: frame.crypt.clone(),
+                alpha: frame.alpha.clone(),
             });
         }
         Ok(())

@@ -596,7 +596,7 @@ fn a_lost_process_is_blamed_on_the_right_page() {
     assert!(browser.is_message(0));
     browser.tabs.activate(0, Instant::now());
     browser.shown();
-    browser.tabs.reload();
+    browser.tabs.reload(lumen_common::msg::LoadKind::Reload);
     browser.until("the page again", |b| {
         !b.is_message(0) && b.eval(0, "location.search + document.title") == "?nonerun"
     });

@@ -21,13 +21,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lumen_common::style::{BorderStyle, Color, ComputedStyle, LengthPercentageAuto, VerticalAlign};
+use lumen_common::style::{
+    BorderStyle, Color, ComputedStyle, LengthPercentageAuto, StyleMap, VerticalAlign,
+};
 use taffy::{
     AvailableSpace, Baselines, CollapsibleMarginSet, Layout, LayoutOutput, LayoutPartialTree,
     MaybeMath, MaybeResolve, NodeId, OofCandidates, OofPositioningArea, RequestedAxis,
     ResolveOrZero, RunMode, ScrollableOverflow, SizingMode,
 };
 
+use crate::keep::{Keeper, flags};
 use crate::tree::{BoxKind, BoxTree, TaffyInput};
 
 /// One cell placed on the grid.
@@ -1097,10 +1100,32 @@ fn side(style: &ComputedStyle, s: usize, origin: u8) -> Candidate {
     }
 }
 
+impl BoxTree {
+    /// The cells of `grid` have borders of their own: those of the layout
+    /// before that shared theirs are built after all.
+    pub(crate) fn uncollapsed(&mut self, grid: NodeId) {
+        let BoxKind::Table(data) = &self.nodes[usize::from(grid)].kind else {
+            return;
+        };
+        for cell in &data.cells {
+            if let BoxKind::Kept(k) = &self.nodes[usize::from(cell.node)].kind
+                && k.flags & flags::COLLAPSED != 0
+            {
+                self.faults.push(k.el);
+            }
+        }
+    }
+}
+
 /// Resolve collapsed borders: every cell gets half of each resolved shared
 /// border (with the winning style and color); the grid box gets half of the
 /// widest resolved outer border per side; rows and groups paint none.
-pub(crate) fn collapse_borders(tree: &mut BoxTree, grid: NodeId) {
+pub(crate) fn collapse_borders(
+    tree: &mut BoxTree,
+    grid: NodeId,
+    styles: &StyleMap,
+    keeper: Option<&Keeper<'_>>,
+) {
     let BoxKind::Table(data) = &tree.node(grid).kind else {
         return;
     };
@@ -1149,10 +1174,12 @@ pub(crate) fn collapse_borders(tree: &mut BoxTree, grid: NodeId) {
         .collect();
     let mut outer = [0.0f32; 4];
     let mut resolved: Vec<[Candidate; 4]> = Vec::with_capacity(cells.len());
+    let mut cands = Vec::new();
     for (i, &(r0, c0, r1, c1)) in cells.iter().enumerate() {
         let mut sides = [resolve_conflict(&[]); 4];
         for (s, slot) in sides.iter_mut().enumerate() {
-            let mut cands = vec![side(&cell_styles[i], s, 4)];
+            cands.clear();
+            cands.push(side(&cell_styles[i], s, 4));
             let (opp, neighbour, row_edge, at_edge) = match s {
                 0 => (
                     2,
@@ -1231,6 +1258,35 @@ pub(crate) fn collapse_borders(tree: &mut BoxTree, grid: NodeId) {
             }
         }
         let half = |s: usize| sides[s].width / 2.0;
+        let n = tree.node_mut(node);
+        n.taffy.border = taffy::Rect {
+            top: taffy::LengthPercentage::length(half(0)),
+            right: taffy::LengthPercentage::length(half(1)),
+            bottom: taffy::LengthPercentage::length(half(2)),
+            left: taffy::LengthPercentage::length(half(3)),
+        };
+        // (A cell of the layout before stays if its borders came out the same.)
+        if let BoxKind::Kept(kept) = &n.kind {
+            let same = |old: &&Arc<ComputedStyle>| {
+                let (w, l, c) = (&old.border_width, &old.border_style, &old.border_color);
+                kept.flags & flags::COLLAPSED != 0
+                    && [w.top, w.right, w.bottom, w.left] == [half(0), half(1), half(2), half(3)]
+                    && [l.top, l.right, l.bottom, l.left] == sides.map(|s| s.style)
+                    && [c.top, c.right, c.bottom, c.left] == sides.map(|s| s.color)
+            };
+            match keeper.and_then(|k| k.style(kept.el)).filter(same) {
+                Some(old) => n.style = old.clone(),
+                None => {
+                    let el = kept.el;
+                    tree.faults.push(el);
+                }
+            }
+            continue;
+        }
+        let own = n.dom.and_then(|el| styles.get(el));
+        if own.is_some_and(|s| Arc::ptr_eq(s, &n.style)) {
+            n.flags |= flags::COLLAPSED;
+        }
         let key = (
             Arc::as_ptr(&cell_styles[i]) as usize,
             [
@@ -1271,14 +1327,7 @@ pub(crate) fn collapse_borders(tree: &mut BoxTree, grid: NodeId) {
                 Arc::new(s)
             })
             .clone();
-        let n = tree.node_mut(node);
-        n.taffy.border = taffy::Rect {
-            top: taffy::LengthPercentage::length(half(0)),
-            right: taffy::LengthPercentage::length(half(1)),
-            bottom: taffy::LengthPercentage::length(half(2)),
-            left: taffy::LengthPercentage::length(half(3)),
-        };
-        n.style = style;
+        tree.node_mut(node).style = style;
     }
     // The grid: half the outer borders, no padding (CSS 2.2 §17.6.2).
     let mut ts = (*table_style).clone();

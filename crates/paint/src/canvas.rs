@@ -13,13 +13,12 @@
 //! state besides the clip stack. Text is shaped and rasterized through the
 //! shared [`TextSystem`].
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
 use lumen_common::canvas::{
-    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+    CanvasImage, CanvasService, CanvasSources, ElementPixels, HitTest, PictureFormat, TextPlace,
 };
 use lumen_common::style::{Color, FilterOp};
 use lumen_common::text::{
@@ -59,6 +58,95 @@ struct Surface {
     clip_dirty: bool,
     /// Cross-origin pixels were drawn: script may not read the bitmap.
     tainted: bool,
+}
+
+/// An upright rectangle on a canvas: the pixels it covers as a whole, and
+/// what is beside them of it.
+struct Parts {
+    inner: crate::scale::Area,
+    edges: Vec<Rect>,
+}
+
+/// The parts of `rect` under `ctm` on a canvas; `None`: it is turned, or too
+/// small to bother.
+fn parts_of(rect: Rect, ctm: Transform, width: u32, height: u32) -> Option<Parts> {
+    if ctm.kx != 0.0 || ctm.ky != 0.0 || ctm.sx <= 0.0 || ctm.sy <= 0.0 {
+        return None;
+    }
+    // From where to where on the canvas, and between which whole pixels.
+    let side = |start: f32, end: f32, limit: u32| {
+        let near = |v: f32| match v.round() {
+            whole if (v - whole).abs() < 1e-3 => whole,
+            _ => v,
+        };
+        let on = |v: f32| near(v).clamp(0.0, limit as f32);
+        let (start, end) = (on(start), on(end));
+        ((start, end), (start.ceil(), end.floor()))
+    };
+    let (x, y) = (|v: f32| v * ctm.sx + ctm.tx, |v: f32| v * ctm.sy + ctm.ty);
+    let ((left, right), (x0, x1)) = side(x(rect.left()), x(rect.right()), width);
+    let ((top, bottom), (y0, y1)) = side(y(rect.top()), y(rect.bottom()), height);
+    if x1 - x0 < 8.0 || y1 - y0 < 8.0 {
+        return None;
+    }
+    let edges = [
+        (left, top, right, y0),
+        (left, y1, right, bottom),
+        (left, y0, x0, y1),
+        (x1, y0, right, y1),
+    ];
+    Some(Parts {
+        inner: crate::scale::Area {
+            x: x0 as usize..x1 as usize,
+            y: y0 as usize..y1 as usize,
+            width: width as usize,
+        },
+        edges: edges
+            .into_iter()
+            .filter(|(l, t, r, b)| r > l && b > t)
+            .filter_map(|(l, t, r, b)| Rect::from_ltrb(l, t, r, b))
+            .collect(),
+    })
+}
+
+/// `path` if it is an upright rectangle.
+fn as_rect(path: &Path) -> Option<Rect> {
+    let mut corners = [Point::zero(); 4];
+    let mut count = 0;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) if count == 0 => corners[0] = p,
+            PathSegment::LineTo(p) if (1..4).contains(&count) => corners[count] = p,
+            PathSegment::Close if count == 4 => {}
+            _ => return None,
+        }
+        count += 1;
+    }
+    let [a, b, c, d] = corners;
+    let upright = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x
+        || a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    (count >= 4 && upright).then(|| path.bounds())
+}
+
+/// Fill `edges` (of a shape under `ctm`) with `paint`.
+fn fill_edges(
+    pixmap: &mut Pixmap,
+    edges: &[Rect],
+    mut paint: Paint<'_>,
+    ctm: Transform,
+    mask: Option<&Mask>,
+) {
+    paint.shader.transform(ctm);
+    for edge in edges {
+        let path = PathBuilder::from_rect(*edge);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            mask,
+        );
+    }
 }
 
 struct Clip {
@@ -1046,8 +1134,26 @@ struct OpCtx<'a> {
 struct Picture<'a> {
     width: u32,
     height: u32,
-    pixels: Cow<'a, [u8]>,
+    pixels: Pixels<'a>,
     origin_clean: bool,
+}
+
+enum Pixels<'a> {
+    Element(ElementPixels),
+    Copy(Vec<u8>),
+    Surface(&'a [u8]),
+}
+
+impl std::ops::Deref for Pixels<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Pixels::Element(pixels) => pixels,
+            Pixels::Copy(pixels) => pixels,
+            Pixels::Surface(pixels) => pixels,
+        }
+    }
 }
 
 impl<'a> OpCtx<'a> {
@@ -1350,6 +1456,26 @@ impl<'a> OpCtx<'a> {
                 ) else {
                     return;
                 };
+                let along = crate::bands::Along::of((*x0, *y0), (*x1, *y1));
+                if let Some(along) = along
+                    && stroke.is_none()
+                    && extra.is_none()
+                    && blend == BlendMode::SourceOver
+                    && let Some(rect) = as_rect(&path)
+                    && let (Some(pixmap), None) = self.surf.parts()
+                    && let Some(parts) = parts_of(rect, ctm, pixmap.width(), pixmap.height())
+                {
+                    let mut own = shader.clone();
+                    own.transform(ctm);
+                    crate::bands::fill(&mut pixmap.as_mut(), &parts.inner, own, along, 0);
+                    let paint = Paint {
+                        shader,
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    fill_edges(pixmap, &parts.edges, paint, ctm, None);
+                    return;
+                }
                 self.paint_shape(&path, ctm, rule, stroke, shader, blend, extra);
             }
             Style::Radial {
@@ -1515,7 +1641,7 @@ impl<'a> OpCtx<'a> {
                 return Some(Picture {
                     width: image.width,
                     height: image.height,
-                    pixels: image.pixels.into(),
+                    pixels: Pixels::Element(image.pixels),
                     origin_clean: image.origin_clean,
                 });
             }
@@ -1525,7 +1651,7 @@ impl<'a> OpCtx<'a> {
                 return Some(Picture {
                     width: pixmap.width(),
                     height: pixmap.height(),
-                    pixels: pixmap.data().to_vec().into(),
+                    pixels: Pixels::Copy(pixmap.data().to_vec()),
                     origin_clean: !self.surf.tainted,
                 });
             }
@@ -1539,7 +1665,7 @@ impl<'a> OpCtx<'a> {
         Some(Picture {
             width: pixmap.width(),
             height: pixmap.height(),
-            pixels: pixmap.data().into(),
+            pixels: Pixels::Surface(pixmap.data()),
             origin_clean: !tainted,
         })
     }
@@ -1679,6 +1805,38 @@ impl<'a> OpCtx<'a> {
             }
         }
         if let (Some(pixmap), mask) = self.surf.parts() {
+            // Upright, as most are: rows and columns at once.
+            let upright = whole.kx == 0.0 && whole.ky == 0.0 && whole.sx > 0.0 && whole.sy > 0.0;
+            if upright
+                && blend == BlendMode::SourceOver
+                && let Some(parts) = parts_of(rect, ctm, pixmap.width(), pixmap.height())
+            {
+                let size = (source.width as usize, source.height as usize);
+                let placed = crate::scale::Placed {
+                    x0: whole.tx,
+                    y0: whole.ty,
+                    sx: whole.sx,
+                    sy: whole.sy,
+                    nearest: quality == FilterQuality::Nearest,
+                    repeat: false,
+                };
+                let cover = mask.map(|mask| crate::scale::Cover {
+                    mask: mask.data(),
+                    top: 0,
+                });
+                crate::scale::draw(
+                    pixmap.data_mut(),
+                    &parts.inner,
+                    &source.pixels,
+                    size,
+                    placed,
+                    alpha,
+                    cover,
+                );
+                let paint = paint(alpha.clamp(0.0, 1.0), blend);
+                fill_edges(pixmap, &parts.edges, paint, ctm, mask);
+                return;
+            }
             let paint = paint(alpha.clamp(0.0, 1.0), blend);
             pixmap.fill_path(&path, &paint, FillRule::Winding, ctm, mask);
         }
@@ -2297,5 +2455,97 @@ impl Winding {
             self.line(last, next);
             last = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An upright picture, between pixels and in a clip or not, looks as the
+    /// pattern shader paints it.
+    #[test]
+    fn upright_pictures_are_what_the_shader_paints() {
+        let (sw, sh) = (37u32, 23u32);
+        let pixels: Vec<u8> = (0..sw * sh)
+            .flat_map(|i| {
+                let a = [255, 180, 90][i as usize % 3];
+                [(i * 7 % 256) as u8 / 2, a / 3, a, a]
+            })
+            .collect();
+        let pixels: Vec<u8> = pixels
+            .chunks_exact(4)
+            .flat_map(|p| [p[0].min(p[3]), p[1], p[2], p[3]])
+            .collect();
+        let picture = PixmapRef::from_bytes(&pixels, sw, sh).unwrap();
+        let mut circle = Mask::new(100, 80).unwrap();
+        let path = PathBuilder::from_circle(50.0, 38.0, 30.0).unwrap();
+        circle.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        for (x, y, w, h) in [(3.4, 5.6, 80.3, 60.7), (-20.0, 10.0, 140.5, 90.0)] {
+            for (mask, alpha) in [(None, 1.0), (Some(&circle), 0.6)] {
+                let mut exact = Pixmap::new(100, 80).unwrap();
+                exact.fill(SkColor::from_rgba8(30, 60, 90, 255));
+                let mut ours = exact.clone();
+                let (sx, sy) = (w / sw as f32, h / sh as f32);
+                let paint = Paint {
+                    shader: Pattern::new(
+                        picture,
+                        SpreadMode::Pad,
+                        FilterQuality::Bilinear,
+                        alpha,
+                        Transform::from_row(sx, 0.0, 0.0, sy, x, y),
+                    ),
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                let rect = Rect::from_xywh(x, y, w, h).unwrap();
+                let ctm = Transform::identity();
+                let path = PathBuilder::from_rect(rect);
+                exact.fill_path(&path, &paint, FillRule::Winding, ctm, mask);
+                let parts = parts_of(rect, ctm, 100, 80).unwrap();
+                let placed = crate::scale::Placed {
+                    x0: x,
+                    y0: y,
+                    sx,
+                    sy,
+                    nearest: false,
+                    repeat: false,
+                };
+                let from = (&pixels[..], (sw as usize, sh as usize));
+                let cover = mask.map(|mask| crate::scale::Cover {
+                    mask: mask.data(),
+                    top: 0,
+                });
+                let to = ours.data_mut();
+                crate::scale::draw(to, &parts.inner, from.0, from.1, placed, alpha, cover);
+                fill_edges(&mut ours, &parts.edges, paint, ctm, mask);
+                let off = exact.data().iter().zip(ours.data());
+                let off = off.map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(off <= Some(3), "{x} {y} {alpha}: {off:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_upright_rectangles_are_rectangles() {
+        let rect = Rect::from_ltrb(2.0, 3.0, 9.0, 20.0).unwrap();
+        assert_eq!(as_rect(&PathBuilder::from_rect(rect)), Some(rect));
+        let mut turned = PathBuilder::new();
+        for (i, (x, y)) in [(5.0, 0.0), (9.0, 5.0), (5.0, 9.0), (0.0, 5.0)]
+            .iter()
+            .enumerate()
+        {
+            if i == 0 {
+                turned.move_to(*x, *y);
+            } else {
+                turned.line_to(*x, *y);
+            }
+        }
+        turned.close();
+        assert_eq!(as_rect(&turned.finish().unwrap()), None);
+        let circle = PathBuilder::from_circle(5.0, 5.0, 4.0).unwrap();
+        assert_eq!(as_rect(&circle), None);
+        let turned = Transform::from_rotate(3.0);
+        assert!(parts_of(rect, turned, 50, 50).is_none());
     }
 }

@@ -1663,3 +1663,254 @@ fn responses_leave_their_timing() {
     fetcher.fetch(&own).unwrap();
     assert!(fetcher.timing(&own).expect("just fetched").allowed);
 }
+
+/// A stale response with a validator is asked about, and used when it did not
+/// change; so is what script reads as a stream.
+#[test]
+fn stale_responses_are_validated() {
+    let server = Server::start(|req| {
+        let tag = req.headers.iter().find(|(k, _)| k == "if-none-match");
+        match tag.map(|(_, v)| v.as_str()) {
+            Some("\"1\"") => reply(304, &[("ETag", "\"1\""), ("X-New", "yes")], b""),
+            _ => reply(
+                200,
+                &[
+                    ("Cache-Control", "no-cache"),
+                    ("ETag", "\"1\""),
+                    ("Content-Type", "text/plain"),
+                ],
+                b"body",
+            ),
+        }
+    });
+    let fetcher = NetFetcher::new();
+    let first = fetcher.fetch(&get(server.url("/a"))).unwrap();
+    let second = fetcher.fetch(&get(server.url("/a"))).unwrap();
+    assert_eq!(server.hits("/a"), 2);
+    assert_eq!((second.status, &second.body), (200, &first.body));
+    assert_eq!(second.header("x-new"), Some("yes"));
+    assert_eq!(second.header("content-type"), Some("text/plain"));
+    // Going back does not ask.
+    let back = Request {
+        cache: CacheMode::Stored,
+        ..get(server.url("/a"))
+    };
+    assert_eq!(fetcher.fetch(&back).unwrap().body, b"body");
+    assert_eq!(server.hits("/a"), 2);
+    // Script that asks itself gets the server's answer.
+    let mut own = get(server.url("/a"));
+    own.headers.push(("If-None-Match".into(), "\"1\"".into()));
+    assert_eq!(fetcher.fetch(&own).unwrap().status, 304);
+}
+
+/// A profile's cache outlives the process, belongs to the site at the top,
+/// and holds nothing of a private window or of who had to log in.
+#[test]
+fn the_disk_cache_keeps_to_its_owner() {
+    let server = Server::start(|req| {
+        let headers = [("Cache-Control", "max-age=600"), ("Content-Type", "a/b")];
+        match req.path.as_str() {
+            "/cookie" => {
+                let headers = [&headers[..], &[("Set-Cookie", "id=secret; Path=/")]].concat();
+                reply(200, &headers, b"cookie")
+            }
+            _ => reply(200, &headers, b"body"),
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("lumen-cache-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let profile = || NetFetcher::new().with_cache_dir(dir.clone());
+    let files = |kind: &str| {
+        let files = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        let paths = files.map(|file| file.path());
+        let of_kind = paths.filter(|path| path.extension().is_some_and(|e| e == kind));
+        of_kind
+            .map(|path| std::fs::read(path).unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    // (An index has 60 bytes for each.)
+    let entries = || files("index").iter().map(|f| f.len() / 60).sum::<usize>();
+    let wait_for = |n: usize| {
+        for _ in 0..2000 {
+            if entries() == n {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{} entries instead of {n}", entries());
+    };
+    let under = |top: &str| Request {
+        top_level: Some(Url::parse(top).unwrap()),
+        ..Request::from_browser(server.url("/a"), Destination::Image)
+    };
+    // (No folder: a private window.)
+    NetFetcher::new()
+        .fetch(&under("https://one.test/"))
+        .unwrap();
+    let mut secret = under("https://one.test/");
+    secret
+        .headers
+        .push(("Authorization".into(), "Basic eDp5".into()));
+    let first = profile();
+    first.fetch(&secret).unwrap();
+    assert_eq!(server.hits("/a"), 2);
+    assert!(!dir.exists());
+
+    first.fetch(&under("https://one.test/")).unwrap();
+    wait_for(1);
+    assert_eq!(server.hits("/a"), 3);
+    let later = profile();
+    later.fetch(&under("https://one.test/page")).unwrap();
+    assert_eq!(server.hits("/a"), 3);
+    later.fetch(&under("https://two.test/")).unwrap();
+    assert_eq!(server.hits("/a"), 4);
+    wait_for(2);
+    // Who logs in is not given what others got.
+    later.fetch(&secret).unwrap();
+    assert_eq!(server.hits("/a"), 5);
+
+    later.fetch(&get(server.url("/cookie"))).unwrap();
+    wait_for(3);
+    let packs = files("pack");
+    assert!(packs.iter().any(|f| f.windows(6).any(|w| w == b"cookie")));
+    assert!(!packs.iter().any(|f| f.windows(6).any(|w| w == b"secret")));
+    later.clear_cache();
+    assert!(!dir.exists());
+    profile().fetch(&under("https://one.test/")).unwrap();
+    assert_eq!(server.hits("/a"), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Cache-Control` of a request, `only-if-cached`, and a stream script reads.
+#[test]
+fn requests_say_how_they_use_the_cache() {
+    let server = Server::start(|_| {
+        let headers = [
+            ("Cache-Control", "max-age=600"),
+            ("ETag", "\"1\""),
+            ("Content-Type", "a/b"),
+        ];
+        reply(200, &headers, b"body")
+    });
+    let fetcher = NetFetcher::new();
+    let ask = |mode: CacheMode, control: &str| {
+        let mut request = Request {
+            cache: mode,
+            ..get(server.url("/a"))
+        };
+        if !control.is_empty() {
+            request
+                .headers
+                .push(("Cache-Control".into(), control.into()));
+        }
+        let ok = fetcher.fetch(&request).is_ok();
+        (ok, server.hits("/a"))
+    };
+    use CacheMode::{Default, NoStore, OnlyStored, Reload, Stored, Validate};
+    assert_eq!(ask(OnlyStored, ""), (false, 0));
+    assert_eq!(ask(Default, "no-store"), (true, 1));
+    assert_eq!(ask(OnlyStored, ""), (false, 1));
+    assert_eq!(ask(Default, ""), (true, 2));
+    assert_eq!(ask(OnlyStored, ""), (true, 2));
+    assert_eq!(ask(Stored, ""), (true, 2));
+    assert_eq!(ask(Default, "max-age=9"), (true, 2));
+    assert_eq!(ask(Default, "max-age=0"), (true, 3));
+    assert_eq!(ask(Default, "No-Cache"), (true, 4));
+    assert_eq!(ask(Validate, ""), (true, 5));
+    assert_eq!(ask(Reload, ""), (true, 6));
+    assert_eq!(ask(NoStore, ""), (true, 7));
+    assert_eq!(ask(Default, ""), (true, 7));
+}
+
+/// A server that speaks HTTP/1.1 is not flooded, however many files a page
+/// wants from it at once.
+#[test]
+fn http11_servers_get_six_connections() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+    let server = Server::start(|_| {
+        MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        NOW.fetch_sub(1, Ordering::SeqCst);
+        reply(200, &[("Cache-Control", "no-store")], b"body")
+    });
+    let fetcher = NetFetcher::new();
+    thread::scope(|scope| {
+        for i in 0..24 {
+            let request = get(server.url(&format!("/{i}")));
+            let fetcher = &fetcher;
+            scope.spawn(move || assert_eq!(fetcher.fetch(&request).unwrap().body, b"body"));
+        }
+    });
+    let most = MOST.load(Ordering::SeqCst);
+    assert!((2..=6).contains(&most), "{most} at once");
+}
+
+/// Who wants a file that is on its way waits for that one, if it may be kept.
+#[test]
+fn files_asked_for_at_once_come_once() {
+    let server = Server::start(|req| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let control = match req.path.as_str() {
+            "/kept" => "max-age=60",
+            _ => "no-store",
+        };
+        reply(200, &[("Cache-Control", control)], b"body")
+    });
+    let fetcher = NetFetcher::new();
+    let ask = |path: &str, destination| {
+        thread::scope(|scope| {
+            for _ in 0..5 {
+                let request = Request::from_browser(server.url(path), destination);
+                let fetcher = &fetcher;
+                scope.spawn(move || assert_eq!(fetcher.fetch(&request).unwrap().body, b"body"));
+            }
+        });
+        server.hits(path)
+    };
+    assert_eq!(ask("/kept", Destination::Script), 1);
+    assert_eq!(ask("/not-kept", Destination::Image), 5);
+}
+
+/// Films that are paused do not keep a page from its files.
+#[test]
+fn open_ended_bodies_take_no_place() {
+    struct Paused(
+        std::sync::mpsc::Sender<()>,
+        Arc<(Mutex<bool>, std::sync::Condvar)>,
+    );
+    impl lumen_common::net::FetchStream for Paused {
+        fn head(&mut self, _: lumen_common::net::ResponseHead) -> bool {
+            self.0.send(()).unwrap();
+            let goes_on = self.1.0.lock().unwrap();
+            drop(self.1.1.wait_while(goes_on, |goes_on| !*goes_on));
+            false
+        }
+        fn chunk(&mut self, _: &[u8]) -> bool {
+            false
+        }
+    }
+    let server = Server::start(|_| reply(200, &[("Cache-Control", "no-store")], b"body"));
+    let fetcher = NetFetcher::new();
+    let play = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (paused, films) = std::sync::mpsc::channel();
+    let took = thread::scope(|scope| {
+        for i in 0..6 {
+            let mut film = get(server.url(&format!("/film{i}")));
+            film.unbounded = true;
+            let mut out = Paused(paused.clone(), play.clone());
+            let fetcher = &fetcher;
+            scope.spawn(move || fetcher.fetch_stream(&film, &mut out));
+        }
+        (0..6).for_each(|_| films.recv().unwrap());
+        let started = std::time::Instant::now();
+        fetcher.fetch(&get(server.url("/style"))).unwrap();
+        let took = started.elapsed();
+        *play.0.lock().unwrap() = true;
+        play.1.notify_all();
+        took
+    });
+    // (A place would be given after half a minute at the latest.)
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}

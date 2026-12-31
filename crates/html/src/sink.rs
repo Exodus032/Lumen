@@ -242,7 +242,12 @@ impl TreeSink for DomSink {
             attrs: attrs.into_iter().map(convert_attr).collect(),
             state: ElementState::NONE,
         };
-        let id = self.doc.borrow_mut().create_node(NodeData::Element(data));
+        let id = {
+            let mut doc = self.doc.borrow_mut();
+            let id = doc.create_node(NodeData::Element(data));
+            doc.order_script(id);
+            id
+        };
         let element = Element {
             name,
             depth: Cell::new(0),

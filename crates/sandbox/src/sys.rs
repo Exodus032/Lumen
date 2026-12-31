@@ -147,6 +147,20 @@ impl Section {
         }
     }
 
+    /// Copy the bytes of `part` to `out`, which is as long.
+    pub fn copy_to(&self, part: Range<usize>, out: &mut [u8]) {
+        assert!(part.start <= part.end && part.end <= self.len && part.len() == out.len());
+        // SAFETY: as in `append_to`: both are long enough, and the bytes are
+        // what they are.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.view.add(part.start),
+                out.as_mut_ptr(),
+                part.len(),
+            );
+        }
+    }
+
     /// Put `bytes` at `at` (only for a section from [`given_section`]).
     pub fn fill(&self, at: usize, bytes: &[u8]) {
         assert!(at <= self.len && bytes.len() <= self.len - at);

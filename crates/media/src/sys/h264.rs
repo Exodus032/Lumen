@@ -23,6 +23,7 @@ use super::nv12::{
 };
 use crate::convert::{Crop, Nv12Frame};
 use crate::mp4::hevc::to_annexb;
+use crate::mp4::sps::parse_sps;
 
 /// One H.264 decoder. Create it on the thread that will use it (COM MTA).
 pub struct H264Decoder {
@@ -70,7 +71,9 @@ impl H264Decoder {
             unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| Error::Decode(format!("H.264 decoder MFT: {e}")))?;
 
-        limit_memory(&transform);
+        let size = sps.first().and_then(|sps| parse_sps(sps));
+        let pixels = size.map_or(0, |of| u64::from(of.width) * u64::from(of.height));
+        limit_memory(&transform, pixels);
         if card.as_ref().is_some_and(|card| !card.attach(&transform)) {
             return Err(Error::Decode("H.264 decoder without the card".to_owned()));
         }
@@ -157,7 +160,7 @@ impl H264Decoder {
         self.begin_streaming()?;
         self.drained = false;
         let headers = if keyframe { &self.headers[..] } else { &[] };
-        let annexb = to_annexb(headers, data, self.nal_len);
+        let annexb = to_annexb(headers, data, self.nal_len, |b| b & 31 == 7);
         let sample = make_sample(&annexb, seconds_to_100ns(pts), seconds_to_100ns(dur))?;
         if let Some(previous) = self.pending.take() {
             self.submit(previous)?;

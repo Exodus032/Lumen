@@ -6,7 +6,7 @@
 //!   mitigations) for the decoders of pictures, fonts, sound, video and PDF.
 //!   The helper is this program again, started with [`HELPER_ARG`]; what it
 //!   does is up to the crates that own the decoders (`remote` modules of
-//!   lumen-paint, lumen-text and lumen-media).
+//!   lumen-paint, lumen-text and lumen-media; lumen-gpu).
 //! - [`partner`]: a process with the same few rights that talks on its own
 //!   account (page engines, lumen-site).
 //! - [`channel`]: how both sides talk: length-checked frames over pipes, and
@@ -45,6 +45,8 @@ pub enum Role {
     Media,
     /// Video on the graphics card, and nothing else.
     Video,
+    /// WebGL on the graphics card (lumen-gpu).
+    Webgl,
     /// Windows' PDF renderer.
     Pdf,
     /// The page engines of one site (lumen-site). Every site has a process of
@@ -53,10 +55,11 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 5] = [
+    pub const ALL: [Role; 6] = [
         Role::Pictures,
         Role::Media,
         Role::Video,
+        Role::Webgl,
         Role::Pdf,
         Role::Site,
     ];
@@ -66,6 +69,7 @@ impl Role {
             Role::Pictures => "pictures",
             Role::Media => "media",
             Role::Video => "video",
+            Role::Webgl => "webgl",
             Role::Pdf => "pdf",
             Role::Site => "site",
         }

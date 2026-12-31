@@ -1,29 +1,40 @@
-//! Progressive media loading: bounded `Range` requests through a shared
-//! [`Fetcher`].
+//! Progressive media loading: a [`Fetcher`]'s responses, read as they arrive.
 //!
-//! The loader asks for 1 MiB byte ranges with [`CacheMode::NoStore`] (a
-//! cached full `200` response would break the offsets), keeps at most
-//! [`MAX_HELD`] bytes in memory, and drops chunks behind the read position on
-//! request. A server that ignores `Range` and answers `200` hands over the
-//! whole body instead (up to [`BODY_LIMIT`]).
+//! The loader asks for ranges of [`SPAN`] with [`CacheMode::NoStore`] (a
+//! cached full `200` response would break the offsets) and hands bytes on as
+//! soon as they are there, so that a slow server's film starts before a range
+//! is complete. Whoever reads decides the pace: a range nobody reads waits
+//! after [`QUEUE`] bytes. At most [`MAX_HELD`] bytes stay in memory; those
+//! behind the read position go on request. A server that ignores `Range` and
+//! answers `200` is read from the start, however long the file is.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use lumen_common::Error;
-use lumen_common::Result;
-use lumen_common::net::{CacheMode, Fetcher, Request, Tainting};
+use lumen_common::net::{CacheMode, FetchStream, Fetcher, Request, ResponseHead, Tainting};
+use lumen_common::{Error, Result, Url};
 
 use crate::surface::SharedSurface;
 
-/// Requested range size.
-pub const CHUNK: u64 = 1 << 20;
-/// A read-ahead request never goes further than this past the read offset.
-pub const READ_AHEAD: u64 = 8 << 20;
-/// Cached range bytes held at once.
+/// Requested range size. (HTTP/2 may buffer that much of a range that nobody
+/// reads.)
+pub const SPAN: u64 = 2 << 20;
+/// Bytes that arrived and wait for the reader, per range.
+const QUEUE: usize = 256 << 10;
+/// Bytes given to the reader at once, at most.
+const PIECE: usize = 64 << 10;
+/// Reading goes on in a running range instead of asking for another one if
+/// the position is at most this far ahead.
+const SKIP: u64 = 512 << 10;
+/// A range nobody has read for so long gives its connection back.
+const REST: Duration = Duration::from_secs(3);
+/// How often a broken connection is made again without getting anywhere.
+const TRIES: u32 = 4;
+/// Bytes held at once.
 pub const MAX_HELD: usize = 16 << 20;
-/// Largest body accepted from a server that ignores `Range`.
-pub const BODY_LIMIT: u64 = 32 << 20;
+/// Of a file whose server ignores `Range`: up to this size it stays whole.
+pub const WHOLE_LIMIT: u64 = 32 << 20;
 
 /// Random access to a file's bytes.
 pub trait ByteSource {
@@ -50,16 +61,95 @@ impl ByteSource for &[u8] {
     }
 }
 
-/// Bounded ranged reader over one media URL.
+/// A response on its way: a helper thread fills it, the loader reads.
+#[derive(Default)]
+struct Flow {
+    state: Mutex<FlowState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FlowState {
+    head: Option<ResponseHead>,
+    parts: VecDeque<Vec<u8>>,
+    queued: usize,
+    /// No more follows.
+    end: Option<Result<()>>,
+    /// The loader has gone.
+    closed: bool,
+}
+
+impl Flow {
+    fn lock(&self) -> MutexGuard<'_, FlowState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The helper thread's side.
+struct Filler<'a>(&'a Flow);
+
+impl FetchStream for Filler<'_> {
+    fn head(&mut self, head: ResponseHead) -> bool {
+        let mut state = self.0.lock();
+        state.head = Some(head);
+        self.0.changed.notify_all();
+        !state.closed
+    }
+
+    fn chunk(&mut self, chunk: &[u8]) -> bool {
+        let state = self.0.lock();
+        let full = |s: &mut FlowState| !s.closed && s.queued >= QUEUE;
+        let waited = self.0.changed.wait_while(state, full);
+        let mut state = waited.unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return false;
+        }
+        state.queued += chunk.len();
+        match state.parts.back_mut() {
+            Some(last) if last.len() + chunk.len() <= PIECE => last.extend_from_slice(chunk),
+            _ => state.parts.push_back(chunk.to_vec()),
+        }
+        self.0.changed.notify_all();
+        true
+    }
+}
+
+/// A running request, read from the front.
+struct Stream {
+    flow: Arc<Flow>,
+    /// Where in the file its next byte belongs.
+    at: u64,
+    /// Where the range it asked for ends.
+    end: u64,
+    /// When something was last read from it.
+    used: Instant,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut state = self.flow.lock();
+        state.closed = true;
+        state.parts.clear();
+        self.flow.changed.notify_all();
+    }
+}
+
+/// Bounded reader over one media URL.
 pub struct RangeLoader {
     request: Request,
+    /// Where redirects led: later ranges are asked for there.
+    found: Option<Url>,
     fetcher: Arc<dyn Fetcher>,
     /// Marked before unreadable (opaque) bytes are handed out.
     surface: Arc<SharedSurface>,
-    /// Cached chunks keyed by their start offset.
-    chunks: BTreeMap<u64, Arc<Vec<u8>>>,
-    /// Set when the server answered `200` to a ranged request.
-    whole: Option<Arc<Vec<u8>>>,
+    /// Whether nobody wants the bytes any more.
+    stopped: Box<dyn Fn() -> bool + Send>,
+    /// Two of them: badly interleaved files are read in two places in turn.
+    streams: Vec<Stream>,
+    /// What is held, by its start; without overlaps.
+    pieces: BTreeMap<u64, Vec<u8>>,
+    /// The server knows ranges, once it has answered.
+    ranges: Option<bool>,
     total: Option<u64>,
     held: usize,
     fetched: u64,
@@ -74,17 +164,22 @@ impl RangeLoader {
         mut request: Request,
         fetcher: Arc<dyn Fetcher>,
         surface: Arc<SharedSurface>,
+        stopped: impl Fn() -> bool + Send + 'static,
     ) -> RangeLoader {
         request.cache = CacheMode::NoStore;
+        request.unbounded = true;
         request
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case("range"));
         RangeLoader {
             request,
+            found: None,
             fetcher,
             surface,
-            chunks: BTreeMap::new(),
-            whole: None,
+            stopped: Box::new(stopped),
+            streams: Vec::new(),
+            pieces: BTreeMap::new(),
+            ranges: None,
             total: None,
             held: 0,
             fetched: 0,
@@ -94,192 +189,333 @@ impl RangeLoader {
 
     /// Total resource size in bytes, once a response revealed it.
     pub fn total(&mut self) -> Result<Option<u64>> {
-        if self.total.is_none() {
-            // A one-byte probe is enough to learn the size from Content-Range.
+        if self.ranges.is_none() {
             let _ = self.read(0, 1)?;
         }
         Ok(self.total)
     }
 
-    /// Bytes actually transferred so far (tests/diagnostics).
+    /// Bytes actually transferred so far.
     pub fn fetched_bytes(&self) -> u64 {
         self.fetched
     }
 
-    /// Chunks currently held.
-    pub fn held_bytes(&self) -> usize {
-        self.held
-    }
-
     /// Read `len` bytes at `offset`. Short only at end of resource.
     pub fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        if let Some(whole) = &self.whole {
-            let start = offset as usize;
-            let end = start.saturating_add(len).min(whole.len());
-            if start >= whole.len() {
-                return Ok(Vec::new());
-            }
-            return Ok(whole[start..end].to_vec());
-        }
         let end = offset.saturating_add(len as u64);
         // Lengths stated in a file may be anything; what is there is not.
         let present = self
             .total
-            .map_or(CHUNK, |total| total.saturating_sub(offset));
+            .map_or(PIECE as u64, |total| total.saturating_sub(offset));
         let mut out = Vec::with_capacity(len.min(present as usize));
         let mut pos = offset;
-        while pos < end {
-            let chunk_start = pos / CHUNK * CHUNK;
-            self.ensure_chunk(chunk_start)?;
-            if let Some(whole) = &self.whole {
-                let start = offset as usize;
-                let end = start.saturating_add(len).min(whole.len());
-                return Ok(if start < whole.len() {
-                    whole[start..end].to_vec()
-                } else {
-                    Vec::new()
-                });
-            }
-            let Some(chunk) = self.chunks.get(&chunk_start) else {
-                break;
-            };
-            let off = (pos - chunk_start) as usize;
-            if off >= chunk.len() {
-                // A short chunk means end of resource.
-                break;
-            }
-            let n = ((end - pos) as usize).min(chunk.len() - off);
-            out.extend_from_slice(&chunk[off..off + n]);
-            pos += n as u64;
-            if self.total.is_some_and(|total| pos >= total) {
-                break;
+        while pos < end && self.total.is_none_or(|total| pos < total) {
+            let piece = self.pieces.range(..=pos).next_back();
+            let rest = piece.and_then(|(at, bytes)| bytes.get((pos - at) as usize..));
+            match rest.filter(|rest| !rest.is_empty()) {
+                Some(rest) => {
+                    let n = rest.len().min((end - pos) as usize);
+                    out.extend_from_slice(&rest[..n]);
+                    pos += n as u64;
+                }
+                None => {
+                    if !self.pull(pos)? {
+                        break;
+                    }
+                }
             }
         }
         Ok(out)
     }
 
-    /// Fetch the chunk starting at `start` unless it is already cached.
-    fn ensure_chunk(&mut self, start: u64) -> Result<()> {
-        if self.chunks.contains_key(&start) {
-            return Ok(());
+    /// Wait for the bytes at `pos`; `false`: the file ends before them.
+    fn pull(&mut self, pos: u64) -> Result<bool> {
+        let mut failures = 0;
+        loop {
+            // (Without ranges everything in front has to go by.)
+            let reach = |s: &Stream| match self.ranges {
+                Some(false) => s.at <= pos,
+                _ => s.at <= pos && pos - s.at <= SKIP && pos < s.end,
+            };
+            let near = (0..self.streams.len()).filter(|&i| reach(&self.streams[i]));
+            let near = near.max_by_key(|&i| self.streams[i].at);
+            let result = match near {
+                Some(index) => self.next(index),
+                None => self.open(pos).map(|()| Next::Bytes(0)),
+            };
+            match result {
+                Ok(Next::Bytes(n)) => {
+                    if n > 0 {
+                        failures = 0;
+                    }
+                    if self
+                        .pieces
+                        .range(..=pos)
+                        .next_back()
+                        .is_some_and(|(at, piece)| pos - at < piece.len() as u64)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(Next::End) => {
+                    if self.total.is_some_and(|total| pos >= total) {
+                        return Ok(false);
+                    }
+                }
+                // A connection that broke, not one that never was.
+                Err(error) => {
+                    let broken = matches!(
+                        error,
+                        Error::Network(_) | Error::Connection(_) | Error::Timeout | Error::Io(_)
+                    );
+                    failures += 1;
+                    if self.found.take().is_some() && failures == 1 {
+                        continue;
+                    }
+                    if self.fetched == 0 || !broken || failures >= TRIES {
+                        return Err(error);
+                    }
+                    let until = Instant::now() + Duration::from_millis(250 << failures);
+                    while Instant::now() < until && !(self.stopped)() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            if (self.stopped)() {
+                return Err(Error::Cancelled);
+            }
         }
-        if let Some(whole) = &self.whole {
-            let _ = whole;
-            return Ok(());
-        }
-        self.fetch_chunk(start)
     }
 
-    fn fetch_chunk(&mut self, start: u64) -> Result<()> {
-        let body = self.fetch_range(start, CHUNK)?;
-        if !body.is_empty() {
-            self.held += body.len();
-            self.chunks.insert(start, Arc::new(body));
-            // Seeking around leaves chunks on both sides of the position:
-            // drop the farthest ones.
-            while self.held > MAX_HELD {
-                let first = self.chunks.first_key_value().map_or(start, |(&at, _)| at);
-                let last = self.chunks.last_key_value().map_or(start, |(&at, _)| at);
-                let farthest = if start - first >= last - start {
-                    first
-                } else {
-                    last
-                };
-                match self.chunks.remove(&farthest) {
-                    Some(chunk) => self.held = self.held.saturating_sub(chunk.len()),
-                    None => break,
+    /// Ask for the bytes from `pos` on.
+    fn open(&mut self, pos: u64) -> Result<()> {
+        while self.streams.len() >= 2 {
+            let oldest = (0..self.streams.len()).min_by_key(|&i| self.streams[i].used);
+            self.streams.swap_remove(oldest.unwrap_or(0));
+        }
+        let end = pos.saturating_add(SPAN);
+        let request = self.ranged(pos, end);
+        let (fetcher, flow) = (self.fetcher.clone(), Arc::new(Flow::default()));
+        let filled = flow.clone();
+        std::thread::Builder::new()
+            .name("lumen-media-net".to_owned())
+            .stack_size(1 << 20)
+            .spawn(move || {
+                // (Whatever happens, the reader hears that it is over.)
+                let work = std::panic::AssertUnwindSafe(|| {
+                    fetcher.fetch_stream(&request, &mut Filler(&filled))
+                });
+                let result = std::panic::catch_unwind(work)
+                    .unwrap_or_else(|_| Err(Error::Other("network thread panicked".to_owned())));
+                filled.lock().end = Some(result);
+                filled.changed.notify_all();
+            })
+            .map_err(|e| Error::Io(e.to_string()))?;
+        let mut stream = Stream {
+            flow,
+            at: pos,
+            end,
+            used: Instant::now(),
+        };
+        let head = {
+            let state = self.wait(&stream, |s| s.head.is_some() || s.end.is_some())?;
+            match (&state.head, &state.end) {
+                (Some(head), _) => head.clone(),
+                (None, Some(Err(error))) => return Err(error.clone()),
+                _ => return Err(Error::Network("no response".to_owned())),
+            }
+        };
+        if self.accept(&head, pos)? {
+            match head.status {
+                200 => (stream.at, stream.end) = (0, u64::MAX),
+                _ => {
+                    stream.at = range_start(head.header("content-range")).unwrap_or(pos);
+                }
+            }
+            self.streams.push(stream);
+        }
+        Ok(())
+    }
+
+    fn ranged(&self, start: u64, end: u64) -> Request {
+        let mut request = self.request.clone();
+        if let Some(found) = &self.found {
+            request.url = found.clone();
+        }
+        let last = end - 1;
+        request
+            .headers
+            .push(("Range".to_owned(), format!("bytes={start}-{last}")));
+        request
+    }
+
+    /// Learn from the response to a request for the bytes from `start` on.
+    /// `false`: there are none.
+    fn accept(&mut self, head: &ResponseHead, start: u64) -> Result<bool> {
+        if head.tainting == Tainting::Opaque {
+            self.surface.set_opaque();
+        }
+        let stated = head.header("content-range").and_then(total_of);
+        match head.status {
+            200 => {
+                self.total = head.length().or(self.total);
+                self.ranges = Some(false);
+            }
+            206 => {
+                self.total = stated.or(self.total);
+                self.ranges = Some(true);
+            }
+            416 => {
+                self.total = stated.or(self.total).or(Some(start));
+                self.ranges = Some(true);
+                return Ok(false);
+            }
+            status => {
+                let what = format!("media request failed: HTTP {status}");
+                return Err(Error::Network(what));
+            }
+        }
+        if head.url != self.request.url {
+            self.found = Some(head.url.clone());
+        }
+        Ok(true)
+    }
+
+    /// Wait until the helper of `stream` has got somewhere.
+    fn wait<'a>(
+        &self,
+        stream: &'a Stream,
+        done: impl Fn(&FlowState) -> bool,
+    ) -> Result<MutexGuard<'a, FlowState>> {
+        let mut state = stream.flow.lock();
+        while !done(&state) {
+            if (self.stopped)() {
+                return Err(Error::Cancelled);
+            }
+            let waited = stream
+                .flow
+                .changed
+                .wait_timeout(state, Duration::from_millis(200));
+            state = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        Ok(state)
+    }
+
+    /// The next bytes of a running request, into [`Self::pieces`].
+    fn next(&mut self, index: usize) -> Result<Next> {
+        let stream = &self.streams[index];
+        let mut state = self.wait(stream, |s| !s.parts.is_empty() || s.end.is_some())?;
+        let part = state.parts.pop_front();
+        let end = if part.is_none() {
+            state.end.take()
+        } else {
+            None
+        };
+        state.queued -= part.as_ref().map_or(0, Vec::len);
+        drop(state);
+        stream.flow.changed.notify_all();
+        let Some(part) = part else {
+            let stream = self.streams.swap_remove(index);
+            end.unwrap_or(Ok(()))?;
+            if stream.at < stream.end.min(self.total.unwrap_or(u64::MAX)) {
+                if self.total.is_some() {
+                    return Err(Error::Network("the connection ended early".to_owned()));
+                }
+                // The size nobody told.
+                self.total = Some(stream.at);
+            }
+            return Ok(Next::End);
+        };
+        let stream = &mut self.streams[index];
+        stream.used = Instant::now();
+        let (at, len) = (stream.at, part.len());
+        stream.at += len as u64;
+        self.fetched += len as u64;
+        self.keep(at, part);
+        Ok(Next::Bytes(len))
+    }
+
+    /// Hold `part`, which belongs at `at`.
+    fn keep(&mut self, at: u64, part: Vec<u8>) {
+        let end = at + part.len() as u64;
+        // What was there already gives way.
+        if let Some((&before, piece)) = self.pieces.range_mut(..at).next_back() {
+            let left = (at - before) as usize;
+            if piece.len() > left {
+                let over = piece.split_off(left);
+                self.held -= over.len();
+                let beyond = before + (left + over.len()) as u64;
+                if beyond > end {
+                    let tail = over[(end - at) as usize..].to_vec();
+                    self.held += tail.len();
+                    self.pieces.insert(end, tail);
                 }
             }
         }
-        Ok(())
+        while let Some((&next, _)) = self.pieces.range(at..end).next() {
+            let mut piece = self.pieces.remove(&next).unwrap_or_default();
+            self.held -= piece.len();
+            if next + piece.len() as u64 > end {
+                let tail = piece.split_off((end - next) as usize);
+                self.held += tail.len();
+                self.pieces.insert(end, tail);
+            }
+        }
+        self.held += part.len();
+        self.pieces.insert(at, part);
+        // Seeking around leaves pieces on both sides of the position: the
+        // farthest ones go.
+        let limit = match self.whole() {
+            true => WHOLE_LIMIT as usize,
+            false => MAX_HELD,
+        };
+        while self.held > limit {
+            let first = self.pieces.first_key_value().map_or(at, |(&k, _)| k);
+            let last = self.pieces.last_key_value().map_or(at, |(&k, _)| k);
+            let farthest = if at - first.min(at) >= last.max(at) - at {
+                first
+            } else {
+                last
+            };
+            match self.pieces.remove(&farthest) {
+                Some(piece) => self.held -= piece.len(),
+                None => break,
+            }
+        }
     }
 
-    /// Request `len` bytes at `start`. Empty past the end of the resource
-    /// and when the server sent the whole file instead (`self.whole`).
-    fn fetch_range(&mut self, start: u64, len: u64) -> Result<Vec<u8>> {
-        let mut request = self.request.clone();
-        let end = start.saturating_add(len - 1);
-        request
-            .headers
-            .push(("Range".to_owned(), format!("bytes={start}-{end}")));
-        let response = self.fetcher.fetch(&request)?;
-        if response.tainting == Tainting::Opaque {
-            self.surface.set_opaque();
-        }
-        self.fetched += response.body.len() as u64;
-        if response.status == 200 {
-            if response.body.len() as u64 > BODY_LIMIT {
-                return Err(Error::TooLarge);
-            }
-            self.total = Some(response.body.len() as u64);
-            self.held = self
-                .held
-                .saturating_sub(self.chunks.values().map(|c| c.len()).sum::<usize>());
-            self.chunks.clear();
-            self.whole = Some(Arc::new(response.body));
-            return Ok(Vec::new());
-        }
-        if response.status == 206 {
-            if let Some(total) = parse_content_range(response.header("content-range")) {
-                self.total = Some(total);
-            }
-            return Ok(response.body);
-        }
-        if response.status == 416 {
-            if let Some(header) = response.header("content-range")
-                && let Some(total) = header.rsplit('/').next().and_then(|t| t.parse().ok())
-            {
-                self.total = Some(total);
-            }
-            return Ok(Vec::new());
-        }
-        Err(Error::Network(format!(
-            "media range request failed: HTTP {}",
-            response.status
-        )))
+    /// A file that stays, because its server cannot give parts of it again.
+    fn whole(&self) -> bool {
+        self.ranges == Some(false) && self.total.is_none_or(|total| total <= WHOLE_LIMIT)
     }
 
-    /// Fetch up to `ahead` bytes ahead of `offset` (clamped to
-    /// [`READ_AHEAD`] and the held-byte budget).
-    pub fn prefetch(&mut self, offset: u64, ahead: u64) -> Result<()> {
-        if self.whole.is_some() {
-            return Ok(());
+    /// Nothing is read for now: requests that have waited for long give
+    /// their connections back.
+    pub fn rest(&mut self) {
+        if self.ranges == Some(true) {
+            self.streams.retain(|s| s.used.elapsed() < REST);
         }
-        let ahead = ahead.min(READ_AHEAD);
-        let first = offset / CHUNK * CHUNK;
-        let last = (offset.saturating_add(ahead)).div_ceil(CHUNK);
-        for chunk in first / CHUNK..last {
-            let start = chunk * CHUNK;
-            if self.chunks.contains_key(&start) {
-                continue;
-            }
-            if self.held + CHUNK as usize > MAX_HELD {
-                break;
-            }
-            self.fetch_chunk(start)?;
-            if self.whole.is_some() {
-                break;
-            }
-        }
-        Ok(())
     }
 
-    /// Drop cached chunks that end at or before `offset` (behind playback).
-    pub fn drop_before(&mut self, offset: u64) -> usize {
-        let mut dropped = 0;
-        while let Some((&start, chunk)) = self.chunks.iter().next() {
-            if start + chunk.len() as u64 > offset {
+    /// Drop pieces that end at or before `offset` (behind playback).
+    pub fn drop_before(&mut self, offset: u64) {
+        if self.whole() {
+            return;
+        }
+        while let Some(piece) = self.pieces.first_entry() {
+            if piece.key() + piece.get().len() as u64 > offset {
                 break;
             }
-            let chunk = self.chunks.remove(&start).expect("present");
-            self.held = self.held.saturating_sub(chunk.len());
-            dropped += 1;
+            self.held -= piece.remove().len();
         }
-        dropped
     }
+}
+
+enum Next {
+    /// So many more bytes are held.
+    Bytes(usize),
+    /// The request is done.
+    End,
 }
 
 impl ByteSource for RangeLoader {
@@ -289,22 +525,37 @@ impl ByteSource for RangeLoader {
 
     fn probe(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         let end = offset.saturating_add(len as u64);
-        let end = self.total.map_or(end, |total| end.min(total));
+        let end = self.total()?.map_or(end, |total| end.min(total));
         if offset >= end {
             return Ok(Vec::new());
         }
-        let cached = (offset / CHUNK..=(end - 1) / CHUNK)
-            .all(|chunk| self.chunks.contains_key(&(chunk * CHUNK)));
-        if self.whole.is_some() || cached {
+        let mut have = offset;
+        while let Some((at, piece)) = self.pieces.range(..=have).next_back()
+            && at + (piece.len() as u64) > have
+            && have < end
+        {
+            have = at + piece.len() as u64;
+        }
+        if have >= end || self.ranges != Some(true) {
             return self.read(offset, len);
         }
         let (at, bytes) = &self.probed;
         if *at > offset || at + (bytes.len() as u64) < end {
-            let bytes = self.fetch_range(offset, end - offset)?;
-            if self.whole.is_some() {
+            let response = self.fetcher.fetch(&self.ranged(offset, end))?;
+            self.fetched += response.body.len() as u64;
+            let head = ResponseHead {
+                url: response.url,
+                status: response.status,
+                headers: response.headers,
+                tainting: response.tainting,
+            };
+            if !self.accept(&head, offset)? {
+                return Ok(Vec::new());
+            }
+            if head.status != 206 {
                 return self.read(offset, len);
             }
-            self.probed = (offset, bytes);
+            self.probed = (offset, response.body);
         }
         let (at, bytes) = &self.probed;
         let start = ((offset - at) as usize).min(bytes.len());
@@ -318,9 +569,14 @@ impl ByteSource for RangeLoader {
 }
 
 /// `bytes 0-1023/4096` → `4096`.
-fn parse_content_range(value: Option<&str>) -> Option<u64> {
-    let value = value?;
-    value.rsplit('/').next()?.trim().parse().ok()
+fn total_of(range: &str) -> Option<u64> {
+    range.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// `bytes 5-1023/4096` → `5`.
+fn range_start(range: Option<&str>) -> Option<u64> {
+    let (start, _) = range?.trim().strip_prefix("bytes")?.split_once('-')?;
+    start.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -412,69 +668,146 @@ mod tests {
 
     fn loader(data: Vec<u8>, honor: bool) -> (RangeLoader, Arc<FakeFetcher>) {
         let fetcher = Arc::new(FakeFetcher::new(data, honor));
-        let loader = RangeLoader::new(request(), fetcher.clone(), Arc::default());
+        let loader = RangeLoader::new(request(), fetcher.clone(), Arc::default(), || false);
         (loader, fetcher)
     }
 
+    fn bytes(len: u64) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
     #[test]
-    fn reads_one_mib_chunks_with_no_store() {
-        let data: Vec<u8> = (0..(3 * CHUNK as usize + 100)).map(|i| i as u8).collect();
+    fn reads_ranges_with_no_store() {
+        let data = bytes(3 * SPAN + 100);
         let (mut loader, fetcher) = loader(data.clone(), true);
-        let head = loader.read(0, 4).unwrap();
-        assert_eq!(head, data[..4]);
-        let calls = fetcher.log.lock().unwrap().calls.clone();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0.as_deref(), Some("bytes=0-1048575"));
-        assert_eq!(calls[0].1, CacheMode::NoStore);
-        assert_eq!(loader.fetched_bytes(), CHUNK);
-
-        // Crossing a chunk boundary fetches the next chunk only.
-        let tail = loader.read(CHUNK - 2, 4).unwrap();
-        assert_eq!(tail, data[CHUNK as usize - 2..CHUNK as usize + 2]);
-        assert_eq!(fetcher.log.lock().unwrap().calls.len(), 2);
-        assert_eq!(loader.held_bytes(), 2 * CHUNK as usize);
+        assert_eq!(loader.read(0, 4).unwrap(), data[..4]);
         assert_eq!(loader.total().unwrap(), Some(data.len() as u64));
+        let calls = || fetcher.log.lock().unwrap().calls.clone();
+        let first = format!("bytes=0-{}", SPAN - 1);
+        assert_eq!(calls(), [(Some(first), CacheMode::NoStore)]);
+        // Reading on asks for the next range only.
+        let at = SPAN as usize - 2;
+        assert_eq!(loader.read(at as u64, 4).unwrap(), data[at..at + 4]);
+        assert_eq!(calls().len(), 2);
+        loader.drop_before(SPAN);
+        // Two places in turn, as badly interleaved files need it.
+        let far = 2 * SPAN;
+        for i in 0..50 {
+            for start in [SPAN + i * 9000, far + i * 9000] {
+                let start = start as usize;
+                let read = loader.read(start as u64, 9000).unwrap();
+                assert_eq!(read, data[start..start + 9000]);
+            }
+        }
+        assert_eq!(calls().len(), 3);
+        assert!(loader.held < MAX_HELD);
     }
 
     #[test]
-    fn prefetch_is_bounded_and_never_gets_ahead_too_far() {
-        let data = vec![7u8; 40 * CHUNK as usize];
-        let (mut loader, fetcher) = loader(data, true);
-        loader.prefetch(0, 64 * 1024 * 1024).unwrap();
-        assert!(loader.held_bytes() <= MAX_HELD);
-        assert!(loader.fetched_bytes() <= READ_AHEAD + CHUNK);
-        assert!(fetcher.log.lock().unwrap().calls.len() <= 9);
-        // Dropping behind frees the budget and permits more read-ahead.
-        loader.drop_before(8 * CHUNK);
-        loader.prefetch(8 * CHUNK, READ_AHEAD).unwrap();
-        assert!(loader.held_bytes() <= MAX_HELD);
+    fn any_order_of_reads_gives_the_files_bytes() {
+        for (honor, len) in [(true, 30 << 20), (false, 5 << 20)] {
+            let data = bytes(len);
+            let (mut loader, _) = loader(data.clone(), honor);
+            let mut at = 1u64;
+            for i in 0..300u64 {
+                // (Any numbers will do.)
+                at = (at * 6_364_136 + i * 7_919) % len;
+                let start = if i % 3 == 0 { at } else { at / 64 };
+                let size = 1 + (at as usize * 31) % 200_000;
+                let end = (start as usize + size).min(data.len());
+                let read = loader.read(start, size).unwrap();
+                assert!(read == data[start as usize..end], "{start} {size}");
+                let held: usize = loader.pieces.values().map(Vec::len).sum();
+                assert_eq!(loader.held, held);
+                assert!(held <= WHOLE_LIMIT as usize);
+            }
+        }
     }
 
     #[test]
-    fn two_hundred_fallback_reads_whole_body() {
-        let data: Vec<u8> = (0..5000).map(|i| (i * 3) as u8).collect();
+    fn a_server_without_ranges_is_read_from_the_start() {
+        let data = bytes(5000);
         let (mut loader, fetcher) = loader(data.clone(), false);
         assert_eq!(loader.read(1000, 10).unwrap(), data[1000..1010]);
-        let calls = fetcher.log.lock().unwrap().calls.clone();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].0.is_some());
+        loader.drop_before(2000);
+        assert_eq!(loader.read(1000, 10).unwrap(), data[1000..1010]);
+        assert_eq!(loader.probe(4995, 100).unwrap(), data[4995..5000]);
+        assert_eq!(fetcher.log.lock().unwrap().calls.len(), 1);
         assert_eq!(loader.total().unwrap(), Some(5000));
-        assert_eq!(loader.read(4995, 100).unwrap(), data[4995..5000]);
+        // However long it is: 40 MB are not kept, but read again.
+        let data = bytes(40 << 20);
+        let (mut loader, _) = super::tests::loader(data.clone(), false);
+        for at in [0, 39 << 20, 1 << 20] {
+            assert_eq!(loader.read(at, 9).unwrap(), data[at as usize..][..9]);
+            loader.drop_before(at);
+            assert!(loader.held <= MAX_HELD);
+        }
     }
 
     #[test]
-    fn body_limit_rejects_huge_two_hundred() {
-        // A `200` response bigger than BODY_LIMIT is refused before storing.
-        let data = vec![0u8; BODY_LIMIT as usize + 1];
-        let (mut loader, _) = loader(data, false);
-        assert_eq!(loader.read(0, 1).unwrap_err(), Error::TooLarge);
-    }
-
-    #[test]
-    fn missing_chunk_at_end_returns_short_read() {
+    fn missing_bytes_at_end_return_short_read() {
         let data = vec![1u8; 10];
         let (mut loader, _) = loader(data.clone(), true);
         assert_eq!(loader.read(0, 100).unwrap(), data);
         assert!(loader.read(100, 10).unwrap().is_empty());
+    }
+
+    /// Sends its file piece by piece from behind a redirect, and breaks off.
+    #[derive(Default)]
+    struct Shaky {
+        asked: Mutex<Vec<String>>,
+        gate: (Mutex<bool>, Condvar),
+    }
+
+    impl Fetcher for Shaky {
+        fn fetch(&self, _: &Request) -> Result<lumen_common::net::Response> {
+            Err(Error::Other("only streams".to_owned()))
+        }
+
+        fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
+            let range = request.headers.iter().find(|h| h.0 == "Range").unwrap();
+            let start = range_start(Some(&range.1.replace('=', " "))).unwrap();
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(format!("{} {start}", request.url.path()));
+            let round = asked.len();
+            drop(asked);
+            let head = ResponseHead {
+                url: request.url.join("/there").unwrap(),
+                status: 206,
+                headers: vec![(
+                    "Content-Range".to_owned(),
+                    format!("bytes {start}-99999/100000"),
+                )],
+                tainting: Tainting::Basic,
+            };
+            out.head(head);
+            let data = bytes(100_000);
+            out.chunk(&data[start as usize..start as usize + 1000]);
+            if round > 1 {
+                out.chunk(&data[start as usize + 1000..]);
+                return Ok(());
+            }
+            let open = self.gate.0.lock().unwrap();
+            drop(self.gate.1.wait_while(open, |open| !*open).unwrap());
+            Err(Error::Timeout)
+        }
+    }
+
+    /// What has arrived is there before the rest is; a broken connection goes
+    /// on where it stopped, by the address the page gave.
+    #[test]
+    fn slow_and_broken_connections_go_on() {
+        let server = Arc::new(Shaky::default());
+        let mut loader = RangeLoader::new(request(), server.clone(), Arc::default(), || false);
+        let data = bytes(100_000);
+        assert_eq!(loader.read(0, 1000).unwrap(), data[..1000]);
+        *server.gate.0.lock().unwrap() = true;
+        server.gate.1.notify_all();
+        assert_eq!(loader.read(500, 99_500).unwrap(), data[500..]);
+        let asked = server.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            ["/out/progressive.mp4 0", "/out/progressive.mp4 1000"]
+        );
     }
 }

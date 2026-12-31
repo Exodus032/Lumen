@@ -164,6 +164,10 @@ pub struct Parts {
     pub on_wish: Box<dyn Fn(Wish) + Send + Sync>,
 }
 
+/// A tab for a window that a worker wished for: the worker's process, its
+/// number for the wish, and the address.
+type Expected = (TabId, Weak<Process>, u32, Url);
+
 /// All site processes of a profile.
 pub struct Sites {
     parts: Parts,
@@ -179,7 +183,7 @@ pub struct Sites {
     /// the wish.
     wishes: Mutex<Vec<(u32, Weak<Process>, u32)>>,
     /// … whose tabs have no engine yet.
-    expected: Mutex<Vec<(TabId, Weak<Process>, u32, Url)>>,
+    expected: Mutex<Vec<Expected>>,
     own: Weak<Sites>,
 }
 

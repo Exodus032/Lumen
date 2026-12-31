@@ -38,6 +38,10 @@ static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
     let id = crate::code::id_of(&text);
     (text, id)
 });
+#[cfg(debug_assertions)]
+pub(crate) fn prelude_text() -> &'static str {
+    &PRELUDE_MIN.0
+}
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
     LazyLock::new(|| natives::lazy_globals(prelude()));
@@ -462,6 +466,7 @@ impl JsContext {
             .realms
             .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
         let internals = enter(&shared, &context, |ctx| {
+            crate::imports::install(&ctx, &shared);
             let built = (|| {
                 let mut last = None;
                 if let Some(window) = window {
@@ -948,6 +953,8 @@ impl JsContext {
             }
             // (The page asks for the next frame's time again.)
             HubEvent::WebGlPace => s.gl_pace.borrow_mut().woken(),
+            // (The rendering update after this event finds it.)
+            HubEvent::WebGlShown => {}
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
@@ -1022,8 +1029,10 @@ impl JsContext {
     fn meet_service_workers(&self) {
         let s = &self.shared;
         if let Some(client) = s.sw_client.borrow().as_ref() {
-            let view = s.host.borrow().viewport();
+            let host = s.host.borrow();
+            let view = host.viewport();
             client.set_view(view.visible, view.focused);
+            client.moved(&host.document().url);
             return;
         }
         if !s.sw_checked.replace(true)
@@ -1049,6 +1058,21 @@ impl JsContext {
     /// Deliver WebSocket/EventSource events produced by their threads. Each
     /// event is dispatched as a task of the page's event loop, like a
     /// finished fetch.
+    /// Go on with the `import()`s whose modules are here.
+    fn deliver_imports<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
+        let s = &self.shared;
+        while crate::imports::proceed(ctx, s) {
+            self.drain(ctx, i);
+            if s.interrupted.get() {
+                break;
+            }
+            if Instant::now() >= until {
+                s.wake();
+                break;
+            }
+        }
+    }
+
     fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
         let started = Instant::now();
@@ -1687,6 +1711,14 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn parser_moved(&mut self, nodes: std::ops::Range<usize>) {
+        self.run(|ctx, i| {
+            let range = (nodes.start as u32, nodes.end as u32);
+            self.call::<_, ()>(ctx, i, "parsed", range);
+            self.drain(ctx, i);
+        });
+    }
+
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
         let s = self.shared.clone();
         s.current_script.set(element);
@@ -1721,6 +1753,35 @@ impl ScriptContext for JsContext {
         {
             natives::flush_document_write(&s, script, &markup);
         }
+    }
+
+    fn module_ready(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
+        let s = &self.shared;
+        let external = element
+            .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
+        // (Inline scripts share the document's URL.)
+        let mut name = url.clone();
+        if !external {
+            let element = element.map_or(0, NodeId::index);
+            name.set_fragment(Some(&format!("lumen-script-{element}")));
+        }
+        let Some(wake) = s.waker.borrow().clone() else {
+            return true;
+        };
+        remember_nonce(s, element, name.as_str());
+        let (cx, nonce) = (module_fetch_context(s), nonce_of(s, name.as_str()));
+        let modules = &s.module_prefetch;
+        modules.prefetch_imports(&cx, name.as_str(), source, &nonce);
+        modules.await_module(name.as_str(), wake)
+    }
+
+    fn import_fetcher(&self) -> Option<lumen_common::script::ImportFetcher> {
+        let cx = module_fetch_context(&self.shared);
+        let modules = self.shared.module_prefetch.clone();
+        Some(Arc::new(move |source, url, nonce| match source {
+            Some(source) => modules.prefetch_imports(&cx, url.as_str(), source, nonce),
+            None => drop(modules.prefetch(&cx, url.as_str(), nonce, None)),
+        }))
     }
 
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
@@ -1903,6 +1964,7 @@ impl ScriptContext for JsContext {
         self.run(|ctx, i| {
             let until = started + TURN_BUDGET;
             self.deliver_network(ctx, i, until);
+            self.deliver_imports(ctx, i, until);
             self.deliver_media(ctx, i);
             self.deliver_events(ctx, i);
             if crate::audio::pending(&s) {
@@ -1942,6 +2004,7 @@ impl ScriptContext for JsContext {
             let sockets = s.sockets.borrow();
             net.in_flight()
                 || !net.streams.is_empty()
+                || !s.imports.borrow().is_empty()
                 || !s.workers.borrow().is_empty()
                 || s.events_waiting()
                 || crate::audio::live(s)
@@ -2396,7 +2459,7 @@ impl ScriptContext for JsContext {
 
     fn collect_load_garbage(&mut self) {
         // QuickJS sets the threshold to 1.5 times what its last own
-        // collection left. (Measuring the heap costs as much as collecting.)
+        // collection left.
         // SAFETY: the context and its runtime are alive.
         #[allow(unsafe_code)]
         let threshold = unsafe {
@@ -2409,13 +2472,13 @@ impl ScriptContext for JsContext {
     }
 
     fn heap_bytes(&self) -> usize {
-        let own = usize::try_from(self.runtime.memory_usage().malloc_size).unwrap_or(0);
+        let own = self.context.with(|ctx| crate::realm::heap_size(&ctx));
         // (The realms of one runtime have a share each: they are added up.)
         own / self.shared.realms.living().max(1) + self.shared.workers.borrow().heap_bytes()
     }
 
     fn register_import_map(&mut self, json: &str, base: &Url) {
-        let errors = self.shared.import_map.borrow_mut().register(json, base);
+        let errors = Arc::make_mut(&mut self.shared.import_map.borrow_mut()).register(json, base);
         for e in errors {
             self.shared.console(ConsoleLevel::Error, &e, None);
         }
@@ -2597,13 +2660,13 @@ struct ModuleLoader {
     realms: Rc<crate::shared::RealmRegistry>,
 }
 
-fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
+pub(crate) fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
     let (client, base) = (s.client(), s.with_doc(|d| d.base_url()));
     crate::modprefetch::FetchContext {
         client,
         base,
         fetcher: s.services.fetcher.clone(),
-        integrity: s.import_map.borrow().integrity.clone(),
+        map: s.import_map.borrow().clone(),
     }
 }
 
@@ -2622,7 +2685,7 @@ fn remember_nonce(s: &Shared, element: Option<NodeId>, url: &str) {
 }
 
 /// The nonce of the script `url` (`""`: none).
-fn nonce_of(s: &Shared, url: &str) -> String {
+pub(crate) fn nonce_of(s: &Shared, url: &str) -> String {
     let nonces = s.module_nonces.borrow();
     nonces.get(url).cloned().unwrap_or_default()
 }
@@ -2632,11 +2695,13 @@ fn nonce_of(s: &Shared, url: &str) -> String {
 fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
     let cx = module_fetch_context(s);
     let nonce = nonce_of(s, name);
-    let source = s.paused(|| {
-        s.module_prefetch
-            .take(name)
-            .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
-    })?;
+    let source = s
+        .paused(|| {
+            s.module_prefetch
+                .take(name)
+                .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
+        })?
+        .source;
     s.module_prefetch
         .prefetch_imports(&cx, name, &source, &nonce);
     Ok(source)

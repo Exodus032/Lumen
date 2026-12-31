@@ -55,6 +55,8 @@ pub enum Want {
     Write {
         path: String,
         bytes: Bytes,
+        /// Nothing names the file before it is whole.
+        new: bool,
     },
     Append {
         path: String,
@@ -83,7 +85,7 @@ choice!(Want {
     5 => Clipboard,
     6 => Know(a),
     7 => Read(a),
-    8 => Write { path, bytes },
+    8 => Write { path, bytes, new },
     9 => Append { path, start, bytes },
     10 => Cut { path, len },
     11 => Remove(a),
@@ -183,6 +185,11 @@ impl Remote {
             got => Ok(got),
         }
     }
+
+    fn put(&self, path: &Path, bytes: &[u8], new: bool) -> io::Result<()> {
+        let (path, bytes) = (name(path), Bytes(bytes.to_vec()));
+        self.file(Want::Write { path, bytes, new }).map(drop)
+    }
 }
 
 fn name(path: &Path) -> String {
@@ -206,12 +213,15 @@ impl Disk for Remote {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let (path, bytes) = (name(path), Bytes(bytes.to_vec()));
-        self.file(Want::Write { path, bytes }).map(drop)
+        self.put(path, bytes, false)
     }
 
-    fn append(&self, path: &Path, start: &[u8], bytes: &[u8]) -> io::Result<()> {
-        let (path, start, bytes) = (name(path), Bytes(start.to_vec()), Bytes(bytes.to_vec()));
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.put(path, bytes, true)
+    }
+
+    fn append(&self, path: &Path, start: &[u8], parts: &[&[u8]]) -> io::Result<()> {
+        let (path, start, bytes) = (name(path), Bytes(start.to_vec()), Bytes(parts.concat()));
         self.file(Want::Append { path, start, bytes }).map(drop)
     }
 
@@ -623,7 +633,7 @@ impl Shelves {
                 }
                 Place::File(path) | Place::Local(path) | Place::Code(path) => Own.read(&path)?,
             }))),
-            Want::Write { path, bytes } => {
+            Want::Write { path, bytes, new } => {
                 match self.place(&path)? {
                     Place::Workers(list) => {
                         let own = String::from_utf8(bytes.0).map_err(|_| refused())?;
@@ -635,6 +645,7 @@ impl Shelves {
                         all.push_str(&own);
                         Own.write(&list, all.as_bytes())?;
                     }
+                    Place::File(path) if new => Own.write_new(&path, &bytes.0)?,
                     Place::File(path) => Own.write(&path, &bytes.0)?,
                     Place::Local(path) => {
                         Own.write(&path, &bytes.0)?;
@@ -651,7 +662,7 @@ impl Shelves {
                 let Place::File(path) = self.place(&path)? else {
                     return Err(refused());
                 };
-                Own.append(&path, &start.0, &bytes.0)?;
+                Own.append(&path, &start.0, &[&bytes.0])?;
                 Ok(Got::Done)
             }
             Want::Cut { path, len } => {
@@ -788,8 +799,8 @@ mod tests {
         let own = disk::origin_key("https://a.test");
         let bank = disk::origin_key("https://bank.test");
         let mut write = |path: String| {
-            let bytes = Bytes(b"x".to_vec());
-            shelves.wanted(Want::Write { path, bytes }).is_ok()
+            let (bytes, new) = (Bytes(b"x".to_vec()), false);
+            shelves.wanted(Want::Write { path, bytes, new }).is_ok()
         };
         assert!(write(format!("Storage/LocalStorage/{own}.ls")));
         assert!(write(format!("Storage/IndexedDB/{own}/01.idb")));
@@ -834,6 +845,7 @@ mod tests {
                 .wanted(Want::Write {
                     path: path(),
                     bytes,
+                    new: false,
                 })
                 .is_ok()
         };

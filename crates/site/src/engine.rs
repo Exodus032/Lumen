@@ -25,6 +25,15 @@ use crate::paint::Painter;
 use crate::wire::{Origins, decode, encode};
 use crate::workers::{Served, Wish};
 
+/// Called when something has happened.
+pub type Waker = Arc<dyn Fn() + std::marker::Send + Sync>;
+
+/// Takes the number of a wish, the engine of the tab and its address.
+pub type WindowOpened = Box<dyn Fn(u32, Option<TabId>, &Url)>;
+
+/// Asks the service workers.
+pub type Serve = Arc<dyn Fn(&Request) -> Served + std::marker::Send + Sync>;
+
 /// What the engines of this process are made of.
 pub struct Crew {
     pub spawner: Arc<dyn TabSpawner>,
@@ -32,7 +41,7 @@ pub struct Crew {
     pub text: Arc<dyn TextSystem>,
     pub prefs: Arc<EnginePrefs>,
     /// Has the painter told when a video has a new picture.
-    pub on_video: Box<dyn FnOnce(Arc<dyn Fn() + std::marker::Send + Sync>)>,
+    pub on_video: Box<dyn FnOnce(Waker)>,
     /// For the engines of frames of pages elsewhere.
     pub services: EngineServices,
     /// Forget what these origins stored (`None`: all).
@@ -40,9 +49,9 @@ pub struct Crew {
     /// Write what is still to be stored.
     pub finish: Box<dyn Fn()>,
     /// Ask the service workers about a document. Takes as long as they do.
-    pub serve: Arc<dyn Fn(&Request) -> Served + std::marker::Send + Sync>,
+    pub serve: Serve,
     /// The window a worker wished for ([`Wish::Open`]).
-    pub window_opened: Box<dyn Fn(u32, Option<TabId>, &Url)>,
+    pub window_opened: WindowOpened,
     /// Write a job as a PDF file, with its notes in the margins.
     pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
 }
@@ -207,7 +216,7 @@ pub fn run(
     let origins = Arc::new(Origins::new(false));
     let mut next = {
         let (origins, mut inbox) = (Arc::clone(&origins), inbox);
-        move || -> Option<ToSite> { decode(&inbox.next().ok()?, &origins).ok() }
+        move || -> Option<ToSite> { decode(&inbox.receive().ok()?, &origins).ok() }
     };
     let Some(ToSite::Start(settings)) = next() else {
         return;
@@ -272,7 +281,9 @@ pub fn run(
     let permissions = Arc::clone(&stores.permissions);
     let wish = {
         let send = Arc::clone(&send);
-        Arc::new(move |wish| drop(send(FromSite::Wish(wish))))
+        Arc::new(move |wish| {
+            send(FromSite::Wish(wish));
+        })
     };
     let crew = make(&settings, Arc::clone(&fetcher) as _, stores, wish);
     let painter = {

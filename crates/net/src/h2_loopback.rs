@@ -148,6 +148,11 @@ impl Server {
     }
 }
 
+/// The port of a server that speaks `alpn` and always answers `body`.
+pub(crate) fn answering(alpn: &[u8], body: &'static str) -> u16 {
+    Server::start(alpn, None, move |_| ok(body)).port
+}
+
 /// TLS for 127.0.0.1 with the test leaf.
 pub(crate) fn server_config(alpn: &[u8]) -> Arc<rustls::ServerConfig> {
     // The vendored rustls implements only the client half of

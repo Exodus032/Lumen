@@ -18,8 +18,8 @@ use crate::image::{DecodedImage, ImageRef};
 use crate::layout::{LayoutTree, PositionedGlyph};
 use crate::media::VideoSurfaceRef;
 use crate::style::{
-    AppliedDecoration, BorderStyle, Color, DecorationThickness, GradientLayer, LengthPercentage,
-    ObjectFit,
+    AppliedDecoration, BorderStyle, Color, DecorationThickness, FilterOp, GradientLayer,
+    LengthPercentage, ObjectFit,
 };
 use crate::text::{FontMetrics, TextSystem};
 
@@ -212,6 +212,114 @@ impl DisplayItem {
                 | DisplayItem::PushClipPolygon { .. }
         )
     }
+
+    /// The area a clip, mask or filter scope can paint in.
+    pub fn scope_area(&self) -> Rect {
+        match self {
+            DisplayItem::PushClip { rect, .. } => *rect,
+            DisplayItem::PushMask { tiling, .. } | DisplayItem::PushGradientMask { tiling, .. } => {
+                tiling.area
+            }
+            DisplayItem::PushMaskLayers { layers } => layers
+                .iter()
+                .map(|l| l.tiling.area)
+                .reduce(|a, b| a.union(&b))
+                .unwrap_or(Rect::ZERO),
+            DisplayItem::PushFilter { ops, bounds } => match ops.last() {
+                // Drawn elsewhere than its items say.
+                Some(FilterOp::Map(map)) => bounds.union(&map.apply_bounds(bounds)),
+                _ => *bounds,
+            },
+            DisplayItem::PushClipPolygon { points } => points
+                .iter()
+                .map(|p| Rect::new(p.x, p.y, 0.0, 0.0))
+                .reduce(|a, b| a.union(&b))
+                .unwrap_or(Rect::ZERO),
+            DisplayItem::PushTextMask { runs } => runs
+                .iter()
+                .filter_map(|r| glyph_bounds(r.font_size, &r.glyphs))
+                .reduce(|a, b| a.union(&b))
+                .unwrap_or(Rect::ZERO),
+            _ => Rect::ZERO,
+        }
+    }
+
+    /// Document-space bounds of a drawing item (generous for glyphs, whose
+    /// outlines are not known here: one em left, two right, 1.5 em above and
+    /// one below the baselines).
+    pub fn bounds(&self) -> Option<Rect> {
+        match self {
+            DisplayItem::Rect { rect, .. }
+            | DisplayItem::BackdropFilter { rect, .. }
+            | DisplayItem::Border { rect, .. }
+            | DisplayItem::Image { rect, .. }
+            | DisplayItem::Video { rect, .. }
+            | DisplayItem::Frame { rect, .. }
+            | DisplayItem::Icon { rect, .. } => Some(*rect),
+            DisplayItem::Decoration(run) => Some(run.bounds()),
+            DisplayItem::TiledImage { tiling, .. } => Some(tiling.area),
+            DisplayItem::Gradient { tiling, .. } => Some(tiling.area),
+            DisplayItem::TextShadow {
+                run, offset, blur, ..
+            } => {
+                let r = glyph_bounds(run.font_size, &run.glyphs)?;
+                let pad = blur.abs() * 1.5;
+                Some(Rect::new(
+                    r.x + offset.x - pad,
+                    r.y + offset.y - pad,
+                    r.width + 2.0 * pad,
+                    r.height + 2.0 * pad,
+                ))
+            }
+            DisplayItem::Glyphs {
+                font_size, glyphs, ..
+            } => glyph_bounds(*font_size, glyphs),
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
+            | DisplayItem::PushGradientMask { .. }
+            | DisplayItem::PushTextMask { .. }
+            | DisplayItem::PushFilter { .. }
+            | DisplayItem::PushClipPolygon { .. }
+            | DisplayItem::PopClip
+            | DisplayItem::PushFixed
+            | DisplayItem::PopFixed => None,
+            DisplayItem::BoxShadow {
+                rect,
+                offset,
+                blur,
+                spread,
+                ..
+            } => {
+                let pad = spread.max(0.0) + 3.0 * blur.abs().max(0.0);
+                Some(Rect::new(
+                    rect.x + offset.x - pad,
+                    rect.y + offset.y - pad,
+                    rect.width + 2.0 * pad,
+                    rect.height + 2.0 * pad,
+                ))
+            }
+        }
+    }
+}
+
+/// Ink bounds of a glyph run (an em around the pen positions).
+fn glyph_bounds(font_size: f32, glyphs: &[PositionedGlyph]) -> Option<Rect> {
+    let first = glyphs.first()?;
+    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+    for g in glyphs {
+        x0 = x0.min(g.x);
+        x1 = x1.max(g.x);
+        y0 = y0.min(g.y);
+        y1 = y1.max(g.y);
+    }
+    let em = font_size.abs().max(1.0);
+    Some(Rect::new(
+        x0 - em,
+        y0 - 1.5 * em,
+        x1 - x0 + 3.0 * em,
+        y1 - y0 + 2.5 * em,
+    ))
 }
 
 /// Which line a [`DecorationRun`] draws.
@@ -738,6 +846,24 @@ pub struct RasterParams {
     pub fixed_offset: Point,
 }
 
+impl RasterParams {
+    /// To draw the part `dest` of it.
+    pub fn part(&self, dest: Rect) -> RasterParams {
+        let by = |p: Point| {
+            Point::new(
+                p.x + (dest.x - self.dest.x) / self.scale,
+                p.y + (dest.y - self.dest.y) / self.scale,
+            )
+        };
+        RasterParams {
+            dest,
+            scroll: by(self.scroll),
+            fixed_offset: by(self.fixed_offset),
+            scale: self.scale,
+        }
+    }
+}
+
 /// Software rasterizer. Implemented by `lumen-paint` (`Painter`, tiny-skia).
 pub trait Rasterizer: Send + Sync {
     /// Fill `params.dest` with `list.background`, then draw the items that
@@ -750,4 +876,39 @@ pub trait Rasterizer: Send + Sync {
         target: &mut FrameBufferMut<'_>,
         params: &RasterParams,
     );
+
+    /// Draw the parts `regions` (device pixels) of the page that `page` puts
+    /// into the window, one frame of many in which `moving` changes: what
+    /// stands still between may be kept as pictures. The pixels are those of
+    /// [`Self::rasterize`], but for rounding.
+    fn rasterize_moving(
+        &self,
+        list: &DisplayList,
+        text: &dyn TextSystem,
+        target: &mut FrameBufferMut<'_>,
+        page: &RasterParams,
+        regions: &[Rect],
+        moving: &Moving<'_>,
+    ) {
+        let _ = moving;
+        for &dest in regions {
+            self.rasterize(list, text, target, &page.part(dest));
+        }
+    }
+
+    /// No page moves any more: let the pictures kept for that go.
+    fn rest(&self) {}
+}
+
+/// Which items of a display list change from frame to frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Moving<'a> {
+    /// Another number for every page, and when anything but `items` of its
+    /// list changed.
+    pub page: u64,
+    /// The numbers of the items that change now and then, ascending. All
+    /// others are what they were at the last call with this `page`.
+    pub items: &'a [u32],
+    /// Those of them that are others than at the last call.
+    pub now: &'a [u32],
 }

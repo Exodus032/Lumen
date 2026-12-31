@@ -11,18 +11,12 @@
 //! (recorded on the selector, matched against the originating element).
 
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 
 use cssparser::{Parser, Token, parse_nth};
-use lumen_common::dom::{
-    Document, ElementData, ElementState, NAME_ATTRIBUTE as F_ATTR, NAME_CLASS as F_CLASS,
-    NAME_ID as F_ID, NAME_TAG as F_TAG, Namespace, NodeId, name_key as feature,
-};
+use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::lookup::ElementKey;
 use lumen_common::style::{Direction, PseudoElement};
 
-use crate::deps::subject_features;
-use crate::index::PreHashed;
 use crate::values::{PResult, fail, lower};
 
 /// Combinator between two compounds (relationship of the *left* compound to
@@ -905,6 +899,8 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         "-webkit-progress-value" | "-webkit-meter-optimum-value" => PseudoElement::BarValue,
         "-webkit-meter-suboptimum-value" => PseudoElement::BarFair,
         "-webkit-meter-even-less-good-value" => PseudoElement::BarPoor,
+        "-webkit-slider-runnable-track" => PseudoElement::SliderTrack,
+        "-webkit-slider-thumb" => PseudoElement::SliderThumb,
         n if n.starts_with("-webkit-datetime-edit") => PseudoElement::DateTimeEdit,
         _ => return None,
     })
@@ -1171,13 +1167,11 @@ pub(crate) struct MatchCtx<'a> {
     /// ancestors or siblings. `None`: document-tree rules, where `:host`
     /// never matches.
     pub shadow: Cell<Option<(NodeId, NodeId)>>,
-    /// Searches of `:has()` so far, and what they look in once they are many.
+    /// Searches of `:has()` for a state so far, and the elements in each state
+    /// once they are many.
     searches: Cell<u32>,
-    index: OnceCell<ByFeature>,
+    states: OnceCell<Vec<Vec<NodeId>>>,
 }
-
-/// The elements of a document by [`feature`] of theirs.
-type ByFeature = HashMap<u64, Vec<NodeId>, BuildHasherDefault<PreHashed>>;
 
 enum Res {
     Matched,
@@ -1200,52 +1194,39 @@ impl<'a> MatchCtx<'a> {
             anchor: Cell::new(None),
             shadow: Cell::new(None),
             searches: Cell::new(0),
-            index: OnceCell::new(),
+            states: OnceCell::new(),
         }
     }
 
-    /// The elements that may match `subject`, in lists: `None`, all.
-    fn candidates(&self, subject: &[Simple]) -> Option<Vec<&[NodeId]>> {
-        /// An index pays off from here on.
+    /// The elements that may match `subject` when it asks for a state
+    /// (`:has(:checked)`); `None`: all.
+    fn in_state(&self, subject: &[Simple]) -> Option<&[NodeId]> {
+        /// The lists pay off from here on.
         const MANY: u32 = 3;
-        let state = |bit: u32| u64::from(bit).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5bd1_e995;
+        let bit = subject.iter().find_map(|s| match s {
+            Simple::State(s) if s.bits().count_ones() == 1 => Some(s.bits().trailing_zeros()),
+            _ => None,
+        })?;
         let n = self.searches.get();
         if n < MANY {
             self.searches.set(n + 1);
             return None;
         }
-        let index = self.index.get_or_init(|| {
-            let mut index = ByFeature::default();
+        let states = self.states.get_or_init(|| {
+            let mut states = vec![Vec::new(); ElementState::COUNT];
             for id in self.doc.ids() {
                 let Some(el) = self.doc.element(id) else {
                     continue;
                 };
-                let mut add = |f: u64| {
-                    let list = index.entry(f).or_default();
-                    if list.last() != Some(&id) {
-                        list.push(id);
-                    }
-                };
-                add(feature(F_TAG, &el.name));
-                el.id().into_iter().for_each(|i| add(feature(F_ID, i)));
-                el.classes().for_each(|c| add(feature(F_CLASS, c)));
-                (el.attrs.iter()).for_each(|a| add(feature(F_ATTR, &a.name)));
-                (0..ElementState::COUNT as u32)
-                    .filter(|b| el.state.bits() & (1 << b) != 0)
-                    .for_each(|b| add(state(b)));
+                let mut bits = el.state.bits();
+                while bits != 0 {
+                    states[bits.trailing_zeros() as usize].push(id);
+                    bits &= bits - 1;
+                }
             }
-            index
+            states
         });
-        let list = |f: u64| index.get(&f).map_or(&[][..], Vec::as_slice);
-        if let Some(features) = subject_features(subject) {
-            return Some(features.into_iter().map(|(f, _)| list(f)).collect());
-        }
-        subject.iter().find_map(|s| match s {
-            Simple::State(s) if s.bits().count_ones() == 1 => {
-                Some(vec![list(state(s.bits().trailing_zeros()))])
-            }
-            _ => None,
-        })
+        states.get(bit as usize).map(Vec::as_slice)
     }
 
     fn el(&self, id: NodeId) -> &ElementData {
@@ -1384,6 +1365,19 @@ impl<'a> MatchCtx<'a> {
         }
     }
 
+    /// The document element, also of a script-created document (a fragment
+    /// marked `#doc`: `DOMParser`, `createHTMLDocument`).
+    pub fn is_root(&self, id: NodeId) -> bool {
+        match self.doc.node(id).parent() {
+            Some(NodeId::ROOT) => true,
+            Some(p) => self
+                .doc
+                .element(p)
+                .is_some_and(|e| e.name == "#document-fragment" && e.has_attr("#doc")),
+            None => false,
+        }
+    }
+
     fn match_simple(&self, s: &Simple, id: NodeId) -> bool {
         let el = self.el(id);
         match s {
@@ -1398,16 +1392,7 @@ impl<'a> MatchCtx<'a> {
             Simple::Class(c) if self.quirks => el.classes().any(|x| self.eq_ident(x, c)),
             Simple::Class(c) => el.attr("class").is_some_and(|list| has_token(list, c)),
             Simple::Attr(a) => match_attr(el, a),
-            // The document element, also of a script-created document (a
-            // fragment marked `#doc`: `DOMParser`, `createHTMLDocument`).
-            Simple::Root => match self.doc.node(id).parent() {
-                Some(NodeId::ROOT) => true,
-                Some(p) => self
-                    .doc
-                    .element(p)
-                    .is_some_and(|e| e.name == "#document-fragment" && e.has_attr("#doc")),
-                None => false,
-            },
+            Simple::Root => self.is_root(id),
             Simple::Scope => match self.scope {
                 Some(s) => s == id,
                 None => self.doc.node(id).parent() == Some(NodeId::ROOT),
@@ -1485,11 +1470,28 @@ impl<'a> MatchCtx<'a> {
     fn match_has(&self, list: &[Selector], anchor: NodeId) -> bool {
         let prev = self.anchor.replace(Some(anchor));
         let found = list.iter().any(|rel| {
-            // (What matches has the anchor where it belongs.)
-            if let Some(lists) = self.candidates(&rel.compounds[0]) {
-                return lists.into_iter().flatten().any(|&d| self.matches(rel, d));
-            }
+            let subject = &rel.compounds[0];
             let siblings = rel.combinators.last().is_some_and(|c| c.is_sibling());
+            // (What matches has the anchor where it belongs.)
+            let mut keys = Vec::new();
+            if subject_keys(subject, &mut keys) {
+                let node = self.doc.node(anchor);
+                let scope = if siblings {
+                    node.parent()
+                } else {
+                    Some(anchor)
+                };
+                let mut found = false;
+                self.doc
+                    .find_elements(scope.unwrap_or(anchor), &keys, |d, _| {
+                        found = self.matches(rel, d);
+                        !found
+                    });
+                return found;
+            }
+            if let Some(list) = self.in_state(subject) {
+                return list.iter().any(|&d| self.matches(rel, d));
+            }
             if siblings {
                 let mut cur = self.next_element(anchor);
                 while let Some(s) = cur {
@@ -1722,6 +1724,34 @@ pub(crate) fn attr_value_matches(el: &ElementData, a: &AttrSel, value: Option<&s
     }
 }
 
+/// Adds what an element that matches the compound has at least one of: its id,
+/// class, type or attribute selector outside `:not()`, the best to look up; else
+/// those of an `:is()`'s alternatives (CSS nesting's `&`). `false`: nothing.
+pub(crate) fn subject_keys<'a>(compound: &'a [Simple], keys: &mut Vec<ElementKey<'a>>) -> bool {
+    let best = (compound.iter())
+        .filter_map(|s| match s {
+            Simple::Id(v) => Some((3, ElementKey::Id(v))),
+            Simple::Class(c) => Some((2, ElementKey::Class(c))),
+            Simple::Tag { lower, .. } => Some((1, ElementKey::Tag(lower))),
+            Simple::Attr(a) => Some((0, ElementKey::Attribute(&a.name))),
+            _ => None,
+        })
+        .max_by_key(|&(rank, _)| rank);
+    if let Some((_, key)) = best {
+        keys.push(key);
+        return true;
+    }
+    compound.iter().any(|s| {
+        let Simple::Is(list) = s else { return false };
+        let before = keys.len();
+        let all = (list.iter()).all(|alt| subject_keys(&alt.compounds[0], keys));
+        if !all {
+            keys.truncate(before);
+        }
+        all
+    })
+}
+
 /// The bucket key of a selector (from its subject compound) for rule indexing.
 pub(crate) enum BucketKey<'a> {
     Id(&'a str),
@@ -1755,24 +1785,6 @@ impl Selector {
             }
         }
         key
-    }
-
-    /// The tags the subject has one of, when an `:is()` of it says so.
-    pub fn subject_tags(&self) -> Option<Vec<&str>> {
-        self.compounds[0].iter().find_map(|s| {
-            let Simple::Is(list) = s else { return None };
-            let mut tags = Vec::with_capacity(list.len());
-            for sel in list {
-                let tag = sel.compounds[0].iter().find_map(|s| match s {
-                    Simple::Tag { lower, .. } => Some(&**lower),
-                    _ => None,
-                })?;
-                if !tags.contains(&tag) {
-                    tags.push(tag);
-                }
-            }
-            (!tags.is_empty()).then_some(tags)
-        })
     }
 
     /// True if the selector can never match (e.g. an unsupported

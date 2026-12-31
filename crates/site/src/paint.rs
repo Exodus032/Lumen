@@ -80,7 +80,8 @@ record!(Look {
     empty,
     mixed
 });
-record!(Damage { all, rects });
+record!(Damage { all, areas });
+record!(Area { rect, fixed, sharp });
 
 /// Memory for pixels: its name in the page's process, and its size in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +208,17 @@ pub struct InlayParams {
     pub scale: f32,
 }
 
+/// How a page is drawn.
+struct How<'a> {
+    patience: Duration,
+    /// What a transparent page lies on.
+    under: Color,
+    /// See [`Look::mixed`].
+    mixed: bool,
+    /// Whether one sees through the page of a frame.
+    transparent: &'a dyn Fn(u32) -> bool,
+}
+
 #[derive(Default)]
 struct Canvas {
     pixels: Option<(Box<dyn Pixels>, usize)>,
@@ -248,12 +260,15 @@ impl Easel {
         tab: u64,
         target: &mut FrameBufferMut<'_>,
         params: &RasterParams,
-        patience: Duration,
-        page_under: Color,
-        mixed: bool,
-        transparent: &dyn Fn(u32) -> bool,
+        how: &How<'_>,
         openings: &mut Vec<Opening>,
     ) -> bool {
+        let &How {
+            patience,
+            under: page_under,
+            mixed,
+            transparent,
+        } = how;
         let stride = target.width as usize;
         let side = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most).min(MAX_SIDE);
         let (left, top) = (
@@ -567,14 +582,17 @@ impl View {
     pub fn frame_changed(self: &Arc<View>, frame: u32, parts: Option<&[Rect]>) -> Option<Frame> {
         let (seen, begin, fixed) = *lock(&self.gaps).get(&frame)?;
         let part = |part: &Rect| part.translate(begin.x, begin.y).intersection(&seen);
-        let rects = match parts {
-            None => vec![(seen, fixed)],
-            Some(parts) => (parts.iter().filter_map(part))
-                .map(|part| (part, fixed))
-                .collect(),
+        let area = |rect| Area {
+            rect,
+            fixed,
+            sharp: false,
+        };
+        let areas = match parts {
+            None => vec![area(seen)],
+            Some(parts) => parts.iter().filter_map(part).map(area).collect(),
         };
         let look = lock(&self.changes).look.clone();
-        let damage = Damage { all: false, rects };
+        let damage = Damage { all: false, areas };
         Some(self.changed(Look { damage, ..look }))
     }
 
@@ -593,13 +611,15 @@ impl View {
             self.tab,
             target,
             params,
-            match self.paper {
-                Some(_) => PAPER_PATIENCE,
-                None => PATIENCE,
+            &How {
+                patience: match self.paper {
+                    Some(_) => PAPER_PATIENCE,
+                    None => PATIENCE,
+                },
+                under,
+                mixed,
+                transparent: &transparent,
             },
-            under,
-            mixed,
-            &transparent,
             &mut openings,
         );
         // (With nothing locked: a frame may have one of this process in it.)
@@ -689,7 +709,7 @@ impl View {
         let mut changes = lock(&self.changes);
         // (Counted here: nobody can make it run backwards.)
         look.serial = changes.look.serial + 1;
-        if look.damage.rects.len() > RECTS || look.backdrops.len() > RECTS {
+        if look.damage.areas.len() > RECTS || look.backdrops.len() > RECTS {
             look.damage = Damage::ALL;
         }
         look.backdrops.truncate(RECTS);
@@ -954,7 +974,7 @@ impl Workshop {
                 let now = Instant::now();
                 for (tab, page) in &mut self.pages {
                     if page.visible && page.live.moved(&page.list, page.viewport) {
-                        let damage = page.live.damage(&page.list, now);
+                        let damage = (page.live).damage(&page.list, now, &mut Changed::default());
                         look(&self.send, *tab, page, damage, now);
                     }
                 }
@@ -979,7 +999,11 @@ impl Workshop {
         let damage = if page.serial == 0 {
             Damage::ALL
         } else {
-            list_damage(&page.list, &list).and(page.live.damage(&list, now))
+            list_damage(&page.list, &list).and((page.live).damage(
+                &list,
+                now,
+                &mut Changed::default(),
+            ))
         };
         page.list = list;
         look(&send, tab, page, damage, now);
@@ -994,7 +1018,7 @@ impl Workshop {
             }
             let (due, then) = page.live.images_due(&page.list, page.viewport, now);
             if due {
-                let damage = page.live.damage(&page.list, now);
+                let damage = (page.live).damage(&page.list, now, &mut Changed::default());
                 look(&self.send, *tab, page, damage, now);
             }
             next = match (next, then) {
@@ -1318,11 +1342,18 @@ mod tests {
         let view = View::new(TabId(1), easel, Box::new(|| {}), Arc::new(NoFrames));
         let first = view.changed(look_at(Damage::ALL)).display_list;
         let shown = Live::of(&first, Instant::now());
-        let changed = |list: &DisplayList| shown.damage(list, Instant::now());
+        let changed =
+            |list: &DisplayList| shown.damage(list, Instant::now(), &mut Changed::default());
         assert_eq!(changed(&first), Damage::default());
         let at = |rects: &[Rect]| Damage {
             all: false,
-            rects: rects.iter().map(|r| (*r, false)).collect(),
+            areas: (rects.iter())
+                .map(|&rect| Area {
+                    rect,
+                    fixed: false,
+                    sharp: false,
+                })
+                .collect(),
         };
         let (a, b) = (
             Rect::new(0.0, 0.0, 10.0, 10.0),

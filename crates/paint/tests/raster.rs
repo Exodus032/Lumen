@@ -992,7 +992,8 @@ fn hidden_and_none_sides_are_not_drawn() {
     assert_eq!(buf.at(5, 0), WHITE);
     assert_eq!(buf.at(9, 5), WHITE);
     assert_eq!(buf.at(5, 9), 0);
-    assert_eq!(buf.at(0, 5), 0x54_54_54, "the outer half of the groove");
+    assert_eq!(buf.at(0, 5), 0, "the outer half of the groove");
+    assert_eq!(buf.at(1, 5), 0x54_54_54, "its inner half");
 }
 
 #[test]
@@ -1780,6 +1781,15 @@ fn damage_redraw_matches_full_redraw_exactly() {
             rect: Rect::new(85.3, 58.6, 11.0, 11.0),
             icon: Icon::Close,
             color: Color::rgb(30, 30, 30),
+        },
+        DisplayItem::BoxShadow {
+            rect: Rect::new(20.5, 60.0, 50.0, 20.0),
+            radii: CornerRadii::uniform(4.0),
+            color: Color::rgba(0, 0, 0, 160),
+            offset: Point::new(1.0, 2.0),
+            blur: 9.0,
+            spread: 1.0,
+            inset: false,
         },
     ];
     let list = DisplayList {
@@ -2597,4 +2607,199 @@ fn image_object_position_percentages_place_the_fitted_box() {
     );
     assert_eq!(right.at(10, 25), WHITE);
     assert_ne!(right.at(90, 25), WHITE, "100% anchors the tile right");
+}
+
+// --- videos drawn by their surface -----------------------------------------------------
+
+/// A surface that draws its picture itself, a color that depends on where in
+/// the picture a pixel is; it also makes an image of that.
+struct Straight {
+    size: (u32, u32),
+    /// Its last `draw` was in the order of the window.
+    window: std::sync::atomic::AtomicBool,
+    drawn: std::sync::atomic::AtomicU64,
+    /// Images it had to make.
+    images: std::sync::atomic::AtomicU64,
+}
+
+impl Straight {
+    fn new(width: u32, height: u32) -> Arc<Straight> {
+        Arc::new(Straight {
+            size: (width, height),
+            window: Default::default(),
+            drawn: Default::default(),
+            images: Default::default(),
+        })
+    }
+
+    fn color(&self, x: f32, y: f32) -> [u8; 3] {
+        let part = |v: f32, n: u32| (v / n as f32 * 200.0).clamp(0.0, 200.0) as u8;
+        [30 + part(x, self.size.0), 20 + part(y, self.size.1), 90]
+    }
+
+    /// The pixels drawn and whether straight into the window, since the last
+    /// call.
+    fn take(&self) -> (u64, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.drawn.swap(0, Relaxed),
+            self.window.swap(false, Relaxed),
+        )
+    }
+}
+
+impl lumen_common::media::VideoSurface for Straight {
+    fn current_frame(&self) -> Option<lumen_common::image::ImageRef> {
+        (self.images).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (w, h) = self.size;
+        let at = |i: u32| self.color((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let pixels = (0..w * h).flat_map(|i| {
+            let [r, g, b] = at(i);
+            [r, g, b, 255]
+        });
+        Some(Arc::new(DecodedImage::raster(w, h, pixels.collect())))
+    }
+
+    fn has_frame(&self) -> bool {
+        true
+    }
+
+    fn draw(&self, to: &mut lumen_common::media::PictureTarget<'_>) -> bool {
+        use lumen_common::media::PixelOrder;
+        use std::sync::atomic::Ordering::Relaxed;
+        for (y, x) in to.y.clone().flat_map(|y| to.x.clone().map(move |x| (y, x))) {
+            let sx = (x as f32 + 0.5 - to.place.x) / to.place.width * self.size.0 as f32;
+            let sy = (y as f32 + 0.5 - to.place.y) / to.place.height * self.size.1 as f32;
+            let [r, g, b] = self.color(sx, sy);
+            let at = ((y - to.origin.1) * to.stride + x - to.origin.0) * 4;
+            to.bytes[at..at + 4].copy_from_slice(&match to.order {
+                PixelOrder::Rgba => [r, g, b, 255],
+                PixelOrder::Window => [b, g, r, 0],
+            });
+        }
+        let pixels = (to.x.len() * to.y.len()) as u64;
+        self.drawn.fetch_add(pixels, Relaxed);
+        self.window.store(to.order == PixelOrder::Window, Relaxed);
+        true
+    }
+
+    fn serial(&self) -> u64 {
+        0
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        Some(self.size)
+    }
+
+    fn controls(&self) -> ControlsState {
+        ControlsState::default()
+    }
+}
+
+/// `items(video)` drawn with a surface that draws and with one that gives an
+/// image: the same picture. Returns what the first drew.
+fn both_ways(
+    items: impl Fn(DisplayItem) -> Vec<DisplayItem>,
+    area: Rect,
+    controls: ControlsBar,
+) -> (u64, bool) {
+    let straight = Straight::new(160, 90);
+    let image = lumen_common::media::VideoSurface::current_frame(&*straight);
+    let still = StillSurface::new(image, Some((160, 90))).shared();
+    let shown = |surface: VideoSurfaceRef| {
+        let item = video(area, surface, None, ObjectFit::Contain, controls);
+        render(items(item), 200, 120)
+    };
+    let (ours, theirs) = (shown(VideoSurfaceRef(straight.clone())), shown(still));
+    for y in 0..120 {
+        for x in 0..200 {
+            let (a, b) = (channels(ours.at(x, y)), channels(theirs.at(x, y)));
+            let near = a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 3);
+            assert!(near, "{a:?} for {b:?} at {x}, {y}");
+        }
+    }
+    // (One was asked for above.)
+    let images = &straight.images;
+    assert_eq!(images.load(std::sync::atomic::Ordering::Relaxed), 1);
+    straight.take()
+}
+
+#[test]
+fn a_video_draws_itself_like_its_image() {
+    let whole = Rect::new(0.0, 0.0, 200.0, 120.0);
+    let none = ControlsBar::None;
+    // Letterboxed: 200 × 112 of it, and into the window at once.
+    let (pixels, window) = both_ways(|v| vec![v], whole, none);
+    assert_eq!((pixels, window), (200 * 112, true));
+    // What it hides is not needed for that.
+    let page = |v| vec![rect(0.0, 0.0, 200.0, 120.0, Color::rgb(9, 9, 9)), v];
+    let filled = Rect::new(-10.0, -3.0, 224.0, 126.0);
+    assert_eq!(both_ways(page, filled, none), (200 * 120, true));
+    // Something above it is drawn over it.
+    let badge = |color| move |v| vec![v, rect(20.0, 20.0, 50.0, 30.0, color)];
+    let red = Color::rgba(255, 0, 0, 100);
+    assert_eq!(both_ways(badge(red), filled, none), (200 * 120, false));
+    // What cannot be seen, or lies elsewhere, is not above it.
+    let clear = badge(Color::TRANSPARENT);
+    assert_eq!(both_ways(clear, filled, none), (200 * 120, true));
+    let elsewhere = |v| vec![v, rect(0.0, 200.0, 50.0, 30.0, Color::BLACK)];
+    assert_eq!(both_ways(elsewhere, filled, none), (200 * 120, true));
+    // Native controls.
+    let controls = ControlsBar::VIDEO;
+    assert!(!both_ways(|v| vec![v], filled, controls).1);
+    // Rounded corners, in a clip that is not at whole pixels.
+    let rounded = |v| {
+        let clip = DisplayItem::PushClip {
+            rect: Rect::new(10.3, 6.2, 170.4, 100.0),
+            radii: CornerRadii::uniform(12.0),
+        };
+        vec![clip, v, DisplayItem::PopClip]
+    };
+    both_ways(rounded, filled, none);
+    // See-through, and in a layer of its own.
+    let layer = |v| {
+        let open = DisplayItem::PushFilter {
+            ops: [lumen_common::style::FilterOp::Opacity(0.5)].into(),
+            bounds: whole,
+        };
+        vec![open, v, DisplayItem::PopClip]
+    };
+    assert!(!both_ways(layer, filled, none).1);
+    let faint = |mut v| {
+        if let DisplayItem::Video { opacity, .. } = &mut v {
+            *opacity = 0.4;
+        }
+        vec![v]
+    };
+    assert!(!both_ways(faint, filled, none).1);
+}
+
+/// In an embedded page (a player's) as in the page itself.
+#[test]
+fn a_video_in_a_frame_draws_itself() {
+    let straight = Straight::new(160, 90);
+    let surface = VideoSurfaceRef(straight.clone());
+    let area = Rect::new(0.0, 40.0, 160.0, 90.0);
+    let item = video(area, surface, None, ObjectFit::Fill, ControlsBar::None);
+    let content = lumen_common::display::FrameContentRef::default();
+    let inside = list(vec![rect(0.0, 0.0, 300.0, 300.0, Color::BLACK), item]);
+    content.set(
+        Some(Arc::new(inside)),
+        Point::new(0.0, 40.0),
+        Size::new(160.0, 90.0),
+    );
+    let frame = DisplayItem::Frame {
+        rect: Rect::new(20.0, 10.0, 160.0, 90.0),
+        content,
+    };
+    let page = list(vec![frame]);
+    let mut buf = Buf::new(200, 120);
+    let mut at = params(160.0, 90.0);
+    at.dest = Rect::new(20.0, 10.0, 160.0, 90.0);
+    (at.scroll, at.fixed_offset) = (Point::new(20.0, 10.0), Point::new(20.0, 10.0));
+    buf.draw(&Painter::new(), &page, &at);
+    assert_eq!(straight.take(), (160 * 90, true));
+    let [r, g, b] = straight.color(100.5, 30.5);
+    assert_eq!(buf.at(120, 40), u32::from_be_bytes([0, r, g, b]));
+    assert_eq!(buf.at(19, 40), SENTINEL);
 }

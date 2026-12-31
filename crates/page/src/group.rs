@@ -57,9 +57,7 @@ const POLICIES: [OpenerPolicy; 5] = [
 impl OpenerPolicy {
     /// Of the document `response` becomes in a tab.
     pub fn of_response(response: &Response) -> OpenerPolicy {
-        let local = response.url.host_str().is_some_and(|h| {
-            h == "localhost" || h.ends_with(".localhost") || h.starts_with("127.") || h == "[::1]"
-        });
+        let local = lumen_common::net::on_this_computer(&response.url);
         if response.url.scheme() != "https" && !(response.url.scheme() == "http" && local) {
             return OpenerPolicy::UnsafeNone;
         }

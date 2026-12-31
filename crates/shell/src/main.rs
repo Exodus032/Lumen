@@ -6,7 +6,7 @@
 // builds keep the console for stderr logging.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lumen_common::EngineServices;
@@ -69,7 +69,13 @@ fn main() {
             lumen_net::NetFetcher::default_cookie_file()
                 .unwrap_or_else(|| std::env::temp_dir().join("lumen-cookies.tsv")),
         )
-        .with_prefs(prefs.clone()),
+        .with_prefs(prefs.clone())
+        .with_cache_dir(
+            std::env::var_os("LOCALAPPDATA")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
+                .join("Lumen")
+                .join("Cache"),
+        ),
     );
     let fetcher_dyn: Arc<dyn lumen_common::net::Fetcher> = fetcher.clone();
     let bookmarks =

@@ -39,8 +39,11 @@ const FORMAT: u32 = 2;
 /// The format without an origin in the header.
 const FORMAT_UNNAMED: u32 = 1;
 const FRAME_HEADER: usize = 4 + 1 + 8 + 8;
-/// Logs shorter than this are never compacted.
-const MIN_COMPACT: u64 = 64 << 10;
+/// The log may grow to this many times the size of the last snapshot (or of
+/// `MIN_COMPACT`). A site rewriting one large record would otherwise write a
+/// snapshot with nearly every change.
+const LOG_RATIO: u64 = 4;
+const MIN_COMPACT: u64 = 16 << 10;
 const KIND_SNAPSHOT: u8 = 0;
 const KIND_OPS: u8 = 1;
 
@@ -82,13 +85,13 @@ fn header(origin: &str, name: &str) -> Vec<u8> {
     out
 }
 
-fn frame(kind: u8, version: u64, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FRAME_HEADER + payload.len());
+/// What goes in front of `payload`.
+fn frame_header(kind: u8, version: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FRAME_HEADER);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.push(kind);
     out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&fnv64(payload).to_le_bytes());
-    out.extend_from_slice(payload);
     out
 }
 
@@ -180,6 +183,13 @@ fn parse_frames(bytes: &[u8], mut pos: usize) -> Parsed {
         pos += FRAME_HEADER + len;
         out.valid = pos;
     }
+    out
+}
+
+#[cfg(test)]
+fn frame(kind: u8, version: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = frame_header(kind, version, payload);
+    out.extend_from_slice(payload);
     out
 }
 
@@ -321,14 +331,14 @@ impl IdbFiles {
             return (generation, false, false);
         };
         let stale = self.generation(origin, name) != generation;
-        let bytes = frame(KIND_OPS, version, text.as_bytes());
-        let written = disk().append(&path, &header(origin, name), &bytes);
+        let head = frame_header(KIND_OPS, version, text.as_bytes());
+        let written = disk().append(&path, &header(origin, name), &[&head, text.as_bytes()]);
         if let Err(e) = written {
             eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
         }
         let meta = self.bump(origin, name);
-        meta.log += bytes.len() as u64;
-        let compact = !stale && meta.log > meta.snapshot.max(MIN_COMPACT);
+        meta.log += (head.len() + text.len()) as u64;
+        let compact = !stale && meta.log > LOG_RATIO * meta.snapshot.max(MIN_COMPACT);
         (meta.generation, stale, compact)
     }
 
@@ -348,15 +358,17 @@ impl IdbFiles {
         if self.generation(origin, name) != generation {
             return;
         }
-        let snap = frame(KIND_SNAPSHOT, version, text.as_bytes());
+        let snap = frame_header(KIND_SNAPSHOT, version, text.as_bytes());
         let mut bytes = header(origin, name);
+        bytes.reserve_exact(snap.len() + text.len());
         bytes.extend_from_slice(&snap);
+        bytes.extend_from_slice(text.as_bytes());
         if let Err(e) = write_atomic(&path, &bytes) {
             eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
             return;
         }
         let meta = self.meta(origin, name);
-        meta.snapshot = snap.len() as u64;
+        meta.snapshot = (snap.len() + text.len()) as u64;
         meta.log = 0;
     }
 
@@ -480,6 +492,28 @@ mod tests {
         a.delete(O, "db");
         assert!(files(&dir).load(O, "db").records.is_empty());
         assert!(a.list(O).is_empty());
+    }
+
+    /// One large record written again and again: a snapshot every few writes,
+    /// not with each, and the file stays bounded.
+    #[test]
+    fn rewriting_a_large_record_rarely_compacts() {
+        let dir = TempDir::new("idb-ratio");
+        let mut a = files(&dir);
+        let record = "x".repeat(200 << 10);
+        let (mut generation, mut snapshots, mut largest) = (0, 0, 0);
+        for _ in 0..40 {
+            let (now, _, compact) = a.append(O, "db", generation, 1, &record);
+            generation = now;
+            let path = a.path(O, "db").unwrap();
+            largest = largest.max(std::fs::metadata(path).unwrap().len());
+            if compact {
+                snapshots += 1;
+                a.snapshot(O, "db", generation, 1, &record);
+            }
+        }
+        assert!((4..=9).contains(&snapshots), "{snapshots} snapshots");
+        assert!(largest < 7 * record.len() as u64, "{largest} bytes");
     }
 
     #[test]

@@ -85,7 +85,10 @@ plain!(Destination {
 plain!(CacheMode {
     Default,
     Reload,
-    NoStore
+    NoStore,
+    Stored,
+    OnlyStored,
+    Validate
 });
 plain!(Credentials {
     Include,
@@ -359,7 +362,8 @@ plain!(LoadKind {
     Normal,
     Reload,
     ScriptReload,
-    Traverse
+    Traverse,
+    HardReload
 });
 plain!(Disposition {
     CurrentTab,
@@ -775,7 +779,8 @@ record!(DocSecurity {
     origin,
     sandbox,
     policy,
-    isolated
+    isolated,
+    ancestors
 });
 record!(FrameContainer {
     parent,
@@ -872,7 +877,7 @@ impl Wire for Request {
             checks,
             integrity: _,
             keepalive,
-            to_file,
+            unbounded,
             divert: _,
         } = self;
         url.put(to);
@@ -896,7 +901,7 @@ impl Wire for Request {
         sandboxed.put(to);
         checks.put(to);
         keepalive.put(to);
-        to_file.put(to);
+        unbounded.put(to);
     }
     fn get(from: &mut Get<'_>) -> Result<Request> {
         let mut request = Request::get(Wire::get(from)?, Destination::Other);
@@ -920,7 +925,7 @@ impl Wire for Request {
         request.sandboxed = Wire::get(from)?;
         request.checks = Wire::get(from)?;
         request.keepalive = Wire::get(from)?;
-        request.to_file = Wire::get(from)?;
+        request.unbounded = Wire::get(from)?;
         Ok(request)
     }
 }

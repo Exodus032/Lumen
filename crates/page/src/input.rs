@@ -42,6 +42,8 @@ pub(crate) struct Pointer {
     pub pos: Point,
     /// The document scroll offset `pos` was taken at.
     pub pos_scroll: Point,
+    /// The layout `over` was found in.
+    pub layout: u64,
     /// The pointer is over the page (a move arrived since the last leave).
     pub inside: bool,
     /// DOM `buttons` mask.
@@ -80,6 +82,7 @@ impl Default for Pointer {
             over: None,
             pos: Point::ZERO,
             pos_scroll: Point::ZERO,
+            layout: 0,
             inside: false,
             buttons: 0,
             split: None,
@@ -324,7 +327,8 @@ impl Engine {
 
     /// Default scrolling for an unconsumed key: arrows/Page/Space scroll the
     /// focused scroll container (chaining outward, then the document);
-    /// Home/End go to its start/end. Returns whether the key was handled.
+    /// Home/End go to its start/end or, like the others, further out when it
+    /// is there. Returns whether the key was handled.
     fn scroll_key(&mut self, key: KeyEvent) -> bool {
         let m = key.modifiers;
         if m.alt || m.meta || m.ctrl {
@@ -352,57 +356,38 @@ impl Engine {
             return false;
         };
         let is_frame = state.borrow().frame_bridge.is_frame();
-        // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
-        // visible height, truncated to whole pixels.
-        let visible = target
-            .and_then(|target| {
-                let st = state.borrow();
-                st.layout
-                    .scroll_extent(target)
-                    .map(|(_, client)| client.height)
-            })
-            .unwrap_or(self.viewport.height);
-        let page = (visible * 0.875).floor();
-        const ARROW: f32 = 40.0;
-        let step = match key.key {
-            Key::Named(NamedKey::ArrowDown) => Some((0.0, ARROW)),
-            Key::Named(NamedKey::ArrowUp) => Some((0.0, -ARROW)),
-            Key::Named(NamedKey::ArrowRight) => Some((ARROW, 0.0)),
-            Key::Named(NamedKey::ArrowLeft) => Some((-ARROW, 0.0)),
-            Key::Named(NamedKey::PageDown) => Some((0.0, page)),
-            Key::Named(NamedKey::PageUp) => Some((0.0, -page)),
-            Key::Character(' ') => Some((0.0, if m.shift { -page } else { page })),
-            _ => None,
-        };
-        let far = if matches!(key.key, Key::Named(NamedKey::End)) {
-            1e9
-        } else {
-            -1e9
-        };
-        let Some(target) = target else {
-            let before = self.scroll;
-            let (dx, dy) = step.unwrap_or((0.0, far));
-            self.scroll_document_by(dx, dy);
-            // What the frame has no room for goes to the page around it, but
-            // for Space.
-            return !is_frame || self.scroll != before || key.key == Key::Character(' ');
-        };
-        if let Some((dx, dy)) = step {
-            let (rx, ry) = match self.state() {
-                Some(state) => state.borrow_mut().scroll_chain(target, dx, dy),
-                None => (dx, dy),
-            };
-            if rx != 0.0 || ry != 0.0 {
-                // The container is at its end: the rest chains to the document.
-                self.scroll_document_by(rx, ry);
+        let viewport = self.viewport.height;
+        // What the key asks of a scroller of this height, or of the document.
+        let step = |height: Option<f32>| {
+            // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
+            // visible height, truncated to whole pixels.
+            let page = (height.unwrap_or(viewport) * 0.875).floor();
+            const ARROW: f32 = 40.0;
+            const FAR: f32 = 1e9;
+            match key.key {
+                Key::Named(NamedKey::ArrowDown) => (0.0, ARROW),
+                Key::Named(NamedKey::ArrowUp) => (0.0, -ARROW),
+                Key::Named(NamedKey::ArrowRight) => (ARROW, 0.0),
+                Key::Named(NamedKey::ArrowLeft) => (-ARROW, 0.0),
+                Key::Named(NamedKey::PageDown) => (0.0, page),
+                Key::Named(NamedKey::PageUp) => (0.0, -page),
+                Key::Named(NamedKey::End) => (0.0, FAR),
+                Key::Named(NamedKey::Home) => (0.0, -FAR),
+                _ => (0.0, if m.shift { -page } else { page }),
             }
+        };
+        let (dx, dy) = match target {
+            Some(target) => state.borrow_mut().scroll_chain_by(target, step),
+            None => step(None),
+        };
+        if dx == 0.0 && dy == 0.0 {
             return true;
         }
-        // Home/End never chain into the document.
-        let _ = self
-            .state()
-            .map(|state| state.borrow_mut().scroll_chain(target, 0.0, far));
-        true
+        let before = self.scroll;
+        self.scroll_document_by(dx, dy);
+        // What the frame has no room for goes to the page around it, but for
+        // Space.
+        !is_frame || self.scroll != before || key.key == Key::Character(' ')
     }
 
     /// Forget pointer state (new document) and clear the status bubble.
@@ -459,10 +444,17 @@ impl Engine {
         )
     }
 
-    /// After a scroll: re-hit the still pointer and move `:hover`, the
+    /// The page was laid out anew under a pointer that hovers over it: what
+    /// covered it may be gone.
+    pub(crate) fn hover_is_old(&self, st: &DocState) -> bool {
+        let p = &self.pointer;
+        p.inside && p.buttons == 0 && p.layout != st.layout_epoch
+    }
+
+    /// After a scroll or a layout: re-hit the still pointer and move `:hover`, the
     /// boundary events and the link/cursor state to what is now under it.
     /// Skipped while a button is held (a drag keeps its target).
-    pub(crate) fn hover_after_scroll(&mut self) {
+    pub(crate) fn hover_again(&mut self) {
         if !self.pointer.inside || self.pointer.buttons != 0 {
             return;
         }
@@ -684,6 +676,9 @@ impl Engine {
     /// `mouseenter` for the change.
     fn update_hover(&mut self, new: Option<NodeId>, modifiers: Modifiers) {
         let old = self.pointer.over;
+        if let Some(state) = self.state() {
+            self.pointer.layout = state.borrow().layout_epoch;
+        }
         if old == new {
             return;
         }
@@ -770,7 +765,7 @@ impl Engine {
                 event_path(&st.doc, element).find(|&n| {
                     st.doc
                         .element(n)
-                        .is_some_and(|e| is_focusable(e) || is_open_dialog(e))
+                        .is_some_and(|e| is_focusable(e) || is_dialog(e))
                 })
             });
             if self.base_picker_press(element) {
@@ -1594,10 +1589,10 @@ fn element_chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
 
 /// Focusable per PLAN.md §8.2: `a[href]`, `area[href]`, enabled form
 /// controls, `[tabindex]`, editing hosts.
-/// An open `<dialog>`: Chrome focuses it for a press on its own area or
-/// its backdrop (not a sequential focus stop).
-fn is_open_dialog(el: &ElementData) -> bool {
-    el.namespace == Namespace::Html && el.name == "dialog" && el.has_attr("open")
+/// A `<dialog>`: Chrome focuses it for a press on its own area or its
+/// backdrop, open or shown another way (not a sequential focus stop).
+fn is_dialog(el: &ElementData) -> bool {
+    el.namespace == Namespace::Html && el.name == "dialog"
 }
 
 /// A `tabindex` value (HTML's rules for parsing integers: `1a` is 1).

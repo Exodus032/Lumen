@@ -41,7 +41,7 @@ use crate::group::OpenerPolicy;
 use crate::host::Reservation;
 use crate::load::{Jobs, Load};
 use crate::loader::{Asker, FetchCx};
-use crate::scripts::{self, FragmentMarks};
+use crate::scripts::{self, FragmentMarks, ParserRun};
 use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource, Task};
 use crate::viewer::Viewer;
@@ -116,8 +116,8 @@ pub(crate) struct Unstyled {
     doc: Document,
     images: ImageMap,
     title: Option<String>,
-    html: bool,
-    script_lines: HashMap<NodeId, u32>,
+    /// Its scripts, on their way.
+    scripts: Box<ParserRun>,
     pdf: Option<Box<crate::pdf::PdfView>>,
     viewer: Option<Box<Viewer>>,
     scripting: bool,
@@ -234,7 +234,7 @@ impl Engine {
             && match kind {
                 LoadKind::Normal => self.navigate_fragment(&url, &entry),
                 LoadKind::Traverse => self.traverse(&url, &entry),
-                LoadKind::Reload | LoadKind::ScriptReload => false,
+                LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => false,
             };
         if same_document {
             if let Some(state) = self.state() {
@@ -266,6 +266,7 @@ impl Engine {
     /// End the load in flight as cancelled (Stop, superseding Navigate):
     /// pending background fetches are dropped, the shell keeps its frame.
     pub(crate) fn abort_load(&mut self) {
+        self.parser_stops();
         self.load = None;
         let Some(url) = self.loading.take() else {
             return;
@@ -420,6 +421,12 @@ impl Engine {
             sandbox,
             policy,
             isolated: false,
+            ancestors: container.map_or_else(Vec::new, |c| {
+                let above = c.parent.ancestors.iter().cloned();
+                std::iter::once(c.parent.origin.clone())
+                    .chain(above)
+                    .collect()
+            }),
         }
     }
 
@@ -457,14 +464,17 @@ impl Engine {
         // URL's fragment.
         let restored = match kind {
             LoadKind::Normal => false,
-            LoadKind::Reload | LoadKind::ScriptReload => !entry.manual_scroll,
+            LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => {
+                !entry.manual_scroll
+            }
             LoadKind::Traverse => true,
         };
-        // Documents of a reload come from the server; `cache` is for the
-        // subresources.
-        let cache = match kind {
-            LoadKind::Reload => CacheMode::Reload,
-            LoadKind::Normal | LoadKind::ScriptReload | LoadKind::Traverse => CacheMode::Default,
+        // `cache` is for the subresources.
+        let (document_cache, cache) = match kind {
+            LoadKind::Normal => (CacheMode::Default, CacheMode::Default),
+            LoadKind::Traverse => (CacheMode::Stored, CacheMode::Stored),
+            LoadKind::Reload | LoadKind::ScriptReload => (CacheMode::Validate, CacheMode::Default),
+            LoadKind::HardReload => (CacheMode::Reload, CacheMode::Reload),
         };
         // `view-source:<url>` fetches `<url>` and shows its source.
         let view_source = (url.scheme() == "view-source")
@@ -484,11 +494,7 @@ impl Engine {
         let mut request = Request::get(without_fragment(&fetch_url), self.destination());
         request.initiator = initiator.clone();
         request.checks = checks;
-        request.cache = if kind.is_reload() {
-            CacheMode::Reload
-        } else {
-            CacheMode::Default
-        };
+        request.cache = document_cache;
         // A top-level navigation is first-party to the site it loads (no
         // `top_level`); a frame document request keeps the top-level URL
         // and the parent as its referrer.
@@ -930,13 +936,14 @@ impl Engine {
         for (index, job) in wanted {
             jobs.push(index, job);
         }
+        let runs = html && scripting;
+        let scripts = self.collect_scripts(&doc, cx.clone(), encoding, &script_lines, runs);
         let page = Unstyled {
             empty,
             doc,
             images,
             title,
-            html,
-            script_lines,
+            scripts: Box::new(scripts),
             pdf,
             viewer,
             scripting,
@@ -961,8 +968,7 @@ impl Engine {
             mut doc,
             images,
             title,
-            html,
-            script_lines,
+            scripts,
             pdf,
             viewer,
             scripting,
@@ -998,7 +1004,7 @@ impl Engine {
         });
         drop((sheets, scoped));
         let marks = Arc::new(Mutex::new(FragmentMarks::default()));
-        let parts = self.doc_parts(cx.clone(), marks.clone(), encoding, false, scripting, title);
+        let parts = self.doc_parts(cx, marks.clone(), encoding, false, scripting, title);
         self.install(
             DocState::new(doc, sources, styles, media, images, parts),
             marks,
@@ -1041,8 +1047,10 @@ impl Engine {
         }
 
         self.load_fragment = !restored;
+        let state = self.state();
+        self.loaded_fragment = state.and_then(|s| s.borrow().doc.url.fragment().map(str::to_owned));
         // Steps 3–6, first frame, step 7.
-        let run = self.parser_scripts(cx, encoding, &script_lines, html && scripting);
+        let run = self.parser_scripts(*scripts);
         self.load = Some(Load::Scripts(Box::new(run)));
     }
 
@@ -1089,7 +1097,10 @@ impl Engine {
             if st.doc.has_changes() {
                 st.collect_changes();
             }
-            if st.loader.delays_load() || st.tasks.iter().any(|t| matches!(t, Task::Script(_))) {
+            if st.loader.delays_load()
+                || !st.waiting_modules.is_empty()
+                || st.tasks.iter().any(|t| matches!(t, Task::Script(_)))
+            {
                 return;
             }
         }
@@ -1265,6 +1276,7 @@ impl Engine {
             sandbox: Sandbox::NONE,
             origin,
             isolated: false,
+            ancestors: Vec::new(),
         }));
         let title = doc.title();
         if let Some(title) = &title {
@@ -1418,6 +1430,7 @@ impl Engine {
             notes: self.resource_notes.clone(),
             script: self.services.script.clone(),
             media: self.services.media.clone(),
+            pictures: Arc::default(),
         }
     }
 
@@ -1645,8 +1658,8 @@ impl Engine {
     }
 
     /// After a load: scroll to the committed URL's fragment target, unless
-    /// it is where we already scrolled (`previous`) or the load restores a
-    /// session-history entry.
+    /// it is where we already scrolled (`previous`), the load restores a
+    /// session-history entry or script went on to another address.
     fn scroll_to_fragment(&mut self, previous: Option<Point>) -> Option<Point> {
         if !self.load_fragment {
             return None;
@@ -1654,6 +1667,9 @@ impl Engine {
         let state = self.state()?;
         let target = {
             let mut st = state.borrow_mut();
+            if st.doc.url.fragment() != self.loaded_fragment.as_deref() {
+                return None;
+            }
             if st.text_directives.is_empty() {
                 fragment_element(&st.doc)?;
             }

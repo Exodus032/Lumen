@@ -12,7 +12,7 @@ use lumen_common::Url;
 /// failed to parse (resolving them throws, as specified).
 type SpecifierMap = Vec<(String, Option<Url>)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ImportMap {
     imports: SpecifierMap,
     /// Scope prefix (a URL string), longest first.

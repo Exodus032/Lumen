@@ -112,10 +112,10 @@ fn the_page_gives_the_pointer_back() {
         page.eval("take()"),
         "pointerlockchange,#document,a ok pointerlockchange,#document,"
     );
-    // The window says no.
+    // The window says no. (`b` is under the pointer once `a` is gone.)
     answer(&page, "ask(b)", Some(false), false);
     assert_eq!(
-        page.eval("take()"),
+        page.eval("take().replace('mouseover,b,50,50,0,0 ', '')"),
         "pointerlockerror,#document, NotAllowedError"
     );
 }

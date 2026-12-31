@@ -131,7 +131,7 @@ impl Profile {
         let fetcher = Arc::new(lumen_net::NetFetcher::new().with_prefs(Arc::clone(&common.prefs)));
         let inner: Arc<dyn lumen_common::net::Fetcher> = fetcher.clone();
         let pages = Arc::new(normal.pages.incognito(inner));
-        // No storage directory, service worker file or code cache builder:
+        // No storage directory, service worker file, code cache or HTTP cache builder:
         // the engine keeps everything in memory.
         // Permission decisions stay in memory, over the normal profile's
         // blocks (never its grants).

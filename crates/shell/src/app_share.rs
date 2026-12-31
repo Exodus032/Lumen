@@ -31,7 +31,7 @@ use winit::window::CursorIcon;
 use super::app_windows::WindowRequest;
 use super::{App, Hit, UserEvent, automation_enabled};
 use crate::caret::PxRect;
-use lumen_common::shown::{Live, list_damage};
+use lumen_common::shown::{Changed, Live, list_damage};
 
 use crate::damage::{PageShown, page_regions};
 use crate::share::{self, Outcome, Picker, Source};
@@ -799,7 +799,7 @@ impl Picture for TabPicture {
         let regions = match &self.drawn {
             Some((old, was)) if *was == shown => {
                 let same = Arc::ptr_eq(&old.list, &view.list);
-                let mut damage = self.live.damage(list, now);
+                let mut damage = self.live.damage(list, now, &mut Changed::default());
                 if !same {
                     damage = damage.and(list_damage(&old.list, list));
                 }

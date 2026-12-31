@@ -206,3 +206,28 @@ fn hours_units_and_dates_of_other_locales() {
         ]
     );
 }
+
+/// Names as Chromium has them where Windows has others; a code that nobody
+/// knows is itself (ICU's answer to those pointed into freed memory).
+#[test]
+fn display_names_are_chromes() {
+    let mut f = fixture();
+    f.run(
+        "const name = (l, type, code, more) => { try { return new Intl.DisplayNames(l, { type, ...more }).of(code); } catch (e) { return e.name; } };
+         console.log(['TR', 'HK', 'KR', 'US', 'ch'].map(c => name('en-US', 'region', c)).join());
+         console.log(name('ko', 'region', 'TR'), name('de-AT', 'region', 'HK'), name('en', 'language', 'sw'), name('en', 'currency', 'PHP'));
+         let same = 0; for (let i = 0; i < 676; i++) { const c = 'X' + String.fromCharCode(65 + i % 26, 65 + (i / 26 | 0)); const n = name('en', 'currency', c); if (n === c) same++; else if (!/^[A-Za-z ()0-9–.&’-]+$/.test(n)) console.log(c, n); }
+         console.log(same > 600, name('en', 'currency', 'XQZ', { fallback: 'none' }));
+         console.log(name('en', 'currency', 'x'), name('en', 'region', 'USA'), name('en', 'script', 'latn'));",
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    assert_eq!(
+        logs(&f),
+        [
+            "Türkiye,Hong Kong,South Korea,United States,Switzerland",
+            "튀르키예 Hongkong Swahili Philippine Peso",
+            "true undefined",
+            "RangeError RangeError Latin"
+        ]
+    );
+}

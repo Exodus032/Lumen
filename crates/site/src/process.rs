@@ -943,7 +943,7 @@ impl Process {
 
 fn listen(process: &Weak<Process>, mut inbox: Inbox) {
     loop {
-        let message = inbox.next();
+        let message = inbox.receive();
         let Some(process) = process.upgrade() else {
             return;
         };

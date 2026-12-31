@@ -82,7 +82,7 @@ impl TfItem {
 
 pub struct DrawRequest<'a> {
     pub program: &'a Program,
-    pub buffers: &'a HashMap<u32, Buffer>,
+    pub buffers: &'a super::state::IdMap<Buffer>,
     pub state: &'a GlState,
     pub vao: &'a VertexArray,
     pub samplers: &'a [Option<Sampler<'a>>],
@@ -95,6 +95,7 @@ pub struct DrawRequest<'a> {
     pub tf: Option<&'a TfSpec>,
 }
 
+#[derive(Clone)]
 pub struct DrawCall {
     pub mode: u32,
     pub first: i32,

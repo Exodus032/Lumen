@@ -161,7 +161,7 @@ const readLayout = (layout, format, w, h, what) => {
 };
 // --- VideoFrame ------------------------------------------------------------------------
 const rects = [];
-const rectOf = ([x, y, w, h]) => { if (!rects.length) rects.push(G.DOMRectReadOnly); return new rects[0](x, y, w, h); };
+const rectOf = ([x, y, w, h]) => { if (!rects.length) rects.push(I.ours.DOMRectReadOnly); return new rects[0](x, y, w, h); };
 const SOURCES = "The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.";
 const turnOf = degrees => ((Math.round(degrees / 90) % 4) + 4) % 4 * 90;
 const canvas = () => { if (!I.canvasSourceInfo) I.loadChunk('canvas'); return I.CV; };
@@ -224,7 +224,7 @@ const picture = (source, what) => {
   if (!held) throw domErr('InvalidStateError', what + 'Invalid source state');
   return held;
 };
-const isDrawable = v => (I.ImageBitmap && v instanceof I.ImageBitmap) || (G.OffscreenCanvas && v instanceof G.OffscreenCanvas) || v[I.ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName);
+const isDrawable = v => (I.ImageBitmap && v instanceof I.ImageBitmap) || (I.ours.OffscreenCanvas && v instanceof I.ours.OffscreenCanvas) || v[I.ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName);
 class VideoFrame {
   constructor(source, init = undefined) {
     const what = construct('VideoFrame');

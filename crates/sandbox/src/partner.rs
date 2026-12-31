@@ -105,7 +105,7 @@ pub struct Inbox(File);
 impl Inbox {
     /// The next message; `Err` when the other side is gone or breaks the
     /// rules.
-    pub fn next(&mut self) -> io::Result<Vec<u8>> {
+    pub fn receive(&mut self) -> io::Result<Vec<u8>> {
         let mut len = [0; 4];
         self.0.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;

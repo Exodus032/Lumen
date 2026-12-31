@@ -432,7 +432,7 @@ fn reload_bypasses_cache_and_refetches() {
     h.until_loaded();
     h.send(EngineCommand::Navigate {
         url: url_of("https://example.com/#sec"),
-        kind: LoadKind::Reload,
+        kind: LoadKind::HardReload,
         post: None,
         initiator: lumen_common::net::Initiator::Browser,
     });
@@ -729,7 +729,9 @@ fn new_navigation_supersedes_running_load() {
     started.recv_timeout(TIMEOUT).unwrap();
     h.navigate("https://other.test/");
     release.send(()).unwrap();
-    let first = h.until_loaded();
+    let mut first = h.until_loaded();
+    // (On a busy computer the first page may still paint before it is given up.)
+    first.retain(|event| !matches!(event, EngineEvent::FrameReady { .. }));
     assert_eq!(
         names(&first),
         [

@@ -1444,10 +1444,11 @@ impl Tenant for Nest {
             forget(before);
         }
         drop(state);
-        let Some(mut parts) = parts.filter(|_| !first) else {
+        let Some(parts) = parts.filter(|_| !first) else {
             return self.repaint(None);
         };
         let all = Rect::new(0.0, 0.0, seen.width, seen.height);
+        let mut parts: Vec<Rect> = parts.into_iter().map(|(part, _)| part).collect();
         parts.retain(|part| part.intersects(&all));
         if !parts.is_empty() {
             self.repaint(Some(&parts));

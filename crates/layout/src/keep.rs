@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use lumen_common::dom::{Document, NodeId as DomId};
 use lumen_common::geom::{Point, Rect, Size};
@@ -65,6 +66,9 @@ pub(crate) mod flags {
     pub const EDGES: u16 = 1 << 10;
     /// Some box in it has columns, over which its content is spread.
     pub const COLUMNS: u16 = 1 << 11;
+    /// A table cell with borders shared with those around it: they are those
+    /// of its old fragment, not of its element's style.
+    pub const COLLAPSED: u16 = 1 << 12;
     /// Those of a box that hold for the ones around it.
     pub const PASSED: u16 = WHOLE | CLIMBS | STUCK | HOLDS | EDGES | COLUMNS;
 }
@@ -87,6 +91,9 @@ pub(crate) struct Kept {
     pub first: u32,
     pub flags: u16,
     pub outside: Outside,
+    /// A `<button>` that is a block container
+    /// ([`BoxNode::center_content`](crate::tree::BoxNode::center_content)).
+    pub button: bool,
 }
 
 /// Which boxes of the layout before can stay.
@@ -99,13 +106,14 @@ pub(crate) struct Keeper<'a> {
     cold: QuickSet<DomId>,
     /// The fragment of each element's box, by node ([`u32::MAX`]: none).
     index: Vec<u32>,
+    fragments: &'a [Fragment],
 }
 
 impl<'a> Keeper<'a> {
     pub fn new(
         doc: &Document,
         memo: &'a Memo,
-        tree: &LayoutTree,
+        tree: &'a LayoutTree,
         changed: impl Iterator<Item = DomId>,
     ) -> Keeper<'a> {
         let mut built = QuickSet::default();
@@ -130,6 +138,7 @@ impl<'a> Keeper<'a> {
             built,
             cold: QuickSet::default(),
             index: index(&tree.fragments),
+            fragments: &tree.fragments,
         }
     }
 
@@ -153,6 +162,11 @@ impl<'a> Keeper<'a> {
             && self.memo.reach.leaves(el)
             && self.fragment(el).is_some())
         .then_some(r)
+    }
+
+    /// The style of `el`'s box in the layout before.
+    pub fn style(&self, el: DomId) -> Option<&'a Arc<ComputedStyle>> {
+        Some(&self.fragments[self.fragment(el)?].style)
     }
 
     /// The old fragment of `el`'s box.

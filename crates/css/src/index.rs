@@ -12,9 +12,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use lumen_common::dom::{Document, ElementData, ElementState, NodeId};
+use lumen_common::hash::QuickMap;
 use lumen_common::style::MediaContext;
 
-use crate::selectors::{BucketKey, Combinator, Selector, Simple};
+use crate::selectors::{Combinator, Selector, Simple};
 use crate::sheet::Sheet;
 
 /// Hasher for keys that already are hashes.
@@ -37,7 +38,8 @@ impl Hasher for PreHashed {
     }
 }
 
-type Buckets = HashMap<u64, Vec<Entry>, BuildHasherDefault<PreHashed>>;
+pub(crate) type ByHash<V> = HashMap<u64, V, BuildHasherDefault<PreHashed>>;
+type Buckets = ByHash<Vec<Entry>>;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -96,26 +98,131 @@ fn short(h: u64) -> u32 {
 /// selectors inside `:is()`/`:not()` and the like are not used.
 fn ancestor_hashes(sel: &Selector, quirks: bool) -> [u32; ANCESTOR_HASHES] {
     let mut out = [0u32; ANCESTOR_HASHES];
-    let mut n = 0;
+    add_ancestors(sel, quirks, &mut out);
+    out
+}
+
+fn add_ancestors(sel: &Selector, quirks: bool, out: &mut [u32; ANCESTOR_HASHES]) {
+    only_choices(&sel.compounds[0], |s| add_ancestors(s, quirks, out));
     for (i, comb) in sel.combinators.iter().enumerate() {
-        if !matches!(comb, Combinator::Descendant | Combinator::Child) {
-            continue;
-        }
-        for s in sel.compounds[i + 1].iter() {
-            let h = match s {
-                Simple::Id(id) => key(id, quirks),
-                Simple::Class(c) => key(c, quirks),
-                Simple::Tag { lower, .. } => key(lower, true),
-                _ => continue,
-            };
-            if n == ANCESTOR_HASHES {
-                return out;
-            }
-            out[n] = short(h);
-            n += 1;
+        if matches!(comb, Combinator::Descendant | Combinator::Child) {
+            add_compound(&sel.compounds[i + 1], quirks, out);
         }
     }
-    out
+}
+
+/// `compound` matches an ancestor.
+fn add_compound(compound: &[Simple], quirks: bool, out: &mut [u32; ANCESTOR_HASHES]) {
+    for s in compound {
+        let h = match s {
+            Simple::Id(id) => key(id, quirks),
+            Simple::Class(c) => key(c, quirks),
+            Simple::Tag { lower, .. } => key(lower, true),
+            _ => continue,
+        };
+        match out.iter_mut().find(|h| **h == 0) {
+            Some(free) => *free = short(h),
+            None => return,
+        }
+    }
+    only_choices(compound, |s| {
+        add_compound(&s.compounds[0], quirks, out);
+        add_ancestors(s, quirks, out);
+    });
+}
+
+/// The selectors of the `:is()`s that leave no choice (`:where(.a .b)`):
+/// what they ask for holds like the rest of the compound.
+fn only_choices(compound: &[Simple], f: impl FnMut(&Selector)) {
+    let only = compound.iter().filter_map(|s| match s {
+        Simple::Is(list) if list.len() == 1 => Some(&list[0]),
+        _ => None,
+    });
+    only.for_each(f);
+}
+
+/// What an element is looked up by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Id(u64),
+    Class(u64),
+    Attribute(u64),
+    Tag(u64),
+    Root,
+}
+
+/// Which elements can match.
+enum Keys {
+    Any,
+    /// Those with this key.
+    One(Key),
+    /// Those with one of these.
+    Some(Vec<Key>),
+}
+
+/// The most selective keys `compound` offers. `classes`: how many selectors
+/// use a class.
+fn keys(compound: &[Simple], quirks: bool, classes: &QuickMap<u64, u32>) -> Keys {
+    let mut found: Option<Key> = None;
+    let mut choices: Option<Vec<Key>> = None;
+    for s in compound {
+        let (k, better) = match s {
+            Simple::Id(id) => return Keys::One(Key::Id(key(id, quirks))),
+            // The class the fewest selectors use, so atomic CSS like
+            // Airbnb's `.dir.atm_xyz` does not pile thousands of rules into
+            // the `.dir` bucket every element visits.
+            Simple::Class(c) => {
+                let count = |k: u64| classes.get(&k).copied().unwrap_or(0);
+                let k = key(c, quirks);
+                let better = match found {
+                    Some(Key::Class(old)) => count(k) < count(old),
+                    _ => true,
+                };
+                (Key::Class(k), better)
+            }
+            Simple::Root => (Key::Root, !matches!(found, Some(Key::Class(_)))),
+            Simple::Attr(a) => {
+                let common = matches!(&*a.name, "class" | "style");
+                let better = match found {
+                    None => true,
+                    Some(Key::Tag(_)) => !common,
+                    _ => false,
+                };
+                (Key::Attribute(key(&a.name, true)), better)
+            }
+            Simple::Tag { lower, .. } => (Key::Tag(key(lower, true)), found.is_none()),
+            Simple::Never => return Keys::Some(Vec::new()),
+            Simple::Is(list) if choices.is_none() => {
+                let mut all = Vec::with_capacity(list.len());
+                let complete = list.iter().all(|sel| {
+                    let mut add = |k| {
+                        if !all.contains(&k) {
+                            all.push(k);
+                        }
+                    };
+                    match keys(&sel.compounds[0], quirks, classes) {
+                        Keys::Any => return false,
+                        Keys::One(k) => add(k),
+                        Keys::Some(list) => list.into_iter().for_each(add),
+                    }
+                    true
+                });
+                if complete {
+                    choices = Some(all);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if better {
+            found = Some(k);
+        }
+    }
+    match (found, choices) {
+        (Some(k @ (Key::Class(_) | Key::Root)), _) | (Some(k), None) => Keys::One(k),
+        (_, Some(all)) => Keys::Some(all),
+        (None, None) => Keys::Any,
+    }
 }
 
 /// A Bloom filter of the ids, classes and tag names of an element's
@@ -197,9 +304,7 @@ impl Need {
         for s in sel.compounds[0].iter() {
             match s {
                 Simple::State(f) => return Need::State(*f),
-                Simple::Attr(_) | Simple::Link | Simple::Visited | Simple::AnyLink => {
-                    need = Need::Attributes
-                }
+                Simple::Link | Simple::Visited | Simple::AnyLink => need = Need::Attributes,
                 _ => {}
             }
         }
@@ -220,7 +325,10 @@ impl Need {
 pub(crate) struct Index {
     ids: Buckets,
     classes: Buckets,
+    attributes: Buckets,
     tags: Buckets,
+    /// `:root`.
+    roots: Vec<Entry>,
     universal: Vec<(Need, Entry)>,
     len: usize,
 }
@@ -230,47 +338,47 @@ impl Index {
         self.len == 0
     }
 
-    /// Bucket `e`; a subject with several classes goes under the one the
-    /// fewest selectors use (`classes`: subject class counts), so atomic
-    /// CSS like Airbnb's `.dir.atm_xyz` does not pile thousands of rules
-    /// into the `.dir` bucket every element visits.
-    fn insert(&mut self, sel: &Selector, e: Entry, quirks: bool, classes: &HashMap<u64, u32>) {
+    /// Bucket `e`: under every one of its [`keys`] (an element that has
+    /// several of an `:is()` meets it more than once).
+    fn insert(&mut self, sel: &Selector, e: Entry, quirks: bool, classes: &QuickMap<u64, u32>) {
         self.len += 1;
-        match sel.bucket_key() {
-            BucketKey::Id(id) => self.ids.entry(key(id, quirks)).or_default().push(e),
-            BucketKey::Class(c) => {
-                let count = |k: &u64| classes.get(k).copied().unwrap_or(0);
-                let k = subject_classes(sel, quirks)
-                    .min_by_key(count)
-                    .unwrap_or_else(|| key(c, quirks));
-                self.classes.entry(k).or_default().push(e)
-            }
-            BucketKey::Tag(t) => self.tags.entry(key(t, true)).or_default().push(e),
-            BucketKey::Universal => match sel.subject_tags() {
-                // `:is(ul, ol) …`: under each.
-                Some(tags) => {
-                    for t in tags {
-                        self.tags.entry(key(t, true)).or_default().push(e);
-                    }
-                }
-                None => self.universal.push((Need::of(sel), e)),
-            },
+        let mut put = |k| {
+            let (buckets, k) = match k {
+                Key::Id(k) => (&mut self.ids, k),
+                Key::Class(k) => (&mut self.classes, k),
+                Key::Attribute(k) => (&mut self.attributes, k),
+                Key::Tag(k) => (&mut self.tags, k),
+                Key::Root => return self.roots.push(e),
+            };
+            buckets.entry(k).or_default().push(e);
+        };
+        match keys(&sel.compounds[0], quirks, classes) {
+            Keys::Any => self.universal.push((Need::of(sel), e)),
+            Keys::One(k) => put(k),
+            Keys::Some(list) => list.into_iter().for_each(put),
         }
     }
 
     fn shrink(&mut self) {
-        for b in [&mut self.ids, &mut self.classes, &mut self.tags] {
+        for b in [
+            &mut self.ids,
+            &mut self.classes,
+            &mut self.attributes,
+            &mut self.tags,
+        ] {
             b.values_mut().for_each(Vec::shrink_to_fit);
             b.shrink_to_fit();
         }
+        self.roots.shrink_to_fit();
         self.universal.shrink_to_fit();
     }
 
     /// Every entry whose bucket key `el` has and that `ancestors` does not
-    /// rule out (a superset of the matches).
+    /// rule out (a superset of the matches). `root`: `el` matches `:root`.
     pub fn for_candidates(
         &self,
         el: &ElementData,
+        root: bool,
         quirks: bool,
         ancestors: &AncestorFilter,
         mut f: impl FnMut(Entry),
@@ -294,7 +402,15 @@ impl Index {
         for c in el.classes() {
             bucket(&self.classes, key(c, quirks), &mut each);
         }
+        if !self.attributes.is_empty() {
+            for a in &el.attrs {
+                bucket(&self.attributes, key(&a.name, true), &mut each);
+            }
+        }
         bucket(&self.tags, key(&el.name, true), &mut each);
+        if root {
+            self.roots.iter().for_each(&mut each);
+        }
         for (need, e) in &self.universal {
             if need.met(el) {
                 each(e);
@@ -336,12 +452,12 @@ impl RuleIndex {
     }
 
     pub fn build(sheets: &[&Sheet], media: &MediaContext, quirks: bool) -> RuleIndex {
-        let mut memo: HashMap<*const crate::sheet::MediaChain, bool> = HashMap::new();
+        let mut memo: QuickMap<*const crate::sheet::MediaChain, bool> = QuickMap::default();
         let mut ix = RuleIndex::default();
         // Element and pseudo-element selectors, bucketed once the subject
         // class counts are known.
         let mut pending: Vec<(&Selector, Entry)> = Vec::new();
-        let mut classes: HashMap<u64, u32> = HashMap::new();
+        let mut classes: QuickMap<u64, u32> = QuickMap::default();
         for (si, sheet) in sheets.iter().enumerate() {
             if !sheet.applies(media) {
                 continue;

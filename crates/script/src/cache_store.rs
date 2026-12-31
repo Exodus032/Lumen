@@ -4,9 +4,9 @@
 //! In memory (no profile directory) entries hold their bodies. With a
 //! directory, an origin's caches load on first use from
 //! `CacheStorage/<origin key>/index` and bodies stay on disk
-//! (`<id>.body`, written atomically when the entry is put; read back for
-//! each match), so memory holds only the index. The index is rewritten by
-//! the storage writer thread after changes (debounced, flushed on
+//! (`<id>.body`, written when the entry is put; read back for each match), so
+//! memory holds only the index. The index is rewritten by the storage writer
+//! thread after changes (debounced, flushed on
 //! shutdown); body files the index does not name (a crash before the index
 //! was written) are removed when the origin loads, and entries whose body
 //! file is missing are dropped.
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use lumen_common::disk::disk;
 
-use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_file, write_atomic};
+use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_file};
 
 /// CacheStorage budget of the loaded origins and per stored response.
 const MAX_CACHE_BYTES: usize = 64 << 20;
@@ -339,7 +339,7 @@ impl CacheStore {
                 let oc = self.origin(origin);
                 let id = oc.next_id;
                 oc.next_id += 1;
-                if let Err(e) = write_atomic(&body_path(&dir, id), &body) {
+                if let Err(e) = disk().write_new(&body_path(&dir, id), &body) {
                     eprintln!("lumen: CacheStorage: cannot write a body: {e}");
                     return false;
                 }
@@ -506,7 +506,7 @@ mod tests {
             remove_file(&p);
         }
         for (p, b) in writes {
-            write_atomic(&p, &b).unwrap();
+            crate::storage::write_atomic(&p, &b).unwrap();
         }
     }
 

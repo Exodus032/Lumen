@@ -9,8 +9,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use lumen_common::canvas::CanvasImage;
+use lumen_common::canvas::{ElementImage, ElementPixels};
 use lumen_common::display::Repaint;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
@@ -190,6 +191,7 @@ impl DocState {
                             own: true,
                         });
                     } else {
+                        self.fill_canvas_fragments(node, &image);
                         dirty = true;
                     }
                 }
@@ -221,6 +223,15 @@ impl DocState {
             }
         }
         any
+    }
+
+    /// The first picture of a canvas that was laid out without one.
+    fn fill_canvas_fragments(&mut self, node: NodeId, image: &Arc<DecodedImage>) {
+        for fragment in &mut self.layout.fragments {
+            if fragment.node == Some(node) && matches!(fragment.kind, FragmentKind::Box) {
+                fragment.kind = FragmentKind::Image(Arc::clone(image));
+            }
+        }
     }
 
     fn clear_canvas_fragments(&mut self, node: NodeId) {
@@ -280,12 +291,16 @@ impl DocState {
 
     /// Pixels of an `<img>`/`<video>` element for `drawImage`, patterns and
     /// `createImageBitmap` (premultiplied RGBA8).
-    pub(crate) fn image_pixels(&self, element: NodeId) -> Option<CanvasImage> {
+    pub(crate) fn image_pixels(&self, element: NodeId) -> Option<ElementImage> {
         let image = self.drawable(element)?;
         let (width, height) = (image.width, image.height);
         let pixels = match &image.vector {
-            Some(vector) => vector.render(width, height)?,
-            None => image.bitmap()?,
+            Some(vector) => ElementPixels::Own(vector.render(width, height)?),
+            None => match (&image.stored, &image.animation) {
+                (Some(stored), _) => ElementPixels::Shared(stored.pixels(0)?.pixels),
+                (_, Some(moving)) => ElementPixels::Shared(moving.frame_pixels_at(Instant::now())),
+                _ => ElementPixels::Image(image.clone()),
+            },
         };
         let (width, height, pixels) = match self.natural_video_size(element) {
             Some(size) if size != (width, height) => {
@@ -295,13 +310,14 @@ impl DocState {
                     format: PixelFormat::Rgba,
                     bt709: false,
                     timestamp_us: 0,
-                    data: pixels,
+                    data: pixels.to_vec(),
                 };
-                (size.0, size.1, frame.scale(size.0, size.1).data)
+                let scaled = frame.scale(size.0, size.1).data;
+                (size.0, size.1, ElementPixels::Own(scaled))
             }
             _ => (width, height, pixels),
         };
-        Some(CanvasImage {
+        Some(ElementImage {
             width,
             height,
             pixels,

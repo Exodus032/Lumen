@@ -204,7 +204,8 @@ pub(crate) fn track_list(input: &mut Parser<'_>) -> PResult<TrackList> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GridAreas {
     pub areas: Vec<(Arc<str>, [i16; 4])>,
-    /// The row strings as written (for `getComputedStyle`).
+    /// The rows with one space between their cells (as Chrome's
+    /// `getComputedStyle` has them).
     pub rows: Arc<[Arc<str>]>,
 }
 
@@ -273,7 +274,13 @@ pub(crate) fn build_areas(rows: &[String]) -> Option<GridAreas> {
     }
     Some(GridAreas {
         areas,
-        rows: rows.iter().map(|r| Arc::from(r.as_str())).collect(),
+        rows: grid
+            .iter()
+            .map(|row| {
+                let cells: Vec<&str> = row.iter().map(|c| c.unwrap_or(".")).collect();
+                Arc::from(cells.join(" "))
+            })
+            .collect(),
     })
 }
 

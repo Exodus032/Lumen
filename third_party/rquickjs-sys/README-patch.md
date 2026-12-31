@@ -2,7 +2,7 @@
 
 Vendored from the crates.io package (upstream commit `65683b3`, rquickjs
 `0.15.0`) and wired through `[patch.crates-io]` in the root `Cargo.toml`.
-Changed: `quickjs/quickjs.c`, the messages of `quickjs/libregexp.c`, and
+Changed: `quickjs/quickjs.c`, messages and speed of `quickjs/libregexp.c`, and
 `build.rs`, which reruns when `quickjs/` changes, compiles the added files and
 passes `-mno-red-zone` on Windows (see "Interpreter speed"). Added in
 `quickjs/`: `stack-guard.c`, `quickjs-stress.h`, `callsite.h`, `v8-date.h`, `v8-math.c/.h`, `llvm-atan2.c` and
@@ -308,9 +308,32 @@ interpreter loop, property creation and calls. Changes, each marked
   object on such a way (`is_prototype`) starts a new epoch, which voids it.
 - The allocator keeps the last arena of a size class instead of unmapping
   and mapping it again for each object of a loop.
+- Handlers look at the next opcode and do its work too where a pair is common
+  (`JS_FUSE_*`): comparison and jump, `x === constant`, `x == null`,
+  `typeof x === "…"`, `a && b`, `variable.name`. No opcode is new. Only jumps
+  back poll for interrupts.
+- Values of the interpreter's stack are copied in two halves (`js_regs()`):
+  they were stored so, and a 16-byte load would have to wait for both.
+- `find_own_property_at()`: an instruction tries the place where it found its
+  property last time before the shape's hash table. The table of places only
+  holds guesses that the shape confirms, so nothing ever has to clear it.
+- The compiler leaves out the check of a `let`, `const` or `class` variable
+  (and of `this` in derived constructors) where it is initialized for sure:
+  see `js_var_ready()`. `set_loc_uninitialized` goes with the last check.
+  That also makes the short forms (`inc_loc`, `add_loc`) apply to `let`.
+- Ordinary arrays, whose iterator, `constructor` and `Symbol.species` nobody
+  changed (looked up each time), are iterated, spread, sliced, spliced and
+  concatenated without calls or property definitions. `{...o}` of an ordinary
+  object takes over its shape; `for…in` goes through the names of the shape.
+- Code without a tagged template (`JSFunctionBytecode.is_acyclic`) is not in
+  the collector's list but in `JSRuntime.code_list`: no cycle goes through it.
+  Each pass of the collector has its own copy of `mark_children()`.
+- Regular expressions: the compiler puts the characters a match can start with
+  into the header (`re_first_chars()`), and the search only starts there. A
+  branch whose first character cannot match (`re_fails_at()`) is not pushed.
 
 Pinned by `crates/script/tests/engine_semantics.rs`, whose expected output
-is V8's.
+is V8's: `cat engine_semantics.js; echo 'report()'` in Chromium gives it.
 
 ## `continue` in `for (let ...)` loops
 
@@ -381,7 +404,11 @@ attributes, members and globals that load on first use, named access). Lookups
 go through it as ever, and `lumen:` files see it; script's `getPrototypeOf`,
 `__proto__`, `isPrototypeOf`, `instanceof` and `for…in` see its target
 (`lumen_shown_proto()`). A prototype script sets goes behind the link: the
-object gets a new one with the same handler. Marking an ordinary object fixes
+object gets a new one with the same handler. The second argument says what the
+traps only pass on to the target (1: symbols and names that start with neither
+`on` nor a digit; 2: symbols and what is found behind the link; 0: nothing):
+`lumen_through_link()` goes on there without a call, which every `document.x`
+and every missing property of an element took before. Marking an ordinary object fixes
 its prototype, as Web IDL asks for the window's chain. Pinned by
 `crates/script/tests/interfaces.rs` (`prototype_chains_are_those_of_web_idl`).
 
@@ -469,6 +496,9 @@ same: 8 bytes less for a function, 8 more for a closure. New calls:
 - `JS_IsShareableCode()`: false for code with a tagged template, whose object
   belongs to a realm.
 - `JS_EvalFunctionThis()`: `JS_EvalFunction()` with a `this`.
+- `JS_GlobalNames()`: the global variables compiled code uses. Only the test
+  `crates/script/tests/own_globals.rs` asks: a name none of the browser's own
+  files declares is a mistake that shows when that line first runs.
 - `JS_GetModuleCode()`, `JS_FreeModuleCode()`, `JS_NewModuleOfCode()`: a module
   of its own, with its own bindings, from another realm's compiled module.
 

@@ -22,6 +22,14 @@ fn compare(got: &str, when: &str) {
     assert_eq!(got.len(), want.len(), "{when}");
 }
 
+/// The result of every case; the console, which `eval` reads, cuts long texts.
+fn report(f: &mut support::Fixture) -> String {
+    f.run("window.lines = report().split('\\n')");
+    let count: usize = f.eval("lines.length").parse().unwrap();
+    let lines: Vec<String> = (0..count).map(|i| f.eval(&format!("lines[{i}]"))).collect();
+    lines.join("\n")
+}
+
 /// Every case matches V8 with cold caches, with warm ones, and after a
 /// collection dropped them.
 #[test]
@@ -33,10 +41,10 @@ fn fast_paths_match_v8() {
         .spawn(|| {
             let mut f = fixture();
             f.run(CASES);
-            compare(&f.eval("report()"), "first run");
-            compare(&f.eval("report()"), "warm");
+            compare(&report(&mut f), "first run");
+            compare(&report(&mut f), "warm");
             f.ctx.collect_garbage();
-            compare(&f.eval("report()"), "after a collection");
+            compare(&report(&mut f), "after a collection");
         })
         .unwrap()
         .join()

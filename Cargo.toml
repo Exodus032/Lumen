@@ -10,6 +10,7 @@ members = [
     "crates/av1",
     "crates/common",
     "crates/damage",
+    "crates/gpu",
     "crates/net",
     "crates/html",
     "crates/css",
@@ -39,6 +40,7 @@ publish = false
 lumen-av1 = { path = "crates/av1" }
 lumen-common = { path = "crates/common" }
 lumen-damage = { path = "crates/damage" }
+lumen-gpu = { path = "crates/gpu" }
 lumen-net = { path = "crates/net" }
 lumen-html = { path = "crates/html" }
 lumen-css = { path = "crates/css" }
@@ -358,3 +360,4 @@ lumen-rtc.overflow-checks = true
 lumen-media.overflow-checks = true
 lumen-sandbox.overflow-checks = true
 lumen-site.overflow-checks = true
+lumen-gpu.overflow-checks = true

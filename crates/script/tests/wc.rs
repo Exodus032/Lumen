@@ -13,6 +13,28 @@ fn logs(f: &Fixture) -> Vec<String> {
     f.host.borrow().logs()
 }
 
+/// A `disabled` handled by removing the attribute again does not loop:
+/// removing an attribute that is not there is no change.
+#[test]
+fn removing_an_absent_attribute_is_no_change() {
+    let mut f = fixture();
+    f.run(
+        r#"
+        const el = document.createElement('x-off');
+        customElements.define('x-off', class extends HTMLElement {
+          static get observedAttributes() { return ['disabled']; }
+          attributeChangedCallback(n, o, v) { console.log(`${o} ${v}`); if (v !== 'x') this.removeAttribute('disabled'); }
+        });
+        document.body.append(el);
+        el.removeAttribute('disabled');
+        el.setAttribute('disabled', 'false');
+        el.toggleAttribute('disabled', false);
+        "#,
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    assert_eq!(logs(&f), ["null false", "false null"]);
+}
+
 #[test]
 fn custom_element_lifecycle_and_upgrades() {
     let mut f = fixture();
@@ -174,14 +196,14 @@ fn cssom_rules_and_constructed_sheets() {
     assert!(
         host.sheet_overrides
             .iter()
-            .any(|(_, css)| css.contains(".x { top: 1px; }") && !css.contains("a {")),
+            .any(|(_, css)| css.contains(".x { top: 1px }") && !css.contains("a {")),
         "{:?}",
         host.sheet_overrides
     );
     assert!(
         host.constructed_sheets
             .iter()
-            .any(|(_, css)| css == "p { color: blue; }")
+            .any(|(_, css)| css == "p { color: blue }")
     );
     assert_eq!(
         host.adopted_sheets.last().map(|(s, ids)| (*s, ids.len())),
