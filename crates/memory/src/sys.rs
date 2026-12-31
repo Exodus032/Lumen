@@ -70,7 +70,7 @@ fn release(p: *mut c_void) {
 /// Promised, never touched: it takes no physical memory.
 static RESERVE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// Enough for the shell to hear of it and to discard a tab.
-const RESERVE_BYTES: usize = 512 << 10;
+const RESERVE_BYTES: usize = 64 << 10;
 
 /// Whether the reserve is there (again).
 pub fn fill_reserve() -> bool {

@@ -131,8 +131,10 @@ impl Wait {
                 HELPER
             } else if self.size >= HUGE {
                 PAGE_LARGE
-            } else if slot.is_none() || clearing {
+            } else if slot.is_none() {
                 self.needed = true;
+                LONG
+            } else if clearing && self.size < BLOCK {
                 LONG
             } else if spent {
                 PAGE_AGAIN
@@ -202,6 +204,14 @@ pub(crate) fn set_hook() {
         eprintln!("lumen: no memory for {} bytes", layout.size());
         crate::give_up();
     });
+}
+
+/// A copy; `None` when there is no memory for it.
+pub fn copied(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
 }
 
 /// `len` zeros, whose pages Windows makes when they are touched; `None` when

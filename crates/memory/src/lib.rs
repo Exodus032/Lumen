@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-pub use alloc::{Allocator, zeroed};
+pub use alloc::{Allocator, copied, zeroed};
 
 /// The panic of a page that found no memory, and what it is told.
 pub const MESSAGE: &str = "out of memory";

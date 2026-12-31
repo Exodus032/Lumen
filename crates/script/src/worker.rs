@@ -1482,7 +1482,7 @@ impl WorkerThread {
         s.deadline.set(None);
         s.interrupted.set(false);
         if crate::scarce::ran_out(&self.context) {
-            s.error(lumen_memory::MESSAGE.to_owned(), s.url.to_string());
+            // (The error has been reported.)
             s.terminate.store(true, Ordering::Relaxed);
         }
         self.measure_heap();

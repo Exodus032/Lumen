@@ -395,14 +395,8 @@ struct JSRuntime {
     /* Lumen patch: > 0 while code runs that cannot clean up after a failed
        allocation (the compiler, the setup of a context): allocations then
        pass the limit, and js_over_limit() is asked at places that can. Only
-       the system refusing memory remains, which ends the process. */
+       the system refusing memory remains: see js_escape_begin(). */
     int no_fail;
-    /* Lumen patch: where js_check_no_fail() goes, see js_escape_begin() */
-    void **escape;
-    bool lost; /* it left objects behind that are still listed */
-    /* Lumen patch: JS_EndOnOutOfMemory() */
-    bool out_of_memory_ends, out_of_memory;
-    uint32_t scarce_seen; /* see JS_NoteScarce() */
     JSArenaState arena_state;
     const char *rt_info;
 
@@ -442,7 +436,6 @@ struct JSRuntime {
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
     size_t malloc_gc_left; /* Lumen patch: what the last collection left */
-    size_t gc_count; /* Lumen patch: collections so far */
     size_t outside; /* Lumen patch: bytes of buffers the embedder allocated */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
@@ -537,6 +530,12 @@ struct JSRuntime {
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
+    /* Lumen patch, at the end: script seldom needs these */
+    void **escape; /* where js_check_no_fail() goes, see js_escape_begin() */
+    size_t gc_count; /* collections so far */
+    bool lost; /* it left objects behind that are still listed */
+    bool out_of_memory_ends, out_of_memory; /* JS_EndOnOutOfMemory() */
+    uint32_t scarce_seen; /* see JS_NoteScarce() */
 };
 
 typedef struct JSStackFrame {

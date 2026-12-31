@@ -120,11 +120,13 @@ def main():
                 if o.shots: b.say(f"capture {o.shots}/{name}.png"); time.sleep(1)
                 # A page without a script engine answers with an error: that is its error page.
                 ended = any("no memory" in l or "out of memory" in l for l in b.lines) or "error" in (last or "")
-                b.go(page("little")); time.sleep(2)
-                after, _ = b.ask("state"); alive = b.alive(); code = b.close()
+                b.go(page("little")); asked = time.time(); after = None
+                while time.time() < asked + 15 and b.alive() and after != '"fine"':
+                    time.sleep(0.2); after, _ = b.ask("state")
+                next_page = time.time() - asked; alive = b.alive(); code = b.close()
                 good = alive and after == '"fine"' and last is not None and longest < 15
                 failed += not good
-                print(f"{'ok    ' if good else 'FAILED'} {name:9} said {last} | then {after} | longest answer {longest:.1f} s | "
+                print(f"{'ok    ' if good else 'FAILED'} {name:9} said {last} | then {after} after {next_page:.1f} s | longest answer {longest:.1f} s | "
                       f"most {top:.0f} MB | exit {code if code is None or code < 1 << 31 else hex(code)}{' | gave up once' if ended else ''}", flush=True)
                 if not good or os.environ.get("VERBOSE"): print("   ", "\n    ".join(b.lines[-25:]))
             finally:

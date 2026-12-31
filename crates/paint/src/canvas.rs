@@ -233,7 +233,7 @@ impl Surface {
 
     fn image_data(&self) -> Option<CanvasImage> {
         let p = self.pixmap.as_ref()?;
-        let mut pixels = p.data().to_vec();
+        let mut pixels = lumen_memory::copied(p.data())?;
         unpremultiply_in_place(&mut pixels);
         Some(CanvasImage {
             width: p.width(),
@@ -248,7 +248,7 @@ impl Surface {
         Some(CanvasImage {
             width: p.width(),
             height: p.height(),
-            pixels: p.data().to_vec(),
+            pixels: lumen_memory::copied(p.data())?,
             origin_clean: !self.tainted,
         })
     }
@@ -316,12 +316,16 @@ impl CanvasStore {
     }
 
     fn create(&mut self, width: u32, height: u32, alpha: bool) -> Option<u32> {
-        let mut surface = Surface::new(width, height, alpha)?;
+        let surface = Surface::new(width, height, alpha)?;
+        Some(self.add(surface))
+    }
+
+    fn add(&mut self, mut surface: Surface) -> u32 {
         self.next_revision = self.next_revision.wrapping_add(1);
         surface.revision = self.next_revision;
         let handle = self.alloc();
         self.surfaces.insert(handle, surface);
-        Some(handle)
+        handle
     }
 
     fn reset(&mut self, handle: u32, width: u32, height: u32, alpha: bool) {
@@ -334,19 +338,12 @@ impl CanvasStore {
     }
 
     fn copy(&mut self, handle: u32) -> Option<u32> {
-        let (width, height, alpha, tainted, pixels) = {
-            let s = self.surfaces.get(&handle)?;
-            let p = s.pixmap.as_ref()?;
-            (p.width(), p.height(), s.alpha, s.tainted, p.data().to_vec())
-        };
-        let copy = self.create(width, height, alpha)?;
-        if let Some(s) = self.surfaces.get_mut(&copy) {
-            s.tainted = tainted;
-            if let Some(p) = s.pixmap.as_mut() {
-                p.data_mut().copy_from_slice(&pixels);
-            }
-        }
-        Some(copy)
+        let s = self.surfaces.get(&handle)?;
+        let p = s.pixmap.as_ref()?;
+        let mut copy = Surface::new(p.width(), p.height(), s.alpha)?;
+        copy.pixmap.as_mut()?.data_mut().copy_from_slice(p.data());
+        copy.tainted = s.tainted;
+        Some(self.add(copy))
     }
 
     fn bitmap_from_pixels(
@@ -376,7 +373,7 @@ impl CanvasStore {
     fn region(&self, handle: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
         let p = self.surfaces.get(&handle)?.pixmap.as_ref()?;
         let (w, h) = (width as usize, height as usize);
-        let mut out = vec![0; w.checked_mul(h)?.checked_mul(4)?];
+        let mut out = lumen_memory::zeroed(w.checked_mul(h)?.checked_mul(4)?)?;
         // The columns inside the bitmap, from the region's left edge.
         let inside = |start: i32, size: usize, limit: u32| {
             let from = (-i64::from(start)).clamp(0, size as i64);
@@ -1651,7 +1648,7 @@ impl<'a> OpCtx<'a> {
                 return Some(Picture {
                     width: pixmap.width(),
                     height: pixmap.height(),
-                    pixels: Pixels::Copy(pixmap.data().to_vec()),
+                    pixels: Pixels::Copy(lumen_memory::copied(pixmap.data())?),
                     origin_clean: !self.surf.tainted,
                 });
             }
