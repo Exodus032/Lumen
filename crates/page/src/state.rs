@@ -2,8 +2,8 @@
 //! style half of the rendering update: change log → side effects (scripts,
 //! sheets, images, title, `:visited`) → `restyle` → damage.
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};

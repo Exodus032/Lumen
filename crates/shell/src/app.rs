@@ -2022,12 +2022,7 @@ impl App {
     /// The page area in window CSS px.
     fn page_rect(&self) -> Rect {
         let (area, s) = (self.page_px(), self.scale as f32);
-        Rect::new(
-            0.0,
-            self.page_top(),
-            area.w as f32 / s,
-            area.h as f32 / s,
-        )
+        Rect::new(0.0, self.page_top(), area.w as f32 / s, area.h as f32 / s)
     }
 
     /// Geometry of the active tab's dialog, if one is shown.
@@ -2986,7 +2981,11 @@ impl App {
         {
             return;
         }
-        if !self.page_pressed && self.pointer.is_some_and(|p| self.tools_button(state, button, p)) {
+        if !self.page_pressed
+            && self
+                .pointer
+                .is_some_and(|p| self.tools_button(state, button, p))
+        {
             return;
         }
         use winit::event::MouseButton as W;

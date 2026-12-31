@@ -179,10 +179,7 @@ impl Inspector {
         out.set("childNodeCount", below.len());
         let told = if tell {
             let next = if depth > 0 { depth - 1 } else { depth };
-            let list: Vec<Json> = below
-                .iter()
-                .map(|&n| self.describe(st, n, next))
-                .collect();
+            let list: Vec<Json> = below.iter().map(|&n| self.describe(st, n, next)).collect();
             out.set("children", list);
             Ok(below)
         } else {
@@ -222,10 +219,7 @@ impl Inspector {
         }
         let below = children(&st.doc, node);
         let next = if depth > 0 { depth - 1 } else { depth };
-        let nodes: Vec<Json> = below
-            .iter()
-            .map(|&n| self.describe(st, n, next))
-            .collect();
+        let nodes: Vec<Json> = below.iter().map(|&n| self.describe(st, n, next)).collect();
         let known = self.dom.known.entry(node).or_insert(Known {
             attributes: hash_node(&st.doc, node),
             children: Err(0),
@@ -497,7 +491,11 @@ impl DocState {
                 let html = params.str("outerHTML").unwrap_or_default();
                 let up = self.doc.node(node).parent().ok_or("Node has no parent")?;
                 let parser = self.services.html.clone();
-                let context = if self.doc.node(up).is_element() { up } else { NodeId::ROOT };
+                let context = if self.doc.node(up).is_element() {
+                    up
+                } else {
+                    NodeId::ROOT
+                };
                 let made = parser.parse_fragment(&mut self.doc, context, html);
                 for &n in &made {
                     self.doc.insert_before(up, n, node);
@@ -590,7 +588,11 @@ impl DocState {
                 None => return,
             },
         };
-        let Some(rect) = self.layout_rects(node).into_iter().reduce(|a, b| a.union(&b)) else {
+        let Some(rect) = self
+            .layout_rects(node)
+            .into_iter()
+            .reduce(|a, b| a.union(&b))
+        else {
             return;
         };
         let view = Rect::from_origin_size(self.viewport.scroll, self.viewport.size);
@@ -684,9 +686,7 @@ impl DocState {
             .collect();
         let low = query.to_lowercase();
         // `<div`, `</div>`, `div>`: a tag; `"x"`: an attribute's whole value.
-        let tag = low
-            .trim_start_matches(['<', '/'])
-            .trim_end_matches('>');
+        let tag = low.trim_start_matches(['<', '/']).trim_end_matches('>');
         let tagged = low.starts_with('<') || low.ends_with('>');
         let whole = low.len() > 1 && low.starts_with('"') && low.ends_with('"');
         let has = |s: &str| s.to_lowercase().contains(&low);

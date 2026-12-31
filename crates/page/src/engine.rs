@@ -839,7 +839,7 @@ impl Engine {
         let place = place(&out, &port.wake, &host);
         let mut services = services;
         services.fetcher =
-            crate::inspect::Watched::new(services.fetcher, place.line(), place.id());
+            crate::inspect::Watched::over(services.fetcher, place.line(), place.id());
         Engine {
             services,
             place,

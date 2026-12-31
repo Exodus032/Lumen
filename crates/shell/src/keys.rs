@@ -586,7 +586,11 @@ mod tests {
             (ch("T"), ctrl_shift, Route::Shell(Action::ReopenTab)),
             (ch("t"), ctrl, Route::Shell(Action::NewTab)),
             (ch("R"), ctrl_shift, Route::Shell(Action::HardReload)),
-            (Key::Named(NamedKey::F5), ctrl, Route::Shell(Action::HardReload)),
+            (
+                Key::Named(NamedKey::F5),
+                ctrl,
+                Route::Shell(Action::HardReload),
+            ),
             (
                 Key::Named(NamedKey::F5),
                 shift,
@@ -818,7 +822,11 @@ mod tests {
             ),
             (ch("B"), ctrl_shift, Action::ToggleBookmarksBar),
             (ch("O"), ctrl_shift, Action::BookmarkManager),
-            (Key::Named(NamedKey::F12), NONE, Action::Tools(ToolsKey::Toggle)),
+            (
+                Key::Named(NamedKey::F12),
+                NONE,
+                Action::Tools(ToolsKey::Toggle),
+            ),
             (ch("I"), ctrl_shift, Action::Tools(ToolsKey::Toggle)),
             (ch("J"), ctrl_shift, Action::Tools(ToolsKey::Console)),
             (ch("C"), ctrl_shift, Action::Tools(ToolsKey::Pick)),

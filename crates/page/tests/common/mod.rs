@@ -928,6 +928,8 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::Pong => "Pong",
             EngineEvent::PageLost => "PageLost",
             EngineEvent::EvalResult(_) => "EvalResult",
+            EngineEvent::Inspect(_) => "Inspect",
+            EngineEvent::Tools(_) => "Tools",
             EngineEvent::Accessibility(_) => "Accessibility",
         })
         .collect()

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use lumen_common::inspect::{InspectCommand, ToolsMessage, ToolsPlace, ToolsRequest, event};
+use lumen_common::inspect::{
+    InspectCommand, ToolsCommand, ToolsMessage, ToolsPlace, ToolsRequest, event,
+};
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, EngineCommand, EngineEvent, EventSink, SleepingWindow, TabId,
     TabSpawner,
@@ -36,7 +38,9 @@ const MIN_PAGE: f32 = 240.0;
 /// if that is set: changes can be tried without a build.
 fn part(name: &str, built_in: &'static str) -> Cow<'static, str> {
     let folder = cfg!(debug_assertions).then(|| std::env::var_os("LUMEN_TOOLS_SRC"));
-    let path = folder.flatten().map(|f| std::path::Path::new(&f).join(name));
+    let path = folder
+        .flatten()
+        .map(|f| std::path::Path::new(&f).join(name));
     let read = path.and_then(|p| std::fs::read_to_string(p).ok());
     read.map_or(Cow::Borrowed(built_in), Cow::Owned)
 }
@@ -57,7 +61,6 @@ pub(crate) fn html(theme: &Theme) -> String {
     var("ground", hex(theme.omnibox_focused));
     var("raised", hex(theme.surface));
     var("text", hex(theme.surface_text));
-    var("muted", hex(theme.surface_muted));
     var("icon", hex(theme.icon));
     var("hover", hex(theme.button_hover));
     var("accent", hex(theme.accent));
@@ -83,14 +86,28 @@ pub(crate) fn split(area: PxRect, place: ToolsPlace, size: f32, scale: f32) -> (
     match place {
         ToolsPlace::Right => {
             let w = share(area.w, MIN_WIDTH, 0.44);
-            let page = PxRect { w: area.w - w, ..area };
-            let tools = PxRect { x: area.x + page.w, w, ..area };
+            let page = PxRect {
+                w: area.w - w,
+                ..area
+            };
+            let tools = PxRect {
+                x: area.x + page.w,
+                w,
+                ..area
+            };
             (page, tools)
         }
         ToolsPlace::Bottom => {
             let h = share(area.h, MIN_HEIGHT, 0.42);
-            let page = PxRect { h: area.h - h, ..area };
-            let tools = PxRect { y: area.y + page.h, h, ..area };
+            let page = PxRect {
+                h: area.h - h,
+                ..area
+            };
+            let tools = PxRect {
+                y: area.y + page.h,
+                h,
+                ..area
+            };
             (page, tools)
         }
     }
@@ -184,7 +201,7 @@ impl Panel {
             self.engine = now;
             if self.engine.is_some() {
                 if std::mem::replace(&mut self.looked, true) {
-                    self.tell(ToolsMessage::Command("reset"));
+                    self.tell(ToolsMessage::Command(ToolsCommand::Reset));
                 }
                 self.send(InspectCommand::Attach);
             }
@@ -209,7 +226,7 @@ impl Panel {
 
     /// The element last clicked in the page is wanted ("Inspect" in its menu).
     pub fn inspect_clicked(&mut self) {
-        self.tell(ToolsMessage::Command("elements"));
+        self.tell(ToolsMessage::Command(ToolsCommand::Elements));
         self.send(InspectCommand::Message {
             to: lumen_common::inspect::TAB,
             json: r#"{"method":"Overlay.inspectClicked"}"#.into(),

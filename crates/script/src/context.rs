@@ -1709,8 +1709,7 @@ impl ScriptContext for JsContext {
         }
         let source = params.str("expression").unwrap_or_default();
         self.run_with(self.shared.limits.script_timeout, |ctx, i| {
-            let Some(source) = self.call::<_, String>(ctx, i, "toolsBefore", (node, source))
-            else {
+            let Some(source) = self.call::<_, String>(ctx, i, "toolsBefore", (node, source)) else {
                 return;
             };
             let mut options = EvalOptions::default();

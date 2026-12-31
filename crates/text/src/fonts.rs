@@ -1443,7 +1443,11 @@ impl FontState {
         Some(match spec.id {
             FaceId::System(id) => (self.db.face(id)?.families.first()?.0.clone(), false),
             FaceId::Web(i) => (
-                self.web.get(&spec.scope)?.get(i as usize)?.family.to_string(),
+                self.web
+                    .get(&spec.scope)?
+                    .get(i as usize)?
+                    .family
+                    .to_string(),
                 true,
             ),
         })

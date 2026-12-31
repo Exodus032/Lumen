@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::inspect::{ToolsMessage, ToolsPlace};
+use lumen_common::inspect::{ToolsCommand, ToolsMessage, ToolsPlace};
 use lumen_common::msg::{
     EngineEvent, InputEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey, TabId,
 };
@@ -123,7 +123,7 @@ impl Window {
             let _ = sink.lock().unwrap().send((tab, epoch, event));
         });
         let mut tabs = TabManager::new(
-            Arc::new(lumen_page::PageSpawner::new(services)),
+            lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")),
             deliver,
             Rc::new(RefCell::new(GlobalHistory::in_memory())),
             Arc::new(Quiet(Arc::clone(&copied))),
@@ -236,7 +236,10 @@ impl Window {
         let at: Vec<f32> = (at.trim_matches(['[', ']']).split(','))
             .map(|n| n.parse().unwrap())
             .collect();
-        press(self.panel.as_mut().unwrap().page_mut(), Point::new(at[0], at[1]));
+        press(
+            self.panel.as_mut().unwrap().page_mut(),
+            Point::new(at[0], at[1]),
+        );
     }
 
     fn write(&mut self, text: &str) {
@@ -294,7 +297,10 @@ fn an_element_is_picked_and_restyled() {
     // Picked with the pointer, and the page hears nothing of that click.
     w.page_says("window.clicks = 0; onclick = () => clicks++; 1");
     w.click("document.querySelector('#pick')");
-    w.until_tools("picking", "document.querySelector('#pick').classList.contains('on')");
+    w.until_tools(
+        "picking",
+        "document.querySelector('#pick').classList.contains('on')",
+    );
     press(&mut w.tabs, Point::new(150.0, 90.0));
     w.until_tools("the pick", &format!("({PICKED}).includes('id=\"card\"')"));
     assert_eq!(w.page_says("clicks"), "0");
@@ -315,7 +321,11 @@ fn an_element_is_picked_and_restyled() {
     w.click(&format!("{rule}.querySelector('.value')"));
     w.until_tools("the editor", "!!document.querySelector('#styles .edit')");
     w.write("rgb(0, 128, 0)");
-    w.page_shows("the colour", "getComputedStyle(card).color", "rgb(0, 128, 0)");
+    w.page_shows(
+        "the colour",
+        "getComputedStyle(card).color",
+        "rgb(0, 128, 0)",
+    );
     // … and Enter goes on with the next declaration.
     w.key(NamedKey::Enter);
     w.until_tools(
@@ -328,7 +338,10 @@ fn an_element_is_picked_and_restyled() {
     // A declaration is turned off and on again.
     w.click(&format!("{rule}.querySelector('input[type=checkbox]')"));
     w.page_shows("off", "getComputedStyle(card).color", "rgb(0, 0, 0)");
-    w.until_tools("struck out", &format!("!!{rule}.querySelector('.decl.off')"));
+    w.until_tools(
+        "struck out",
+        &format!("!!{rule}.querySelector('.decl.off')"),
+    );
     w.click(&format!("{rule}.querySelector('input[type=checkbox]')"));
     w.page_shows("on", "getComputedStyle(card).color", "rgb(0, 128, 0)");
 
@@ -338,12 +351,22 @@ fn an_element_is_picked_and_restyled() {
     w.until_tools("the attribute", "!!document.querySelector('#tree .edit')");
     w.write("id=\"other\" data-x=\"1\"");
     w.key(NamedKey::Enter);
-    w.page_shows("attributes", "document.querySelector('.card').dataset.x + document.querySelector('.card').id", "1other");
-    w.until_tools("in the tree", &format!("({PICKED}).includes('data-x=\"1\"')"));
+    w.page_shows(
+        "attributes",
+        "document.querySelector('.card').dataset.x + document.querySelector('.card').id",
+        "1other",
+    );
+    w.until_tools(
+        "in the tree",
+        &format!("({PICKED}).includes('data-x=\"1\"')"),
+    );
 
     // What the page does itself shows, too.
     w.page_says("document.body.append(document.createElement('hr')), 1");
-    w.until_tools("the news", "document.querySelector('#tree').textContent.includes('<hr>')");
+    w.until_tools(
+        "the news",
+        "document.querySelector('#tree').textContent.includes('<hr>')",
+    );
 
     // Closed: the page goes on without them, as it is.
     w.click("document.querySelector('#close')");
@@ -358,10 +381,17 @@ fn an_element_is_picked_and_restyled() {
 
 #[test]
 fn a_frame_of_another_origin_is_looked_into() {
+    // (There it is in a process of its own, which the tools do not reach.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let mut w = Window::open();
     w.open_tools();
     w.click("document.querySelector('#pick')");
-    w.until_tools("picking", "document.querySelector('#pick').classList.contains('on')");
+    w.until_tools(
+        "picking",
+        "document.querySelector('#pick').classList.contains('on')",
+    );
     press(&mut w.tabs, Point::new(50.0, 150.0));
     w.until_tools("the pick", &format!("({PICKED}).includes('id=\"deep\"')"));
     let above = "[...document.querySelectorAll('#crumbs button')].map(b => b.textContent).join()";
@@ -376,8 +406,14 @@ fn requests_are_listed_with_what_came() {
     w.click("document.querySelector('[data-view=network]')");
     w.page_says("fetch('/data.json?q=1', { headers: { 'X-Mine': 'yes' } }), 1");
     let row = "[...document.querySelectorAll('#rows .request')].find(r => r.textContent.includes('data.json'))";
-    w.until_tools("the request", &format!("!!({row}) && {row}.children[1].textContent === '200'"));
-    assert_eq!(w.tools_say(&format!("{row}.children[2].textContent")), "\"fetch\"");
+    w.until_tools(
+        "the request",
+        &format!("!!({row}) && {row}.children[1].textContent === '200'"),
+    );
+    assert_eq!(
+        w.tools_say(&format!("{row}.children[2].textContent")),
+        "\"fetch\""
+    );
     w.click(row);
     w.until_tools(
         "its headers",
@@ -394,8 +430,14 @@ fn requests_are_listed_with_what_came() {
 fn the_console_runs_code_and_shows_what_is_logged() {
     let mut w = Window::open();
     w.open_tools();
-    w.panel.as_mut().unwrap().tell(ToolsMessage::Command("console"));
-    w.until_tools("the prompt", "document.activeElement === document.querySelector('#code')");
+    w.panel
+        .as_mut()
+        .unwrap()
+        .tell(ToolsMessage::Command(ToolsCommand::Console));
+    w.until_tools(
+        "the prompt",
+        "document.activeElement === document.querySelector('#code')",
+    );
     w.write("({ a: 1, get b() { return document.title = 'ran'; } })");
     w.key(NamedKey::Enter);
     w.until_tools("the value", "!!document.querySelector('#log .object')");
@@ -410,7 +452,10 @@ fn the_console_runs_code_and_shows_what_is_logged() {
         "the warning",
         "/careful/.test((document.querySelector('#log .entry.warning') || {}).textContent)",
     );
-    w.until_tools("its value", "!!document.querySelector('#log .entry.warning .object')");
+    w.until_tools(
+        "its value",
+        "!!document.querySelector('#log .entry.warning .object')",
+    );
     // What is copied goes to the clipboard.
     w.tools_say("lumenTools.send({ do: 'copy', text: 'taken' }), 1");
     w.until("the copy", |w| *w.copied.lock().unwrap() == ["taken"]);

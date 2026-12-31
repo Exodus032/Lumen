@@ -73,7 +73,9 @@ impl DocState {
             }
             "hideHighlight" => tools.overlay.show(None),
             "setInspectMode" => {
-                let on = params.str("mode").is_some_and(|m| m.starts_with("searchFor"));
+                let on = params
+                    .str("mode")
+                    .is_some_and(|m| m.starts_with("searchFor"));
                 tools.line.pick(on);
                 !on && tools.overlay.show(None)
             }
@@ -166,7 +168,11 @@ impl DocState {
                 }
             }
             if matches!(style.display, Display::Flex | Display::Grid) {
-                let name = if style.display == Display::Flex { "flex" } else { "grid" };
+                let name = if style.display == Display::Flex {
+                    "flex"
+                } else {
+                    "grid"
+                };
                 rows.push(("Display", name.to_owned(), None));
             }
         }
@@ -177,7 +183,10 @@ impl DocState {
         const ROW: f32 = 18.0;
         let title_width: f32 = title.iter().map(|(t, _)| width(text, t, true)).sum();
         let measure_width = width(text, &measure, false);
-        let names = rows.iter().map(|(n, ..)| width(text, n, false)).fold(0.0, f32::max);
+        let names = rows
+            .iter()
+            .map(|(n, ..)| width(text, n, false))
+            .fold(0.0, f32::max);
         let values = rows
             .iter()
             .map(|(_, v, c)| width(text, v, false) + if c.is_some() { 16.0 } else { 0.0 })
@@ -189,7 +198,10 @@ impl DocState {
             inner + 2.0 * PAD,
             ROW * (rows.len() + 1) as f32 + 2.0 * PAD + if rows.is_empty() { 0.0 } else { 4.0 },
         );
-        let x = border.x.clamp(view.x + 4.0, (view.max_x() - tip.width - 4.0).max(view.x + 4.0));
+        let x = border.x.clamp(
+            view.x + 4.0,
+            (view.max_x() - tip.width - 4.0).max(view.x + 4.0),
+        );
         let below = border.max_y() + 8.0;
         let above = border.y - 8.0 - tip.height;
         let y = if below + tip.height <= view.max_y() {

@@ -70,7 +70,10 @@ pub enum ToolsRequest {
     /// It runs and wants to hear of the tab.
     Ready,
     /// For the session `to` of the tab that is looked at.
-    Send { to: u32, json: String },
+    Send {
+        to: u32,
+        json: String,
+    },
     Place(ToolsPlace),
     Close,
     /// Put this on the clipboard.
@@ -103,12 +106,24 @@ pub enum ToolsMessage {
     /// before the first one loads).
     Grant,
     /// From the session `from`.
-    Message { from: u32, json: String },
+    Message {
+        from: u32,
+        json: String,
+    },
     /// Where the tools are now.
     Place(ToolsPlace),
-    /// The user pressed a key for the tools in the page (`pick`, `console`,
-    /// `elements`), or the tab has another engine now (`reset`).
-    Command(&'static str),
+    Command(ToolsCommand),
+}
+
+/// The user pressed a key for the tools, or something else happened to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolsCommand {
+    /// Pick an element with the pointer.
+    Pick,
+    Console,
+    Elements,
+    /// The tab has another engine now.
+    Reset,
 }
 
 impl ToolsMessage {
@@ -120,7 +135,15 @@ impl ToolsMessage {
                 format!("{{\"from\":{from},\"message\":{json}}}")
             }
             ToolsMessage::Place(place) => obj! { "place": place.as_str() }.to_string(),
-            ToolsMessage::Command(name) => obj! { "command": *name }.to_string(),
+            ToolsMessage::Command(command) => {
+                let name = match command {
+                    ToolsCommand::Pick => "pick",
+                    ToolsCommand::Console => "console",
+                    ToolsCommand::Elements => "elements",
+                    ToolsCommand::Reset => "reset",
+                };
+                obj! { "command": name }.to_string()
+            }
         })
     }
 }
@@ -233,11 +256,19 @@ mod tests {
             of(r#"{"do":"place","place":"bottom"}"#),
             Some(ToolsRequest::Place(ToolsPlace::Bottom))
         );
-        for bad in ["", "{}", r#"{"do":"place","place":"up"}"#, r#"{"do":"send"}"#] {
+        for bad in [
+            "",
+            "{}",
+            r#"{"do":"place","place":"up"}"#,
+            r#"{"do":"send"}"#,
+        ] {
             assert_eq!(of(bad), None, "{bad}");
         }
         let json = r#"{"method":"a"}"#.to_owned();
         let told = ToolsMessage::Message { from: 7, json }.to_json();
-        assert_eq!(told.as_deref(), Some(r#"{"from":7,"message":{"method":"a"}}"#));
+        assert_eq!(
+            told.as_deref(),
+            Some(r#"{"from":7,"message":{"method":"a"}}"#)
+        );
     }
 }

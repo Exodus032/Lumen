@@ -417,7 +417,9 @@ impl ReferrerPolicy {
     /// One policy (`referrerpolicy="…"`).
     pub fn parse(text: &str) -> Option<ReferrerPolicy> {
         let text = text.trim();
-        let found = Self::ALL.iter().find(|(name, _)| name.eq_ignore_ascii_case(text));
+        let found = Self::ALL
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(text));
         found.map(|&(_, policy)| policy)
     }
 

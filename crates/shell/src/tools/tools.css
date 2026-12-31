@@ -1,4 +1,4 @@
-:root{--mono:Consolas,"Cascadia Mono",monospace;--line:var(--bar-line);
+:root{--mono:Consolas,"Cascadia Mono",monospace;--line:var(--bar-line);--muted:color-mix(in srgb,var(--text) 68%,var(--ground));
 --margin:#f6b26b;--border:#ffe599;--padding:#93c47d;--content:#6fa8dc}
 .light{--tag:#7b2473;--attr:#8a4a0a;--string:#17549c;--prop:#8c2f39;--number:#1c5cb0;--keyword:#7b2473;--error:#b3261e;--error-bg:#fdf1f0;--warning:#7a5200;--warning-bg:#fdf6e6}
 .dark{--tag:#8fc1ff;--attr:#e6b980;--string:#a3d1a5;--prop:#8fd3e0;--number:#a9c7ff;--keyword:#d9a9e8;--error:#f59a93;--error-bg:#3a2a2a;--warning:#eac06a;--warning-bg:#383225}
@@ -82,7 +82,7 @@ textarea.edit{display:block;width:calc(100% - 8px);height:160px;margin:4px 0;pad
 button.from:hover{color:var(--text);text-decoration:underline}
 .around{color:var(--muted)}
 .group{padding:8px 12px 4px;color:var(--muted);border-bottom:1px solid var(--line)}
-.group button{font-family:var(--mono);color:var(--tag)}
+.group button{font-family:var(--mono);color:var(--tag);text-align:left}
 .group button:hover{text-decoration:underline}
 .decl{position:relative;padding-left:20px;overflow-wrap:anywhere;min-height:20px}
 .decl input[type=checkbox]{position:absolute;left:0;top:4px;opacity:0}
@@ -145,6 +145,7 @@ button.from:hover{color:var(--text);text-decoration:underline}
 #rows .request:hover{background:color-mix(in srgb,var(--hover) 45%,transparent)}
 #rows .request.on{background:var(--hover)}
 #rows:focus .request.on{background:var(--selection)}
+#rows:focus .request.on>span{color:var(--text)}
 #rows .request.bad>span{color:var(--error)}
 .wave{position:relative}
 .wave i{position:absolute;top:8px;height:8px;min-width:2px;border-radius:2px;background:color-mix(in srgb,var(--muted) 55%,transparent)}

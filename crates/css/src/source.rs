@@ -320,9 +320,8 @@ fn container_holds(
         .document_element()
         .and_then(|r| styles.get(r))
         .map_or(16.0, |s| s.font_size);
-    let custom = |name: &str| {
-        crate::cascade::custom_property(doc, styles, container?, name).map(Arc::from)
-    };
+    let custom =
+        |name: &str| crate::cascade::custom_property(doc, styles, container?, name).map(Arc::from);
     query.matches(&QueryContext {
         size,
         custom: &custom,
@@ -423,10 +422,7 @@ impl SheetSource for Source {
 /// What the selector names behind its element, as written (`before`).
 fn pseudo_name(sel: &Selector, texts: &[String], i: usize) -> Option<String> {
     let named = sel.pseudo.is_some()
-        || matches!(
-            sel.shadow.as_deref(),
-            Some(ShadowPseudo::Generated { .. })
-        );
+        || matches!(sel.shadow.as_deref(), Some(ShadowPseudo::Generated { .. }));
     if !named {
         return None;
     }
@@ -477,10 +473,19 @@ enum Item {
     End,
     /// White space, stray `;` and `}`, statements without a block.
     Skip(usize),
-    Comment { inner: Range<usize>, end: usize },
+    Comment {
+        inner: Range<usize>,
+        end: usize,
+    },
     /// Up to and with its `;`.
-    Decl { end: usize },
-    Block { prelude: Range<usize>, body: Range<usize>, end: usize },
+    Decl {
+        end: usize,
+    },
+    Block {
+        prelude: Range<usize>,
+        body: Range<usize>,
+        end: usize,
+    },
 }
 
 struct Scan<'a> {
@@ -616,11 +621,7 @@ impl Scan<'_> {
             range,
             disabled,
             valid: longhands.is_some(),
-            longhands: longhands
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(n, v)| (n.into(), v.into()))
-                .collect(),
+            longhands: longhands.unwrap_or_default(),
         })
     }
 
@@ -702,7 +703,9 @@ mod tests {
 
     #[test]
     fn broken_text_ends() {
-        for css in ["a{", "a{b:c", "@media", "a{\"", "a{/*", "}}}", "a{(", "\\", "a{b:\\", "é{é:é"] {
+        for css in [
+            "a{", "a{b:c", "@media", "a{\"", "a{/*", "}}}", "a{(", "\\", "a{b:\\", "é{é:é",
+        ] {
             Source::parse(css, false);
             block(css, false);
         }

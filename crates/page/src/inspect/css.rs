@@ -2,6 +2,7 @@
 //! and changes to both.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -61,7 +62,11 @@ struct Lines(Vec<usize>);
 impl Lines {
     fn of(text: &str) -> Lines {
         let breaks = text.bytes().enumerate().filter(|(_, b)| *b == b'\n');
-        Lines(std::iter::once(0).chain(breaks.map(|(i, _)| i + 1)).collect())
+        Lines(
+            std::iter::once(0)
+                .chain(breaks.map(|(i, _)| i + 1))
+                .collect(),
+        )
     }
 
     /// Line and column (UTF-16 units) of the byte `at`.
@@ -121,7 +126,13 @@ fn declarations(list: &[SourceDecl], text: &str, lines: &Lines) -> Json {
         .collect()
 }
 
-fn style_json(id: &str, body: &Range<usize>, decls: &[SourceDecl], text: &str, lines: &Lines) -> Json {
+fn style_json(
+    id: &str,
+    body: &Range<usize>,
+    decls: &[SourceDecl],
+    text: &str,
+    lines: &Lines,
+) -> Json {
     obj! {
         "styleSheetId": id,
         "range": lines.range(text, body),
@@ -358,7 +369,12 @@ impl Inspector {
         };
         for (sheet, text) in self.styles.sheets.iter().zip(&texts) {
             let names = text.iter().flat_map(|t| t.source.layers());
-            for name in sheet.layer.iter().cloned().chain(names.map(|l| whole(sheet, l))) {
+            for name in sheet
+                .layer
+                .iter()
+                .cloned()
+                .chain(names.map(|l| whole(sheet, l)))
+            {
                 if !order.contains(&name) {
                     order.push(name);
                 }
@@ -393,10 +409,7 @@ impl Inspector {
         }
         if let Some(own) = &own {
             // (Its rules are for every tree.)
-            let scope = st
-                .doc
-                .containing_shadow_root(node)
-                .unwrap_or(NodeId::ROOT);
+            let scope = st.doc.containing_shadow_root(node).unwrap_or(NodeId::ROOT);
             for m in own.source.matching(&input, map, scope, node) {
                 layered.push((
                     Vec::new(),
@@ -409,9 +422,7 @@ impl Inspector {
                 ));
             }
         }
-        layered.sort_by(|(la, a), (lb, b)| {
-            (a.rank.0, la, a.rank).cmp(&(b.rank.0, lb, b.rank))
-        });
+        layered.sort_by(|(la, a), (lb, b)| (a.rank.0, la, a.rank).cmp(&(b.rank.0, lb, b.rank)));
         let mut animations = Vec::new();
         let mut lines: HashMap<*const u8, Lines> = HashMap::new();
         let mut out: Vec<(Option<String>, Vec<Json>)> = vec![(None, Vec::new())];
@@ -423,9 +434,7 @@ impl Inspector {
                     animations.extend(words.map(str::to_owned));
                 }
             }
-            let lines = lines
-                .entry(css.as_ptr())
-                .or_insert_with(|| Lines::of(css));
+            let lines = lines.entry(css.as_ptr()).or_insert_with(|| Lines::of(css));
             let json = rule_json(&found, lines);
             match out.iter_mut().find(|(p, _)| *p == found.m.pseudo) {
                 Some((_, list)) => list.push(json),
@@ -451,7 +460,12 @@ impl Inspector {
             };
             let lines = Lines::of(&text.css);
             let id = &self.styles.sheets[i].id;
-            for k in text.source.keyframes().iter().filter(|k| names.contains(&k.name)) {
+            for k in text
+                .source
+                .keyframes()
+                .iter()
+                .filter(|k| names.contains(&k.name))
+            {
                 let frames: Json = k
                     .frames
                     .iter()
@@ -612,8 +626,8 @@ impl DocState {
                 }
                 .unwrap_or(NodeId::ROOT);
                 let id = TOOLS_SHEET - scope.index() as u32;
-                if !tools.styles.constructed.contains_key(&id) {
-                    tools.styles.constructed.insert(id, "".into());
+                if let Entry::Vacant(new) = tools.styles.constructed.entry(id) {
+                    new.insert("".into());
                     self.set_constructed_sheet(id, "");
                     self.flatten_sheets();
                 }
@@ -649,7 +663,11 @@ impl DocState {
                         _ => ElementState::NONE,
                     });
                 }
-                let before = tools.styles.forced.remove(&node).unwrap_or(ElementState::NONE);
+                let before = tools
+                    .styles
+                    .forced
+                    .remove(&node)
+                    .unwrap_or(ElementState::NONE);
                 self.doc
                     .set_element_state(node, before.difference(on), false);
                 if !on.is_empty() {

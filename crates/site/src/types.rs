@@ -852,8 +852,8 @@ impl Wire for FetchCheck {
     }
 }
 
-/// A request as an engine makes it. Its `integrity` and `divert` stay there:
-/// the engine asks those itself.
+/// A request as an engine makes it. Its `integrity`, `divert` and `watch`
+/// stay there: the engine asks and tells those itself.
 impl Wire for Request {
     fn put(&self, to: &mut Put<'_>) {
         // (Without `..`: a new field has to be thought about.)
@@ -879,6 +879,7 @@ impl Wire for Request {
             keepalive,
             unbounded,
             divert: _,
+            watch: _,
         } = self;
         url.put(to);
         method.put(to);

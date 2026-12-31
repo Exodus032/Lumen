@@ -48,6 +48,7 @@ line.got = m => {
 const sessions = new Map();
 let top = null;
 on['Target.attachedToTarget'] = (_, p) => {
+  if (p.parentId == null && top !== null && top !== p.sessionId) command('reset'); // (It goes on in another process.)
   if (!sessions.has(p.sessionId)) sessions.set(p.sessionId, { id: p.sessionId, parent: p.parentId, url: p.url, owner: null, root: null });
   if (p.parentId == null) {
     top = p.sessionId;

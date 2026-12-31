@@ -190,7 +190,8 @@ impl Underway {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let keys = self.of.keys.lock();
-        keys.unwrap_or_else(PoisonError::into_inner).remove(self.key);
+        keys.unwrap_or_else(PoisonError::into_inner)
+            .remove(self.key);
         self.of.ended.notify_all();
     }
 }
@@ -515,12 +516,7 @@ impl NetFetcher {
 
     /// The cached response this request may see: to be used ([`Found::Fresh`]),
     /// or to ask the server about.
-    fn cached(
-        &self,
-        request: &Request,
-        walk: &mut Walk<'_>,
-        key: &str,
-    ) -> Result<Option<Found>> {
+    fn cached(&self, request: &Request, walk: &mut Walk<'_>, key: &str) -> Result<Option<Found>> {
         let mode = cache_mode(request);
         let found = match mode {
             CacheMode::NoStore | CacheMode::Reload => None,
@@ -2108,10 +2104,7 @@ impl NetFetcher {
         let started = Instant::now();
         let tls = self.tcp.quic_config(x.anonymous);
         // (A server that says nothing at all gets half the time.)
-        let deadlines = [
-            started + self.h3_timeout / 2,
-            started + self.h3_timeout,
-        ];
+        let deadlines = [started + self.h3_timeout / 2, started + self.h3_timeout];
         match h3_exchange(x, &alt, &self.tcp.quic, tls, deadlines) {
             Ok(hop) => {
                 self.alt_svc().worked(Instant::now());

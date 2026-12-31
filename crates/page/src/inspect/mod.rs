@@ -110,13 +110,18 @@ fn network_command(line: &Line, what: &str, params: &Json) -> Result<Json, Strin
         "emulateNetworkConditions" => {
             let mut s = line.settings();
             s.offline = params.bool("offline");
-            s.latency = std::time::Duration::from_secs_f64((n("latency") / 1000.0).clamp(0.0, 60.0));
+            s.latency =
+                std::time::Duration::from_secs_f64((n("latency") / 1000.0).clamp(0.0, 60.0));
             s.download = n("downloadThroughput").max(0.0);
             s.upload = n("uploadThroughput").max(0.0);
         }
         "getResponseBody" => {
             let id = params.str("requestId").unwrap_or_default();
-            let kept = line.bodies.lock().unwrap_or_else(|e| e.into_inner()).get(id);
+            let kept = line
+                .bodies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id);
             let (body, text) = kept.ok_or("No data found for resource with given identifier")?;
             return Ok(if text {
                 obj! { "body": &*String::from_utf8_lossy(&body), "base64Encoded": false }

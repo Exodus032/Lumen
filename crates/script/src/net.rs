@@ -14,8 +14,8 @@ use lumen_common::farewell::Hold;
 use lumen_common::fetch::{method_name, safelisted_request_header, visible_headers};
 use lumen_common::integrity::Integrity;
 use lumen_common::net::{
-    AskedBy, CacheMode, Client, Credentials, Destination, Fetcher, Initiator, Method, Mode, Redirect,
-    Request, ResponseHead, Tainting, Watch,
+    AskedBy, CacheMode, Client, Credentials, Destination, Fetcher, Initiator, Method, Mode,
+    Redirect, Request, ResponseHead, Tainting, Watch,
 };
 use lumen_common::{Origin, Url};
 

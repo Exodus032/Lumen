@@ -19,8 +19,8 @@ use lumen_common::{Origin, Point, Url, site};
 
 use crate::abroad::{self, Window, Word};
 use crate::engine::{Outbox, Waker};
-use crate::inspect::Line;
 use crate::host::{HostLink, Reservation};
+use crate::inspect::Line;
 
 /// The value of a header without its parameters.
 fn token<'a>(response: &'a Response, name: &str) -> &'a str {
@@ -277,8 +277,10 @@ pub(crate) fn away(id: u32) {
 
 /// Of a tab whose page is in another process.
 fn far_tab(id: u32, length: u32) -> Arc<Tab> {
+    let out = abroad::far(id);
     Arc::new(Tab {
-        out: abroad::far(id),
+        line: Line::new(out.clone()),
+        out,
         length: AtomicU32::new(length),
         session_storage: Mutex::default(),
         window: Mutex::default(),
@@ -540,6 +542,7 @@ impl Place {
     ) -> Place {
         let place = Place::from_abroad(windows, id, engine, host);
         let tab = Arc::new(Tab {
+            line: Line::new(out.clone()),
             out,
             length: AtomicU32::new(place.history_length()),
             session_storage: Mutex::default(),

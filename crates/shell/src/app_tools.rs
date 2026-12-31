@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lumen_common::display::{DisplayList, FrameBufferMut, RasterParams, Rasterizer};
-use lumen_common::inspect::{ToolsMessage, ToolsPlace, ToolsRequest};
+use lumen_common::inspect::{ToolsCommand, ToolsMessage, ToolsPlace, ToolsRequest};
 use lumen_common::msg::{self, EngineEvent, InputEvent, Modifiers, TabId};
+use lumen_common::shown::{Changed, changes};
 use lumen_common::text::TextSystem;
 use lumen_common::{Point, Rect, Size};
 use winit::event::{ElementState, MouseButton as Button};
@@ -17,7 +18,7 @@ use winit::window::CursorIcon;
 use super::{App, MAX_KEYS_DOWN, PageMap, Redraw, engine_redraw};
 use crate::caret::PxRect;
 use crate::context_menu::{MenuAction, MenuEntry};
-use crate::damage::{Changed, PageShown, changes, page_regions};
+use crate::damage::{PageShown, page_regions};
 use crate::keys::{self, PendingShortcut, ToolsKey};
 use crate::settings::Settings;
 use crate::tabs::{Tab, TabManager};
@@ -103,10 +104,7 @@ impl ToolsUi {
         };
         let drawn = list.as_deref().unwrap_or(blank);
         for r in &regions {
-            let by = Point::new(
-                (r.x - dest.x) as f32 / scale,
-                (r.y - dest.y) as f32 / scale,
-            );
+            let by = Point::new((r.x - dest.x) as f32 / scale, (r.y - dest.y) as f32 / scale);
             let params = RasterParams {
                 dest: px(r),
                 scroll: by,
@@ -140,8 +138,7 @@ impl App {
             ToolsPlace::Right => s.tools_width,
             ToolsPlace::Bottom => s.tools_height,
         };
-        let (page, tools) =
-            tools::split(area, s.tools_place, f32::from(size), self.scale as f32);
+        let (page, tools) = tools::split(area, s.tools_place, f32::from(size), self.scale as f32);
         (page, Some(tools))
     }
 
@@ -187,7 +184,9 @@ impl App {
     /// its px lie there.
     pub(super) fn typed_area(&self) -> (PxRect, PageMap, f32) {
         match self.areas() {
-            (_, Some(tools)) if self.tools_focused() => (tools, self.tools_map(tools), self.scale as f32),
+            (_, Some(tools)) if self.tools_focused() => {
+                (tools, self.tools_map(tools), self.scale as f32)
+            }
             (page, _) => (page, self.page_map(), self.page_scale()),
         }
     }
@@ -216,8 +215,8 @@ impl App {
         };
         match key {
             ToolsKey::Toggle => {}
-            ToolsKey::Console => panel.tell(ToolsMessage::Command("console")),
-            ToolsKey::Pick => panel.tell(ToolsMessage::Command("pick")),
+            ToolsKey::Console => panel.tell(ToolsMessage::Command(ToolsCommand::Console)),
+            ToolsKey::Pick => panel.tell(ToolsMessage::Command(ToolsCommand::Pick)),
             ToolsKey::Clicked => panel.inspect_clicked(),
         }
         self.omnibox.blur();
@@ -256,7 +255,10 @@ impl App {
     /// `tab`'s tools are the ones shown from now on.
     fn show_tools(&mut self, tab: Option<TabId>) {
         for panel in &mut self.tools.panels {
-            let (is, was) = (Some(panel.tab()) == tab, Some(panel.tab()) == self.tools.shown);
+            let (is, was) = (
+                Some(panel.tab()) == tab,
+                Some(panel.tab()) == self.tools.shown,
+            );
             if is != was {
                 panel.page_mut().set_shown(is);
             }
@@ -279,7 +281,11 @@ impl App {
         }
         let tabs = &self.tabs;
         self.tools.panels.retain_mut(|p| p.follow(tabs));
-        let active = self.tabs.active().map(Tab::id).filter(|_| !self.page_full());
+        let active = self
+            .tabs
+            .active()
+            .map(Tab::id)
+            .filter(|_| !self.page_full());
         let open = active.filter(|tab| self.tools.panels.iter().any(|p| p.tab() == *tab));
         if open != self.tools.shown {
             self.show_tools(open);
@@ -488,7 +494,9 @@ impl App {
 
     fn tools_cursor(&mut self) {
         let cursor = self.tools.panel().and_then(|p| p.page().active());
-        self.set_cursor(super::cursor_icon(cursor.map_or(Default::default(), Tab::cursor)));
+        self.set_cursor(super::cursor_icon(
+            cursor.map_or(Default::default(), Tab::cursor),
+        ));
     }
 
     /// A button of the mouse at `p`: whether it is the tools'.

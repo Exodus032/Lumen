@@ -69,9 +69,7 @@ impl Line {
     }
 
     pub fn settings(&self) -> MutexGuard<'_, Settings> {
-        self.settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A number no other thing of this tab has.

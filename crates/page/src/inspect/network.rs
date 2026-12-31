@@ -59,7 +59,7 @@ pub(crate) struct Watched {
 
 impl Watched {
     /// `fetcher` for the context `from`, watched from now on by `line` alone.
-    pub fn new(fetcher: Arc<dyn Fetcher>, line: Arc<Line>, from: u32) -> Arc<dyn Fetcher> {
+    pub fn over(fetcher: Arc<dyn Fetcher>, line: Arc<Line>, from: u32) -> Arc<dyn Fetcher> {
         let inner = fetcher.plain().unwrap_or(fetcher);
         Arc::new(Watched { inner, line, from })
     }
@@ -156,9 +156,17 @@ fn headers(list: &[(String, String)]) -> Json {
 
 fn is_text(mime: &str) -> bool {
     mime.starts_with("text/")
-        || ["json", "javascript", "xml", "x-www-form-urlencoded", "ecmascript", "x-sh", "graphql"]
-            .iter()
-            .any(|w| mime.contains(w))
+        || [
+            "json",
+            "javascript",
+            "xml",
+            "x-www-form-urlencoded",
+            "ecmascript",
+            "x-sh",
+            "graphql",
+        ]
+        .iter()
+        .any(|w| mime.contains(w))
         || mime.is_empty()
 }
 
@@ -206,7 +214,7 @@ impl Following {
     }
 
     fn asked(&self, request: &Request, place: Option<String>) {
-        let body = request.body.as_deref().map(|b| &b[..]);
+        let body = request.body.as_deref();
         let post = body.map(|b| String::from_utf8_lossy(&b[..b.len().min(1 << 20)]).into_owned());
         let document = request
             .referrer
@@ -335,7 +343,13 @@ impl Following {
                 return;
             }
             let body = std::mem::take(&mut s.body);
-            (body, s.size, s.text, std::mem::take(&mut s.untold), s.cached)
+            (
+                body,
+                s.size,
+                s.text,
+                std::mem::take(&mut s.untold),
+                s.cached,
+            )
         };
         if untold > 0 {
             self.event(
