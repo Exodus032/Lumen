@@ -1558,13 +1558,15 @@ impl Engine {
                 let result = self
                     .with_script(|script| script.eval_to_string(&source))
                     .unwrap_or_else(|| {
-                        if let Content::Page(page) = &self.content {
-                            // (Such as the page that says why a site did not load.)
-                            let title = page.state.borrow().doc.title().unwrap_or_default();
-                            Err(format!("no scripts in this document: {title}"))
-                        } else {
-                            Err("No document".to_owned())
-                        }
+                        let Some(state) = self.state() else {
+                            return Err("No document".to_owned());
+                        };
+                        let st = state.borrow();
+                        Err(match st.error_page {
+                            // (There are no scripts in it; it says why.)
+                            true => format!("no page: {}", st.doc.text_content(NodeId::ROOT)),
+                            false => "no scripts in this document".to_owned(),
+                        })
                     });
                 self.emit(EngineEvent::EvalResult(result));
             }

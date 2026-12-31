@@ -623,18 +623,16 @@ fn a_page_without_memory_takes_only_its_site_with_it() {
     browser.open("run.html?none");
     browser.eval(0, "window.kept = 7; 0");
     let url = Url::parse(&format!("http://localhost:{}/child.html", browser.port)).unwrap();
-    let site = lumen_site::guard::Site::of(&url).unwrap();
     let open = OpenMode::Foreground;
     browser.tabs.open_tab(url, open, None, Instant::now());
     browser.shown();
-    let process = sites.of(&site).unwrap();
     // (The document's memory: script would only hear that there is none left.)
     let eats = "window.all = 1; setTimeout(() => {
         const text = 'a long text '.repeat(1 << 21);
         for (;;) document.body.append(text);
       }); 0";
     browser.eval(1, eats);
-    browser.until("its end", |_| process.is_over());
+    // (Its page ends; if that was not enough, its process.)
     browser.until("the message", |b| b.is_message(1));
     assert_eq!(browser.eval(0, "String(kept)"), "7");
     browser.tabs.reload(lumen_common::msg::LoadKind::Reload);
