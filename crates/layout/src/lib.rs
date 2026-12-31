@@ -92,7 +92,7 @@ mod turn;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Size;
 use lumen_common::layout::{
-    LayoutDirty, LayoutEngine, LayoutInput, LayoutMemo, LayoutTree, Relayout,
+    GeometryTables, LayoutDirty, LayoutEngine, LayoutInput, LayoutMemo, LayoutTree, Relayout,
 };
 
 /// Stateless layout engine (taffy for block/flex/grid, own inline and table layout).
@@ -183,6 +183,20 @@ impl LayoutEngine for TaffyLayout {
         let fixed = tree.viewport_fixed();
         (tree.document_size, tree.scroll_overflow) =
             emit::scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root, viewport);
+    }
+
+    fn refresh_moved_overflow(
+        &self,
+        tree: &mut LayoutTree,
+        viewport: Size,
+        geometry: &GeometryTables,
+        moved: &[NodeId],
+    ) {
+        let fixed = geometry.fixed(tree);
+        if !emit::moved_overflow(tree, fixed, moved) {
+            (tree.document_size, tree.scroll_overflow) =
+                emit::scroll_overflow(&tree.fragments, fixed, tree.root, viewport);
+        }
     }
 
     fn relayout_subtrees(

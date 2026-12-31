@@ -21,7 +21,7 @@ impl lumen_common::dom::VisitedLinks for Never {
 
 const PAGE: &str = r#"<style>
 @keyframes f { to { opacity: .5 } }
-#a { animation: f 60ms 2 }
+#a.on { animation: f 60ms 2 }
 #b { transition: opacity 50ms ease, color 1s }
 #b.on { opacity: .2 }
 #c { animation: missing 10ms }
@@ -42,6 +42,8 @@ on('c', 'animationstart', e => e.animationName);
 document.body.addEventListener('transitionstart', e => note('bubbled:' + e.target.id));
 // (Read first: without a style before the change nothing is in transition.)
 getComputedStyle(document.getElementById('b')).opacity;
+// (Not in the markup: a frame before this script would start it unheard.)
+document.getElementById('a').className = 'on';
 document.getElementById('b').className = 'on';
 </script>"#;
 
@@ -97,6 +99,17 @@ fn animation_and_transition_events_fire() {
             title = Some(t);
         }
     }
+    if title.is_none() {
+        tx.send(EngineCommand::Eval {
+            source: "[document.readyState, log.join(' ')].join(': ')".into(),
+        })
+        .unwrap();
+        while let Ok((_, event)) = rx.recv_timeout(Duration::from_secs(5)) {
+            if let EngineEvent::EvalResult(seen) = event {
+                panic!("no title; {seen:?}");
+            }
+        }
+    }
     let _ = tx.send(EngineCommand::Shutdown);
     // `missing` has no keyframes; the color did not change; `animationend`
     // comes after both iterations.
@@ -114,7 +127,7 @@ fn animation_and_transition_events_fire() {
 #[test]
 fn canceled_runs_do_not_end() {
     let page = Page::open(
-        "<!doctype html><style>div{width:20px;height:20px}.t{transition:opacity .2s linear}\
+        "<!doctype html><style>div{width:20px;height:20px}.t{transition:opacity 9s linear}\
          @keyframes k{to{opacity:.2}}</style><div id=a class=t></div><div id=b class=t></div>\
          <div id=c></div><div id=d class=t></div>",
     );
@@ -128,7 +141,7 @@ fn canceled_runs_do_not_end() {
          r, { once: true }))).concat(new Promise(r => c.addEventListener('animationstart', r)))); \
          getComputedStyle(a).opacity; a.style.opacity = b.style.opacity = d.style.opacity = 0; \
          c.style.animation = 'k 9s'; \
-         started.then(() => later(() => { a.style.transition = 'none'; b.style.opacity = .5; \
+         started.then(() => later(() => { a.style.transition = 'none'; b.style.transitionDuration = '.2s'; b.style.opacity = .5; \
          c.style.animation = 'none'; d.remove(); })); \
          done = false; b.addEventListener('transitionend', () => setTimeout(() => { done = true; }, 100)); 0",
     );

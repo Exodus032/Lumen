@@ -1420,9 +1420,17 @@ impl DocState {
         if changes.iter().any(|c| c.damage == StyleDamage::Transform) {
             self.layout.resolve_transforms();
             // Transformed boxes count towards the overflow around them.
-            self.services
-                .layout
-                .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
+            let boxes: Vec<NodeId> = changes
+                .iter()
+                .filter(|c| c.damage == StyleDamage::Transform)
+                .map(|c| c.node)
+                .collect();
+            self.services.layout.refresh_moved_overflow(
+                &mut self.layout,
+                self.media.viewport,
+                &self.geometry,
+                &boxes,
+            );
             let scrolled = self.clamp_scroll();
             // Only what is inside them is anywhere else now: observers look
             // again if that is a box of theirs, and animations if one runs

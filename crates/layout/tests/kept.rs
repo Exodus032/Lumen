@@ -9,7 +9,7 @@ use lumen_common::dom::{Document, HtmlParser, NodeId};
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::Size;
 use lumen_common::layout::{
-    ImageMap, LayoutDirty, LayoutEngine, LayoutInput, LayoutTree, Relayout,
+    GeometryTables, ImageMap, LayoutDirty, LayoutEngine, LayoutInput, LayoutTree, Relayout,
 };
 use lumen_common::style::{
     ColorScheme, MediaContext, PseudoElement, StyleEngine, StyleInput, StyleMap, Stylesheet,
@@ -292,4 +292,90 @@ fn random_edits_match_full_layouts() {
     }
     assert!(moved > 200, "{moved} page passes");
     assert!(refused < 8, "{refused} refusals");
+}
+
+/// Boxes with random styles in one another, those with a transform listed.
+fn nested(r: &mut Random, depth: usize, html: &mut String, moving: &mut usize) {
+    for _ in 0..1 + r.below(3) {
+        let style = [
+            "overflow: hidden; height: 40px",
+            "overflow: hidden; height: 30px; position: relative",
+            "overflow: clip; height: 25px",
+            "overflow-x: clip; width: 50px",
+            "overflow: auto; height: 50px; position: absolute; left: 30px",
+            "position: relative; left: 7px",
+            "position: absolute; top: 90px; width: 300px",
+            "position: fixed; top: 20px",
+            "columns: 2; height: 30px",
+            "display: inline-block; width: 60px",
+            "display: flex",
+            "",
+        ][r.below(12)];
+        let moves = r.below(3) == 0;
+        if moves {
+            *moving += 1;
+            html.push_str(&format!(
+                "<div id=m{moving} style='{style}; transform: translateX(3px)'>"
+            ));
+        } else {
+            html.push_str(&format!("<div style='{style}'>"));
+        }
+        html.push_str("some text");
+        if depth > 0 {
+            nested(r, depth - 1, html, moving);
+        }
+        html.push_str("</div>");
+    }
+}
+
+#[test]
+fn moved_boxes_are_measured_as_with_all() {
+    let engine = TaffyLayout::new();
+    let images = ImageMap::new();
+    let mut r = Random(0x9E37_79B9_7F4A_7C15);
+    let viewport = Size::new(400.0, 300.0);
+    let mut alone = 0;
+    for page in 0..60 {
+        let (mut html, mut moving) = ("<!doctype html><body>".to_owned(), 0);
+        nested(&mut r, 4, &mut html, &mut moving);
+        let url = Url::parse("https://example.com/").unwrap();
+        let mut doc = Html5everParser::new().parse(html.as_bytes(), None, &url, false);
+        let mut tree = engine.layout(&input(&doc, &styled(&doc, &[]), &images));
+        if moving == 0 {
+            continue;
+        }
+        for step in 0..6 {
+            let el = doc
+                .element_by_id(&format!("m{}", 1 + r.below(moving)))
+                .unwrap();
+            let style = doc.element(el).unwrap().attr("style").unwrap().to_owned();
+            let kept = style.rsplit_once("; transform").unwrap().0;
+            let to = [
+                "translate(300px, 500px)",
+                "rotate(40deg)",
+                "scale(3)",
+                "translateX(0)",
+            ][r.below(4)];
+            doc.set_attribute(el, "style", format!("{kept}; transform: {to}"));
+            let styles = styled(&doc, &[]);
+            for f in &mut tree.fragments {
+                if f.node == Some(el) {
+                    f.style = styles.get(el).unwrap().clone();
+                }
+            }
+            let mut full = tree.clone();
+            engine.refresh_scroll_overflow(&mut full, viewport);
+            let geometry = GeometryTables::default();
+            let before = tree.document_size;
+            tree.document_size = Size::ZERO;
+            engine.refresh_moved_overflow(&mut tree, viewport, &geometry, &[el]);
+            if tree.document_size == Size::ZERO {
+                alone += 1;
+                tree.document_size = before;
+            }
+            let of = |t: &LayoutTree| (t.document_size, t.scroll_overflow.clone());
+            assert_eq!(of(&tree), of(&full), "page {page} step {step}: {html}");
+        }
+    }
+    assert!(alone > 30, "{alone}");
 }

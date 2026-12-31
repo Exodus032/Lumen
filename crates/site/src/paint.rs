@@ -119,7 +119,7 @@ impl Part {
         let side = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most).min(MAX_SIDE);
         let (x, y) = (side(rect.x, width), side(rect.y, height));
         let (x1, y1) = (side(rect.max_x(), width), side(rect.max_y(), height));
-        (x1 > x && y1 > y).then_some(Part {
+        (x1 > x && y1 > y).then(|| Part {
             x,
             y,
             width: x1 - x,
@@ -131,7 +131,7 @@ impl Part {
         let (x, y) = (self.x.max(other.x), self.y.max(other.y));
         let x1 = (self.x + self.width).min(other.x + other.width);
         let y1 = (self.y + self.height).min(other.y + other.height);
-        (x1 > x && y1 > y).then_some(Part {
+        (x1 > x && y1 > y).then(|| Part {
             x,
             y,
             width: x1 - x,
@@ -1383,6 +1383,37 @@ mod tests {
     use lumen_common::fakes::FixedWidthText;
 
     use super::*;
+
+    #[test]
+    fn parts_that_do_not_touch_have_nothing_in_common() {
+        let part = |x, y, width, height| Part {
+            x,
+            y,
+            width,
+            height,
+        };
+        let one = part(100, 100, 50, 50);
+        for other in [
+            part(0, 0, 20, 20),
+            part(200, 0, 9, 500),
+            part(0, 150, 500, 9),
+        ] {
+            assert_eq!(one.meet(&other), None);
+            assert_eq!(other.meet(&one), None);
+        }
+        assert_eq!(
+            one.meet(&part(140, 0, 500, 110)),
+            Some(part(140, 100, 10, 10))
+        );
+        // (Scrolled away, or turned inside out.)
+        for rect in [
+            Rect::new(900.0, 900.0, 10.0, 10.0),
+            Rect::new(-50.0, 0.0, 10.0, 10.0),
+            Rect::new(50.0, 50.0, -20.0, -20.0),
+        ] {
+            assert_eq!(Part::of(&rect, (800, 600)), None);
+        }
+    }
 
     /// Paints the rectangles of a list, enough to tell pixels apart.
     struct Flat;
