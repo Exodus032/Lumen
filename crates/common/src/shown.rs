@@ -19,15 +19,25 @@ pub struct Damage {
     pub areas: Vec<Area>,
 }
 
+/// Which pixels at the sides of an [`Area`] change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edge {
+    /// Some around it too: glyphs and antialiasing reach out of it.
+    #[default]
+    Soft,
+    /// None that it does not touch: a clip cuts a picture.
+    Cut,
+    /// Whole ones, up to the nearest: the picture of a video.
+    Sharp,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
     /// In px of the document or, of `fixed` content (which the scroll offset
     /// does not move), of the viewport.
     pub rect: Rect,
     pub fixed: bool,
-    /// Only whole pixels change, up to the nearest at each side: the picture
-    /// of a video.
-    pub sharp: bool,
+    pub edge: Edge,
     /// The number of the first item that draws something else there.
     pub item: u32,
 }
@@ -60,19 +70,19 @@ impl Damage {
     }
 
     /// The areas in px of the viewport, which shows the page from `scroll`
-    /// on, and which are sharp; `None`: everywhere.
-    pub fn placed(&self, scroll: Point) -> Option<Vec<(Rect, bool)>> {
+    /// on, and their edges; `None`: everywhere.
+    pub fn placed(&self, scroll: Point) -> Option<Vec<(Rect, Edge)>> {
         let areas = self.areas.iter();
         (!self.all).then(|| {
             areas
-                .map(|a| (placed(&a.rect, a.fixed, scroll), a.sharp))
+                .map(|a| (placed(&a.rect, a.fixed, scroll), a.edge))
                 .collect()
         })
     }
 
     /// [`Self::placed`], with all of each of the page's `backdrops`
     /// ([`backdrops`]) that is touched.
-    pub fn settle(&self, backdrops: &[(Rect, bool)], scroll: Point) -> Option<Vec<(Rect, bool)>> {
+    pub fn settle(&self, backdrops: &[(Rect, bool)], scroll: Point) -> Option<Vec<(Rect, Edge)>> {
         let mut rects = self.placed(scroll)?;
         if rects.is_empty() {
             return Some(rects);
@@ -81,12 +91,12 @@ impl Damage {
         let backdrops: Vec<Rect> = backdrops.collect();
         let mut grown = !backdrops.is_empty();
         while std::mem::take(&mut grown) {
-            for (r, sharp) in &mut rects {
+            for (r, edge) in &mut rects {
                 for b in &backdrops {
                     let all = r.union(b);
                     if r.intersects(b) && all != *r {
                         *r = all;
-                        *sharp = false;
+                        *edge = Edge::Soft;
                         grown = true;
                     }
                 }
@@ -179,7 +189,7 @@ impl Scopes {
         Some(Area {
             rect: rect?,
             fixed: self.fixed > 0,
-            sharp: false,
+            edge: Edge::Soft,
             item: 0,
         })
     }
@@ -187,7 +197,11 @@ impl Scopes {
     /// [`Self::area`] of a picture that changes only the pixels of `rect`.
     fn picture(&self, rect: Rect) -> Option<Area> {
         self.area(rect).map(|area| Area {
-            sharp: area.rect == rect && self.inner().1.is_none(),
+            edge: match self.inner().1 {
+                Some(_) => Edge::Soft,
+                None if area.rect == rect => Edge::Sharp,
+                None => Edge::Cut,
+            },
             ..area
         })
     }
@@ -517,7 +531,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
             .map(|rect| Area {
                 rect,
                 fixed: fixed > 0,
-                sharp: false,
+                edge: Edge::Soft,
                 item: prefix as u32,
             })
             .into_iter()
@@ -704,10 +718,17 @@ impl Live {
                     if !parts.is_empty() {
                         changed.items.push(n as u32);
                     }
-                    for (r, sharp) in parts {
-                        let area = match sharp {
-                            true => scopes.picture(r),
-                            false => scopes.area(r),
+                    for (r, edge) in parts {
+                        let area = match edge {
+                            Edge::Soft => scopes.area(r),
+                            Edge::Sharp => scopes.picture(r),
+                            Edge::Cut => scopes.picture(r).map(|area| Area {
+                                edge: match area.edge {
+                                    Edge::Soft => Edge::Soft,
+                                    _ => Edge::Cut,
+                                },
+                                ..area
+                            }),
                         };
                         damage.add(n, area);
                     }
@@ -825,21 +846,21 @@ fn seen_in(rect: &Rect, scroll: Point) -> Rect {
 
 impl FrameLive {
     /// Where the frame in the box `rect` shows something else now, and
-    /// whether that is sharp.
+    /// its edges.
     fn damage(
         &self,
         rect: &Rect,
         content: &crate::display::FrameContentRef,
         now: Instant,
-    ) -> Vec<(Rect, bool)> {
+    ) -> Vec<(Rect, Edge)> {
         let serial = content.serial();
         let (list, scroll, _) = content.snapshot();
         let changed = serial != self.serial;
         let (Some(old), Some(new)) = (&self.list, &list) else {
-            return changed.then_some((*rect, false)).into_iter().collect();
+            return changed.then_some((*rect, Edge::Soft)).into_iter().collect();
         };
         if scroll != self.scroll {
-            return vec![(*rect, false)];
+            return vec![(*rect, Edge::Soft)];
         }
         let mut inside = Changed::default();
         let mut damage = self.live.damage(new, now, &mut inside);
@@ -847,13 +868,17 @@ impl FrameLive {
             damage = damage.and(changes(old, new, &mut inside));
         }
         match damage.settle(&backdrops(new), scroll) {
-            None => vec![(*rect, false)],
+            None => vec![(*rect, Edge::Soft)],
             Some(rects) => rects
                 .iter()
-                .filter_map(|(r, sharp)| {
+                .filter_map(|(r, edge)| {
                     let moved = r.translate(rect.x, rect.y);
                     let part = moved.intersection(rect)?;
-                    Some((part, *sharp && part == moved))
+                    let edge = match edge {
+                        Edge::Sharp if part != moved => Edge::Cut,
+                        edge => *edge,
+                    };
+                    Some((part, edge))
                 })
                 .collect(),
         }

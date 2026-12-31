@@ -3,7 +3,7 @@
 
 use lumen_common::display::DisplayList;
 use lumen_common::geom::{Point, Rect};
-use lumen_common::shown::{Damage, backdrops};
+use lumen_common::shown::{Damage, Edge, backdrops};
 
 use crate::caret::PxRect;
 
@@ -90,7 +90,7 @@ pub(crate) fn page_areas(
     (regions_of(placed, shown), areas)
 }
 
-fn regions_of(rects: Option<Vec<(Rect, bool)>>, shown: &PageShown) -> Vec<PxRect> {
+fn regions_of(rects: Option<Vec<(Rect, Edge)>>, shown: &PageShown) -> Vec<PxRect> {
     let Some(rects) = rects else {
         return vec![shown.dest];
     };
@@ -113,17 +113,19 @@ fn regions_of(rects: Option<Vec<(Rect, bool)>>, shown: &PageShown) -> Vec<PxRect
     out
 }
 
-fn device_rect((r, sharp): (Rect, bool), shown: &PageShown) -> Option<PxRect> {
+fn device_rect((r, edge): (Rect, Edge), shown: &PageShown) -> Option<PxRect> {
     // How far the coordinates of the rasterizer may be from these.
     const OFF: f32 = 1.0 / 64.0;
     let (s, d) = (shown.scale, shown.dest);
-    let low = |v: f32| match sharp {
-        true => (v * s - OFF).round(),
-        false => (v * s).floor() - 2.0,
+    let low = |v: f32| match edge {
+        Edge::Sharp => (v * s - OFF).round(),
+        Edge::Cut => (v * s + OFF).floor(),
+        Edge::Soft => (v * s).floor() - 2.0,
     };
-    let high = |v: f32| match sharp {
-        true => (v * s + OFF).round(),
-        false => (v * s).ceil() + 2.0,
+    let high = |v: f32| match edge {
+        Edge::Sharp => (v * s + OFF).round(),
+        Edge::Cut => (v * s - OFF).ceil(),
+        Edge::Soft => (v * s).ceil() + 2.0,
     };
     let (x0, y0) = (low(r.x) + d.x as f32, low(r.y) + d.y as f32);
     let (x1, y1) = (high(r.max_x()) + d.x as f32, high(r.max_y()) + d.y as f32);
@@ -214,7 +216,7 @@ mod tests {
         Area {
             rect,
             fixed,
-            sharp: false,
+            edge: Edge::Soft,
             item: 0,
         }
     }
@@ -232,7 +234,7 @@ mod tests {
     }
 
     fn sharp(mut damage: Damage) -> Damage {
-        damage.areas.iter_mut().for_each(|a| a.sharp = true);
+        damage.areas.iter_mut().for_each(|a| a.edge = Edge::Sharp);
         damage
     }
 
@@ -645,6 +647,39 @@ mod tests {
         assert!(live.moved(&page, VIEW));
         // Nobody sees one that is scrolled away.
         assert!(!live.moved(&page, Rect::new(0.0, 900.0, 800.0, 600.0)));
+
+        // A clip cuts it: not a pixel beside that.
+        let cut = list(vec![
+            DisplayItem::PushClip {
+                rect: Rect::new(10.0, 20.0, 320.5, 90.0),
+                radii: CornerRadii::ZERO,
+            },
+            video.clone(),
+            DisplayItem::PopClip,
+        ]);
+        let live = Live::of(&cut, now);
+        still.serial.store(2, Ordering::Relaxed);
+        let damage = live.damage(&cut, now, &mut Changed::default());
+        assert_eq!(damage.areas[0].edge, Edge::Cut);
+        let shown = PageShown {
+            dest: PxRect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
+            scale: 1.0,
+            scroll: Point::ZERO,
+            overlays: false,
+        };
+        let only = PxRect {
+            x: 10,
+            y: 20,
+            w: 320,
+            h: 90,
+        };
+        assert_eq!(page_regions(&damage, &cut, &shown), [only]);
+        still.serial.store(1, Ordering::Relaxed);
 
         // Inside `position: fixed`: the damage is in viewport coordinates.
         let pinned = list(vec![
