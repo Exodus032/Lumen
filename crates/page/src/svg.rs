@@ -31,6 +31,9 @@ use lumen_common::style::{
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
+/// A file that `<use>`s name, and which of its elements (id and `<use>`).
+type FileUse = (Url, Vec<(String, NodeId)>);
+
 /// Most elements copied in from outside one `<svg>`.
 const MAX_EXTERNAL_REFS: usize = 64;
 
@@ -174,6 +177,7 @@ fn source_name(image: &Arc<DecodedImage>) -> String {
 
 /// Serialize the `<svg>` element `svg` as a standalone SVG document whose
 /// `currentColor` is `color`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn markup(
     doc: &Document,
     svg: NodeId,
@@ -338,7 +342,7 @@ struct Writer<'a> {
     /// Who refers to what is being copied ([`Reference`]).
     user: Option<NodeId>,
     /// The files that `<use>`s name, and which of their elements.
-    elsewhere: &'a RefCell<Vec<(Url, Vec<(String, NodeId)>)>>,
+    elsewhere: &'a RefCell<Vec<FileUse>>,
     prefixes: &'a HashSet<&'a str>,
     styles: &'a StyleMap,
     /// What its `<image>` elements loaded.
@@ -1438,7 +1442,7 @@ mod tests {
             markup(&doc, svg, Color::BLACK, None, &styles, &images, files, &no_vars)
         };
         let m = write(&SvgFiles::new());
-        assert_eq!(m.wanted, [url.clone()]);
+        assert_eq!(m.wanted, std::slice::from_ref(&url));
         assert!(m.external_refs);
         let m = write(&SvgFiles::from([(url, Some(Arc::new(file)))]));
         assert!(m.wanted.is_empty() && m.external_refs);

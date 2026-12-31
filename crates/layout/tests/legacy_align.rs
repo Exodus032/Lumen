@@ -232,6 +232,19 @@ fn automatic_calc_size_stretches() {
     assert_eq!(page.rect("i").width, 550.0);
 }
 
+/// What is in a positioned box begins and ends where the box does, not at
+/// whole pixels.
+#[test]
+fn positioned_boxes_lay_out_their_contents_in_their_own_size() {
+    let page = load(
+        "<!DOCTYPE html><div style='position: absolute; left: 0.25px; top: 56.75px; \
+         width: 100.5px; height: 46.5px; padding: 0.5px'><p id=i style='margin: 0; height: 100%'>x</p></div>",
+    );
+    let i = page.tree.fragments.iter().find(|f| f.node == Some(page.el("i")));
+    let r = i.expect("a box").exact_rect();
+    assert_eq!((r.x, r.y, r.width, r.height), (0.75, 57.25, 100.5, 46.5));
+}
+
 /// Six columns of `16.6667%` are no wider than what they are in
 /// (Rightmove's footer).
 #[test]
