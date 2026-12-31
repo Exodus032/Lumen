@@ -227,6 +227,7 @@ enum {
     JS_CLASS_DOM_EXCEPTION,
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
+    JS_CLASS_NODE_TABLE, /* Lumen patch: node-table.h */
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
@@ -531,6 +532,7 @@ struct JSRuntime {
        a hash table with open addressing, NULL while there are none */
     struct JSWeakSlot *weak_refs;
     uint32_t weak_ref_bits, weak_ref_count;
+    struct list_head node_tables; /* Lumen patch: JSNodeTable.link */
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
@@ -1105,6 +1107,7 @@ typedef struct JSProxyData {
     uint8_t is_func;
     uint8_t is_revoked;
     uint8_t link_kind; /* Lumen patch: see lumen_through_link() */
+    uint32_t node_id, node_doc; /* Lumen patch: where it is in a table of nodes */
 } JSProxyData;
 
 typedef struct JSArrayBuffer {
@@ -1327,6 +1330,7 @@ struct JSObject {
     /* Lumen patch: JSRuntime.weak_refs has its weak references; few objects
        have any, so they are not worth a field */
     uint8_t has_weak_ref : 1;
+    uint8_t is_node : 1; /* Lumen patch: maybe in a table of nodes (node-table.h) */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -1687,6 +1691,7 @@ static int js_string_memcmp(JSString *p1, JSString *p2, int len);
 static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref);
 static JSWeakRefRecord *js_weak_refs_of(JSRuntime *rt, JSObject *p);
 static JSWeakRefRecord *js_weak_refs_take(JSRuntime *rt, JSObject *p);
+static no_inline void js_node_freed(JSRuntime *rt, JSObject *p);
 static bool is_valid_weakref_target(JSValueConst val);
 static int insert_weakref_record(JSContext *ctx, JSValueConst target,
                                  struct JSWeakRefRecord *wr);
@@ -2854,6 +2859,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
     init_list_head(&rt->code_list);
+    init_list_head(&rt->node_tables);
     init_list_head(&rt->gc_zero_ref_count_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
 
@@ -5776,6 +5782,22 @@ static void copy_str16(uint16_t *dst, JSString *p, int offset, int len)
     }
 }
 
+/* Lumen patch: the characters of a flat string of 8-bit ones, borrowed from
+   it; NULL for all other values. */
+JS_EXTERN const uint8_t *JS_GetString8(JSValueConst val, size_t *plen);
+const uint8_t *JS_GetString8(JSValueConst val, size_t *plen)
+{
+    JSString *p;
+
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return NULL;
+    p = JS_VALUE_GET_STRING(val);
+    if (p->is_wide_char)
+        return NULL;
+    *plen = p->len;
+    return str8(p);
+}
+
 const uint16_t *JS_ToCStringLenUTF16(JSContext *ctx, size_t *plen,
                                      JSValueConst val1)
 {
@@ -7088,6 +7110,7 @@ static JSValue js_new_object_sized(JSContext *ctx, JSShape *sh, JSClassID class_
     p->is_in_json = 0;
     p->is_prototype = 0;
     p->has_weak_ref = 0;
+    p->is_node = 0;
     if (size == sizeof(JSObject)) {
         p->u.opaque = NULL;
         p->u.array.typed_array = NULL; /* (its constructor may fail) */
@@ -7856,6 +7879,29 @@ static force_inline JSShapeProperty *find_own_property_at(JSRuntime *rt, const u
     return prs;
 }
 
+/* Lumen patch: the same for a symbol as a computed name: the browser's own
+   scripts keep their state under symbols. The guess is right if the property's
+   name is this symbol. */
+static force_inline JSShapeProperty *find_own_symbol_at(JSRuntime *rt, const uint8_t *pc,
+                                                        JSProperty **ppr, JSObject *p, JSValueConst sym)
+{
+    uint8_t *place = &rt->prop_places[(uintptr_t)pc % countof(rt->prop_places)];
+    unsigned i = *place;
+    JSShape *sh = p->shape;
+    JSShapeProperty *prs = get_shape_prop(sh) + i;
+    JSAtomStruct *name = JS_VALUE_GET_PTR(sym);
+
+    if (likely(i < sh->prop_count && !__JS_AtomIsTaggedInt(prs->atom) &&
+               rt->atom_array[prs->atom] == name)) {
+        *ppr = &p->prop[i];
+        return prs;
+    }
+    prs = find_own_property(ppr, p, js_get_atom_index(rt, name));
+    if (prs)
+        *place = min_int(prs - get_shape_prop(sh), 255);
+    return prs;
+}
+
 /* Release a counted reference an open var_ref held on the coroutine
    (async function / generator / async generator) owning the frame it
    points into. */
@@ -8067,6 +8113,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
 
     if (p->is_prototype)
         rt->implements_epoch++;
+    if (unlikely(p->is_node))
+        js_node_freed(rt, p);
     p->free_mark = 1; /* used to tell the object is invalid when
                          freeing cycles */
     /* free all the fields */
@@ -24734,6 +24782,19 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                         BREAK;
                     }
                 }
+                if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_SYMBOL &&
+                    JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT) {
+                    JSProperty *pr;
+                    JSShapeProperty *prs = find_own_symbol_at(rt, pc, &pr, JS_VALUE_GET_OBJ(sp[-2]), sp[-1]);
+                    if (likely(prs && !(prs->flags & JS_PROP_TMASK))) {
+                        val = js_dup(pr->u.value);
+                        JS_FreeValue(ctx, sp[-1]);
+                        JS_FreeValue(ctx, sp[-2]);
+                        sp[-2] = val;
+                        sp--;
+                        BREAK;
+                    }
+                }
                 sf->cur_pc = pc;
                 val = JS_GetPropertyValue(ctx, sp[-2], sp[-1]);
                 JS_FreeValue(ctx, sp[-2]);
@@ -24853,6 +24914,18 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                                 }
                             }
                         }
+                    }
+                }
+                if (JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_SYMBOL &&
+                    JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+                    JSProperty *pr;
+                    JSShapeProperty *prs = find_own_symbol_at(rt, pc, &pr, JS_VALUE_GET_OBJ(sp[-3]), sp[-2]);
+                    if (likely(prs && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
+                        set_value(ctx, &pr->u.value, val);
+                        JS_FreeValue(ctx, sp[-2]);
+                        JS_FreeValue(ctx, sp[-3]);
+                        sp -= 3;
+                        BREAK;
                     }
                 }
                 sf->cur_pc = pc;
@@ -59894,6 +59967,7 @@ JSValue JS_NewProxy(JSContext *ctx, JSValueConst target, JSValueConst handler)
     s->is_func = JS_IsFunction(ctx, target);
     s->is_revoked = false;
     s->link_kind = 0;
+    s->node_id = s->node_doc = 0;
     JS_SetOpaqueInternal(obj, s);
     JS_SetConstructorBit(ctx, obj, JS_IsConstructor(ctx, target));
     return obj;
@@ -70613,6 +70687,8 @@ static int _JS_AddIntrinsicCallSite(JSContext *ctx)
     JS_FreeValue(ctx, ctor);
     return 0;
 }
+
+#include "node-table.h" // Lumen patch
 
 /* DOMException */
 typedef struct JSDOMExceptionNameDef {

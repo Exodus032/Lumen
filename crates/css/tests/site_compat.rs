@@ -156,7 +156,7 @@ fn shadow_tree_style_scoping() {
     let base = Url::parse("https://example.com/").unwrap();
     let author = vec![engine.parse_stylesheet(
         "p { color: rgb(255,0,0) } x-card { color: rgb(9,9,9) } div { margin-left: 99px }
-         x-card::part(box) { margin-top: 7px }",
+         x-card::part(box) { margin-top: 7px } :where(:root, :host) { order: 3 }",
         &base,
         &[],
     )];
@@ -165,7 +165,8 @@ fn shadow_tree_style_scoping() {
         sheets: vec![engine.parse_stylesheet(
             ":host { display: block; color: rgb(1,2,3) } :host(.dark) { background-color: rgb(0,0,1) }
              p { color: rgb(0,128,0) } div { margin-left: 5px; margin-top: 1px }
-             ::slotted(span) { font-weight: 700 } :host(.light) p { color: rgb(7,7,7) }",
+             ::slotted(span) { font-weight: 700 } :host(.light) p { color: rgb(7,7,7) }
+             :is(:host, p) { order: 4 }",
             &base,
             &[],
         )],
@@ -186,6 +187,10 @@ fn shadow_tree_style_scoping() {
     assert_eq!(get(sp).color, Color::rgb(0, 128, 0));
     // `:host` styles the host, but the outer tree's rule wins.
     let h = get(host);
+    // Among alternatives it leaves the others as they are (coinmarketcap's
+    // variables are on `:where(:root, :host)`).
+    let html = doc.document_element().expect("root");
+    assert_eq!((get(html).order, h.order, get(sp).order), (3, 4, 4));
     assert_eq!(h.color, Color::rgb(9, 9, 9));
     assert_eq!(h.background_color, Color::rgb(0, 0, 1));
     assert_eq!(h.display, lumen_common::style::Display::Block);

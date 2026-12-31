@@ -1070,7 +1070,8 @@ fn is_mixed(list: &DisplayList) -> bool {
 fn nothing_on(list: &DisplayList) -> bool {
     !list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
-        DisplayItem::Image { .. }
+        DisplayItem::TextStroke { .. }
+        | DisplayItem::Image { .. }
         | DisplayItem::Video { .. }
         | DisplayItem::Frame { .. }
         | DisplayItem::TiledImage { .. }

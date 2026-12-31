@@ -57,6 +57,13 @@ pub enum DisplayItem {
         offset: Point,
         blur: f32,
     },
+    /// The outlines of the glyphs, drawn with a pen `width` wide
+    /// (`-webkit-text-stroke`).
+    TextStroke {
+        run: Arc<GlyphRun>,
+        color: Color,
+        width: f32,
+    },
     /// One line of a `text-decoration` under, over or through a text run.
     Decoration(Arc<DecorationRun>),
     /// Image scaled into `rect`. `opacity` in `0.0..=1.0` (accumulated
@@ -270,6 +277,12 @@ impl DisplayItem {
                     r.width + 2.0 * pad,
                     r.height + 2.0 * pad,
                 ))
+            }
+            // (Its corners are pointed, up to four times as far out.)
+            DisplayItem::TextStroke { run, width, .. } => {
+                let r = glyph_bounds(run.font_size, &run.glyphs)?;
+                let pad = width * 2.0;
+                Some(r.inflate(&EdgeSizes::new(pad, pad, pad, pad)))
             }
             DisplayItem::Glyphs {
                 font_size, glyphs, ..
@@ -492,6 +505,8 @@ pub enum Icon {
 pub struct MaskPaint {
     pub source: MaskSource,
     pub tiling: ImageTiling,
+    /// The corners of `tiling.area`.
+    pub radii: CornerRadii,
     pub composite: crate::style::MaskComposite,
 }
 

@@ -126,6 +126,14 @@ struct Flow<'t> {
     anon: Option<Arc<ComputedStyle>>,
 }
 
+/// Borders and padding above and below a box (percentages count as none).
+fn vertical_edges(style: &ComputedStyle) -> f32 {
+    style.padding.top.resolve(0.0)
+        + style.padding.bottom.resolve(0.0)
+        + style.border_width.top
+        + style.border_width.bottom
+}
+
 /// Open popovers and open `<dialog>`s are painted in the top layer.
 fn is_top_layer(doc: &Document, id: DomId, e: &ElementData) -> bool {
     if doc.leaves_top_layer(id) {
@@ -1602,12 +1610,20 @@ impl<'a> Builder<'a> {
             {
                 ts.size.height = h;
             }
-            return self.tree.push(BoxNode::new(
+            let quirky = self.quirky_height(id, style);
+            if let Some(height) = quirky {
+                ts.size.height = taffy::Dimension::length(height);
+            }
+            let node = self.tree.push(BoxNode::new(
                 BoxKind::Replaced(rep),
                 Some(id),
                 style.clone(),
                 ts,
             ));
+            if quirky.is_some() {
+                self.tree.node_mut(node).flags |= flags::STUCK;
+            }
+            return node;
         }
         let inner = convert::inner_display(style);
         if inner == Inner::Table {
@@ -1622,7 +1638,26 @@ impl<'a> Builder<'a> {
             replaced: false,
         };
         let mut ts = self.shared_taffy_style(style, inner, role);
+        // (It depends on boxes further out than its parent.)
+        let mut far = false;
         if self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks {
+            if let Some(height) = self.quirky_height(id, style) {
+                ts.size.height = taffy::Dimension::length(height);
+                far = true;
+            }
+            if e.is("body")
+                && style.min_height.resolve(0.0).is_none_or(|h| h == 0.0)
+                && self.quirky_way(style)
+                && let Some(rest) = self.content_height(id)
+            {
+                // The body fills the window.
+                let own = match style.box_sizing {
+                    BoxSizing::BorderBox => vertical_edges(style),
+                    _ => 0.0,
+                };
+                ts.min_size.height = taffy::LengthPercentageAuto::length(rest + own);
+                far = true;
+            }
             if self.quirky_margin(id, style, true) {
                 ts.margin.top = taffy::LengthPercentageAuto::length(0.0);
             }
@@ -1676,6 +1711,9 @@ impl<'a> Builder<'a> {
         match ordinal {
             Some(v) => n.ordinal = v,
             None => n.flags |= flags::STUCK,
+        }
+        if far {
+            n.flags |= flags::STUCK;
         }
         if inner == Inner::Flow && button {
             self.tree.node_mut(node).center_content = true;
@@ -1845,6 +1883,73 @@ impl<'a> Builder<'a> {
                 self.doc.children(id).any(|c| self.shows(c))
             }
             Some(_) => true,
+        }
+    }
+
+    /// In quirks mode a percentage of a box whose height its content decides
+    /// is one of the next box around it with a height of its own, at last of
+    /// the window: that height, as `height` states it.
+    fn quirky_height(&self, id: DomId, style: &ComputedStyle) -> Option<f32> {
+        if self.doc.quirks_mode != lumen_common::dom::QuirksMode::Quirks {
+            return None;
+        }
+        let LengthPercentageAuto::Percent(part) = style.height else {
+            return None;
+        };
+        let up = self.doc.flat_parent(id)?;
+        let around = self.styles.get(up)?;
+        let out_of_flow = matches!(style.position, Position::Absolute | Position::Fixed);
+        if out_of_flow || !self.quirky_way(around) {
+            return None;
+        }
+        Some(part * self.content_height(up)?)
+    }
+
+    /// Whether percentages look for a height beyond a box of this style.
+    fn quirky_way(&self, style: &ComputedStyle) -> bool {
+        style.height.is_auto()
+            && !matches!(style.position, Position::Absolute | Position::Fixed)
+            && matches!(style.display, Display::Block | Display::ListItem)
+    }
+
+    /// The height of the content of `id`, as far as styles tell.
+    fn content_height(&self, id: DomId) -> Option<f32> {
+        let mut inside = 0.0;
+        let mut part = 1.0;
+        let mut at = id;
+        loop {
+            let style = self.styles.get(at)?;
+            let edges = vertical_edges(style);
+            let own = match style.box_sizing {
+                BoxSizing::BorderBox => edges,
+                _ => 0.0,
+            };
+            let up = self.doc.flat_parent(at);
+            let root = self.doc.document_element() == Some(at);
+            let height = match style.height {
+                LengthPercentageAuto::Px(height) => Some(height),
+                LengthPercentageAuto::Percent(p) if root => Some(p * self.viewport.height),
+                LengthPercentageAuto::Percent(p) => {
+                    inside += part * own;
+                    part *= p;
+                    at = up?;
+                    continue;
+                }
+                _ if !self.quirky_way(style) => return None,
+                _ => None,
+            };
+            if let Some(height) = height {
+                return Some((part * (height - own) - inside).max(0.0));
+            }
+            // (Only the outermost two leave room for their edges.)
+            if root || self.doc.element(at).is_some_and(|e| e.is("body")) {
+                let margin = |m: LengthPercentageAuto| m.resolve(0.0).unwrap_or(0.0);
+                inside += part * (edges + margin(style.margin.top) + margin(style.margin.bottom));
+            }
+            if root {
+                return Some((part * self.viewport.height - inside).max(0.0));
+            }
+            at = up?;
         }
     }
 
