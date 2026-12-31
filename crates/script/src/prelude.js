@@ -618,13 +618,18 @@ function readInit(s, at, init) {
 class Event {
   // (`kind`: from the interfaces below, which prove it with `KEY`.)
   constructor(type, init, key, kind) {
-    if (key !== KEY) kind = EVENT_KIND;
-    const s = { ...kind.state };
-    s.type = String(type);
-    s.time = N.now();
+    let s;
+    if (key !== KEY) {
+      init = init || {};
+      s = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, rawPath: null, attrs: false };
+    } else {
+      s = { ...kind.state };
+      s.type = String(type);
+      s.time = N.now();
+      if (init !== null && (typeof init === 'object' || typeof init === 'function')) readInit(s, kind.at, init);
+    }
     // (`isTrusted` is an own property of every event: `LegacyUnforgeable`.)
     T.event(this, EV, s, 'isTrusted', isTrusted);
-    if (init !== null && (typeof init === 'object' || typeof init === 'function')) readInit(s, kind.at, init);
   }
   get type() { return evs(this).type; }
   get target() { return evs(this).target; }
