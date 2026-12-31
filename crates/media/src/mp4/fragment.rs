@@ -201,6 +201,9 @@ impl SegmentParser {
             if !complete && (&header.kind != b"mdat" || pending.len() < header.header) {
                 break;
             }
+            if !may_stand_alone(pending, &header.kind) {
+                return Err("no box of a segment".to_owned());
+            }
             let start_abs = self.stream_pos + *at as u64;
             match &header.kind {
                 b"moov" => {
@@ -332,6 +335,17 @@ pub fn last_indexed(mfra: &[u8]) -> Option<u64> {
         })
     });
     last.min()
+}
+
+/// Whether Chromium takes this box outside any other one from a stream. One
+/// without a size would never end there. (BBC's player appends a hundred zeros
+/// and goes on when they are refused.)
+fn may_stand_alone(data: &[u8], kind: &[u8; 4]) -> bool {
+    const KINDS: [&[u8; 4]; 17] = [
+        b"ftyp", b"styp", b"bloc", b"emsg", b"free", b"mdat", b"meco", b"meta", b"mfra", b"moof",
+        b"moov", b"pdin", b"prft", b"sidx", b"skip", b"ssix", b"uuid",
+    ];
+    !data.starts_with(&[0; 4]) && KINDS.contains(&kind)
 }
 
 /// Of a `sidx` box: when what it lists ends (seconds), and how many bytes
@@ -651,6 +665,26 @@ mod tests {
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
+    }
+
+    /// Chromium's answers for complete boxes, and for one still to come.
+    #[test]
+    fn what_is_no_box_of_a_stream_is_refused() {
+        let takes = |size: u32, kind: &[u8; 4]| {
+            let bytes = [&size.to_be_bytes()[..], kind, &[0; 8]].concat();
+            SegmentParser::new().append(&bytes).is_ok()
+        };
+        for kind in [b"ftyp", b"free", b"mdat", b"sidx", b"uuid"] {
+            assert!(takes(16, kind), "{kind:?}");
+        }
+        for kind in [b"abcd", b"trak", b"wide", b"pssh", b"mfro", b"\0\0\0\0"] {
+            assert!(!takes(16, kind), "{kind:?}");
+        }
+        assert!(!takes(0, b"free"));
+        assert!(!takes(0, b"mdat"));
+        assert!(takes(500, b"abcd"));
+        assert!(SegmentParser::new().append(&[0; 100]).is_err());
+        assert!(SegmentParser::new().append(&[0; 7]).is_ok());
     }
 
     #[test]

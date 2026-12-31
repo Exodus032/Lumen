@@ -3343,6 +3343,9 @@ fn fragments_end(
     Ok(end.filter(|&end| end > 0.0))
 }
 
+/// So much of a fragment's media is read before its samples go on.
+const FRAGMENT_PIECE: u64 = 256 << 10;
+
 /// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the
 /// `moov` box through the bounded range loader into the track buffers. Seeks
 /// walk the fragments' headers up to the target (each found one is
@@ -3373,7 +3376,7 @@ fn fetch_fragments(
     let mut seen_seek = 0;
     let mut at_end = false;
     let mut last_progress = 0;
-    loop {
+    'boxes: loop {
         if shared.stop() {
             return Ok(());
         }
@@ -3467,35 +3470,49 @@ fn fetch_fragments(
                 if header.size > MAX_MOOV {
                     return Err(lumen_common::Error::TooLarge);
                 }
-                let bytes = loader.read(cursor, header.size as usize)?;
-                let parsed = parser.append(&bytes).map_err(|e| bad(&e))?;
-                let samples = parsed.samples;
-                let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                for sample in samples {
-                    let track = init.tracks.iter().find(|t| t.id == sample.track_id);
-                    let kind = track.filter(|t| ids.contains(&t.id));
-                    let Some(slot) = slots
-                        .iter_mut()
-                        .find(|s| kind.is_some_and(|t| t.kind == s.kind))
-                    else {
-                        continue;
-                    };
-                    let buffer = slot.buffer.file();
-                    shared.advance(buffer);
-                    buffer
-                        .insert([crate::track_buffer::Sample {
-                            dts: sample.dts,
-                            pts: sample.pts,
-                            dur: sample.dur,
-                            keyframe: sample.keyframe,
-                            data: sample.data,
-                            codec: None,
-                            span: None,
-                            crypt: sample.crypt,
-                            alpha: sample.alpha,
-                        }])
-                        .map_err(|_| lumen_common::Error::Other("media buffer quota".to_owned()))?;
-                    buffer.evict_older();
+                // (Samples play as they arrive: a fragment may take seconds.)
+                let mut at = cursor;
+                while at < end {
+                    if shared.stop() || shared.seek_generation() != seen_seek {
+                        continue 'boxes;
+                    }
+                    let bytes = loader.read(at, (end - at).min(FRAGMENT_PIECE) as usize)?;
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    at += bytes.len() as u64;
+                    let parsed = parser.append(&bytes).map_err(|e| bad(&e))?;
+                    let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                    for sample in parsed.samples {
+                        let track = init.tracks.iter().find(|t| t.id == sample.track_id);
+                        let kind = track.filter(|t| ids.contains(&t.id));
+                        let Some(slot) = slots
+                            .iter_mut()
+                            .find(|s| kind.is_some_and(|t| t.kind == s.kind))
+                        else {
+                            continue;
+                        };
+                        let buffer = slot.buffer.file();
+                        shared.advance(buffer);
+                        buffer
+                            .insert([crate::track_buffer::Sample {
+                                dts: sample.dts,
+                                pts: sample.pts,
+                                dur: sample.dur,
+                                keyframe: sample.keyframe,
+                                data: sample.data,
+                                codec: None,
+                                span: None,
+                                crypt: sample.crypt,
+                                alpha: sample.alpha,
+                            }])
+                            .map_err(|_| {
+                                lumen_common::Error::Other("media buffer quota".to_owned())
+                            })?;
+                        buffer.evict_older();
+                    }
+                    drop(slots);
+                    signal.notify();
                 }
             }
             // `sidx`, `styp`, `mfra`, …

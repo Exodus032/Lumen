@@ -844,6 +844,10 @@ fn bytes_that_are_no_media_end_the_source() {
     let mut f = source(&media);
     media
         .player(0)
+        .push(PlayerEvent::ReadyState(ReadyState::HaveMetadata));
+    f.ctx.run_pending(Instant::now());
+    media
+        .player(0)
         .fail_append
         .store(2, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
@@ -857,6 +861,30 @@ fn bytes_that_are_no_media_end_the_source() {
         "updatestart*,error,updateend,sourceended"
     );
     assert_eq!(f.eval("ms.readyState + ' ' + v.error.code"), "ended 3");
+}
+
+/// The same before the metadata: the source never was one, and `play()` says
+/// so. (BBC's player waits for that.)
+#[test]
+fn bytes_that_are_no_media_at_all_refuse_the_source() {
+    let media = FakeMedia::new();
+    let mut f = source(&media);
+    f.run("v.muted = true; window.r = ''; v.play().catch(e => r = e.name); 0");
+    media
+        .player(0)
+        .fail_append
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    f.run("sb.appendBuffer(new ArrayBuffer(100))");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("log.join()"),
+        "updatestart*,error,updateend,sourceended,sourceclose"
+    );
+    assert_eq!(
+        f.eval("[r, ms.readyState, v.error.code, v.networkState, ms.sourceBuffers.length].join()"),
+        "NotSupportedError,closed,4,3,0"
+    );
 }
 
 /// Loading something else closes the source; it can be attached again.

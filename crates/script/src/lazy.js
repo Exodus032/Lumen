@@ -5365,9 +5365,11 @@ class MediaSource extends EventTarget {
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.");
     if (k.buffers.some(b => b[KEY].updating)) throw domErr('InvalidStateError', "Failed to execute 'endOfStream' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     k.readyState = 'ended';
-    task(() => { if (k.readyState === 'ended') this.dispatchEvent(new Event('sourceended')); });
+    task(() => { if (k.readyState !== 'open') this.dispatchEvent(new Event('sourceended')); });
     if (error) {
-      if (k.el) fail(wrap(k.el), states.get(k.el), error === 'network' ? 2 : 3, 'MediaSource ended with a ' + error + ' error.');
+      // (Before the metadata it never was something to play.)
+      const s = k.el && states.get(k.el);
+      if (s) fail(wrap(k.el), s, s.readyState === HAVE_NOTHING ? 4 : error === 'network' ? 2 : 3, 'MediaSource ended with a ' + error + ' error.');
       return;
     }
     // The media is as long as what was appended. (Its last samples may only
