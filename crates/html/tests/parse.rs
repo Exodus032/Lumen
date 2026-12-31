@@ -748,3 +748,13 @@ fn many_attributes_parse_in_linear_time() {
     assert_eq!(body.attrs.len(), 600_000);
     assert_eq!(body.attr("a7"), Some(""));
 }
+
+/// Only a file starts with a mark that is not content: `innerHTML` keeps it
+/// (The Verge's texts have one; React compares them with the server's).
+#[test]
+fn fragments_keep_a_leading_mark() {
+    let mut doc = parse_bytes(b"<div></div>", None);
+    let div = doc.descendants(doc.root()).last().unwrap();
+    let nodes = Html5everParser::new().parse_fragment(&mut doc, div, "\u{feff}x");
+    assert_eq!(doc.text(nodes[0]), Some("\u{feff}x"));
+}

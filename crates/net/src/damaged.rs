@@ -1,5 +1,6 @@
 //! The readers of everything servers send over damaged input.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::time::{Instant, SystemTime};
 
@@ -14,7 +15,7 @@ use ureq::unversioned::transport::{
 use crate::cookie::Jar;
 use crate::h2::{self, Frame};
 use crate::{
-    alt_svc, cache, content_decoder, h3, hpack, huffman, known_coding, local, quic, socket,
+    alt_svc, cache, content_decoder, disk, h3, hpack, huffman, known_coding, local, quic, socket,
 };
 
 #[global_allocator]
@@ -31,6 +32,22 @@ fn fields() -> Vec<(String, String)> {
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
     .to_vec()
+}
+
+const CACHE_KEY: &str = "l https://a.com https://a.com https://b.com/x";
+
+fn cache_entry() -> cache::Entry {
+    cache::Entry {
+        response: Response {
+            url: Url::parse("https://b.com/x").unwrap(),
+            status: 200,
+            headers: fields()[1..3].to_vec(),
+            body: b"some of the page".to_vec(),
+            tainting: Tainting::Basic,
+        },
+        vary: vec![("accept".into(), Some([7; 16])), ("cookie".into(), None)],
+        fresh_until: 1_800_000_000_000,
+    }
 }
 
 fn header_block() -> Vec<u8> {
@@ -281,7 +298,7 @@ fn read_headers(text: &str) {
             body: Vec::new(),
             tainting: Tainting::Basic,
         };
-        cache::remaining_freshness(&response, SystemTime::now());
+        cache::HttpCache::default().store("k", Cow::Owned(response), &[], SystemTime::now());
     }
 }
 
@@ -393,6 +410,24 @@ lumen_damage::checks! {
         .memory(8)
         .quick(5000)
         .run(socket::read_events);
+    http_cache => Check::new([disk::sample(CACHE_KEY, &cache_entry())])
+        .memory(4)
+        .quick(5000)
+        .run(|bytes| {
+            // Whatever is taken is what was written, up to unused bytes.
+            if let Some(entry) = disk::read_sample(bytes, CACHE_KEY, cache_entry().fresh_until) {
+                assert_eq!(entry, cache_entry());
+            }
+        });
+    http_cache_index => Check::new([disk::sample_index()])
+        .memory(4)
+        .quick(5000)
+        .run(|bytes| {
+            let written = disk::sample_index();
+            for record in disk::read_index(bytes) {
+                assert!(written.chunks(record.len()).any(|r| r == record));
+            }
+        });
     headers => Check::texts(COOKIES)
         .words(&["Max-Age=", "Expires=", "; ", "Domain=", "Path=/", "SameSite=None", "h3=\":443\"; ma=", "max-age=", "GMT", "-", "[::1]:"])
         .memory(4)

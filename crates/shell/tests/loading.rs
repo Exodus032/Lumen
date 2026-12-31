@@ -25,10 +25,14 @@ struct Gates {
     inner: MapFetcher,
     closed: Mutex<HashSet<String>>,
     opened: Condvar,
+    /// The paths requested so far, answered or not.
+    asked: Mutex<Vec<String>>,
 }
 
 impl Fetcher for Gates {
     fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        let path = request.url.path().to_owned();
+        self.asked.lock().unwrap().push(path);
         let closed = self.closed.lock().unwrap();
         let wait = Duration::from_secs(30);
         let is_closed = |c: &mut HashSet<String>| c.contains(request.url.as_str());
@@ -63,6 +67,7 @@ impl Tab {
             inner,
             closed: Mutex::new(closed.iter().map(|p| format!("{HOME}{p}")).collect()),
             opened: Condvar::new(),
+            asked: Mutex::default(),
         });
         let services = EngineServices {
             fetcher: gates.clone(),
@@ -112,6 +117,16 @@ impl Tab {
         let mut closed = self.gates.closed.lock().unwrap();
         closed.remove(&format!("{HOME}{path}"));
         self.gates.opened.notify_all();
+    }
+
+    /// Wait for a request for `path`.
+    fn until_asked(&self, path: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.gates.asked.lock().unwrap().iter().any(|p| p == path) {
+            let asked = self.gates.asked.lock().unwrap().clone();
+            assert!(Instant::now() < deadline, "no {path} in {asked:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn click(&self) {
@@ -229,6 +244,42 @@ fn head_scripts_run_before_the_first_frame() {
     tab.until("slow");
     assert!(!tab.saw("frame") && !tab.saw("raf"), "{:?}", tab.log);
     tab.until("raf");
+}
+
+/// Files in the body that are all here when the page is do not keep its text
+/// from showing. What is in the head does, and a line or two on the way.
+#[test]
+fn text_shows_before_the_body_scripts_run() {
+    let js = "text/javascript";
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<head><link rel=stylesheet href=slow.css><script src=head.js></script></head>
+                 <body><script>console.log('theme')</script><p>text</p>
+                 <script src=a.js></script><script>console.log('b')</script>",
+            ),
+            ("slow.css", "text/css", "p { color: red }"),
+            ("head.js", js, "console.log('head')"),
+            ("a.js", js, "console.log('a')"),
+        ],
+        &["slow.css"],
+    );
+    tab.until_asked("/head.js");
+    tab.until_asked("/a.js");
+    // (Both answered: nothing holds them.)
+    std::thread::sleep(Duration::from_millis(300));
+    tab.answer("slow.css");
+    tab.until("b");
+    let at = |what: &str| tab.log.iter().position(|l| l == what);
+    assert!(at("head") < at("theme"), "{:?}", tab.log);
+    assert!(at("theme") < at("frame"), "{:?}", tab.log);
+    assert!(
+        at("frame").is_some() && at("frame") < at("a"),
+        "{:?}",
+        tab.log
+    );
 }
 
 /// The page being left goes on until the next one's response is here.
@@ -583,6 +634,124 @@ fn a_module_runs_once() {
 
 /// A script may insert another one while the next frame has to wait (here:
 /// the window is being resized): `load` waits for that one, too.
+/// While one module waits for what it imports, the imports of the others are
+/// on their way, also of those that arrive only then.
+#[test]
+fn modules_fetch_their_imports_side_by_side() {
+    let js = "text/javascript";
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<script type=module src=a.js></script><script type=module src=b.js></script>
+                 <script type=module>import './c1.js'; console.log('c')</script>",
+            ),
+            ("a.js", js, "import './a1.js'; console.log('a')"),
+            ("b.js", js, "import './b1.js'; console.log('b')"),
+            ("a1.js", js, "console.log('a1')"),
+            ("b1.js", js, "import './b2.js'; console.log('b1')"),
+            ("b2.js", js, "console.log('b2')"),
+            ("c1.js", js, "console.log('c1')"),
+        ],
+        &["a1.js", "b.js"],
+    );
+    tab.until_asked("/a1.js");
+    tab.until_asked("/c1.js");
+    tab.answer("b.js");
+    tab.until_asked("/b2.js");
+    tab.answer("a1.js");
+    tab.until("c");
+    let said: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| l.len() <= 2)
+        .collect();
+    assert_eq!(said, ["a1", "a", "b2", "b1", "b", "c1", "c"]);
+    let asked = tab.gates.asked.lock().unwrap();
+    assert_eq!(asked.len(), 7, "each once: {asked:?}");
+}
+
+/// `import()` waits for nothing: the page goes on, and all it asked for, in
+/// one script or several, is on the way at once with what that imports.
+#[test]
+fn dynamic_imports_come_side_by_side() {
+    let js = "text/javascript";
+    let load = |n: u32| {
+        format!(
+            "<script>import('./r{n}.js').then(m => console.log('got ' + m.x), e => console.log(e.name + {n}))</script>"
+        )
+    };
+    let page = format!(
+        "{}{}{}<script>setTimeout(() => console.log('timer'), 1)</script>",
+        load(1),
+        load(2),
+        load(3)
+    );
+    let mut tab = Tab::open(
+        &[
+            ("", "text/html", &page),
+            (
+                "r1.js",
+                js,
+                "import {x as y} from './d1.js'; export const x = y + 1",
+            ),
+            ("d1.js", js, "export {x} from './e1.js'"),
+            ("e1.js", js, "export const x = 10"),
+            (
+                "r2.js",
+                js,
+                "import {x as y} from './d2.js'; export const x = y + 1",
+            ),
+            ("d2.js", js, "export const x = 20"),
+        ],
+        &["e1.js"],
+    );
+    tab.until("timer");
+    tab.until_asked("/e1.js");
+    // The second is there before the first; the third does not exist.
+    if !tab.saw("got 21") {
+        tab.until("got 21");
+    }
+    if !tab.saw("TypeError3") {
+        tab.until("TypeError3");
+    }
+    assert!(!tab.saw("got 11"));
+    tab.answer("e1.js");
+    tab.until("got 11");
+    // What is there comes without another request, and without a wait.
+    let before = tab.gates.asked.lock().unwrap().len();
+    tab.send(EngineCommand::Eval {
+        source: "import('./r1.js').then(m => console.log('again ' + m.x)), 0".to_owned(),
+    });
+    tab.until("again 11");
+    assert_eq!(tab.gates.asked.lock().unwrap().len(), before);
+}
+
+/// What is fetched ahead still has to be what the import map says.
+#[test]
+fn imports_fetched_ahead_obey_the_import_map() {
+    let js = "text/javascript";
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<script type=importmap>{\"integrity\": {\"/dep.js\": \"sha256-AAAA\"}}</script>
+                 <script type=module src=m.js></script>
+                 <script type=module>console.log('end')</script>",
+            ),
+            ("m.js", js, "import './dep.js'; console.log('ran')"),
+            ("dep.js", js, "console.log('dep')"),
+        ],
+        &[],
+    );
+    tab.until("end");
+    assert!(
+        !tab.log.iter().any(|l| l == "dep" || l == "ran"),
+        "{:?}",
+        tab.log
+    );
+}
+
 #[test]
 fn load_waits_for_scripts_that_scripts_insert() {
     let mut tab = Tab::open(
@@ -692,4 +861,107 @@ fn blank_frames_do_not_delay_load() {
     std::thread::sleep(Duration::from_millis(100));
     tab.answer("late.js");
     tab.until("page load true");
+}
+
+/// While a deferred script is on its way the parser is through: the document
+/// is `interactive`, and the modules it says it will need are asked for.
+#[test]
+fn a_parsed_document_waits_for_deferred_scripts_only() {
+    let page = "<script>document.addEventListener('readystatechange', \
+         () => console.log('state ' + document.readyState)); \
+         document.addEventListener('DOMContentLoaded', () => console.log('ready'));</script>\
+         <link rel=modulepreload href=part.js><link rel=modulepreload as=worker href=no.js>\
+         <script defer src=slow.js></script><script type=module src=main.js></script>";
+    let pages = [
+        ("", "text/html", page),
+        (
+            "slow.js",
+            "text/javascript",
+            "console.log('slow ' + document.readyState)",
+        ),
+        (
+            "main.js",
+            "text/javascript",
+            "setTimeout(() => import('./part.js'))",
+        ),
+        ("part.js", "text/javascript", "console.log('part')"),
+    ];
+    let mut tab = Tab::open(&pages, &["slow.js"]);
+    tab.until("state interactive");
+    tab.until_asked("/part.js");
+    tab.answer("slow.js");
+    tab.until("slow interactive");
+    tab.until("ready");
+    tab.until("part");
+    let asked = tab.gates.asked.lock().unwrap().clone();
+    let of = |path: &str| asked.iter().filter(|p| *p == path).count();
+    assert_eq!((of("/part.js"), of("/no.js"), of("/main.js")), (1, 0, 1));
+    let states = |what: &str| tab.log.iter().filter(|l| *l == what).count();
+    assert_eq!(states("state interactive"), 1);
+}
+
+/// Module scripts wait for what they import without holding the page up, in
+/// their order; `async` ones do not wait for each other.
+#[test]
+fn modules_wait_for_their_imports() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script type=module>import './slow.js'; console.log('first')</script>
+                 <script type=module async>import './slower.js'; console.log('async')</script>
+                 <script type=module>console.log('second')</script>
+                 <script>addEventListener('DOMContentLoaded', () => console.log('content'));
+                 setTimeout(() => console.log('timer'), 30)</script>",
+            ),
+            ("slow.js", "text/javascript", "import './deep.js'"),
+            ("deep.js", "text/javascript", "console.log('deep')"),
+            ("slower.js", "text/javascript", "console.log('slower')"),
+        ],
+        &["deep.js", "slower.js"],
+    );
+    tab.until("timer");
+    assert!(!tab.saw("second") && !tab.saw("content"), "{:?}", tab.log);
+    tab.answer("deep.js");
+    tab.until("content");
+    assert!(!tab.saw("loaded"), "{:?}", tab.log);
+    tab.answer("slower.js");
+    tab.until("loaded");
+    let ran: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| {
+            [
+                "deep", "first", "second", "content", "slower", "async", "loaded",
+            ]
+            .contains(l)
+        })
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            "deep", "first", "second", "content", "slower", "async", "loaded"
+        ]
+    );
+}
+
+/// An address script makes while the page loads is no place to scroll to
+/// (PyPI's tabs).
+#[test]
+fn fragments_made_while_loading_do_not_scroll() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><div style=height:3000px></div><p id=there>x</p><img src=slow.png>
+                 <script>addEventListener('load', () => setTimeout(() => console.log('at ' + scrollY), 100));
+                 addEventListener('DOMContentLoaded', () => setTimeout(() => { history.replaceState(0, '', '#there'); console.log('moved'); }))</script>",
+            ),
+            ("slow.png", "image/png", ""),
+        ],
+        &["slow.png"],
+    );
+    tab.until("moved");
+    tab.answer("slow.png");
+    tab.until("at 0");
 }

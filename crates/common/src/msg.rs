@@ -180,10 +180,12 @@ pub enum LoadKind {
     /// instead of loading.
     #[default]
     Normal,
-    /// User reload: bypass the cache for the document and subresources.
-    Reload,
-    /// `location.reload()`, `history.go(0)`: fetch the document again,
+    /// User reload: ask the server whether the document changed,
     /// subresources as cached.
+    Reload,
+    /// The same with everything from the server again (Ctrl+F5).
+    HardReload,
+    /// `location.reload()`, `history.go(0)`.
     ScriptReload,
     /// Back/forward (or a discarded tab coming back) to an existing
     /// session-history entry: `popstate` without a load when the current
@@ -195,7 +197,10 @@ pub enum LoadKind {
 impl LoadKind {
     /// Loads an existing entry again (its scroll offset is restored).
     pub fn is_reload(self) -> bool {
-        matches!(self, LoadKind::Reload | LoadKind::ScriptReload)
+        matches!(
+            self,
+            LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload
+        )
     }
 }
 
@@ -1269,7 +1274,10 @@ pub enum EngineEvent {
     FrameFocused,
     /// A wheel over a frame that has no room for it: the document around it
     /// scrolls instead. Never for the shell.
-    WheelPassed { dx: f32, dy: f32 },
+    WheelPassed {
+        dx: f32,
+        dy: f32,
+    },
     /// A frame's answer to [`EngineCommand::FrameDrag`]: what a drop there
     /// would do. For the document around it, never the shell.
     DragOperation(crate::script::DragOperation),

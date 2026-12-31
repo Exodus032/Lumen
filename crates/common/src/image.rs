@@ -806,6 +806,24 @@ pub trait VectorImage: Send + Sync {
         None
     }
 
+    /// Where [`Self::render`] shows something else than that of `older`, in px
+    /// of the viewport (antialiasing reaches 2 px further); `None`: not
+    /// known.
+    fn changed_since(
+        &self,
+        older: &dyn VectorImage,
+        width: f32,
+        height: f32,
+    ) -> Option<Vec<crate::geom::Rect>> {
+        let _ = (older, width, height);
+        None
+    }
+
+    /// This image as its own type, for [`Self::changed_since`].
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Approximate bytes held by the parsed image.
     fn byte_size(&self) -> usize;
 

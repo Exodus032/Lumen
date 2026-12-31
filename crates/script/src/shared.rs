@@ -31,8 +31,9 @@ use crate::worker::PageEvent;
 pub(crate) const CONSOLE_PER_SECOND: u32 = 100;
 /// Longest console message in bytes.
 pub(crate) const CONSOLE_MAX_BYTES: usize = 4096;
-/// Concurrent network helper threads per context.
-pub(crate) const MAX_PARALLEL_FETCHES: usize = 6;
+/// Concurrent network helper threads per context, which mostly wait. (Servers
+/// without HTTP/2 get no more than six connections: the fetcher sees to that.)
+pub(crate) const MAX_PARALLEL_FETCHES: usize = 32;
 /// Poll interval while network requests are in flight.
 pub(crate) const NET_POLL: Duration = Duration::from_millis(10);
 /// Poll interval while a media player is loading/playing/seeking.
@@ -313,6 +314,11 @@ impl crate::webgl::Host for Rc<Shared> {
     }
 
     fn painted(&self) {}
+
+    fn arrival_notice(&self) -> crate::webgl::Notices {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.arrival_notice(realm))
+    }
 }
 
 /// One live WebSocket (the thread is owned by lumen-net).
@@ -876,6 +882,8 @@ pub(crate) struct Shared {
     /// owned by the page instead.
     pub canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
     pub next_body: Cell<u32>,
+    /// The `style` attributes script wrote last.
+    pub inline_styles: RefCell<crate::inline_style::InlineStyles>,
     /// `blob:` URLs created by script: URL → (content type, bytes).
     pub blobs: RefCell<HashMap<String, (String, Vec<u8>)>>,
     console: RefCell<ConsoleLimiter>,
@@ -967,6 +975,8 @@ pub(crate) struct Shared {
     pub imported: RefCell<HashSet<String>>,
     /// Module sources fetched ahead of the loader (`modprefetch.rs`).
     pub module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
+    /// `import()`s whose modules are on their way, oldest first.
+    pub imports: RefCell<VecDeque<crate::imports::Waiting>>,
     pub rejections: Rc<RefCell<Rejections>>,
     pub trusted: crate::trusted::State,
     /// What `eval` asks before it evaluates a string.
@@ -975,7 +985,7 @@ pub(crate) struct Shared {
     /// them too. Empty without a content security policy.
     pub module_nonces: RefCell<HashMap<String, String>>,
     /// The merged import map (`<script type="importmap">`).
-    pub import_map: RefCell<crate::importmap::ImportMap>,
+    pub import_map: RefCell<Arc<crate::importmap::ImportMap>>,
     /// One source copy per script compiled without function source.
     pub stripped: RefCell<StrippedSources>,
     /// URLs of classic scripts with muted errors (see `muted.rs`):
@@ -1196,6 +1206,7 @@ impl Shared {
             bodies: RefCell::new(HashMap::new()),
             canvas_handles: Rc::default(),
             next_body: Cell::new(1),
+            inline_styles: RefCell::default(),
             blobs: RefCell::new(HashMap::new()),
             console: RefCell::new(ConsoleLimiter {
                 window: None,
@@ -1247,6 +1258,7 @@ impl Shared {
             modules: RefCell::new(HashSet::new()),
             imported: RefCell::new(HashSet::new()),
             module_prefetch: Arc::default(),
+            imports: RefCell::default(),
             rejections: Rc::new(RefCell::new(Vec::new())),
             trusted: Default::default(),
             gate: Rc::default(),
@@ -1458,7 +1470,8 @@ impl Shared {
         // (Dropping one can run code that asks for these.)
         let element = self.frame_element.borrow_mut().take();
         let rejections = std::mem::take(&mut *self.rejections.borrow_mut());
-        drop((element, rejections));
+        let imports = std::mem::take(&mut *self.imports.borrow_mut());
+        drop((element, rejections, imports));
         // (The windows of its frames, which go with it.)
         let frames = std::mem::take(&mut *self.frames.borrow_mut());
         if !frames.is_empty() {

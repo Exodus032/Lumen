@@ -11,6 +11,7 @@ use lumen_common::Error;
 
 use crate::convert::{Crop, FrameData, Nv12Frame};
 use crate::mp4::Colour;
+use crate::reduce::{Reducer, Rows, Shape, Sum, add_pairs, add_row};
 
 /// Largest picture: that of level 5.2.
 const MAX_PIXELS: u32 = 4096 * 2304;
@@ -23,6 +24,8 @@ enum Job {
         data: Vec<u8>,
         pts: f64,
         dur: f64,
+        /// How many times smaller its frames are wanted.
+        shrink: u32,
     },
     /// The bytes of a frame that was shown.
     Reuse(Vec<u8>),
@@ -34,14 +37,9 @@ enum Report {
     Done(Result<(), Error>),
 }
 
-/// A picture as NV12 or P010 in rows of an even width.
 struct Frame {
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
-    deep: bool,
-    pts: f64,
-    dur: f64,
+    /// NV12 or P010 in rows of an even width.
+    picture: Nv12Frame,
     colour: Colour,
 }
 
@@ -53,6 +51,7 @@ pub struct Av1Decoder {
     /// No more samples come: wait for the last ones.
     draining: bool,
     colour: Colour,
+    shrink: u32,
 }
 
 impl Av1Decoder {
@@ -69,7 +68,13 @@ impl Av1Decoder {
             under_way: 0,
             draining: false,
             colour: Colour::default(),
+            shrink: 1,
         })
+    }
+
+    /// The frames of the next samples are shown so many times smaller.
+    pub fn show_at(&mut self, shrink: u32) {
+        self.shrink = shrink;
     }
 
     pub fn takes_more(&self) -> bool {
@@ -81,7 +86,12 @@ impl Av1Decoder {
         self.under_way += 1;
         self.draining = false;
         self.jobs
-            .send(Job::Sample { data, pts, dur })
+            .send(Job::Sample {
+                data,
+                pts,
+                dur,
+                shrink: self.shrink,
+            })
             .map_err(|_| gone())
     }
 
@@ -101,23 +111,7 @@ impl Av1Decoder {
             match report {
                 Report::Frame(frame) => {
                     self.colour = frame.colour;
-                    return Ok(Some(Nv12Frame {
-                        width: frame.width,
-                        height: frame.height.next_multiple_of(2),
-                        stride: frame.width.next_multiple_of(2) as usize
-                            * (1 + usize::from(frame.deep)),
-                        deep: frame.deep,
-                        crop: Crop {
-                            x: 0,
-                            y: 0,
-                            width: frame.width,
-                            height: frame.height,
-                        },
-                        data: frame.data.into(),
-                        pts: frame.pts,
-                        dur: frame.dur,
-                        reduced: None,
-                    }));
+                    return Ok(Some(frame.picture));
                 }
                 Report::Done(result) => {
                     self.under_way -= 1;
@@ -156,16 +150,22 @@ fn run(jobs: &Receiver<Job>, reports: &Sender<Report>) {
         all_layers: false,
     };
     let mut decoder = Decoder::new(&settings);
-    let mut spare = Vec::new();
+    let mut spare = Reducer::default();
     while let Ok(job) = jobs.recv() {
         let result = match (job, &mut decoder) {
             (Job::Reuse(data), _) => {
-                spare = data;
+                spare.spare = data;
                 continue;
             }
-            (Job::Sample { data, pts, dur }, Ok(decoder)) => {
-                decode(decoder, &data, (pts, dur), &mut spare, reports)
-            }
+            (
+                Job::Sample {
+                    data,
+                    pts,
+                    dur,
+                    shrink,
+                },
+                Ok(decoder),
+            ) => decode(decoder, &data, (pts, dur), shrink, &mut spare, reports),
             (Job::Sample { .. }, Err(error)) => Err(error.clone()),
         };
         if reports.send(Report::Done(result)).is_err() {
@@ -178,7 +178,8 @@ fn decode(
     decoder: &mut Decoder,
     data: &[u8],
     (pts, dur): (f64, f64),
-    spare: &mut Vec<u8>,
+    shrink: u32,
+    spare: &mut Reducer,
     reports: &Sender<Report>,
 ) -> Result<(), Error> {
     decoder.push(data, micros(pts), micros(dur))?;
@@ -186,17 +187,12 @@ fn decode(
         let stated = picture.colour;
         let codes = [stated.primaries, stated.transfer, stated.matrix];
         let colour = Colour::from_codes(codes, Some(stated.full_range));
-        let mut data = std::mem::take(spare);
-        to_nv12(&picture, &mut data);
-        let frame = Frame {
-            data,
-            width: picture.width,
-            height: picture.height,
-            deep: picture.depth > 8,
+        let picture = Nv12Frame {
             pts: picture.time as f64 / 1e6,
             dur: picture.duration as f64 / 1e6,
-            colour,
+            ..frame_of(&picture, shrink, spare)
         };
+        let frame = Frame { picture, colour };
         if reports.send(Report::Frame(frame)).is_err() {
             break;
         }
@@ -208,36 +204,87 @@ fn micros(seconds: f64) -> i64 {
     (seconds * 1e6).round() as i64
 }
 
+/// `picture`, `shrink` times smaller if it is of the usual kind.
+fn frame_of(picture: &Picture, shrink: u32, spare: &mut Reducer) -> Nv12Frame {
+    let crop = Crop {
+        x: 0,
+        y: 0,
+        width: picture.width,
+        height: picture.height,
+    };
+    let deep = picture.depth > 8;
+    if shrink > 1 && !deep && picture.layout == Layout::Yuv420 {
+        let shape = Shape {
+            width: picture.width,
+            height: picture.height,
+            crop,
+            deep,
+        };
+        return spare.reduce(&Planes(picture), shape, shrink);
+    }
+    let mut data = std::mem::take(&mut spare.spare);
+    to_nv12(picture, &mut data);
+    Nv12Frame {
+        width: picture.width,
+        height: picture.height.next_multiple_of(2),
+        stride: picture.width.next_multiple_of(2) as usize * (1 + usize::from(deep)),
+        deep,
+        crop,
+        data: data.into(),
+        ..Nv12Frame::default()
+    }
+}
+
+/// The three planes of a 4:2:0 picture of 8 bits.
+struct Planes<'a>(&'a Picture);
+
+impl Rows for Planes<'_> {
+    fn luma<T: Sum>(&self, y: usize, sums: &mut [T]) {
+        if let Some(plane) = self.0.plane(0) {
+            add_row(sums, plane.row(y as u32));
+        }
+    }
+
+    fn chroma<T: Sum>(&self, y: usize, sums: &mut [T]) {
+        if let (Some(blue), Some(red)) = (self.0.plane(1), self.0.plane(2)) {
+            add_pairs(sums, blue.row(y as u32), red.row(y as u32));
+        }
+    }
+}
+
 /// 4:2:0 in rows of an even width, as NV12 or, above 8 bits, as P010.
 fn to_nv12(picture: &Picture, out: &mut Vec<u8>) {
     let deep = picture.depth > 8;
     let (width, bytes) = (picture.width as usize, 1 + usize::from(deep));
-    let even = width.next_multiple_of(2);
-    let row_bytes = even * bytes;
-    out.clear();
-    out.reserve_exact(row_bytes * picture.height.next_multiple_of(2) as usize * 3 / 2);
+    let row_bytes = width.next_multiple_of(2) * bytes;
+    let rows = picture.height.next_multiple_of(2);
+    // (Of the last frame everything is overwritten.)
+    let size = row_bytes * rows as usize * 3 / 2;
+    out.reserve_exact(size.saturating_sub(out.len()));
+    out.resize(size, 0);
+    let (light, chroma) = out.split_at_mut(row_bytes * rows as usize);
     // Into the upper bits.
     let shift = 16 - u32::from(picture.depth.clamp(9, 16));
-    let raise = |two: &[u8; 2]| (u16::from_le_bytes(*two) << shift).to_le_bytes();
+    let raise = |two: [u8; 2]| (u16::from_le_bytes(two) << shift).to_le_bytes();
     let luma = picture.plane(0).expect("every picture has luma");
-    for y in 0..picture.height.next_multiple_of(2) {
-        let row = &luma.row(y.min(picture.height - 1))[..width * bytes];
+    for (to, y) in light.chunks_exact_mut(row_bytes).zip(0..) {
+        let from = &luma.row(y.min(picture.height - 1))[..width * bytes];
+        let (row, beside) = to.split_at_mut(from.len());
         if deep {
-            out.extend(row.as_chunks::<2>().0.iter().flat_map(raise));
+            let pairs = row.as_chunks_mut::<2>().0.iter_mut();
+            pairs
+                .zip(from.as_chunks::<2>().0)
+                .for_each(|(to, from)| *to = raise(*from));
         } else {
-            out.extend_from_slice(row);
+            row.copy_from_slice(from);
         }
-        if width < even {
-            out.extend_from_within(out.len() - bytes..);
-        }
+        beside.copy_from_slice(&row[row.len() - beside.len()..]);
     }
     let Some((blue, red)) = picture.plane(1).zip(picture.plane(2)) else {
-        let rows = picture.height.div_ceil(2) as usize;
         if deep {
-            let middle = std::iter::repeat_n(0x8000u16.to_le_bytes(), even * rows);
-            out.extend(middle.flatten());
+            chroma.as_chunks_mut::<2>().0.fill(0x8000u16.to_le_bytes());
         } else {
-            out.resize(out.len() + row_bytes * rows, 128);
+            chroma.fill(128);
         }
         return;
     };
@@ -247,15 +294,23 @@ fn to_nv12(picture: &Picture, out: &mut Vec<u8>) {
         Layout::Yuv422 => (1, 2),
         Layout::Yuv420 | Layout::Gray => (1, 1),
     };
-    for y in 0..picture.height.div_ceil(2) {
-        let rows = (blue.row(y * down), red.row(y * down));
+    for (to, y) in chroma.chunks_exact_mut(row_bytes).zip(0..) {
+        let (blue, red) = (blue.row(y * down), red.row(y * down));
         if deep {
-            let (blue, red) = (rows.0.as_chunks::<2>().0, rows.1.as_chunks::<2>().0);
-            let pairs = blue.iter().zip(red).step_by(across).take(even / 2);
-            out.extend(pairs.flat_map(|(u, v)| [raise(u), raise(v)]).flatten());
+            let samples = blue.as_chunks::<2>().0.iter().zip(red.as_chunks::<2>().0);
+            let to = to.as_chunks_mut::<4>().0.iter_mut();
+            for (to, (u, v)) in to.zip(samples.step_by(across)) {
+                let ([a, b], [c, d]) = (raise(*u), raise(*v));
+                *to = [a, b, c, d];
+            }
+        } else if across == 1 {
+            let to = to.as_chunks_mut::<2>().0.iter_mut();
+            to.zip(blue.iter().zip(red))
+                .for_each(|(to, (u, v))| *to = [*u, *v]);
         } else {
-            let pairs = rows.0.iter().zip(rows.1).step_by(across).take(even / 2);
-            out.extend(pairs.flat_map(|(u, v)| [*u, *v]));
+            let to = to.as_chunks_mut::<2>().0.iter_mut();
+            let samples = blue.iter().zip(red).step_by(across);
+            to.zip(samples).for_each(|(to, (u, v))| *to = [*u, *v]);
         }
     }
 }

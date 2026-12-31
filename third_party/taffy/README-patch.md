@@ -77,3 +77,20 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
 - `src/compute/block.rs` (`generate_item_list`): the list of children has its
   size from the start (long lists of large items were copied again and again
   while they grew).
+- Sizes from contents: `block.rs` resolves the percentages of a container's
+  items again once its width is found from them; `flexbox.rs` measures growing
+  and clipped items of a row by their contents (`content_based_main_size`),
+  takes no percentages of a height the row got from its contents, no
+  `max-height` for the height of a stretched item, and does not shrink an item
+  below what `aspect-ratio` makes of its cross size.
+- `Style::item_static_align`: where `text-align` starts the empty line an
+  absolutely positioned inline-level box is alone on.
+- `src/compute/grid/track_sizing.rs`: `fit-content()` tracks as in Chromium.
+  A limit of zero is a growth limit too (it stayed infinite), an item's
+  min-content size does not raise it, and space beyond the limits for minimum
+  contributions is shared with the other intrinsic tracks (lichess.org's
+  lobby).
+- `src/compute/grid/mod.rs`: percentage heights resolve against the height of
+  a grid with a single `auto` row while its columns are sized, as after the
+  re-run, which a request for the size alone does not get to (the logo in
+  bbc.com's news heading made its box 0 px wide).

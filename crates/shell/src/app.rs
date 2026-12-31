@@ -17,7 +17,7 @@ use lumen_common::forms::SelectedFile;
 use lumen_common::prefs::EnginePrefs;
 
 use lumen_common::display::{DisplayItem, DisplayList, FrameBufferMut, RasterParams, Rasterizer};
-use lumen_common::msg::{self, EngineEvent, InputEvent, Modifiers, MouseButton, TabId};
+use lumen_common::msg::{self, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId};
 use lumen_common::net::Initiator;
 use lumen_common::style::{Color, ColorScheme, Cursor};
 use lumen_common::text::TextSystem;
@@ -38,7 +38,7 @@ use crate::chrome::{
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
-use crate::damage::{Live, PageShown, list_damage, page_regions};
+use crate::damage::{Changed, Live, Movers, PageShown, changes, page_regions, uncover};
 use crate::dialog::{Dialog, DialogInput};
 use crate::downloads::{
     self, BubbleHit, BubbleLayout, Download, DownloadEvent, DownloadState, Downloads,
@@ -401,8 +401,12 @@ struct App {
     page_shown: Option<(Arc<DisplayList>, PageShown)>,
     /// Whose page that is.
     page_of: Option<TabId>,
+    /// What was drawn over it then, in device px.
+    covered: Vec<PxRect>,
     /// What its videos, animated images and frames showed then.
     live_shown: Live,
+    /// What keeps changing in the page as last drawn.
+    movers: Movers,
     /// `LUMEN_TRACE_FRAMES`: per-key latency report on stderr.
     trace: Option<FrameTrace>,
     /// Blink state of the active tab's caret.
@@ -643,7 +647,9 @@ impl App {
             overlay_on_chrome: false,
             page_shown: None,
             page_of: None,
+            covered: Vec::new(),
             live_shown: Live::default(),
+            movers: Movers::default(),
             trace: std::env::var_os("LUMEN_TRACE_FRAMES").map(|_| FrameTrace::default()),
             caret: Caret::default(),
             overlay: Overlay::default(),
@@ -1421,7 +1427,7 @@ impl App {
         if self.tabs.active().is_some_and(|t| t.is_loading()) {
             self.tabs.stop();
         } else {
-            self.tabs.reload();
+            self.tabs.reload(LoadKind::Reload);
         }
         self.request_redraw();
     }
@@ -3590,7 +3596,8 @@ impl App {
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.tabs.active_index()),
             Action::FocusOmnibox => self.focus_omnibox(),
-            Action::Reload => self.reload(),
+            Action::Reload => self.reload(LoadKind::Reload),
+            Action::HardReload => self.reload(LoadKind::HardReload),
             Action::ActivateTab(i) => self.activate(i),
             Action::ActivateLastTab => self.activate(self.tabs.tabs().len().saturating_sub(1)),
             Action::CycleTab { forward } => self.cycle_tab(forward),
@@ -3674,8 +3681,8 @@ impl App {
         }
     }
 
-    fn reload(&mut self) {
-        self.tabs.reload();
+    fn reload(&mut self, kind: LoadKind) {
+        self.tabs.reload(kind);
         self.request_redraw();
     }
 
@@ -4379,35 +4386,82 @@ impl App {
                 .and_then(|t| t.hovered_link())
                 .map(|link| link.as_str())
                 .or(self.message.as_ref().map(|(text, _)| text.as_str()));
+            let notice = notice.map(|tab| {
+                chrome::build_page_notice(
+                    tab.display_title(),
+                    tab.url().as_str(),
+                    self.js_enabled,
+                    page_rect,
+                    &*self.text,
+                    &self.theme,
+                    &self.fonts,
+                )
+            });
+            let status = status.map(|status| {
+                chrome::build_status_bubble(
+                    status,
+                    page_rect,
+                    &*self.text,
+                    &self.theme,
+                    &self.fonts,
+                )
+            });
+            let dialog = dialog_layout.as_ref().zip(self.tabs.dialog());
+            let dialog = dialog.map(|(layout, dialog)| {
+                let focused = !self.omnibox.is_focused();
+                let list = chrome::build_dialog(
+                    layout,
+                    dialog,
+                    focused,
+                    &*self.text,
+                    &self.theme,
+                    &self.fonts,
+                );
+                (list, layout.rect)
+            });
+            // Validation bubble, select list and IME composition, then the
+            // tab-modal dialog on top of everything in the page area. Each
+            // fills its rectangle.
+            let over: Vec<&(DisplayList, Rect)> = notice
+                .iter()
+                .chain(status.iter())
+                .chain(bubble.iter())
+                .chain(find.iter())
+                .chain(zoom_bubble.iter())
+                .chain(prompt.iter())
+                .chain(autofill.iter())
+                .chain(downloads_bubble.iter())
+                .chain(popup.iter())
+                .chain(picker.iter())
+                .chain(share.iter())
+                .chain(preedit.iter())
+                .chain(menu.iter())
+                .chain(dialog.iter())
+                .collect();
             let shown = PageShown {
                 scroll,
                 scale: page_scale,
                 dest,
-                overlays: notice.is_some()
-                    || status.is_some()
-                    || bubble.is_some()
-                    || popup.is_some()
-                    || picker.is_some()
-                    || share.is_some()
-                    || menu.is_some()
-                    || find.is_some()
-                    || zoom_bubble.is_some()
-                    || prompt.is_some()
-                    || !autofill.is_empty()
-                    || downloads_bubble.is_some()
-                    || preedit.is_some()
-                    || dialog_layout.is_some(),
+                overlays: !over.is_empty(),
             };
+            let covered: Vec<PxRect> = over
+                .iter()
+                .filter_map(|(_, rect)| shown.covered(rect, scale))
+                .collect();
             let now = Instant::now();
+            let mut changed = None;
             let regions = match (&self.page_shown, frame) {
                 (Some((old_list, old)), Some((new_list, _)))
-                    if plan == Redraw::Page && *old == shown && !shown.overlays =>
+                    if plan == Redraw::Page && old.same_place(&shown) =>
                 {
-                    let mut changed = self.live_shown.damage(list, now);
+                    let items = changed.insert(Changed::default());
+                    let mut damage = self.live_shown.damage(list, now, items);
                     if !Arc::ptr_eq(old_list, new_list) {
-                        changed = changed.and(list_damage(old_list, new_list));
+                        damage = damage.and(changes(old_list, new_list, items));
                     }
-                    page_regions(&changed, list, &shown)
+                    let mut regions = page_regions(&damage, list, &shown);
+                    uncover(&mut regions, &self.covered, &covered);
+                    regions
                 }
                 _ => vec![dest],
             };
@@ -4422,86 +4476,52 @@ impl App {
                 height: h,
                 pixels: &mut buffer,
             };
-            for r in regions {
-                let params = RasterParams {
-                    dest: Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32),
-                    scroll: Point::new(
-                        scroll.x + (r.x - dest.x) as f32 / page_scale,
-                        scroll.y + (r.y - dest.y) as f32 / page_scale,
-                    ),
-                    scale: page_scale,
-                    fixed_offset: Point::new(
-                        (r.x - dest.x) as f32 / page_scale,
-                        (r.y - dest.y) as f32 / page_scale,
-                    ),
-                };
-                let counted = lumen_common::tally::start();
-                self.rasterizer
-                    .rasterize(list, &*self.text, &mut target, &params);
-                lumen_common::tally::add(counted, 1, || {
-                    format!("raster {}x{} at {},{}", r.w, r.h, r.x, r.y)
-                });
-                damage.push(r);
+            let px = |r: &PxRect| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+            let page = RasterParams {
+                dest: px(&dest),
+                scroll,
+                scale: page_scale,
+                fixed_offset: Point::ZERO,
+            };
+            let counted = lumen_common::tally::start();
+            match changed {
+                Some(changed) => {
+                    let areas: Vec<Rect> = regions.iter().map(px).collect();
+                    let moving = self.movers.step(changed, now);
+                    self.rasterizer.rasterize_moving(
+                        list,
+                        &*self.text,
+                        &mut target,
+                        &page,
+                        &areas,
+                        &moving,
+                    );
+                }
+                None => {
+                    self.movers.clear();
+                    self.rasterizer.rest();
+                    self.rasterizer
+                        .rasterize(list, &*self.text, &mut target, &page);
+                }
             }
+            lumen_common::tally::add(counted, regions.len() as u64, || {
+                let parts: Vec<String> = regions
+                    .iter()
+                    .map(|r| format!("{}x{} at {},{}", r.w, r.h, r.x, r.y))
+                    .collect();
+                format!("raster {}", parts.join(" + "))
+            });
+            damage.extend(regions);
+            damage.extend(&covered);
+            self.covered = covered;
             self.page_shown = frame.map(|(l, _)| (Arc::clone(l), shown));
             self.page_of = active.map(|t| t.id());
             self.live_shown = Live::of(list, now);
             let raster = |target: &mut FrameBufferMut<'_>, list: &DisplayList, rect: Rect| {
                 draw_at(&*self.rasterizer, &*self.text, target, list, rect, scale);
             };
-            if let Some(tab) = notice {
-                let (list, rect) = chrome::build_page_notice(
-                    tab.display_title(),
-                    tab.url().as_str(),
-                    self.js_enabled,
-                    page_rect,
-                    &*self.text,
-                    &self.theme,
-                    &self.fonts,
-                );
-                raster(&mut target, &list, rect);
-            }
-
-            // Status bubble.
-            if let Some(status) = status {
-                let (list, rect) = chrome::build_status_bubble(
-                    status,
-                    page_rect,
-                    &*self.text,
-                    &self.theme,
-                    &self.fonts,
-                );
-                raster(&mut target, &list, rect);
-            }
-
-            // Validation bubble, select list and IME composition, then the
-            // tab-modal dialog on top of everything in the page area.
-            for (list, rect) in bubble
-                .iter()
-                .chain(find.iter())
-                .chain(zoom_bubble.iter())
-                .chain(prompt.iter())
-                .chain(autofill.iter())
-                .chain(downloads_bubble.iter())
-                .chain(popup.iter())
-                .chain(picker.iter())
-                .chain(share.iter())
-                .chain(preedit.iter())
-                .chain(menu.iter())
-            {
+            for (list, rect) in over {
                 raster(&mut target, list, *rect);
-            }
-            if let (Some(dl), Some(dialog)) = (&dialog_layout, self.tabs.dialog()) {
-                let focused = !self.omnibox.is_focused();
-                let list = chrome::build_dialog(
-                    dl,
-                    dialog,
-                    focused,
-                    &*self.text,
-                    &self.theme,
-                    &self.fonts,
-                );
-                raster(&mut target, &list, dl.rect);
             }
         } else {
             self.overlay.forget();
@@ -4890,12 +4910,18 @@ impl App {
         if image_due {
             self.request_page_redraw();
         }
+        // The pictures kept while something moves go once nothing does.
+        if self.movers.until().is_some_and(|t| t <= now) {
+            self.movers.clear();
+            self.rasterizer.rest();
+        }
         let tick = self.as_tabs_close(|tabs| tabs.tick(now));
         let drag = self.drive_resize_drag(now);
         let os_drag = self.flush_os_drop(now);
         [
             tick,
             image_next,
+            self.movers.until(),
             self.caret.next_toggle(now),
             self.tabs.bubble().map(|b| b.deadline()),
             self.zoom_bubble,

@@ -34,7 +34,7 @@ const ignore = promise => { then(promise, undefined, () => {}); };
 // ---------------------------------------------------------------------------
 const TICKET = 32;
 const U8 = P.U8;
-const DOMEx = G.DOMException;
+const DOMEx = I.ours.DOMException;
 const brand = (f, v) => { try { apply(f, v, []); return true; } catch (_) { return false; } };
 const isBuffer = v => brand(brands.ArrayBuffer, v);
 const UNCLONEABLE = { __proto__: null, Promise: 1, WeakMap: 1, WeakSet: 1, WeakRef: 1, FinalizationRegistry: 1, Generator: 1, AsyncGenerator: 1, GeneratorFunction: 1, Window: 1 };
@@ -136,6 +136,10 @@ function clone(value, transfer, where, source, many) {
   const fail = (message, name = 'DataCloneError') => { throw domErr(name, `Failed to execute ${where}: ${message}`); };
   const cannot = what => fail(`${what} could not be cloned.`);
   const list = transferList(transfer, where);
+  if (!list.length) {
+    const plain = W.plainWire(value);
+    if (plain !== undefined) return 'P|;' + plain;
+  }
   // Transferred object -> its wire form (`null`: as a clone of it).
   const moved = newMap();
   const commits = [], undo = [];
@@ -372,7 +376,8 @@ function deserialize(text, ports) {
       default: throw new P.Error('invalid clone data');
     }
   };
-  return de(parse(text));
+  const wire = parse(text), plain = W.plainRead(wire);
+  return plain === undefined ? de(wire) : plain;
 }
 // A message: `P`, the tickets of its transferred ports, `|`, its other
 // tickets, `;` and the wire form.
@@ -390,11 +395,17 @@ function unpack(packed) {
 const CLONE = "'structuredClone' on 'Window'";
 I.serialize = value => wireOf(clone(value, undefined, CLONE, null, true));
 I.deserialize = text => deserialize(text, newMap());
+// A copy of plain data; `undefined` for anything else.
+I.plainClone = value => W.plainClone(value);
 I.packMessage = pack;
 I.unpackMessage = unpack;
 // `value` for this very realm. `wanted: false`: transferred all the same, but
 // received by nobody.
 I.cloneMessage = (value, transfer, where, wanted) => {
+  if (wanted && (transfer === undefined || transfer === null)) {
+    const data = W.plainClone(value);
+    if (data !== undefined) return { data, ports: freeze([]) };
+  }
   const packed = pack(value, transfer, where, null);
   // (Whatever was claimed is out of its reach.)
   try { return wanted ? unpack(packed) : null; } finally { W.discard(packed); }

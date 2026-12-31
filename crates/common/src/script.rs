@@ -205,7 +205,7 @@ pub enum NavigateResult {
     KeepScroll,
 }
 
-use crate::canvas::CanvasImage;
+use crate::canvas::ElementImage;
 use crate::dom::{Document, NodeId};
 use crate::forms::{TextSelection, Validity};
 use crate::geom::{Point, Rect, Size};
@@ -841,7 +841,8 @@ pub trait ScriptHost {
     fn viewport(&self) -> ViewportInfo;
 
     /// A frame's viewport follows its box in the parent document, which script
-    /// may just have changed ([`Self::viewport`] is asked next).
+    /// may just have changed, and the scroll position what a layout moves
+    /// ([`Self::viewport`] is asked next).
     fn settle_viewport(&mut self) {}
 
     /// How this document came; `None` in hosts that do not load it.
@@ -1166,7 +1167,7 @@ pub trait ScriptHost {
     /// Decoded pixels of an `<img>` or the current frame of a `<video>`
     /// (`drawImage`, `createPattern`, `createImageBitmap`): premultiplied
     /// RGBA8, `None` while not loaded. Default: no pixels (test hosts).
-    fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<ElementImage> {
         let _ = element;
         None
     }
@@ -1239,6 +1240,21 @@ pub trait ScriptHost {
     fn set_control_value(&mut self, element: NodeId, value: &str) -> bool {
         let _ = (element, value);
         false
+    }
+
+    /// Edit the text of a text control as the user does (`command`: an
+    /// `inputType`; `text`: what is inserted), without events. `false`:
+    /// nothing changed.
+    fn edit_control(&mut self, element: NodeId, command: &str, text: &str) -> bool {
+        let _ = (element, command, text);
+        false
+    }
+
+    /// Whether the user may edit the text of `element`, undo its last edit
+    /// and redo an undone one.
+    fn control_edits(&mut self, element: NodeId) -> [bool; 3] {
+        let _ = element;
+        [false; 3]
     }
 
     /// Set checkedness of a checkbox/radio (dirty; unchecks the rest of a
@@ -1800,6 +1816,11 @@ impl DomEvent {
     }
 }
 
+/// Starts fetching what the module script with this source, URL and nonce
+/// imports (once, however often it is asked), from any thread; without a
+/// source also the module itself.
+pub type ImportFetcher = Arc<dyn Fn(Option<&str>, &Url, &str) + Send + Sync>;
+
 /// One JS realm bound to one document. Implemented by `lumen-script`.
 ///
 /// Script errors never surface as Rust errors: uncaught exceptions are
@@ -1849,6 +1870,12 @@ pub trait ScriptContext {
     /// nothing (HTML "muted errors": the response was opaque).
     fn mute_script(&mut self, url: &Url);
 
+    /// The parser got further, and `nodes` (by number) came into view
+    /// ([`Document::parser_moves`](crate::dom::Document::parser_moves)).
+    fn parser_moved(&mut self, nodes: std::ops::Range<usize>) {
+        let _ = nodes;
+    }
+
     /// Evaluate `source` in the main realm and return the JSON string of its
     /// completion value (test automation, `LUMEN_AUTOMATION=1`). Errors are
     /// the exception message. The default: scripting is unavailable.
@@ -1857,11 +1884,24 @@ pub trait ScriptContext {
         Err("JavaScript is disabled".to_owned())
     }
 
-    /// Run a module script (`<script type=module>`); static imports are
-    /// fetched synchronously through the fetcher (`Destination::Script`),
-    /// dynamic `import()` asynchronously. `false`: one of the former could
+    /// Whether all that the module script `source` imports statically is
+    /// there; else it is fetched, and the host's waker called as it arrives.
+    fn module_ready(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
+        let _ = (source, url, element);
+        true
+    }
+
+    /// Run a module script (`<script type=module>`); static imports that are
+    /// not there yet ([`Self::module_ready`]) are fetched synchronously
+    /// through the fetcher (`Destination::Script`). `false`: one of the former could
     /// not be loaded, so nothing ran.
     fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool;
+
+    /// What fetches ahead the imports of module scripts that are going to
+    /// run, by the import maps there are now.
+    fn import_fetcher(&self) -> Option<ImportFetcher> {
+        None
+    }
 
     /// Evaluate a `javascript:` URL activated by the user (link click).
     fn run_javascript_url(&mut self, url: &Url);

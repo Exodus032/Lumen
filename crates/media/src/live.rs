@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lumen_common::image::ImageRef;
 use lumen_common::media::{
     AppendError, AppendResult, AudioSink, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPart,
-    MediaPlayer, PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface,
+    MediaPlayer, PictureTarget, PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface,
     VideoSurfaceRef,
 };
 use lumen_common::tracks::{
@@ -100,6 +100,15 @@ impl VideoSurface for LiveSurface {
     fn current_frame(&self) -> Option<ImageRef> {
         self.convert();
         self.shown.current_frame()
+    }
+
+    fn has_frame(&self) -> bool {
+        self.shown.has_frame() || lock(&self.waiting).is_some()
+    }
+
+    fn draw(&self, to: &mut PictureTarget<'_>) -> bool {
+        self.convert();
+        self.shown.draw(to)
     }
 
     fn serial(&self) -> u64 {
@@ -242,6 +251,14 @@ struct SurfaceOf(Arc<Shared>);
 impl VideoSurface for SurfaceOf {
     fn current_frame(&self) -> Option<ImageRef> {
         self.0.surface.current_frame()
+    }
+
+    fn has_frame(&self) -> bool {
+        self.0.surface.has_frame()
+    }
+
+    fn draw(&self, to: &mut PictureTarget<'_>) -> bool {
+        self.0.surface.draw(to)
     }
 
     fn serial(&self) -> u64 {

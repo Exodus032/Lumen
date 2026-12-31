@@ -103,6 +103,25 @@ fn is_extra_chrome_host(host: &str) -> bool {
     EXTRA.iter().any(|d| host_in_domain(host, d))
 }
 
+/// Chrome's `Accept` for navigations (documents and frames).
+const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,\
+     image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+
+/// `Accept` header value per destination: Chrome's values, except Lumen's
+/// own (shorter) document list for non-Chrome-UA hosts and no JPEG XL in
+/// image requests (Lumen cannot decode it, and CDNs negotiate on it).
+pub fn accept_for(destination: Destination, url: &Url) -> &'static str {
+    match destination {
+        Destination::Document | Destination::Frame if uses_chrome_ua(url) => CHROME_DOCUMENT_ACCEPT,
+        Destination::Document | Destination::Frame => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        }
+        Destination::Style => "text/css,*/*;q=0.1",
+        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        Destination::Script | Destination::Font | Destination::Track | Destination::Other => "*/*",
+    }
+}
+
 /// The `User-Agent` for a request to (or a document at) `url`: the single
 /// source of both the HTTP header and `navigator.userAgent`. Lumen's UA
 /// everywhere except site interventions: Google (`google.<tld>` and its
@@ -130,7 +149,11 @@ pub fn user_agent_for(url: &Url) -> &'static str {
 /// US page with its economy charts: two 11 MB gas-price JSON files
 /// processed in script, ~2.3 s each), ebay, hm.com (and its consent banner
 /// host hmgroup.com) and tesco.com (Akamai "Access Denied"), itv.com, asos.com and its asos-media.com images (the connection stalls),
-/// expedia.co.uk (bot check). Not a default: Cloudflare challenges a
+/// expedia.co.uk (bot check), instagram.com, facebook.com and netflix.com (a
+/// plainer page), bing.com (no feed) and bilibili.com (whoever
+/// names WebKit but none of its browsers is told to get a newer one). Not
+/// duckduckgo.com: html.duckduckgo.com, the default search, answers the Chrome
+/// name without results. Not a default: Cloudflare challenges a
 /// Chrome UA whose fingerprint is not quite Chrome's (chess.com, lichess.org
 /// and medium.com pass the Lumen UA but challenge the Chrome one, medium
 /// with the interactive checkbox).
@@ -153,6 +176,11 @@ const BOT_WALLED_DOMAINS: &[&str] = &[
     "asos-media.com",
     "tesco.com",
     "expedia.co.uk",
+    "bing.com",
+    "bilibili.com",
+    "instagram.com",
+    "facebook.com",
+    "netflix.com",
 ];
 
 fn is_bot_walled_host(host: &str) -> bool {
@@ -181,6 +209,21 @@ fn is_google_host(host: &str) -> bool {
     match suffix.split_once('.') {
         None => suffix == "com" || cc(suffix),
         Some((second, top)) => matches!(second, "co" | "com") && cc(top),
+    }
+}
+
+/// Whether `url` is on this computer: `localhost`, the names below it (never
+/// looked up elsewhere, RFC 6761) and the loopback addresses. Pages there are
+/// as trustworthy as over `https:`.
+pub fn on_this_computer(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let name = d.strip_suffix('.').unwrap_or(d);
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -278,10 +321,17 @@ impl Destination {
 /// Cache behaviour for one request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CacheMode {
-    /// Use the in-memory cache when the entry is fresh.
+    /// Use the cached response while it is fresh, then ask the server whether
+    /// it changed.
     #[default]
     Default,
-    /// Bypass the cache for the lookup but store the fresh response (user reload).
+    /// Use the cached response however old it is (going back in history).
+    Stored,
+    /// The same, and fail without one.
+    OnlyStored,
+    /// Ask the server whether the cached response changed (a reload).
+    Validate,
+    /// Bypass the cache for the lookup but store the fresh response.
     Reload,
     /// Neither read nor write the cache.
     NoStore,
@@ -671,8 +721,9 @@ pub struct Request {
     pub integrity: Option<Arc<Integrity>>,
     /// The request outlives the document (`sendBeacon`, `keepalive`).
     pub keepalive: bool,
-    /// The body goes to a file: it may be of any size, and is never cached.
-    pub to_file: bool,
+    /// The body is taken as it arrives (a download, a film): it may be of any
+    /// size, and is never cached.
+    pub unbounded: bool,
     /// Takes the bodies no document shows.
     pub divert: Option<Divert>,
     /// The developer tools follow it.
@@ -799,7 +850,7 @@ impl Request {
             checks: Vec::new(),
             integrity: None,
             keepalive: false,
-            to_file: false,
+            unbounded: false,
             divert: None,
             watch: None,
         }
@@ -1430,6 +1481,11 @@ mod tests {
             "https://www.nytimes.com/",
             "https://www.cnn.com/",
             "https://edition.cnn.com/",
+            "https://www.bing.com/",
+            "https://www.instagram.com/",
+            "https://www.facebook.com/",
+            "https://www.netflix.com/",
+            "https://www.bilibili.com/",
         ] {
             assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");
         }

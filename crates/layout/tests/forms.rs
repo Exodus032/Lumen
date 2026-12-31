@@ -561,7 +561,7 @@ fn select_shows_checked_option_label() {
     assert_eq!(texts[0].node, Some(el(&doc, "s")));
     // Widest label ("Banana split", 12 chars) plus Chrome's 4 px start
     // padding and the arrow area.
-    let arrow = 20.0;
+    let arrow = 17.0;
     assert_eq!(f.rect.width, 12.0 * ADV + 4.0 + arrow + 8.0);
     // Without a checked option the first one is shown.
     let doc2 = doc_of(|b| {

@@ -59,6 +59,11 @@ static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| {
     minify(own("worker.js", include_str!("worker.js")))
 });
 
+#[cfg(debug_assertions)]
+pub(crate) fn prelude_text() -> &'static str {
+    &WORKER_PRELUDE_MIN
+}
+
 /// A worker runs its own QuickJS context; like tab threads (`TAB_STACK_SIZE`),
 /// reserve enough native stack for [`ScriptLimits::max_stack`] plus Rust
 /// frames (Windows reserves, it does not commit).
@@ -643,8 +648,7 @@ pub(crate) fn is_secure(url: &Url) -> bool {
         _ => None,
     };
     let url = inner.as_ref().unwrap_or(url);
-    matches!(url.scheme(), "https" | "file")
-        || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    matches!(url.scheme(), "https" | "file") || lumen_common::net::on_this_computer(url)
 }
 
 /// The origin of a worker running `url` for a client of origin `client`: a
@@ -715,6 +719,8 @@ pub(crate) struct WorkerShared {
     close_requested: Cell<bool>,
     /// A module of the worker's own graph could not be fetched.
     load_failed: RefCell<Option<String>>,
+    /// Module sources fetched ahead of the loader.
+    module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
     rejections: Rc<RefCell<crate::shared::Rejections>>,
     /// Promises handled after they were rejected without a handler.
     handled: Rc<RefCell<Vec<Persistent<Value<'static>>>>>,
@@ -813,6 +819,11 @@ impl crate::webgl::Host for Rc<WorkerShared> {
 
     fn painted(&self) {
         self.wake_page();
+    }
+
+    fn arrival_notice(&self) -> crate::webgl::Notices {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.arrival_notice(realm))
     }
 }
 
@@ -936,6 +947,7 @@ pub(crate) fn worker_main_with(
         time_origin: Instant::now(),
         close_requested: Cell::new(false),
         load_failed: RefCell::new(None),
+        module_prefetch: Arc::default(),
         rejections: Rc::new(RefCell::new(Vec::new())),
         handled: Rc::default(),
         children: RefCell::new(PageWorkers::default()),
@@ -1052,7 +1064,6 @@ pub(crate) fn worker_main_with(
         internals: Some(internals),
         timeout_reported: Cell::new(false),
         heap,
-        next_measure: Cell::new(Instant::now()),
     };
     let started = worker.shared.worklet.is_some() || worker.start(&source);
     if worker.shared.sw.is_some() {
@@ -1086,8 +1097,6 @@ struct WorkerThread {
     internals: Option<Persistent<Object<'static>>>,
     timeout_reported: Cell<bool>,
     heap: Arc<AtomicUsize>,
-    /// When `heap` may be measured again.
-    next_measure: Cell<Instant>,
 }
 
 impl WorkerThread {
@@ -1098,6 +1107,10 @@ impl WorkerThread {
         let url = self.shared.url.as_str().to_owned();
         self.entry(|ctx, i| {
             let result = if module {
+                let (shared, cx) = (&self.shared, module_fetch_context(&self.shared));
+                shared
+                    .module_prefetch
+                    .prefetch_imports(&cx, &url, source, "");
                 run_module(ctx, i, source, &url)
             } else {
                 let mut opts = EvalOptions::default();
@@ -1353,6 +1366,7 @@ impl WorkerThread {
             HubEvent::WebGlPace => {
                 self.call::<_, ()>(ctx, i, "glWake", ());
             }
+            HubEvent::WebGlShown => self.shared.wake_page(),
         }
     }
 
@@ -1506,19 +1520,11 @@ impl WorkerThread {
         });
     }
 
-    /// Publish the heap size. The engine walks every object for it, so a busy
-    /// worker spends at most a twentieth of its time here.
+    /// Publish the heap size.
     fn measure_heap(&self) {
-        let start = Instant::now();
-        if start < self.next_measure.get() {
-            return;
-        }
-        self.heap.store(
-            usize::try_from(self._runtime.memory_usage().malloc_size).unwrap_or(0)
-                + self.shared.children.borrow().heap_bytes(),
-            Ordering::Relaxed,
-        );
-        self.next_measure.set(Instant::now() + start.elapsed() * 20);
+        let own = self.context.with(|ctx| crate::realm::heap_size(&ctx));
+        let all = own + self.shared.children.borrow().heap_bytes();
+        self.heap.store(all, Ordering::Relaxed);
     }
 
     fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
@@ -1938,6 +1944,16 @@ fn fetch_import(shared: &WorkerShared, url: &Url) -> std::result::Result<(String
     Ok((script.text, script.muted))
 }
 
+fn module_fetch_context(shared: &WorkerShared) -> crate::modprefetch::FetchContext {
+    crate::modprefetch::FetchContext {
+        client: shared.client.clone(),
+        base: shared.url.clone(),
+        fetcher: shared.services.fetcher.clone(),
+        // (Workers have no import maps.)
+        map: Arc::default(),
+    }
+}
+
 /// Fetch an imported module (also `audioWorklet.addModule`): CORS applies to
 /// other origins, and the MIME type must match the import.
 pub(crate) fn fetch_module(
@@ -1957,32 +1973,15 @@ pub(crate) fn fetch_module(
             (script.text, script.mime)
         }
         _ => {
-            let request = ScriptRequest {
-                url: url.as_str().to_owned(),
-                method: "GET".to_owned(),
-                headers: Vec::new(),
-                body: None,
-                mode: Mode::Cors,
-                credentials: lumen_common::net::Credentials::SameOrigin,
-                destination: Destination::Script,
-                cache: lumen_common::net::CacheMode::Default,
-                redirect: Redirect::Follow,
-                integrity: String::new(),
-                referrer_policy: None,
-                referrer: None,
-                keepalive: false,
-            };
-            let plan = net::plan(&shared.client, &shared.url, request)?;
-            let response = net::execute(&*shared.services.fetcher, &plan)?;
-            if !(200..300).contains(&response.status) {
-                return Err(format!("HTTP status {}", response.status));
+            let cx = module_fetch_context(shared);
+            let prefetch = &shared.module_prefetch;
+            let module = prefetch
+                .take(url.as_str())
+                .unwrap_or_else(|| crate::modprefetch::fetch(&cx, url.as_str(), ""))?;
+            if !json {
+                prefetch.prefetch_imports(&cx, url.as_str(), &module.source, "");
             }
-            let mime = response
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map_or_else(String::new, |(_, v)| essence(v));
-            (script_text(&response.body), mime)
+            (module.source, module.mime)
         }
     };
     let ok = if json {
@@ -2422,12 +2421,8 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
              internals: Object<'js>,
              natives: Object<'js>|
              -> Result<Object<'js>> {
-                let part = natives::part_source(&name)
+                let source = natives::part_text(&name, &before, &after)
                     .ok_or_else(|| Exception::throw_type(&ctx, &format!("unknown part {name}")))?;
-                let source = format!(
-                    "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{}\n{after}\n}}",
-                    minify(part)
-                );
                 let part = crate::code::OwnFile {
                     name: &name,
                     id: crate::code::id_of(&source),
@@ -2650,6 +2645,16 @@ fn install_messaging<'js>(
         "isProxy",
         Function::new(ctx.clone(), |value: Value<'js>| natives::is_proxy(&value))?,
     )?;
+    for (name, plain) in [
+        ("plainWire", crate::realm::Plain::Wire),
+        ("plainClone", crate::realm::Plain::Clone),
+        ("plainRead", crate::realm::Plain::Read),
+    ] {
+        n.set(
+            name,
+            Function::new(ctx.clone(), move |value: Value<'js>| plain.run(&value))?,
+        )?;
+    }
     {
         let (hub, realm) = (hub.clone(), realm.clone());
         n.set(

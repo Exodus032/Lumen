@@ -1,28 +1,29 @@
 //! In-process loopback tests of the HTTP/3 path: a small QUIC server (rustls'
 //! server half, the packet and frame code of `quic.rs`) on 127.0.0.1 with the
-//! certificate of `h2_loopback.rs`. It acknowledges everything, never
+//! certificate of `h2_loopback.rs`. It acknowledges what it takes, never
 //! retransmits and sends no more than fits a socket buffer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::net::{CacheMode, Client, Destination, Fetcher, Request};
-use rustls::quic::{self, KeyChange, Keys, ServerConnection};
+use rustls::quic::{self, KeyChange, Keys, Secrets, ServerConnection};
 use rustls::{HandshakeKind, Side};
 
-use crate::h2_loopback::{fetcher, finishes, server_config};
+use crate::h2_loopback::{answering, fetcher, finishes, server_config};
 use crate::h3;
 use crate::quic::{
-    AckFrame, Connection, Frame, H3Request, QUIC_VERSION, Reasm, fetch, quic_suite, read_varint,
+    AckFrame, Connection, Frame, H3Request, Pool, QUIC_VERSION, Reasm, quic_suite, read_varint,
     retry_tag, write_varint,
 };
 
 const SERVER_CID: &[u8] = b"server01";
 const RETRY_CID: &[u8] = b"retry-01";
 const TOKEN: &[u8] = b"token";
+const RESET: [u8; 16] = *b"I do not know it";
 
 /// How the server behaves.
 #[derive(Clone, Copy, Default)]
@@ -34,12 +35,23 @@ struct Behaviour {
     wrong_ids: [bool; 3],
     /// Send the HEADERS before the QPACK entry they reference.
     blocked_headers: bool,
+    /// Lose the first datagram of every connection and the first packet of
+    /// every request; answer in pieces, the last one first, one twice.
+    lossy: bool,
+    /// Change the keys before every answer.
+    updates_keys: bool,
+    /// Close the connection instead of answering the request with this
+    /// number (of all requests, from 0).
+    closes: Option<fn(usize) -> bool>,
+    /// Know nothing of a connection after its first answer.
+    forgets: bool,
 }
 
 #[derive(Default)]
 struct Log {
     datagrams: usize,
     retries: usize,
+    connections: usize,
     /// The handshake kind of each connection that sent a request, and
     /// whether the request had cookies.
     requests: Vec<(HandshakeKind, bool)>,
@@ -58,10 +70,16 @@ struct ServerConn {
     crypto_in: [Reasm; 3],
     crypto_out: [u64; 3],
     level: usize,
-    request: Reasm,
-    answered: bool,
+    /// By stream; `None` once answered.
+    requests: HashMap<u64, Option<Reasm>>,
+    encoded: bool,
     client: Vec<u8>,
     peer: SocketAddr,
+    secrets: Option<Secrets>,
+    phase: bool,
+    /// Streams whose first packet was lost.
+    lost: HashSet<u64>,
+    forgotten: bool,
 }
 
 impl ServerConn {
@@ -79,6 +97,7 @@ impl ServerConn {
             None,
             frames,
             level == 0,
+            level == 2 && self.phase,
         )
         .unwrap();
         self.next_pn[level] += 1;
@@ -104,7 +123,8 @@ impl ServerConn {
                     self.keys[1] = Some(keys);
                     self.level = 1;
                 }
-                Some(KeyChange::OneRtt { keys, .. }) => {
+                Some(KeyChange::OneRtt { keys, next }) => {
+                    self.secrets = Some(next);
                     self.keys[2] = Some(keys);
                     self.level = 2;
                 }
@@ -129,6 +149,7 @@ fn transport_params(behaviour: Behaviour, original: &[u8], retried: bool) -> Vec
             param(kind, value);
         }
     }
+    param(0x02, &RESET);
     for (kind, value) in [
         (0x04, 1 << 20),
         (0x06, 1 << 20),
@@ -157,6 +178,15 @@ impl Server {
         Url::parse(&format!("https://127.0.0.1:{}{path}", self.port)).unwrap()
     }
 
+    /// A fetcher that knows of this server for `url`.
+    fn client(&self, url: &Url) -> crate::NetFetcher {
+        fetcher_with(url, self.port)
+    }
+
+    fn connections(&self) -> usize {
+        self.log.lock().unwrap().connections
+    }
+
     fn requests(&self) -> Vec<(HandshakeKind, bool)> {
         self.log.lock().unwrap().requests.clone()
     }
@@ -171,11 +201,19 @@ impl Server {
             method: "GET".into(),
             path: "/".into(),
             headers: Vec::new(),
+            anonymous: false,
+            answer_by: Instant::now() + Duration::from_secs(100),
             deadline: Instant::now() + Duration::from_secs(100),
             tls: fetcher().tcp.quic_config(false),
         };
-        finishes(move || fetch(request))
+        finishes(move || Pool::default().fetch(&request))
     }
+}
+
+fn advertise(fetcher: &crate::NetFetcher, url: &Url, port: u16) {
+    let site = lumen_common::site::site_key(&url.origin());
+    let header = format!("h3=\":{port}\"; ma=600");
+    fetcher.learn_alt_svc(&site, url, [("alt-svc", &*header)]);
 }
 
 fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
@@ -184,6 +222,7 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
     let mut conns: HashMap<Vec<u8>, ServerConn> = HashMap::new();
     // The first destination connection ID of clients told to retry.
     let mut retried: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut lost: HashSet<Vec<u8>> = HashSet::new();
     let mut buf = [0; 2048];
     while let Ok((n, peer)) = sock.recv_from(&mut buf) {
         log.lock().unwrap().datagrams += 1;
@@ -207,6 +246,9 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
                     at += len;
                 }
                 let len = read_varint(data, &mut at).unwrap() as usize;
+                if behaviour.lossy && lost.insert(scid.clone()) {
+                    break;
+                }
                 if level == 0 && !conns.contains_key(&scid) {
                     if behaviour.retry && token != TOKEN {
                         retried.insert(scid.clone(), dcid.clone());
@@ -219,6 +261,7 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
                     let config = Arc::clone(&config);
                     let tls = ServerConnection::new(config, quic::Version::V1, params).unwrap();
                     let keys = quic_suite().keys(&dcid, Side::Server, quic::Version::V1);
+                    log.lock().unwrap().connections += 1;
                     conns.insert(
                         scid.clone(),
                         ServerConn {
@@ -229,10 +272,14 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
                             crypto_in: Default::default(),
                             crypto_out: [0; 3],
                             level: 0,
-                            request: Reasm::default(),
-                            answered: false,
+                            requests: HashMap::new(),
+                            encoded: false,
                             client: scid.clone(),
                             peer,
+                            secrets: None,
+                            phase: false,
+                            lost: HashSet::new(),
+                            forgotten: false,
                         },
                     );
                 }
@@ -241,6 +288,11 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
                 let Some(conn) = conns.values().find(|c| c.peer == peer) else {
                     break;
                 };
+                if conn.forgotten {
+                    let packet = [&[0x40; 30][..], &RESET].concat();
+                    let _ = sock.send_to(&packet, peer);
+                    break;
+                }
                 (conn.client.clone(), 2, 1 + SERVER_CID.len(), data.len())
             };
             let mut packet = data[pos..end].to_vec();
@@ -283,9 +335,19 @@ fn on_packet(
 ) {
     let mut at = 0;
     let mut eliciting = false;
-    let mut fin = false;
+    let mut done = Vec::new();
+    let mut frames = Vec::new();
     while at < plain.len() {
-        let frame = Frame::decode(plain, &mut at).unwrap();
+        frames.push(Frame::decode(plain, &mut at).unwrap());
+    }
+    if behaviour.lossy
+        && frames
+            .iter()
+            .any(|f| matches!(f, Frame::Stream { id, .. } if conn.lost.insert(*id)))
+    {
+        return;
+    }
+    for frame in frames {
         eliciting |= frame.is_ack_eliciting();
         match frame {
             Frame::Crypto { offset, data } => {
@@ -295,13 +357,23 @@ fn on_packet(
                 }
             }
             Frame::Stream {
-                id: 0,
+                id,
                 offset,
                 data,
-                fin: last,
-            } => {
-                conn.request.insert(offset, &data);
-                fin |= last;
+                fin,
+            } if id & 3 == 0 => {
+                let request = conn
+                    .requests
+                    .entry(id)
+                    .or_insert_with(|| Some(Default::default()));
+                if let Some(reasm) = request {
+                    reasm.insert(offset, &data);
+                    // (Nothing is lost here.)
+                    if fin && reasm.next == offset + data.len() as u64 {
+                        done.push((id, reasm.next));
+                        *request = None;
+                    }
+                }
             }
             _ => {}
         }
@@ -315,10 +387,20 @@ fn on_packet(
         conn.send(sock, level, &[Frame::Ack(ack)]);
     }
     conn.flush_tls(sock);
-    if !fin || conn.answered {
-        return;
+    for (id, size) in done {
+        answer(sock, behaviour, log, conn, id, size);
     }
-    conn.answered = true;
+}
+
+fn answer(
+    sock: &UdpSocket,
+    behaviour: Behaviour,
+    log: &Mutex<Log>,
+    conn: &mut ServerConn,
+    id: u64,
+    size: u64,
+) {
+    let number = log.lock().unwrap().requests.len();
     let kind = conn.tls.handshake_kind().unwrap();
     conn.send(sock, 2, &[Frame::HandshakeDone]);
     let stream = |id, data: Vec<u8>, fin| Frame::Stream {
@@ -329,10 +411,21 @@ fn on_packet(
     };
     // The request is not decoded: what matters is that it came. (Its size
     // tells whether it carries the test's long cookie.)
-    log.lock()
-        .unwrap()
-        .requests
-        .push((kind, conn.request.next > 1000));
+    log.lock().unwrap().requests.push((kind, size > 1000));
+    if behaviour.closes.is_some_and(|closes| closes(number)) {
+        let bye = Frame::ConnectionClose {
+            app: true,
+            code: 0x102,
+            reason: Vec::new(),
+        };
+        return conn.send(sock, 2, &[bye]);
+    }
+    if behaviour.updates_keys {
+        let next = conn.secrets.as_mut().unwrap().next_packet_keys();
+        let keys = conn.keys[2].as_mut().unwrap();
+        (keys.local.packet, keys.remote.packet) = (next.local, next.remote);
+        conn.phase = !conn.phase;
+    }
     let mut response = Vec::new();
     // `:status 200` and `x-a: 1`, from the dynamic table if it is late.
     let mut section = vec![0x00, 0x00, 0xd9];
@@ -346,8 +439,22 @@ fn on_packet(
     // Trailers: a literal `x-t: 1`.
     let trailers = [0x00, 0x00, 0x23, b'x', b'-', b't', 1, b'1'];
     h3::write_frame(h3::FRAME_HEADERS, &trailers, &mut response);
-    conn.send(sock, 2, &[stream(0, response, true)]);
-    if behaviour.blocked_headers {
+    if behaviour.lossy {
+        let end = response.split_off(20);
+        let end = Frame::Stream {
+            id,
+            offset: 20,
+            data: end,
+            fin: true,
+        };
+        conn.send(sock, 2, std::slice::from_ref(&end));
+        conn.send(sock, 2, &[end]);
+        conn.send(sock, 2, &[stream(id, response, false)]);
+    } else {
+        conn.send(sock, 2, &[stream(id, response, true)]);
+    }
+    conn.forgotten = behaviour.forgets;
+    if behaviour.blocked_headers && !std::mem::replace(&mut conn.encoded, true) {
         // Encoder stream: Set Capacity 220, insert `x-a: 1`.
         let encoder = vec![0x02, 0x3f, 0xbd, 0x01, 0x43, b'x', b'-', b'a', 1, b'1'];
         conn.send(sock, 2, &[stream(3, encoder, false)]);
@@ -411,25 +518,19 @@ fn get(url: Url) -> Request {
 fn session_tickets_identify_nobody_else() {
     let server = Server::start(Behaviour::default());
     let url = server.url("/");
-    let advertise = |fetcher: &crate::NetFetcher| {
-        let header = format!("h3=\":{}\"; ma=600", server.port);
-        let site = lumen_common::site::site_key(&url.origin());
-        fetcher.learn_alt_svc(&site, &url, [("alt-svc", &*header)]);
-    };
     let anonymous = Request {
         credentials: lumen_common::net::Credentials::Omit,
         ..get(url.clone())
     };
     let new_profile = || {
-        let mut fetcher = fetcher();
-        fetcher.h3_timeout = Duration::from_secs(100);
-        advertise(&fetcher);
+        let fetcher = server.client(&url);
         let cookie = format!("id={}", "x".repeat(1000));
         fetcher.set_document_cookie(&Client::top(url.clone()), &cookie);
         fetcher
     };
     let ask = |fetcher: &crate::NetFetcher, request: &Request| {
         assert_eq!(fetcher.fetch(request).unwrap().body, b"over h3");
+        fetcher.tcp.quic.clear();
     };
     let with_cookies = get(url.clone());
     let profile = new_profile();
@@ -443,7 +544,7 @@ fn session_tickets_identify_nobody_else() {
         profile.fetch(&with_cookies).is_err(),
         "nothing listens on TCP, and the alternative service is forgotten"
     );
-    advertise(&profile);
+    advertise(&profile, &url, server.port);
     ask(&profile, &with_cookies);
     use HandshakeKind::{Full, Resumed};
     assert_eq!(
@@ -465,11 +566,7 @@ fn session_tickets_identify_nobody_else() {
 fn header_values_are_checked() {
     let server = Server::start(Behaviour::default());
     let url = server.url("/");
-    let mut fetcher = fetcher();
-    fetcher.h3_timeout = Duration::from_secs(100);
-    let site = lumen_common::site::site_key(&url.origin());
-    let header = format!("h3=\":{}\"; ma=600", server.port);
-    fetcher.learn_alt_svc(&site, &url, [("alt-svc", &*header)]);
+    let fetcher = server.client(&url);
     let mut request = get(url);
     request.headers = vec![("Accept".into(), "x\r\nCookie: a=b".into())];
     let error = fetcher.fetch(&request).unwrap_err().to_string();
@@ -490,9 +587,137 @@ fn a_proxy_rules_out_http3() {
     let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{closed}")).unwrap();
     let fetcher = crate::NetFetcher::with_tcp(fetcher().tcp, Some(proxy));
     let url = server.url("/");
-    let site = lumen_common::site::site_key(&url.origin());
-    let header = format!("h3=\":{}\"; ma=600", server.port);
-    fetcher.learn_alt_svc(&site, &url, [("alt-svc", &*header)]);
+    advertise(&fetcher, &url, server.port);
     assert!(fetcher.fetch(&get(url)).is_err());
     assert_eq!(server.log.lock().unwrap().datagrams, 0);
+}
+
+/// Requests to one server share a connection, also those made before it is
+/// there; with and without credentials apart.
+#[test]
+fn requests_share_a_connection() {
+    let server = Server::start(Behaviour {
+        blocked_headers: true,
+        ..Behaviour::default()
+    });
+    let url = server.url("/");
+    let fetcher = server.client(&url);
+    let ask = || assert_eq!(fetcher.fetch(&get(url.clone())).unwrap().body, b"over h3");
+    std::thread::scope(|scope| {
+        for _ in 0..5 {
+            scope.spawn(ask);
+        }
+    });
+    ask();
+    assert_eq!(server.requests().len(), 6);
+    assert_eq!(server.connections(), 1);
+    // The server allows eight on a connection.
+    ask();
+    ask();
+    assert_eq!(server.connections(), 1);
+    ask();
+    assert_eq!(server.connections(), 2);
+    let anonymous = Request {
+        credentials: lumen_common::net::Credentials::Omit,
+        ..get(url.clone())
+    };
+    fetcher.fetch(&anonymous).unwrap();
+    assert_eq!(server.connections(), 3);
+}
+
+#[test]
+fn lost_and_reordered_packets_change_nothing() {
+    let server = Server::start(Behaviour {
+        lossy: true,
+        ..Behaviour::default()
+    });
+    let url = server.url("/");
+    let fetcher = server.client(&url);
+    for _ in 0..3 {
+        assert_eq!(fetcher.fetch(&get(url.clone())).unwrap().body, b"over h3");
+    }
+    assert_eq!((server.connections(), server.requests().len()), (1, 3));
+}
+
+#[test]
+fn the_server_may_change_the_keys() {
+    let server = Server::start(Behaviour {
+        updates_keys: true,
+        ..Behaviour::default()
+    });
+    let url = server.url("/");
+    let fetcher = server.client(&url);
+    for _ in 0..4 {
+        assert_eq!(fetcher.fetch(&get(url.clone())).unwrap().body, b"over h3");
+    }
+    assert_eq!((server.connections(), server.requests().len()), (1, 4));
+}
+
+/// A request on a connection the server closes, or does not know any more,
+/// is made once more on a new one.
+#[test]
+fn requests_survive_their_connection() {
+    for behaviour in [
+        Behaviour {
+            closes: Some(|number| number == 1),
+            ..Behaviour::default()
+        },
+        Behaviour {
+            forgets: true,
+            ..Behaviour::default()
+        },
+    ] {
+        let server = Server::start(behaviour);
+        let url = server.url("/");
+        let fetcher = server.client(&url);
+        for _ in 0..2 {
+            assert_eq!(fetcher.fetch(&get(url.clone())).unwrap().body, b"over h3");
+        }
+        assert_eq!(server.connections(), 2);
+    }
+}
+
+/// What HTTP/3 cannot do is done over TCP, and HTTP/3 is left alone then.
+#[test]
+fn http2_and_http11_take_over() {
+    for alpn in [&b"h2"[..], b"http/1.1"] {
+        let tcp = Url::parse(&format!(
+            "https://127.0.0.1:{}/",
+            answering(alpn, "over tcp")
+        ))
+        .unwrap();
+        let ask = |fetcher: &crate::NetFetcher| fetcher.fetch(&get(tcp.clone())).unwrap().body;
+        // It closes every connection but the first.
+        let server = Server::start(Behaviour {
+            closes: Some(|number| number > 0),
+            ..Behaviour::default()
+        });
+        let fetcher = server.client(&tcp);
+        assert_eq!(ask(&fetcher), b"over h3");
+        assert_eq!(ask(&fetcher), b"over tcp");
+        assert_eq!(server.requests().len(), 3, "one more try");
+        assert_eq!(ask(&fetcher), b"over tcp");
+        assert_eq!(server.requests().len(), 3, "none for now");
+        // Nobody listens: known at once.
+        let closed = {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let started = Instant::now();
+        let mut fetcher = fetcher_with(&tcp, closed);
+        assert_eq!(ask(&fetcher), b"over tcp");
+        assert!(started.elapsed() < Duration::from_secs(40));
+        // Nobody answers.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fetcher = fetcher_with(&tcp, silent.local_addr().unwrap().port());
+        fetcher.h3_timeout = Duration::from_millis(300);
+        assert_eq!(ask(&fetcher), b"over tcp");
+    }
+}
+
+fn fetcher_with(url: &Url, port: u16) -> crate::NetFetcher {
+    let mut fetcher = fetcher();
+    fetcher.h3_timeout = Duration::from_secs(100);
+    advertise(&fetcher, url, port);
+    fetcher
 }

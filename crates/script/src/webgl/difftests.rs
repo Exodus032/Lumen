@@ -5,17 +5,18 @@
 //!
 //! `cargo test -p lumen-script --release --lib webgl::difftests::bench -- --ignored --nocapture`
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::card::{self, Gpu, Place};
 use super::lanes::from_i32;
 use super::raster::{self, ColorTarget, DrawCall, DrawRequest, DrawResult, TargetData, Targets};
 use super::reference;
 use super::state::{
-    AttribPointer, Buffer, GlState, Program, SamplerSpec, TEXTURE_UNITS, VertexArray,
-    compile_shader, g, link_program,
+    Attachment, AttribPointer, Buffer, ContextOptions, Framebuffer, GlContext, GlState, Program,
+    SamplerSpec, TEXTURE_UNITS, Texture, VertexArray, compile_shader, g, link_program,
 };
+use super::tabs::{Room, Tab};
 use super::tex::{self, Dim, Image, Texels, e};
 use super::vm::Stage;
 
@@ -27,7 +28,7 @@ const OLD: DrawFn = reference::raster::draw;
 /// One draw with everything it reads.
 struct Scene {
     program: Program,
-    buffers: HashMap<u32, Buffer>,
+    buffers: super::state::IdMap<Buffer>,
     state: GlState,
     vao: VertexArray,
     specs: Vec<Option<SamplerSpec>>,
@@ -91,7 +92,7 @@ impl Scene {
     fn new(vs: &str, fs: &str, w: u32, h: u32) -> Scene {
         Scene {
             program: program(vs, fs),
-            buffers: HashMap::new(),
+            buffers: Default::default(),
             state: GlState::new([0, 0, w as i32, h as i32]),
             vao: VertexArray::default(),
             specs: (0..TEXTURE_UNITS * 4).map(|_| None).collect(),
@@ -123,11 +124,11 @@ impl Scene {
         let id = self.buffers.len() as u32 + 1;
         self.buffers.insert(
             id,
-            Buffer {
-                data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                usage: g::STATIC_DRAW,
-                kind: 0,
-            },
+            Buffer::new(
+                data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                g::STATIC_DRAW,
+                0,
+            ),
         );
         self.vao.enabled[loc] = true;
         self.vao.pointers[loc] = Some(AttribPointer {
@@ -149,11 +150,11 @@ impl Scene {
         let id = self.buffers.len() as u32 + 1;
         self.buffers.insert(
             id,
-            Buffer {
-                data: list.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                usage: g::STATIC_DRAW,
-                kind: 1,
-            },
+            Buffer::new(
+                list.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                g::STATIC_DRAW,
+                1,
+            ),
         );
         self.vao.element_buffer = id;
         self.call.elements = Some((e::UNSIGNED_INT, 0));
@@ -593,11 +594,7 @@ fn map_draws(w: u32, h: u32) -> Vec<Scene> {
             s.call.count = data.len() as i32 / 2;
             s.call.elements = Some((e::UNSIGNED_SHORT, 0));
             s.vao.element_buffer = 100;
-            let buffer = |data, kind| Buffer {
-                data,
-                usage: g::STATIC_DRAW,
-                kind,
-            };
+            let buffer = |data, kind| Buffer::new(data, g::STATIC_DRAW, kind);
             s.buffers.insert(100, buffer(data, 1));
             for line in text("desc.txt").lines() {
                 let mut words = line.split(' ');
@@ -844,8 +841,210 @@ fn difference(scenes: &[&Scene], frame: &Frame) -> (f32, String) {
 
 #[track_caller]
 fn assert_same(scenes: &[&Scene], frame: &Frame) {
+    assert_same_here(scenes, frame);
+    assert_alike(scenes, frame);
+}
+
+/// The same without the graphics card, where OpenGL leaves the result open.
+#[track_caller]
+fn assert_same_here(scenes: &[&Scene], frame: &Frame) {
     let (worst, at) = difference(scenes, frame);
     assert!(worst == 0.0, "{at}");
+}
+
+// --- software = graphics card -----------------------------------------------
+
+/// The scenes drawn by Direct3D (`LUMEN_TEST_CARD=1`: on the graphics card
+/// instead of Windows' own rasterizer).
+fn on_card(scenes: &[&Scene], frame: &Frame) -> Frame {
+    let software = std::env::var_os("LUMEN_TEST_CARD").is_none();
+    let gpu = Gpu::open(software, || {}).expect("Direct3D");
+    let (share, _) = Arc::<Tab>::default().join(|| {});
+    let options = ContextOptions {
+        webgl2: true,
+        alpha: true,
+        depth: false,
+        stencil: false,
+        antialias: false,
+        premultiplied_alpha: true,
+        preserve: true,
+    };
+    let canvas = Arc::new(lumen_common::fakes::NoCanvas);
+    let berth = Box::new(move || Some(gpu));
+    let mut ctx = GlContext::new(share, canvas, 0, 1, 1, &options, Some(berth));
+    assert!(ctx.gpu.is_none() && ctx.board() && ctx.gpu.is_some());
+    ctx.extensions.insert("EXT_color_buffer_float".to_string());
+    let upload = |ctx: &GlContext, dim: Dim, levels: &[Arc<Image>]| -> Texture {
+        let sizes: Vec<_> = levels.iter().map(|l| [l.w, l.h, l.d]).collect();
+        let place = Place::of(ctx, Some(dim));
+        let mut room = Room::new(&ctx.share, 0);
+        let made = place
+            .levels(&mut room, levels[0].format, &sizes, 1)
+            .unwrap();
+        let mut texture = Texture::new();
+        for (i, (mut to, from)) in made.into_iter().zip(levels).enumerate() {
+            let all = [0, 0, 0, to.w, to.h, to.d];
+            assert!(card::write(&mut to, all, |to, _| {
+                *to = (**from).clone();
+                true
+            }));
+            texture.set_level(i as u32, to);
+        }
+        texture
+    };
+    let mut target = Framebuffer::new();
+    for (i, image) in frame.colors.iter().enumerate() {
+        let id = 1000 + i as u32;
+        let mut t = upload(&ctx, Dim::D2, &[Arc::new(image.clone())]);
+        t.target = g::TEXTURE_2D;
+        ctx.textures.insert(id, t);
+        target.colors[i] = Some(Attachment::Texture {
+            id,
+            level: 0,
+            layer: 0,
+        });
+        target.draw_buffers[i] = g::COLOR_ATTACHMENT0 + i as u32;
+    }
+    let format = tex::info(e::DEPTH32F_STENCIL8).unwrap();
+    let mut depth = Image::new(format, frame.w, frame.h, 1).unwrap();
+    depth.data = Texels::F32(frame.depth.clone());
+    depth.stencil = frame.stencil.clone();
+    let t = upload(&ctx, Dim::D2, &[Arc::new(depth)]);
+    ctx.textures.insert(999, t);
+    let attachment = Attachment::Texture {
+        id: 999,
+        level: 0,
+        layer: 0,
+    };
+    (target.depth, target.stencil) = (Some(attachment), Some(attachment));
+    ctx.framebuffers.insert(1, target);
+    for (n, scene) in scenes.iter().enumerate() {
+        let n = n as u32 + 1;
+        let mut program = Program::new();
+        program.vs = scene.program.vs.clone();
+        program.fs = scene.program.fs.clone();
+        link_program(&mut program);
+        program.uniform_values = scene.program.uniform_values.clone();
+        ctx.programs.insert(n, program);
+        ctx.state = scene.state.clone();
+        ctx.state.program = n;
+        ctx.state.draw_framebuffer = 1;
+        for (slot, spec) in scene.specs.iter().enumerate() {
+            let Some(spec) = spec else { continue };
+            let mut t = upload(&ctx, spec.dim, &spec.levels);
+            t.min_filter = spec.min_filter;
+            t.mag_filter = spec.mag_filter;
+            t.wrap = spec.wrap;
+            (t.min_lod, t.max_lod) = (spec.min_lod, spec.max_lod);
+            t.max_anisotropy = spec.max_anisotropy;
+            if let Some(func) = spec.compare {
+                t.compare_mode = g::COMPARE_REF_TO_TEXTURE;
+                t.compare_func = func;
+            }
+            let id = 10 + slot as u32;
+            ctx.textures.insert(id, t);
+            ctx.state.texture_bindings[slot / 4][slot % 4] = id;
+        }
+        ctx.vaos.insert(0, scene.vao.clone());
+        ctx.buffers = scene
+            .buffers
+            .iter()
+            .map(|(id, b)| (*id, Buffer::new(b.data.clone(), b.usage, b.kind)))
+            .collect();
+        super::api::draw(&mut ctx, scene.call.clone());
+        assert_eq!(ctx.error, 0, "draw {n}");
+        assert!(ctx.gpu.is_some(), "draw {n} left the card: {:?}", ctx.left);
+    }
+    let mut out = frame.clone();
+    let gpu = ctx.gpu.as_ref().unwrap();
+    let read = |id: u32| {
+        let image = ctx.textures[&id].level(0).unwrap();
+        card::read(gpu, image, 0, [0, 0, frame.w, frame.h])
+            .unwrap_or_else(|| panic!("the card is gone: {:?}", gpu.card.loss()))
+    };
+    for (i, image) in out.colors.iter_mut().enumerate() {
+        *image = read(1000 + i as u32);
+    }
+    let depth = read(999);
+    if let Texels::F32(d) = depth.data {
+        out.depth = d;
+    }
+    out.stencil = depth.stencil;
+    out
+}
+
+/// The part of the pixels that differ visibly between the two, and one of
+/// them.
+fn unlike(a: &Frame, b: &Frame) -> (f32, String) {
+    let pixels = (a.w * a.h) as usize;
+    let mut bad = vec![false; pixels];
+    let mut first = String::new();
+    let mut note = |plane: &str, at: usize, x: f32, y: f32| {
+        if !std::mem::replace(&mut bad[at], true) && first.len() < 300 {
+            let (px, py) = (at as u32 % a.w, at as u32 / a.w);
+            first += &format!("{plane} at ({px}, {py}): here {x}, there {y}; ");
+        }
+    };
+    for (c, (x, y)) in a.colors.iter().zip(&b.colors).enumerate() {
+        let n = x.format.channels as usize;
+        let name = |i: usize| format!("colour {c}.{}", i % n);
+        match (&x.data, &y.data) {
+            (Texels::U8(x), Texels::U8(y)) => {
+                for (i, (x, y)) in x.iter().zip(y).enumerate() {
+                    if x.abs_diff(*y) > 3 {
+                        note(&name(i), i / n, f32::from(*x), f32::from(*y));
+                    }
+                }
+            }
+            (Texels::F32(v), Texels::F32(w)) => {
+                for (i, (v, w)) in v.iter().zip(w).enumerate() {
+                    let same = if x.format.is_integer() {
+                        v.to_bits() == w.to_bits()
+                    } else {
+                        v == w || (v - w).abs() <= 0.004 * v.abs().max(1.0) || v.is_nan()
+                    };
+                    if !same {
+                        note(&name(i), i / n, *v, *w);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    for (i, (x, y)) in a.depth.iter().zip(&b.depth).enumerate() {
+        if (x - y).abs() > 1e-4 {
+            note("depth", i, *x, *y);
+        }
+    }
+    for (i, (x, y)) in a.stencil.iter().zip(&b.stencil).enumerate() {
+        if x != y {
+            note("stencil", i, f32::from(*x), f32::from(*y));
+        }
+    }
+    let count = bad.iter().filter(|b| **b).count();
+    (count as f32 / pixels as f32, first)
+}
+
+/// The card's picture is the software's, but for edges.
+#[track_caller]
+fn assert_alike(scenes: &[&Scene], frame: &Frame) {
+    let mut here = frame.clone();
+    for scene in scenes {
+        scene.draw(&mut here, NEW);
+    }
+    let there = on_card(scenes, frame);
+    let (part, at) = unlike(&here, &there);
+    if std::env::var_os("LUMEN_TEST_REPORT").is_some() {
+        let caller = std::panic::Location::caller();
+        let format = frame.colors[0].format.internal;
+        println!(
+            "{part:.4} {}:{} {format:x} {at}",
+            caller.file(),
+            caller.line()
+        );
+    } else {
+        assert!(part < 0.06, "{part}: {at}");
+    }
 }
 
 /// A fragment shader over the whole of a small float target, so that
@@ -862,6 +1061,13 @@ fn assert_same_values(fs: &str) {
 fn assert_same_300(declarations: &str, body: &str) {
     let scene = fullscreen300(declarations, body, 45, 37);
     assert_same(&[&scene], &Frame::with_formats(45, 37, &[e::RGBA32F]));
+}
+
+/// The same as [`assert_same_here`].
+#[track_caller]
+fn assert_same_300_here(declarations: &str, body: &str) {
+    let scene = fullscreen300(declarations, body, 45, 37);
+    assert_same_here(&[&scene], &Frame::with_formats(45, 37, &[e::RGBA32F]));
 }
 
 fn fullscreen300(declarations: &str, body: &str, w: u32, h: u32) -> Scene {
@@ -971,7 +1177,12 @@ fn points_and_lines_match() {
                     s.stencil[0].zpass = g::INCR;
                     s.stencil[0].zfail = g::INVERT;
                 });
-            assert_same(&[&scene], &values);
+            if mode == g::POINTS {
+                assert_same(&[&scene], &values);
+            } else {
+                // (Which pixels a line takes may differ by one.)
+                assert_same_here(&[&scene], &values);
+            }
         }
     }
 }
@@ -1000,12 +1211,12 @@ fn discard_matches() {
 
 #[test]
 fn derivatives_match() {
-    assert_same_300(
+    assert_same_300_here(
         "",
         "vec2 q = uv * uv * 9.0; o = vec4(dFdx(q), dFdy(q.x * q.y), fwidth(sin(q.y)));",
     );
     // Neighbours that took another branch or left the loop.
-    assert_same_300(
+    assert_same_300_here(
         "float slope(float x) { return dFdx(x) + 3.0 * dFdy(x); }",
         "float x = uv.x * uv.y * 40.0; float s = 0.0; \
          if (fract(x) < 0.5) { s = slope(x * x); if (uv.x > 0.4) s += fwidth(x * 2.0); } \
@@ -1017,7 +1228,7 @@ fn derivatives_match() {
     let fs = "#version 300 es\nprecision highp float; in vec3 v; flat in vec3 f; out vec4 o; \
         void main() { o = vec4(dFdx(v.x), dFdy(v.y), fwidth(v.z), f.x); }";
     let frame = Frame::with_formats(64, 48, &[e::RGBA32F]);
-    assert_same(&[&confetti(fs, 300, 0.2, 31)], &frame);
+    assert_same_here(&[&confetti(fs, 300, 0.2, 31)], &frame);
 }
 
 #[test]
@@ -1067,6 +1278,41 @@ fn functions_arrays_and_structs_match() {
     );
 }
 
+/// Structs next to samplers (three.js' materials).
+#[test]
+fn structs_and_samplers_match() {
+    let scene = fullscreen(
+        "precision highp float; varying vec2 uv; struct Light { vec3 color; float power; }; \
+         uniform Light light; uniform sampler2D map; void main() { Light l = light; \
+         gl_FragColor = vec4(texture2D(map, uv).rgb * l.color * l.power, 1.0); }",
+        64,
+        64,
+    )
+    .uniform("light.color", &[0.9, 0.5, 0.2])
+    .uniform("light.power", &[0.7])
+    .texture(0, pattern_texture(64, e::NEAREST, e::NEAREST));
+    assert_same(&[&scene], &Frame::new(64, 64));
+}
+
+/// A lookup in a function that a loop without a known end calls (volumes that
+/// rays pass through): Windows' compiler cannot unroll it.
+#[test]
+fn lookups_in_functions_loops_call_match() {
+    let scene = fullscreen(
+        "precision highp float; varying vec2 uv; uniform sampler2D map; uniform float step; \
+         float inner(vec2 p) { return texture2D(map, p).r; } \
+         float density(vec2 p) { return inner(p) * 0.1; } \
+         void main() { float sum = 0.0; float t = uv.x * 0.2; \
+         while (t < 0.9) { sum += density(vec2(uv.x, uv.y)); if (sum > 0.8) break; t += step; } \
+         gl_FragColor = vec4(sum, sum * 0.5, 0.0, 1.0); }",
+        64,
+        64,
+    )
+    .uniform("step", &[0.05])
+    .texture(0, pattern_texture(64, e::NEAREST, e::NEAREST));
+    assert_alike(&[&scene], &Frame::new(64, 64));
+}
+
 #[test]
 fn operators_and_built_ins_match() {
     assert_same_300(
@@ -1096,13 +1342,13 @@ fn operators_and_built_ins_match() {
          o.xyz += transpose(inverse(n)) * vec3(uv, 1.0); o.xy += uv * inverse(q); \
          o += (m * m)[1] + (matrixCompMult(q, q) + q * 2.0 - q)[0].xyxy + outerProduct(uv, uv)[1].xxyy;",
     );
-    assert_same_300(
+    assert_same_300_here(
         "uniform float zero;",
         "float inf = 1.0 / zero; float nan = zero / zero; \
          o = vec4(isnan(nan + uv.x), isinf(inf * uv.y), min(nan, uv.x), max(uv.y, nan)) \
            + vec4(clamp(nan, 0.0, 1.0), nan > uv.x, nan != uv.x, sqrt(-uv.x) == 0.0);",
     );
-    assert_same_300(
+    assert_same_300_here(
         "",
         "vec2 p = uv * 12.0 - 5.0; o = vec4(sin(p.x) * cos(p.y), exp(p.x * 0.3) + exp2(p.y), \
            log(uv.x + 0.01) + log2(uv.y * 90.0), pow(uv.x * 3.0, p.y)); \
@@ -1130,7 +1376,8 @@ fn converted(internal: u32, dim: Dim, layers: u32) -> SamplerSpec {
     let mut img = Image::new(format, 16, 16, layers).unwrap();
     for i in 0..img.texel_count() {
         let v = |k: usize| ((i * (7 + 6 * k) + i / 16) % 31) as f32 / 30.0;
-        img.store(i, [v(0), v(1), v(2), v(3)], [true; 4]);
+        let alpha = if format.bits[3] == 0 { 1.0 } else { v(3) };
+        img.store(i, [v(0), v(1), v(2), alpha], [true; 4]);
     }
     let mut levels = vec![Arc::new(img)];
     tex::generate_mipmaps(&mut levels, 0, dim == Dim::D3, 16);
@@ -1159,7 +1406,8 @@ fn texture_level_of_detail_matches() {
                 37,
             )
             .texture(0, spec);
-            assert_same(&[&scene], &frame);
+            // (Where a level ends differs a little on the card.)
+            assert_same_here(&[&scene], &frame);
         }
     }
 }
@@ -1258,15 +1506,24 @@ fn texture_kinds_match() {
         e::R32F,
         e::RGB565,
     ] {
-        let scene = fullscreen300(
-            "uniform sampler2D map;",
-            "o = texture(map, uv * 5.0 - 1.0) + texture(map, uv * 0.3); \
-             o += texelFetch(map, ivec2(uv * 20.0) - 2, int(uv.x * 3.0)) + vec4(textureSize(map, 1), 0, 0);",
-            45,
-            37,
-        )
-        .texture(0, converted(internal, Dim::D2, 1));
-        assert_same(&[&scene], &frame);
+        // (What is fetched outside of a texture is open.)
+        for (from, inside) in [("ivec2(uv * 20.0) - 2", false), ("ivec2(uv * 4.0)", true)] {
+            let scene = fullscreen300(
+                "uniform sampler2D map;",
+                &format!(
+                    "o = texture(map, uv * 5.0 - 1.0) + texture(map, uv * 0.3); \
+                     o += texelFetch(map, {from}, int(uv.x * 3.0)) + vec4(textureSize(map, 1), 0, 0);"
+                ),
+                45,
+                37,
+            )
+            .texture(0, converted(internal, Dim::D2, 1));
+            if inside {
+                assert_same(&[&scene], &frame);
+            } else {
+                assert_same_here(&[&scene], &frame);
+            }
+        }
     }
     for (kind, dim, layers, coord) in [
         (
@@ -1290,7 +1547,12 @@ fn texture_kinds_match() {
             37,
         )
         .texture(0, converted(e::RGBA8, dim, layers));
-        assert_same(&[&scene], &frame);
+        if dim == Dim::Cube {
+            // (The card filters across the edges of the cube.)
+            assert_same_here(&[&scene], &frame);
+        } else {
+            assert_same(&[&scene], &frame);
+        }
     }
     for compare in [e::LEQUAL, e::GREATER] {
         for mag in [e::NEAREST, e::LINEAR] {
@@ -1375,7 +1637,21 @@ fn blending_matches() {
             let size = if round % 2 == 0 { 0.3 } else { 1.5 };
             let base = confetti(CONFETTI_FS, 20, 1.0, 40 + round);
             let scene = confetti(CONFETTI_FS, 60, size, 50 + round).with(state);
-            assert_same(&[&base, &scene], &Frame::with_formats(64, 48, &[format]));
+            let frame = Frame::with_formats(64, 48, &[format]);
+            assert_same_here(&[&base, &scene], &frame);
+            // WebGL has no draws with both kinds of constants, and the
+            // software keeps other bits of the smallest formats; nor into
+            // targets of integers.
+            let by = |a, b| {
+                let s = &scene.state;
+                let used = [s.blend_src_rgb, s.blend_dst_rgb];
+                used.contains(&a) || used.contains(&b)
+            };
+            let mixed = by(g::CONSTANT_COLOR, g::ONE_MINUS_CONSTANT_COLOR)
+                && by(g::CONSTANT_ALPHA, g::ONE_MINUS_CONSTANT_ALPHA);
+            if !mixed && ![e::RGBA4, e::RGB10_A2, e::RGBA32I].contains(&format) {
+                assert_alike(&[&base, &scene], &frame);
+            }
         }
     }
 }
@@ -1465,9 +1741,11 @@ fn depth_and_stencil_match() {
 fn draws_split_between_threads_match() {
     // Large enough for several bands and vertex batches.
     let (w, h) = (300, 220);
+    // (Its noise comes from the last bits of a sine.)
+    let noise = fullscreen(NOISE_FS, w, h).uniform("time", &[0.3]);
+    assert_same_here(&[&noise], &Frame::new(w, h));
     for scene in [
         lit_sphere(w, h, 60, 40),
-        fullscreen(NOISE_FS, w, h).uniform("time", &[0.3]),
         fullscreen(MARCH_FS, w, h).uniform("time", &[0.3]),
         sprite(w, h),
         coastlines(w, h, 6_000),
@@ -1584,8 +1862,8 @@ fn random_integer_expressions_match() {
         let v: [String; 4] = std::array::from_fn(|k| value(&mut r, k % 2 == 0, 4));
         let fs = format!(
             "#version 300 es\nprecision highp float; precision highp int; in vec2 uv; out uvec4 o; \
-             void main() {{ int i = int(uv.x * 45.0) * int(uv.y * 37.0) * 7919 - 9000000; \
-               uint u = uint(i) * 2654435761u ^ uint(uv.x * 4e9); \
+             void main() {{ ivec2 at = ivec2(gl_FragCoord.xy); int i = at.x * at.y * 7919 - 9000000; \
+               uint u = uint(i) * 2654435761u ^ uint(at.x) * 93206755u; \
                o = uvec4({}, uint({}), {}, uint({})); }}",
             v[0], v[1], v[2], v[3]
         );
@@ -1594,6 +1872,10 @@ fn random_integer_expressions_match() {
         let scene = Scene::new(vs, &fs, 45, 37).attrib("p", 2, &FULLSCREEN);
         let (worst, at) = difference(&[&scene], &frame);
         assert!(worst == 0.0, "seed {seed}: {at}\n{fs}");
+        // (What a division by zero gives is open.)
+        if seed % 4 == 0 && !v.iter().any(|v| v.contains(['/', '%'])) {
+            assert_alike(&[&scene], &frame);
+        }
     }
 }
 
@@ -1712,5 +1994,8 @@ fn random_programs_match() {
         .uniform("u", &[0.4]);
         let (worst, at) = difference(&[&scene], &frame);
         assert!(worst == 0.0, "seed {seed}: {at}\n{body}");
+        if seed % 8 == 0 && !scene.program.fs.as_ref().unwrap().derivatives {
+            assert_alike(&[&scene], &frame);
+        }
     }
 }

@@ -2626,6 +2626,14 @@ impl NestedParser<'_, '_> {
                 reads |= NameSet::in_text(&u.text);
             }
         }
+        // (One that says what the parent's says keeps nothing of its own: it
+        // is looked at again when that changes.)
+        for d in &block.customs {
+            reads |= NameSet::in_text(&d.name);
+            if let CustomValue::Tokens(t) = &d.value {
+                reads |= NameSet::in_text(t);
+            }
+        }
         if self.containers.iter().any(|c| c.needs_style()) {
             reads = NameSet::ALL;
         }

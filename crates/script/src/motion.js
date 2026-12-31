@@ -57,9 +57,9 @@ function start(m, el) {
 function recordOf(el) {
   let m = marquees.get(el[ID]);
   if (m && m.ref.deref() === el) return m;
-  const root = wrap(I.WC.W.attach(el[ID], true, 16)), box = document.createElement('div');
+  const root = wrap(I.WC.W.attach(el[ID], true, 16)), box = I.make('div');
   box.style.willChange = 'transform';
-  box.append(document.createElement('slot'));
+  box.append(I.make('slot'));
   root.append(box);
   m = { ref: new WeakRef(el), root, box, key: '', run: null, from: null, seen: true, stopped: false };
   marquees.set(el[ID], m);

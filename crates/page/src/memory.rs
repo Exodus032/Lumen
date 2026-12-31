@@ -17,10 +17,10 @@ use crate::state::DocState;
 
 /// Everything but the script heap and the display list.
 pub(crate) fn document_memory(st: &DocState) -> TabMemory {
-    let mut images: HashSet<*const u8> = HashSet::new();
+    let mut images: HashSet<*const ()> = HashSet::new();
     let mut image_bytes = 0u64;
     for image in st.pictures() {
-        if images.insert(Arc::as_ptr(image).cast()) {
+        if images.insert(crate::pictures::holder(image)) {
             image_bytes += image.byte_size() as u64;
         }
     }

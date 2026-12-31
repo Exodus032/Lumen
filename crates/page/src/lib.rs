@@ -83,6 +83,7 @@
 
 mod a11y;
 mod address;
+mod anchoring;
 mod autofill;
 mod boxes;
 mod canvas;

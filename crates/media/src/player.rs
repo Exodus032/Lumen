@@ -4,6 +4,8 @@
 //! The tab thread only reads [`Shared`] atomics and mutates them; all decoding
 //! happens on worker threads. Frames are published through [`SharedSurface`].
 
+mod hls;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -47,6 +49,11 @@ const RESTING_WAIT: Duration = Duration::from_millis(50);
 const TURN_WAIT: Duration = Duration::from_millis(20);
 /// A thread with nothing to do until the next call sleeps this long.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// The buffers are full: a playing film makes room in them slowly.
+const FULL_WAIT: Duration = Duration::from_millis(50);
+/// The longest wait for a picture's time, in seconds: the clock is told
+/// anew at least this often.
+const MOST_WAIT: f64 = 0.05;
 /// Largest `moov` box read into memory.
 const MAX_MOOV: u64 = 64 << 20;
 /// Largest coded sample an MP4 sample table may state.
@@ -687,6 +694,7 @@ impl Player {
                     codec: codec.clone(),
                     span: None,
                     crypt: sample.crypt,
+                    alpha: sample.alpha,
                 });
             }
         }
@@ -1443,6 +1451,9 @@ struct Card {
     pace: Pace,
 }
 
+/// A silent film shorter than this is part of the page.
+const BRIEF_SECONDS: f64 = 60.0;
+
 /// A card that failed so often is left alone…
 const CARD_FAILURES: u32 = 3;
 /// …and until then for this long.
@@ -1468,6 +1479,8 @@ impl Card {
             shown: shared.surface.0.shown(),
             late: self.pace.late,
             rate: self.pace.rate,
+            brief: (shared.silent() || !shared.has_audio.load(Ordering::Acquire))
+                && shared.duration_opt().is_some_and(|d| d < BRIEF_SECONDS),
             heavy: matches!(codec, Codec::Hevc { .. }),
         })
     }
@@ -2042,9 +2055,7 @@ fn run_decode(
                             return;
                         }
                     }
-                    if let Err(error) =
-                        decoder.push(&sample.data, sample.pts, sample.dur, sample.keyframe)
-                    {
+                    if let Err(error) = decoder.push_sample(sample) {
                         if decoder.lost().is_some() {
                             break;
                         }
@@ -2157,13 +2168,15 @@ fn run_decode(
                 permit = None;
             }
 
+            // (Also while it plays, after its decoder was lost: nothing else may
+            // follow.)
             if (!queue.is_empty() || (eos_sent && drained))
                 && let Some(frame) = skipped.take()
-                && !shared.started.load(Ordering::Acquire)
             {
-                shared.started.store(true, Ordering::Release);
-                anchor_clock = clock;
-                anchor_wall = Instant::now();
+                if !shared.started.swap(true, Ordering::AcqRel) {
+                    anchor_clock = clock;
+                    anchor_wall = Instant::now();
+                }
                 reuse(&mut decoder, present(&shared, &mut converter, frame));
                 drop_until = 0.0;
             }
@@ -2295,6 +2308,14 @@ fn run_decode(
             RESTING_WAIT
         } else if waits {
             TURN_WAIT
+        } else if playing
+            && shared.started.load(Ordering::Acquire)
+            && queue.full()
+            && let Some(next) = queue.front()
+        {
+            // Nothing to decode before the next picture is due.
+            let until = (next.frame.pts - clock) / rate.max(0.01);
+            Duration::from_secs_f64(until.clamp(0.001, MOST_WAIT))
         } else {
             Duration::from_millis(5)
         };
@@ -2831,8 +2852,11 @@ fn run_audio(
             // without this the thread spins and starves video decoding.
             signal.wait(
                 &mut woken,
-                if playing {
+                if playing && tapped {
                     Duration::from_millis(4)
+                } else if playing {
+                    // (A fifth of what the device holds.)
+                    Duration::from_millis(20)
                 } else {
                     IDLE_WAIT
                 },
@@ -2870,10 +2894,8 @@ fn run_audio(
             }
             if !playing && !starting {
                 signal.wait(&mut woken, IDLE_WAIT);
-            } else if done {
-                signal.wait(&mut woken, Duration::from_millis(20));
             } else {
-                signal.wait(&mut woken, Duration::from_millis(10));
+                signal.wait(&mut woken, Duration::from_millis(20));
             }
         }
     }
@@ -2955,12 +2977,20 @@ fn fetch_loop(
     video: bool,
 ) -> lumen_common::Result<()> {
     let mut woken = 0;
-    let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone());
+    let whole = (request.clone(), fetcher.clone());
+    let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone(), {
+        let shared = shared.clone();
+        move || shared.stop()
+    });
     // Sniff the container before looking for MP4 boxes: a WebM file starts
     // with the EBML magic (`1A 45 DF A3`).
     let magic = loader.read(0, 4)?;
     if magic.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return fetch_webm(shared, tracks, signal, loader, video);
+    }
+    if magic == b"#EXT" || magic == b"\xef\xbb\xbf#" {
+        drop(loader);
+        return hls::fetch(shared, tracks, signal, whole.0, whole.1, video);
     }
     if let Some(file) = crate::audio::open(&mut loader)? {
         return fetch_audio(shared, tracks, signal, loader, file);
@@ -3114,6 +3144,7 @@ fn fetch_loop(
             signal.notify();
         }
         if loaded {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3166,7 +3197,8 @@ fn fetch_loop(
             )
         };
         if full {
-            signal.wait(&mut woken, Duration::from_millis(10));
+            loader.rest();
+            signal.wait(&mut woken, FULL_WAIT);
             continue;
         }
 
@@ -3199,6 +3231,7 @@ fn fetch_loop(
             codec: None,
             span: None,
             crypt,
+            alpha: None,
         };
         {
             let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -3349,6 +3382,7 @@ fn fetch_fragments(
             }
         }
         if at_end {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3362,7 +3396,8 @@ fn fetch_fragments(
             }
         };
         if full {
-            signal.wait(&mut woken, Duration::from_millis(10));
+            loader.rest();
+            signal.wait(&mut woken, FULL_WAIT);
             continue;
         }
 
@@ -3439,6 +3474,7 @@ fn fetch_fragments(
                             codec: None,
                             span: None,
                             crypt: sample.crypt,
+                            alpha: sample.alpha,
                         }])
                         .map_err(|_| lumen_common::Error::Other("media buffer quota".to_owned()))?;
                     buffer.evict_older();
@@ -3663,6 +3699,7 @@ fn fetch_webm(
             endless = false;
         }
         if at_end {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3676,7 +3713,8 @@ fn fetch_webm(
             )
         };
         if full {
-            signal.wait(&mut woken, Duration::from_millis(10));
+            loader.rest();
+            signal.wait(&mut woken, FULL_WAIT);
             continue;
         }
 
@@ -3725,6 +3763,7 @@ fn fetch_webm(
                             codec: None,
                             span: None,
                             crypt: frame.crypt,
+                            alpha: frame.alpha,
                         };
                         if buffer.insert([sample]).is_err() {
                             // Buffer quota: keep the fetch ahead bounded
@@ -3738,6 +3777,7 @@ fn fetch_webm(
             }
         }
         if quota_hit {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3984,6 +4024,7 @@ fn fetch_audio(
             }
         }
         if at_end {
+            loader.rest();
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
@@ -3999,14 +4040,8 @@ fn fetch_audio(
             })
         };
         if full {
-            signal.wait(
-                &mut woken,
-                if playing {
-                    Duration::from_millis(10)
-                } else {
-                    IDLE_WAIT
-                },
-            );
+            loader.rest();
+            signal.wait(&mut woken, if playing { FULL_WAIT } else { IDLE_WAIT });
             continue;
         }
 

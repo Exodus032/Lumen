@@ -67,7 +67,7 @@
 //! hashes, no strings), one fingerprint plus shared (`Arc`) custom
 //! property map per element declaring custom properties, and one bit per
 //! node (`var()` users) stay with its `StyleMap`; the selector-query cache
-//! holds ≤ 256 entries (≤ 256 KiB).
+//! holds ≤ 2048 entries (≤ 2 MiB, estimated from above).
 
 #![forbid(unsafe_code)]
 
@@ -97,7 +97,7 @@ mod source;
 mod subst;
 mod values;
 
-use std::collections::HashMap;
+use lumen_common::hash::KeyedMap as HashMap;
 use std::sync::{Arc, Mutex};
 
 use cssparser::Parser;
@@ -111,9 +111,7 @@ use lumen_common::style::{
 };
 use lumen_common::{Error, Result, Url};
 
-use lumen_common::lookup::ElementKey;
-
-use crate::selectors::{BucketKey, MatchCtx, Selector, parse_script_selector_list};
+use crate::selectors::{MatchCtx, Selector, parse_script_selector_list};
 use crate::sheet::{Sheet, parse_sheet};
 
 /// The UA stylesheet source (HTML rendering section subset).
@@ -121,10 +119,12 @@ const UA_CSS: &str = include_str!("ua.css");
 /// Additions for quirks-mode documents.
 const QUIRKS_CSS: &str = include_str!("quirks.css");
 
-/// Most entries of the parsed-selector cache.
-const SELECTOR_CACHE_ENTRIES: usize = 256;
+/// Most entries of the parsed-selector cache. A page whose event handlers and
+/// widgets ask 500 different ones over and over must fit: one entry too few and
+/// every question parses again.
+const SELECTOR_CACHE_ENTRIES: usize = 2048;
 /// Byte budget of the parsed-selector cache (estimated, see [`entry_bytes`]).
-const SELECTOR_CACHE_BYTES: usize = 256 * 1024;
+const SELECTOR_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Conservative size estimate of a cached entry: the key plus the parsed
 /// form (≤ one ~24-byte simple selector per source byte) and map overhead.
@@ -156,21 +156,22 @@ impl SelectorCache {
             while self.entries.len() >= SELECTOR_CACHE_ENTRIES
                 || self.bytes + size > SELECTOR_CACHE_BYTES
             {
-                let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, used))| *used)
-                    .map(|(k, _)| k.to_string())
-                else {
-                    break;
-                };
-                self.entries.remove(oldest.as_str());
-                self.bytes -= entry_bytes(&oldest);
+                self.shrink();
             }
             self.bytes += size;
             self.entries.insert(text.into(), (list.clone(), self.tick));
         }
         Ok(list)
+    }
+
+    /// Let go of the half used longest ago (in one go: looking for the oldest
+    /// one at every new entry would cost more than parsing it).
+    fn shrink(&mut self) {
+        let mut ticks: Vec<u64> = self.entries.values().map(|(_, used)| *used).collect();
+        let middle = ticks.len() / 2;
+        let limit = *ticks.select_nth_unstable(middle).1;
+        self.entries.retain(|_, (_, used)| *used > limit);
+        self.bytes = self.entries.keys().map(|text| entry_bytes(text)).sum();
     }
 }
 
@@ -404,15 +405,10 @@ impl StyleEngine for CssEngine {
     ) -> Result<Vec<NodeId>> {
         let list = self.parsed(selectors)?;
         let m = match_ctx(doc, Some(scope));
-        let keys: Option<Vec<_>> = (list.iter())
-            .map(|s| match s.bucket_key() {
-                BucketKey::Id(id) => Some(ElementKey::Id(id)),
-                BucketKey::Class(class) => Some(ElementKey::Class(class)),
-                BucketKey::Tag(tag) => Some(ElementKey::Tag(tag)),
-                BucketKey::Universal => None,
-            })
-            .collect();
-        let keys = keys.unwrap_or_default();
+        let mut keys = Vec::with_capacity(list.len());
+        if !(list.iter()).all(|s| selectors::subject_keys(&s.compounds[0], &mut keys)) {
+            keys.clear();
+        }
         let mut out = Vec::new();
         doc.find_elements(scope, &keys, |id, _| {
             if matches_list(&m, &list, id) {
@@ -547,24 +543,29 @@ mod tests {
     #[test]
     fn selector_cache_is_bounded() {
         let mut c = SelectorCache::default();
-        for i in 0..(SELECTOR_CACHE_ENTRIES + 50) {
+        // A page that asks 600 selectors in turn parses each once.
+        for _ in 0..2 {
+            for i in 0..600 {
+                c.get_or_parse(&format!(".c{i}")).unwrap();
+            }
+            assert_eq!(c.entries.len(), 600);
+        }
+        for i in 600..SELECTOR_CACHE_ENTRIES + 50 {
             c.get_or_parse(&format!(".c{i}")).unwrap();
         }
-        assert_eq!(c.entries.len(), SELECTOR_CACHE_ENTRIES);
-        assert!(c.entries.contains_key(".c300"), "most recent kept");
+        let kept = c.entries.len();
+        assert!(kept <= SELECTOR_CACHE_ENTRIES);
+        let last = format!(".c{}", SELECTOR_CACHE_ENTRIES + 49);
+        assert!(c.entries.contains_key(last.as_str()), "most recent kept");
         assert!(
             !c.entries.contains_key(".c0"),
             "least recently used evicted"
         );
         assert!(matches!(c.get_or_parse("a >"), Err(Error::Syntax(_))));
-        c.get_or_parse(&"a ".repeat(2000)).unwrap();
-        assert_eq!(
-            c.entries.len(),
-            SELECTOR_CACHE_ENTRIES,
-            "long selectors not cached"
-        );
+        c.get_or_parse(&"a ".repeat(4000)).unwrap();
+        assert_eq!(c.entries.len(), kept, "long selectors not cached");
         assert!(c.bytes <= SELECTOR_CACHE_BYTES);
-        for i in 0..100 {
+        for i in 0..400 {
             c.get_or_parse(&format!("{} .d{i}", "x ".repeat(200)))
                 .unwrap();
         }

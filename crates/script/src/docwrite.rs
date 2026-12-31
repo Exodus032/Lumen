@@ -77,7 +77,13 @@ impl ScriptParser {
         }
         let limit = floor_char_boundary(&self.pending, limit.min(self.pending.len()));
         let end_of_input = self.closed && limit == self.pending.len();
-        let (len, ends_script) = segment(&self.pending[..limit], end_of_input)?;
+        let (len, ends_script) = match segment(&self.pending[..limit], end_of_input) {
+            Some(next) => next,
+            // (Nothing was written: the end alone makes `<html>`, `<head>` and
+            // `<body>`.)
+            None if end_of_input && self.nodes.is_empty() => (0, false),
+            None => return None,
+        };
         let seg: String = self.pending.drain(..len).collect();
         self.input.push_str(&seg);
         let parsed = html.parse(self.input.as_bytes(), Some("utf-8"), url, true);
@@ -91,6 +97,9 @@ impl ScriptParser {
             &mut path,
             &mut created,
         );
+        for &id in &created {
+            doc.order_script(id);
+        }
         let script = ends_script
             .then(|| {
                 created.iter().rev().copied().find(|&id| {

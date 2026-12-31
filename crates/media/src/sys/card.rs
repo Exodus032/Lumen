@@ -20,10 +20,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory6,
-};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_WAS_STILL_DRAWING};
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFTransform, MF_SA_D3D11_AWARE,
     MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, MFCreateDXGIDeviceManager, MFT_MESSAGE_SET_D3D_MANAGER,
@@ -38,11 +35,13 @@ const AHEAD: usize = 3;
 /// Pictures handed out small that can still be had whole: those that wait to
 /// be shown, the shown one, and the one before.
 const KEPT: usize = 5;
-/// Pictures this side holds in the decoder's memory.
-const HELD: u32 = (AHEAD + KEPT) as u32;
+/// Pictures this side holds in the decoder's memory: the one it copies. (A
+/// decoder that has none left for its next picture waits for one without end,
+/// and how many it needs for itself differs between streams.)
+const HELD: u32 = 1;
 /// A card that takes longer for a copy hangs, or is too busy for video. (4 to
 /// 33 ms are usual; Windows resets a card after two seconds.)
-const PATIENCE: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(750);
 /// The same for a decoder, which takes its time to begin.
 const DECODER_PATIENCE: Duration = Duration::from_secs(1);
 
@@ -134,36 +133,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Card {
-    /// The card that needs the least power of those a screen is connected to:
-    /// it is awake anyway. (Another one would be woken for the video.)
-    fn adapter() -> Result<IDXGIAdapter1> {
-        // SAFETY: plain calls.
-        unsafe {
-            let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
-            let by_power = |i| {
-                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    i,
-                    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                )
-            };
-            let awake = |adapter: &IDXGIAdapter1| {
-                let real = adapter
-                    .GetDesc1()
-                    .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0);
-                real && adapter.EnumOutputs(0).is_ok()
-            };
-            (0..)
-                .map_while(|i| by_power(i).ok())
-                .find(awake)
-                .ok_or_else(|| E_FAIL.into())
-        }
-    }
-
     fn new() -> Result<Card> {
         if fault(fault::MISSING) {
             return Err(E_FAIL.into());
         }
-        let adapter = Card::adapter()?;
+        let adapter = lumen_gpu::adapter()?;
         let mut device = None;
         // SAFETY: valid out-pointers; plain calls on the new objects.
         unsafe {
@@ -339,11 +313,12 @@ impl Reader {
                 reader: Arc::clone(self),
                 texture,
                 index,
-                _sample: sample.clone(),
+                _sample: Some(sample.clone()),
             }),
             pts,
             dur,
             reduced: None,
+            alpha: None,
         })
     }
 
@@ -431,8 +406,9 @@ pub struct CardFrame {
     reader: Arc<Reader>,
     texture: ID3D11Texture2D,
     index: u32,
-    /// (The decoder writes to the texture again once this is gone.)
-    _sample: IMFSample,
+    /// (The decoder writes to the texture again once this is gone.) `None`:
+    /// the texture is this side's own.
+    _sample: Option<IMFSample>,
 }
 
 // SAFETY: Direct3D 11 resources and Media Foundation samples are
@@ -448,6 +424,45 @@ struct Copy {
 }
 
 impl CardFrame {
+    /// The picture of `frame`, whose data this is, in memory of its own: that
+    /// of `old` if it fits.
+    fn own(&self, frame: Nv12Frame, old: Option<Nv12Frame>) -> Result<Nv12Frame> {
+        let format = if frame.deep {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        let size = (frame.width, frame.height);
+        let old =
+            old.filter(|old| (old.width, old.height, old.deep) == (size.0, size.1, frame.deep));
+        let texture = match old.map(|old| old.data) {
+            Some(FrameData::Card(old)) => old.texture,
+            _ => self.reader.card.texture(&describe(format, size))?,
+        };
+        // SAFETY: textures of one device, of the same format and size.
+        unsafe {
+            self.reader.card.context.CopySubresourceRegion(
+                &texture,
+                0,
+                0,
+                0,
+                0,
+                &self.texture,
+                self.index,
+                None,
+            );
+        }
+        Ok(Nv12Frame {
+            data: FrameData::Card(CardFrame {
+                reader: Arc::clone(&self.reader),
+                texture,
+                index: 0,
+                _sample: None,
+            }),
+            ..frame
+        })
+    }
+
     /// Start to copy the picture of `frame`, whose data this is, `shrink`
     /// times smaller if the card can do that.
     fn copy(&self, frame: &Nv12Frame, shrink: u32) -> Result<Copy> {
@@ -477,6 +492,7 @@ impl CardFrame {
                 pts: frame.pts,
                 dur: frame.dur,
                 reduced: (shrink > 1).then_some((shrink, frame.size())),
+                alpha: None,
             },
             staging,
             since: Instant::now(),
@@ -620,10 +636,20 @@ impl Pipe {
             return false;
         };
         if copy.frame.reduced.is_some() {
-            if self.kept.len() == KEPT {
-                self.kept.pop_front();
-            }
-            self.kept.push_back(frame);
+            let old = if self.kept.len() == KEPT {
+                self.kept.pop_front()
+            } else {
+                None
+            };
+            let shape = Nv12Frame {
+                data: FrameData::default(),
+                ..frame
+            };
+            let Ok(own) = data.own(shape, old) else {
+                self.fail();
+                return false;
+            };
+            self.kept.push_back(own);
         }
         self.copies.push_back(copy);
         true

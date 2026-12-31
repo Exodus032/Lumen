@@ -1759,7 +1759,7 @@ pub enum TextWrapStyle {
     Auto,
     /// Lines of (nearly) equal length (Chrome: blocks of up to 6 lines).
     Balance,
-    /// Avoids a short last line (laid out like `auto` here).
+    /// No last line of one short word.
     Pretty,
     Stable,
 }
@@ -2726,6 +2726,9 @@ pub struct ComputedStyle {
     /// line) rather than where an inline box would have been. Not
     /// inherited.
     pub block_origin: bool,
+    /// The children are flex or grid items: a flex or grid container, or a
+    /// `display: contents` element inside one. Not inherited.
+    pub holds_items: bool,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
@@ -2882,6 +2885,10 @@ pub struct ComputedStyle {
 
     // --- text / fonts (mostly inherited) -------------------------------------
     pub color: Color,
+    /// Inside a visited link, where this style has the colors of
+    /// `:visited`: the style without them, all scripts may learn of
+    /// ([`ComputedStyle::told`]).
+    pub unvisited: Option<Arc<ComputedStyle>>,
     /// Non-legacy color spaces of color properties, for `getComputedStyle()`
     /// serialization; `None` when every color is legacy sRGB.
     pub color_origins: Option<Arc<ColorOrigins>>,
@@ -3172,6 +3179,7 @@ impl Default for ComputedStyle {
             mask_geometry: None,
             color: Color::BLACK,
             color_origins: None,
+            unvisited: None,
             font_family: Arc::from([FontFamily::Serif]),
             inert: false,
             font_size: 16.0,
@@ -3272,6 +3280,7 @@ impl Default for ComputedStyle {
             appearance: Appearance::None,
             native_frame: false,
             block_origin: false,
+            holds_items: false,
             accent_color: None,
             caret_color: None,
             text_fill_color: None,
@@ -3364,6 +3373,55 @@ impl ComputedStyle {
             text_fill_color: parent.text_fill_color,
             text_shadow: parent.text_shadow.clone(),
             ..ComputedStyle::default()
+        }
+    }
+
+    /// The style as scripts may see it: a visited link looks like any other.
+    pub fn told(&self) -> &ComputedStyle {
+        self.unvisited.as_deref().unwrap_or(self)
+    }
+
+    /// Takes the colors `:visited` may set from `other`.
+    pub fn take_visited_colors(&mut self, other: &ComputedStyle) {
+        self.color = other.color;
+        self.background_color = other.background_color;
+        self.border_color = other.border_color;
+        self.text_decoration_color = other.text_decoration_color;
+        self.outline_color = other.outline_color;
+        self.column_rule_color = other.column_rule_color;
+        for (own, other) in [
+            (&mut self.caret_color, other.caret_color),
+            (&mut self.text_fill_color, other.text_fill_color),
+        ] {
+            if own.is_some() && other.is_some() {
+                *own = other;
+            }
+        }
+        let is_color = |p: &SvgPaint| matches!(p, SvgPaint::Color(_) | SvgPaint::CurrentColor);
+        for (own, other) in [
+            (&mut self.fill, &other.fill),
+            (&mut self.stroke, &other.stroke),
+        ] {
+            if is_color(own) && is_color(other) {
+                own.clone_from(other);
+            }
+        }
+        // (The lines themselves stay.)
+        if let (Some(own), Some(other)) = (&mut self.decorations, &other.decorations)
+            && own.len() == other.len()
+            && own
+                .iter()
+                .zip(other.iter())
+                .any(|(a, b)| a.color != b.color)
+        {
+            *own = own
+                .iter()
+                .zip(other.iter())
+                .map(|(a, b)| AppliedDecoration {
+                    color: b.color,
+                    ..*a
+                })
+                .collect();
         }
     }
 
@@ -3630,6 +3688,10 @@ pub enum PseudoElement {
     /// (`::-webkit-meter-suboptimum-value`), and even less.
     BarFair,
     BarPoor,
+    /// `::-webkit-slider-runnable-track` and `::-webkit-slider-thumb` of an
+    /// `<input type=range>` (where author rules match).
+    SliderTrack,
+    SliderThumb,
     /// `::file-selector-button` of `<input type=file>` (where author rules
     /// match; layout knows the look of others).
     FileButton,
@@ -3688,7 +3750,7 @@ impl PseudoElement {
     }
 
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
-    pub const ALL: [PseudoElement; 18] = [
+    pub const ALL: [PseudoElement; 20] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -3705,6 +3767,8 @@ impl PseudoElement {
         PseudoElement::BarValue,
         PseudoElement::BarFair,
         PseudoElement::BarPoor,
+        PseudoElement::SliderTrack,
+        PseudoElement::SliderThumb,
         PseudoElement::FileButton,
         PseudoElement::TargetText,
     ];
@@ -3865,6 +3929,11 @@ impl StyleMap {
     /// The events recorded since the last call.
     pub fn take_motion(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.motion)
+    }
+
+    /// Neither [`Self::take_motion`] nor [`Self::take_boxes`] has anything.
+    pub fn all_taken(&self) -> bool {
+        self.motion.is_empty() && self.boxes.is_empty()
     }
 
     /// Some applicable rule carries an `@container` condition (the page then

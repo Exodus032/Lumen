@@ -16,8 +16,8 @@ use lumen_common::style::{
     BorderStyle, Color, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto,
 };
 use taffy::{
-    AvailableSpace, BlockContext, Dimension, LayoutOutput, LayoutPartialTree, MaybeResolve, NodeId,
-    ResolveOrZero, SizingMode,
+    AvailableSpace, BlockContext, Dimension, LayoutOutput, LayoutPartialTree, MaybeMath,
+    MaybeResolve, NodeId, ResolveOrZero, RunMode, SizingMode,
 };
 
 use lumen_common::layout::layout_unit;
@@ -398,13 +398,49 @@ fn layout(
         };
         clear_caches(tree, g.wrapper);
     }
+    // Where the columns break depends on where the boxes in them stand, also
+    // when only the height is asked for (as flex and grid containers do).
+    let inputs = TaffyInput {
+        run_mode: RunMode::PerformLayout,
+        ..inputs
+    };
+    // The limits of the height are those of the columns, not of the one tall
+    // column before it is broken.
+    let (min_h, max_h) = {
+        let style = &tree.nodes[idx].taffy;
+        let calc = |v, b| tree.resolve_calc_value(v, b);
+        let around = match style.box_sizing {
+            taffy::BoxSizing::ContentBox => 0.0,
+            taffy::BoxSizing::BorderBox => pb.height,
+        };
+        let of = |limits: taffy::Size<taffy::LengthPercentageAuto>| {
+            let limit = limits.height.maybe_resolve(parent.height, calc)?;
+            Some((limit - around).max(0.0))
+        };
+        (of(style.min_size), of(style.max_size))
+    };
+    let auto = taffy::LengthPercentageAuto::auto();
+    let limited = fixed_h.is_none() && (min_h.is_some() || max_h.is_some());
+    let limits = {
+        let style = &tree.nodes[idx].taffy;
+        (style.min_size.height, style.max_size.height)
+    };
+    if limited {
+        let style = &mut tree.nodes[idx].taffy;
+        (style.min_size.height, style.max_size.height) = (auto, auto);
+    }
     let mut output = taffy::compute_block_layout(tree, id, inputs, ctx);
+    if limited {
+        let style = &mut tree.nodes[idx].taffy;
+        (style.min_size.height, style.max_size.height) = limits;
+    }
     // Fragment each group and reposition the container's children: a group's
     // wrapper is shortened from its tall single-column height to the used
     // column height, and every following child moves up by the difference.
     let mut total_delta = 0.0f32;
     let single_group = data.groups.len() == 1;
     let trim = tree.nodes[idx].style.text_box_trim.start();
+    let fills = tree.nodes[idx].style.column_fill_auto;
     let container_children: Vec<NodeId> = tree.nodes[idx].children.clone();
     for g in &mut data.groups {
         let wrapper = g.wrapper;
@@ -415,8 +451,15 @@ fn layout(
         items.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.bottom.total_cmp(&b.bottom)));
         let total = tall_h;
         let (breaks, height) = match fixed_h {
-            Some(h) if single_group => (greedy(&items, h), h),
-            _ => balance(&items, total, count),
+            Some(h) if single_group && fills => (greedy(&items, h), h),
+            _ => {
+                let (breaks, height) = balance(&items, total, count);
+                // `column-fill: balance`: even columns, if they fit.
+                match fixed_h.or(max_h).filter(|_| single_group) {
+                    Some(h) if fills || height > h + EPS => (greedy(&items, h), h.min(total)),
+                    _ => (breaks, fixed_h.filter(|_| single_group).unwrap_or(height)),
+                }
+            }
         };
         let delta = height - tall_h;
         total_delta += delta;
@@ -436,7 +479,9 @@ fn layout(
         g.height = height;
     }
     if fixed_h.is_none() || data.groups.len() != 1 {
-        output.size.height = (output.size.height + total_delta).max(pb.height);
+        let content = output.size.height + total_delta - pb.height;
+        let content = content.maybe_clamp(min_h.filter(|_| limited), max_h.filter(|_| limited));
+        output.size.height = content.max(0.0) + pb.height;
     }
     data.height = (output.size.height - pb.height).max(0.0);
     if let Some(area) = &mut output.oof_positioning_area {

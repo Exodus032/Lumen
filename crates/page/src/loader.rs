@@ -1,14 +1,14 @@
 //! Background subresource fetches of a live document: images (`<img>` and
 //! CSS images, fetched and decoded), script-inserted external scripts and
-//! stylesheets. At most
-//! [`MAX_PARALLEL`] helper threads run per tab; further jobs queue. Results
-//! come back over a channel the tab thread polls every 10 ms while jobs are
-//! in flight (no extra thread per tab when idle).
+//! stylesheets. At most [`MAX_PARALLEL`] helper threads run per document and
+//! take further jobs from a queue, also while the tab thread is busy;
+//! pictures give way to the others. Results come back over a channel, and
+//! each wakes the engine (no extra thread per tab when idle).
 
 use std::collections::{HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use encoding_rs::Encoding;
@@ -23,11 +23,11 @@ use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
 };
 use lumen_common::script::{ResourceTiming, ScriptService};
-use lumen_common::stored::StoredImage;
+use lumen_common::stored::{StoredImage, StoredImages};
 use lumen_common::style::{FontFace, StyleEngine, Stylesheet};
 
 use crate::css;
-use crate::engine::MAX_PARALLEL;
+use crate::engine::{MAX_PARALLEL, Waker};
 use crate::images::{CrossOrigin, ImageSource};
 use crate::pictures::{Job, prepare};
 use crate::scripts;
@@ -35,6 +35,10 @@ use crate::scripts;
 /// Stack reserved for a fetch helper (stylesheet parsing recurses);
 /// address space, only touched pages are committed.
 pub(crate) const FETCH_STACK_SIZE: usize = 4 * 1024 * 1024;
+
+/// Most pictures on their way at once; the first number while something else
+/// is, which needs the line more (as in Chromium).
+const PICTURES: [usize; 2] = [10, 24];
 
 /// Shared services and request defaults for subresource fetches.
 #[derive(Clone)]
@@ -57,6 +61,8 @@ pub(crate) struct FetchCx {
     /// Compiles fetched classic scripts off the tab thread.
     pub script: Option<Arc<dyn ScriptService>>,
     pub media: Arc<dyn MediaService>,
+    /// The document's pictures.
+    pub pictures: Arc<StoredImages>,
 }
 
 /// The element a subresource is fetched for: its `integrity`, and what a
@@ -107,6 +113,10 @@ impl Asker {
             asker.node = (by == InsertedBy::Parser).then_some(node);
         }
         asker
+    }
+
+    pub fn nonce(&self) -> &str {
+        &self.nonce
     }
 
     pub fn set_integrity(&mut self, attr: &str) {
@@ -261,6 +271,7 @@ impl FetchCx {
         let mut image =
             DecodedImage::open(response.body, content_type.as_deref(), &self.decoder).ok()?;
         let foreign_object = foreign_object && image.vector.is_some();
+        image.stored = image.stored.map(|stored| self.pictures.one(stored));
         image.origin_clean = response.tainting != Tainting::Opaque && !foreign_object;
         Some(Arc::new(image))
     }
@@ -392,16 +403,86 @@ struct Done {
     payload: Payload,
 }
 
+/// A fetch that waits for a thread.
+struct FetchJob {
+    epoch: u64,
+    target: Target,
+    work: Work,
+    cx: FetchCx,
+}
+
+/// What the helper threads share.
+struct Queue<J> {
+    pictures: VecDeque<J>,
+    others: VecDeque<J>,
+    /// Threads at work, and how many of them fetch pictures.
+    running: usize,
+    on_pictures: usize,
+}
+
+impl<J> Queue<J> {
+    fn new() -> Queue<J> {
+        Queue {
+            pictures: VecDeque::new(),
+            others: VecDeque::new(),
+            running: 0,
+            on_pictures: 0,
+        }
+    }
+
+    /// The job a thread is to do now, and whether it is a picture.
+    fn next(&mut self) -> Option<(J, bool)> {
+        let alone = self.running == self.on_pictures;
+        let (job, picture) = match self.others.pop_front() {
+            Some(job) => (job, false),
+            None if self.on_pictures < PICTURES[usize::from(alone)] => {
+                (self.pictures.pop_front()?, true)
+            }
+            None => return None,
+        };
+        self.running += 1;
+        self.on_pictures += usize::from(picture);
+        Some((job, picture))
+    }
+
+    fn ended(&mut self, picture: bool) {
+        self.running -= 1;
+        self.on_pictures -= usize::from(picture);
+    }
+}
+
+type Jobs = Arc<Mutex<Queue<FetchJob>>>;
+
+fn lock(queue: &Mutex<Queue<FetchJob>>) -> MutexGuard<'_, Queue<FetchJob>> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Do `job`, then what waits.
+fn work(job: (FetchJob, bool), queue: &Jobs, tx: &Sender<Done>, wake: &Waker) {
+    let mut next = Some(job);
+    while let Some((job, picture)) = next {
+        let payload = run_guarded(job.work, &job.cx);
+        // (The place is free before the page hears of it.)
+        next = {
+            let mut queue = lock(queue);
+            queue.ended(picture);
+            queue.next()
+        };
+        let _ = tx.send(Done {
+            epoch: job.epoch,
+            target: job.target,
+            payload,
+        });
+        wake.wake();
+    }
+}
+
 pub(crate) struct Loader {
     cx: FetchCx,
     tx: Sender<Done>,
     rx: Receiver<Done>,
-    /// With the position of the parser ([`Client::parser`]).
-    queue: VecDeque<(Target, Work, Option<usize>)>,
-    /// Helper threads running (of any epoch).
-    running: usize,
-    /// Pictures being decoded (of any epoch).
-    decoding: usize,
+    wake: Waker,
+    queue: Jobs,
     /// Bumped by [`Loader::cancel`]; older results are ignored.
     epoch: u64,
     /// Images queued or in flight in the current epoch.
@@ -415,15 +496,14 @@ pub(crate) struct Loader {
 }
 
 impl Loader {
-    pub fn new(cx: FetchCx) -> Loader {
+    pub fn new(cx: FetchCx, wake: Waker) -> Loader {
         let (tx, rx) = mpsc::channel();
         Loader {
             cx,
             tx,
             rx,
-            queue: VecDeque::new(),
-            running: 0,
-            decoding: 0,
+            wake,
+            queue: Arc::new(Mutex::new(Queue::new())),
             epoch: 0,
             images: HashSet::new(),
             scripts: 0,
@@ -455,43 +535,52 @@ impl Loader {
             } => self.sheets.push(*element),
             _ => {}
         }
-        let parser = self.cx.client.csp.as_ref().map(|csp| csp.position());
-        self.queue.push_back((target, work, parser));
+        let mut cx = self.cx.clone();
+        // (Where the parser is now, not when a thread gets to it.)
+        cx.client.parser = cx.client.csp.as_ref().map(|csp| csp.position());
+        let job = FetchJob {
+            epoch: self.epoch,
+            target,
+            work,
+            cx,
+        };
+        {
+            let mut queue = lock(&self.queue);
+            if matches!(job.work, Work::Image(_) | Work::Icon(_)) {
+                queue.pictures.push_back(job);
+            } else {
+                queue.others.push_back(job);
+            }
+        }
         self.pump();
     }
 
     fn pump(&mut self) {
-        while self.running < MAX_PARALLEL
-            && let Some((target, work, parser)) = self.queue.pop_front()
-        {
-            self.running += 1;
+        loop {
+            let job = {
+                let mut queue = lock(&self.queue);
+                if queue.running >= MAX_PARALLEL {
+                    return;
+                }
+                queue.next()
+            };
+            let Some(job) = job else { return };
             // The job travels over a channel so it is still ours if the
             // thread cannot be spawned; then it runs right here instead.
-            let (job_tx, job_rx) = mpsc::channel::<(Target, Work)>();
-            let (tx, mut cx, epoch) = (self.tx.clone(), self.cx.clone(), self.epoch);
-            cx.client.parser = parser;
+            let (job_tx, job_rx) = mpsc::channel::<(FetchJob, bool)>();
+            let (queue, tx, wake) = (self.queue.clone(), self.tx.clone(), self.wake.clone());
             let spawned = std::thread::Builder::new()
                 .name("lumen-fetch".to_owned())
                 .stack_size(FETCH_STACK_SIZE)
                 .spawn(move || {
-                    if let Ok((target, work)) = job_rx.recv() {
-                        let payload = run_guarded(work, &cx);
-                        let _ = tx.send(Done {
-                            epoch,
-                            target,
-                            payload,
-                        });
+                    if let Ok(job) = job_rx.recv() {
+                        work(job, &queue, &tx, &wake);
                     }
                 });
             if spawned.is_ok() {
-                let _ = job_tx.send((target, work));
+                let _ = job_tx.send(job);
             } else {
-                let payload = run_guarded(work, &self.cx);
-                let _ = self.tx.send(Done {
-                    epoch,
-                    target,
-                    payload,
-                });
+                work(job, &self.queue, &self.tx, &self.wake);
             }
         }
     }
@@ -502,8 +591,7 @@ impl Loader {
         if let Target::Image(source) = &target {
             self.images.insert(source.clone());
         }
-        self.decoding += 1;
-        let (tx, epoch) = (self.tx.clone(), self.epoch);
+        let (tx, epoch, wake) = (self.tx.clone(), self.epoch, self.wake.clone());
         let done = move || {
             let payload = Payload::Picture(image);
             let _ = tx.send(Done {
@@ -511,6 +599,7 @@ impl Loader {
                 target,
                 payload,
             });
+            wake.wake();
         };
         prepare(Job::arrival(stored, level, done), true);
     }
@@ -519,11 +608,6 @@ impl Loader {
     pub fn drain(&mut self) -> Vec<(Target, Payload)> {
         let mut out = Vec::new();
         while let Ok(done) = self.rx.try_recv() {
-            let ran = match done.payload {
-                Payload::Picture(_) => &mut self.decoding,
-                _ => &mut self.running,
-            };
-            *ran = ran.saturating_sub(1);
             if done.epoch != self.epoch {
                 continue;
             }
@@ -550,10 +634,6 @@ impl Loader {
         out
     }
 
-    pub fn busy(&self) -> bool {
-        self.running + self.decoding > 0 || !self.queue.is_empty()
-    }
-
     /// Image and web-font fetches (fonts delay `load` in browsers too).
     pub fn pending_images(&self) -> usize {
         self.images.len() + self.fonts
@@ -573,13 +653,59 @@ impl Loader {
         self.images.contains(source)
     }
 
+    fn drop_queued(&self) {
+        let mut queue = lock(&self.queue);
+        queue.pictures.clear();
+        queue.others.clear();
+    }
+
     /// Stop: drop queued jobs and ignore results of running ones.
     pub fn cancel(&mut self) {
         self.epoch += 1;
-        self.queue.clear();
+        self.drop_queued();
         self.images.clear();
         self.fonts = 0;
         self.sheets.clear();
         self.scripts = 0;
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.drop_queued();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scripts, sheets and fonts go first, and pictures leave them the line.
+    #[test]
+    fn pictures_give_way() {
+        let mut queue = Queue::new();
+        let start = |queue: &mut Queue<u32>| {
+            let mut jobs = Vec::new();
+            while let Some((job, _)) = queue.next() {
+                jobs.push(job);
+            }
+            jobs
+        };
+        queue.pictures.extend(0..12);
+        queue.others.extend([100, 101]);
+        let [beside, alone] = PICTURES.map(|n| n as u32);
+        let first: Vec<u32> = [100, 101].into_iter().chain(0..beside).collect();
+        assert_eq!(start(&mut queue), first);
+        queue.ended(false);
+        assert_eq!(start(&mut queue), []);
+        queue.ended(false);
+        assert_eq!(start(&mut queue), [10, 11]);
+        queue.pictures.extend(12..60);
+        assert_eq!(start(&mut queue), (12..alone).collect::<Vec<_>>());
+        queue.others.push_back(102);
+        assert_eq!(start(&mut queue), [102]);
+        queue.ended(true);
+        assert_eq!(start(&mut queue), []);
+        assert_eq!((queue.running, queue.on_pictures), (24, 23));
     }
 }

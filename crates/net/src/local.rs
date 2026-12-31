@@ -1,10 +1,10 @@
 //! Synthetic responses for `data:`, `file:` and `about:` URLs (status 200).
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use lumen_common::net::{Method, Request, Response, Tainting, mime_from_extension};
+use lumen_common::net::{Method, Request, Response, ResponseHead, Tainting, mime_from_extension};
 use lumen_common::{Error, Result, Url};
 
 use crate::sniff::sniff;
@@ -144,6 +144,40 @@ pub(crate) fn fetch_file(request: &Request) -> Result<Response> {
             synthetic(url, "text/html; charset=utf-8", html.into_bytes()),
         ));
     }
+    let known = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(mime_from_extension);
+    // The player of a film's own document reads the file itself.
+    if let Some(divert) = &request.divert
+        && let Some(mime) = known.filter(|m| m.starts_with("video/") || m.starts_with("audio/"))
+    {
+        let mut response = synthetic(url, mime, Vec::new());
+        response.headers[1].1 = meta.len().to_string();
+        let head = ResponseHead {
+            url: response.url,
+            status: response.status,
+            headers: response.headers,
+            tainting: response.tainting,
+        };
+        if (divert.0)(&head).is_some() {
+            return Err(Error::Diverted);
+        }
+    }
+    if let Some(range) = asked_range(request, meta.len()) {
+        let mime = known.unwrap_or("application/octet-stream");
+        let Some((from, len)) = range else {
+            return Ok(unsatisfiable(url, meta.len()));
+        };
+        let mut body = Vec::with_capacity(len);
+        let mut file = fs::File::open(&path)?;
+        file.seek(SeekFrom::Start(from))?;
+        file.take(len as u64).read_to_end(&mut body)?;
+        if body.is_empty() {
+            return Ok(unsatisfiable(url, from));
+        }
+        return Ok(finish(request, partial(url, mime, body, from, meta.len())));
+    }
     if meta.len() > BODY_LIMIT as u64 {
         return Err(Error::TooLarge);
     }
@@ -154,12 +188,52 @@ pub(crate) fn fetch_file(request: &Request) -> Result<Response> {
     if body.len() > BODY_LIMIT {
         return Err(Error::TooLarge);
     }
-    let mime = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .and_then(mime_from_extension)
-        .unwrap_or_else(|| sniff(&body));
+    let mime = known.unwrap_or_else(|| sniff(&body));
     Ok(finish(request, synthetic(url, mime, body)))
+}
+
+/// Bytes kept in memory under a `blob:` address.
+pub(crate) fn fetch_bytes(request: &Request, mime: &str, bytes: &[u8]) -> Response {
+    let url = &request.url;
+    let total = bytes.len() as u64;
+    let response = match asked_range(request, total) {
+        None => synthetic(url, mime, bytes.to_vec()),
+        Some(None) => unsatisfiable(url, total),
+        Some(Some((from, len))) => {
+            let start = from as usize;
+            partial(url, mime, bytes[start..start + len].to_vec(), from, total)
+        }
+    };
+    finish(request, response)
+}
+
+/// Where the one range `request` asks for starts and how long it is, at most
+/// what a body may have; `Some(None)`: there is nothing at it.
+fn asked_range(request: &Request, total: u64) -> Option<Option<(u64, usize)>> {
+    let (_, value) = (request.headers.iter()).find(|(n, _)| n.eq_ignore_ascii_case("range"))?;
+    let (from, to) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let (from, end) = match (from.parse::<u64>(), to.parse::<u64>()) {
+        (Ok(from), Ok(to)) if to >= from => (from, to.saturating_add(1).min(total)),
+        (Ok(from), Err(_)) if to.is_empty() => (from, total),
+        (Err(_), Ok(last)) if from.is_empty() => (total.saturating_sub(last), total),
+        _ => return None,
+    };
+    Some((from < end).then(|| (from, (end - from).min(BODY_LIMIT as u64) as usize)))
+}
+
+fn partial(url: &Url, mime: &str, body: Vec<u8>, from: u64, total: u64) -> Response {
+    let range = format!("bytes {from}-{}/{total}", from + body.len() as u64 - 1);
+    let mut response = synthetic(url, mime, body);
+    response.status = 206;
+    (response.headers).push(("Content-Range".to_owned(), range));
+    response
+}
+
+fn unsatisfiable(url: &Url, total: u64) -> Response {
+    let mut response = synthetic(url, "text/plain", Vec::new());
+    response.status = 416;
+    (response.headers).push(("Content-Range".to_owned(), format!("bytes */{total}")));
+    response
 }
 
 fn directory_listing(dir: &Path) -> Result<String> {
@@ -254,6 +328,34 @@ mod tests {
         let r = fetch_data(&get(&format!("data:image/svg+xml;utf8,{svg}"))).unwrap();
         assert_eq!(r.mime_type().as_deref(), Some("image/svg+xml"));
         assert_eq!(r.body, svg.replace("%23", "#").as_bytes());
+    }
+
+    /// Films are read in ranges, whatever the size of the file.
+    #[test]
+    fn ranges_of_large_files() {
+        let path = std::env::temp_dir().join(format!("lumen-range-{}.mp4", std::process::id()));
+        let total = BODY_LIMIT as u64 + 100;
+        let mut file = fs::File::create(&path).unwrap();
+        file.set_len(total).unwrap();
+        file.seek(SeekFrom::Start(total - 4)).unwrap();
+        std::io::Write::write_all(&mut file, b"last").unwrap();
+        drop(file);
+        let mut request = get(Url::from_file_path(&path).unwrap().as_str());
+        assert!(matches!(fetch_file(&request), Err(Error::TooLarge)));
+        let mut ask = |range: String| {
+            request.headers = vec![("Range".to_owned(), range)];
+            fetch_file(&request).unwrap()
+        };
+        let end = ask(format!("bytes={}-", total - 4));
+        assert_eq!((end.status, &end.body[..]), (206, &b"last"[..]));
+        assert_eq!(
+            end.header("content-range"),
+            Some(format!("bytes {}-{}/{total}", total - 4, total - 1).as_str())
+        );
+        assert_eq!(ask("bytes=0-1".to_owned()).body, [0, 0]);
+        assert_eq!(ask("bytes=-4".to_owned()).body, b"last");
+        assert_eq!(ask(format!("bytes={total}-")).status, 416);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

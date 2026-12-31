@@ -447,9 +447,9 @@ impl ScriptHost for TestHost {
         }))
     }
 
-    fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::ElementImage> {
         self.canvas_calls.push(format!("pixels {element:?}"));
-        self.images.get(&element).cloned()
+        self.images.get(&element).cloned().map(Into::into)
     }
 
     fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
@@ -926,6 +926,13 @@ fn compound_matches(doc: &Document, el: NodeId, sel: &str) -> Result<bool> {
         return Ok(false);
     };
     let sel = sel.trim();
+    // `[name]`, `a[name]`: the engine's own queries.
+    if let Some((before, name)) = sel.strip_suffix(']').and_then(|s| s.split_once('['))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        let before = if before.is_empty() { "*" } else { before };
+        return Ok(compound_matches(doc, el, before)? && e.attr(name).is_some());
+    }
     if sel.is_empty() || sel.contains(|c: char| c.is_whitespace() || "[]>+~:!".contains(c)) {
         return Err(Error::Syntax(sel.to_owned()));
     }

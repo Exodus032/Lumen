@@ -1522,6 +1522,52 @@ fn blockification_and_positioning() {
     assert_eq!(s.get("html").display, Display::Block, "root is blockified");
 }
 
+/// The items of a flex or grid container are its children's, too, where these
+/// are `display: contents` (slots: microsoft.com's carousel).
+#[test]
+fn blockification_reaches_through_display_contents() {
+    let doc = || {
+        page(|b| {
+            b.open("div", &[("id", "outer")])
+                .open("div", &[("id", "c1")])
+                .open("div", &[("id", "c2")])
+                .open("span", &[("id", "item")])
+                .close()
+                .close()
+                .close()
+                .close()
+        })
+    };
+    let contents = "#c1, #c2 { display: contents }";
+    for (display, item) in [
+        ("flex", Display::Block),
+        ("inline-grid", Display::Block),
+        ("block", Display::Inline),
+        ("contents", Display::Inline),
+    ] {
+        let s = style(
+            doc(),
+            &[contents, &format!("#outer {{ display: {display} }}")],
+        );
+        assert_eq!(s.get("item").display, item, "in {display}");
+    }
+}
+
+/// `width=0` is a width (spacer and tracking pictures); of tables and cells it
+/// is none.
+#[test]
+fn zero_size_attributes() {
+    for (tag, zero) in [("img", true), ("iframe", true), ("table", false)] {
+        let s = one(tag, &[("width", "0")], "");
+        let width = s.get("x").width;
+        assert_eq!(
+            width == LengthPercentageAuto::Px(0.0),
+            zero,
+            "{tag}: {width:?}"
+        );
+    }
+}
+
 #[test]
 fn text_decoration_propagation() {
     let doc = page(|b| {
@@ -2515,5 +2561,26 @@ fn page_rules_give_size_and_margins() {
     assert_eq!(
         page_style(&["@page { size: bogus; margin: auto }"]),
         Default::default()
+    );
+}
+
+/// A layer's own rules come after the layers in it, wherever they stand, and
+/// before the next layer (Notion's fonts; numbers from Chromium).
+#[test]
+fn a_layer_is_ranked_with_the_layers_in_it() {
+    let order = |css: &str| one("div", &[], css).get("x").order;
+    let inside_first = "@layer a { @layer t { div { order: 1 } } div { order: 2 } }";
+    assert_eq!(order(inside_first), 2);
+    assert_eq!(
+        order("@layer a { @scope (div) { @layer t { :scope { order: 1 } } :scope { order: 2 } } }"),
+        2
+    );
+    assert_eq!(
+        order("@layer a, b; @layer b { div { order: 2 } } @layer a.t { div { order: 1 } }"),
+        2
+    );
+    assert_eq!(
+        order("@layer a { @layer t { div { order: 1 !important } } div { order: 2 !important } }"),
+        1
     );
 }

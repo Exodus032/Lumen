@@ -56,6 +56,8 @@ pub struct ParsedSample {
     pub keyframe: bool,
     pub data: Vec<u8>,
     pub crypt: Option<Arc<Crypt>>,
+    /// See [`Sample::alpha`](crate::track_buffer::Sample::alpha).
+    pub alpha: Option<Vec<u8>>,
 }
 
 /// The result of feeding bytes to [`SegmentParser::append`].
@@ -614,6 +616,7 @@ fn resolve_mdat(
             keyframe: sample.keyframe,
             data: data.to_vec(),
             crypt,
+            alpha: None,
         });
     }
     pending.drain(..done);

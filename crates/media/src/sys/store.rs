@@ -156,7 +156,7 @@ impl StoreDecoder {
         let height = height.max(2) & !1;
         let transform = find_decoder(&codec)?;
         if matches!(codec, StoreCodec::Hevc { .. } | StoreCodec::Av1) {
-            limit_memory(&transform);
+            limit_memory(&transform, u64::from(width) * u64::from(height));
         }
         if card.as_ref().is_some_and(|card| !card.attach(&transform)) {
             let label = codec.label();
@@ -243,7 +243,7 @@ impl StoreDecoder {
                 headers, nal_len, ..
             } => {
                 let headers = if keyframe { headers.as_slice() } else { &[] };
-                annexb = hevc::to_annexb(headers, data, *nal_len);
+                annexb = hevc::to_annexb(headers, data, *nal_len, |b| b >> 1 & 63 == 33);
                 &annexb
             }
             _ => data,

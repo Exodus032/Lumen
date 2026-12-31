@@ -413,6 +413,61 @@ fn document_cookie_is_forwarded_through_the_service_worker_fetcher() {
     assert_eq!(host.borrow().logs(), ["a=1"]);
 }
 
+/// A worker sees what kind of answer a request accepts, whoever made it.
+#[test]
+fn intercepted_requests_have_an_accept_header() {
+    const SW: &str = "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.headers.get('accept').includes('text/html')) return;
+  e.respondWith(new Response([...e.request.headers].join(';')));
+});";
+    let engine = ScriptEngine::new();
+    let files = MapFetcher::new().with("https://example.com/sw.js", "text/javascript", SW);
+    let rec = Arc::new(Recorder::new(files));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run(
+        "var got = '';
+         navigator.serviceWorker.addEventListener('controllerchange', async () => {
+           const text = async (...a) => (await fetch(...a)).text();
+           got = await text('/a') + '|' + await text('/b', { headers: { Accept: 'x/y', 'X-A': '1' } });
+         });
+         navigator.serviceWorker.register('/sw.js');",
+    );
+    let want = "accept,*/*|accept,x/y;x-a,1";
+    assert!(
+        wait_until(&mut f, Duration::from_secs(15), "got", want),
+        "{}",
+        f.eval("got")
+    );
+}
+
+/// `clientId` names the document that asks, also after `pushState` and with a
+/// fragment in its address.
+#[test]
+fn a_request_names_its_client_wherever_the_page_went() {
+    const SW: &str = "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => e.respondWith((async () => new Response(String(!!(await clients.get(e.clientId)))))()));";
+    let engine = ScriptEngine::new();
+    let files = MapFetcher::new().with("https://example.com/sw.js", "text/javascript", SW);
+    let rec = Arc::new(Recorder::new(files));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run(
+        "var got = '';
+         navigator.serviceWorker.addEventListener('controllerchange', async () => {
+           const ask = async () => (await fetch('/x')).text(), out = [await ask()];
+           for (const url of ['#a', '/other?b#c']) { history.pushState(null, '', url); out.push(await ask()); }
+           got = out.join();
+         });
+         navigator.serviceWorker.register('/sw.js');",
+    );
+    assert!(
+        wait_until(&mut f, Duration::from_secs(15), "got", "true,true,true"),
+        "{}",
+        f.eval("got")
+    );
+}
+
 /// Blob values stored in service-worker-realm IndexedDB come back as real
 /// Blobs (`Response` in the fetch handler returns their text).
 #[test]
@@ -969,8 +1024,11 @@ fn notifications_reach_the_worker_and_it_may_open_a_window() {
 #[test]
 fn navigation_preload_is_real() {
     let sw = r#"
-self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+let early = 'none';
+// (The worker that is being activated is the active one.)
+self.addEventListener('activate', e => e.waitUntil(registration.navigationPreload.disable().then(() => { early = 'allowed'; }, e => { early = e.name; }).then(() => clients.claim())));
 self.addEventListener('fetch', e => {
+  if (e.request.url.endsWith('/early')) e.respondWith(new Response(early));
   if (e.request.url.endsWith('/page')) e.respondWith((async () => {
     const r = await e.preloadResponse;
     return new Response(r ? [r.type, r.status, r.url, await r.text(), e.clientId, e.resultingClientId.length, e.request.mode, e.request.redirect, e.request.destination].join() : 'none');
@@ -989,6 +1047,13 @@ self.addEventListener('fetch', e => {
         Duration::from_secs(15),
         controlled,
         "true"
+    ));
+    f.run("fetch('/early').then(r => r.text()).then(t => { window.early = t; });");
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(5),
+        "String(window.early)",
+        "allowed"
     ));
     let url = lumen_common::Url::parse("https://example.com/page").unwrap();
     let navigate = || {

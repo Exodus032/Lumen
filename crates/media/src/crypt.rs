@@ -7,6 +7,37 @@ use std::sync::Arc;
 #[cfg(windows)]
 use lumen_common::media::ContentKeys;
 
+/// Decrypt a file that is encrypted as a whole: AES-128 in CBC mode, filled up
+/// as in PKCS #7. `false`: it is no such file, or not with this key.
+pub fn decrypt_file(key: &[u8; BLOCK], iv: [u8; BLOCK], data: &mut Vec<u8>) -> bool {
+    #[cfg(windows)]
+    {
+        if data.is_empty() || !data.len().is_multiple_of(BLOCK) {
+            return false;
+        }
+        let Some(aes) = crate::sys::aes::Aes::new(key) else {
+            return false;
+        };
+        let chain = data.clone();
+        if !aes.decrypt(data) {
+            return false;
+        }
+        let before = iv.iter().chain(&chain);
+        data.iter_mut().zip(before).for_each(|(b, c)| *b ^= c);
+        let fill = usize::from(data[data.len() - 1]);
+        if !(1..=BLOCK).contains(&fill) {
+            return false;
+        }
+        data.truncate(data.len() - fill);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, iv, data);
+        false
+    }
+}
+
 const BLOCK: usize = 16;
 
 /// The four protection schemes.
@@ -246,6 +277,26 @@ impl Decryptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made with `openssl enc -aes-128-cbc`.
+    #[test]
+    #[cfg(windows)]
+    fn whole_files() {
+        let secret = "02f1afbd8373b1ba7a1268a85696accf2d6ca927b11a4dfdd6995f21d96b10ed";
+        let secret: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&secret[2 * i..][..2], 16).unwrap())
+            .collect();
+        let iv = 9u128.to_be_bytes();
+        let mut data = secret.clone();
+        assert!(decrypt_file(b"sixteen byte key", iv, &mut data));
+        assert_eq!(data, b"a part of a film");
+        assert!(!decrypt_file(b"sixteen byte kex", iv, &mut secret.clone()));
+        assert!(!decrypt_file(
+            b"sixteen byte key",
+            iv,
+            &mut secret[..20].to_vec()
+        ));
+    }
 
     fn crypt(scheme: Scheme, pattern: (u8, u8), subsamples: &[(u32, u32)]) -> Crypt {
         Crypt {

@@ -201,6 +201,19 @@ fn preload_none_defers_until_play() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// A `MediaSource` opens at once all the same: nothing is fetched for it
+/// (hls.js on Bluesky waits for `sourceopen` before it loads anything).
+#[test]
+fn a_media_source_opens_despite_preload_none() {
+    let mut f = media_fixture(FakeMedia::new());
+    f.run(
+        "v.preload = 'none'; var ms = new MediaSource(), opened = 0;
+         ms.onsourceopen = () => opened++; v.src = URL.createObjectURL(ms)",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("opened + ms.readyState"), "1open");
+}
+
 /// An explicit `load()` fetches despite `preload="none"` (Chrome), and the
 /// deferred load reports `suspend`.
 #[test]
@@ -275,10 +288,21 @@ fn seeking_seeked_ended_and_loop() {
         f.eval("[v.ended, v.paused, log.includes('ended')].join()"),
         "true,true,true"
     );
+    player.push(PlayerEvent::Seeked);
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
     f.run("v.loop = true; v.play()");
+    f.ctx.run_pending(Instant::now());
+    f.run("log.length = 0");
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("v.ended"), "false");
+    player.push(PlayerEvent::Seeked);
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
+    f.ctx.run_pending(Instant::now());
+    // (Pinterest's player loads the start again when it hears `seeking`.)
+    assert_eq!(
+        f.eval("v.ended + ' ' + log.join()"),
+        "false seeking,waiting,timeupdate,seeked,canplay,playing,canplaythrough"
+    );
     assert!(
         player.calls().iter().any(|c| c == "seek 0"),
         "{:?}",
@@ -1388,4 +1412,18 @@ fn the_speed_button_takes_the_next_speed() {
     f.run("v.playbackRate = 3");
     f.ctx.media_control(v, MediaControl::NextSpeed);
     assert_eq!(f.eval("v.playbackRate"), "0.25");
+}
+
+/// Chrome counts microseconds in 64 bits: what reaches the end of them never
+/// ends (Twitch's live streams).
+#[test]
+fn the_longest_duration_is_endless() {
+    let media = FakeMedia::new();
+    let mut f = media_fixture(media.clone());
+    start(&mut f);
+    let player = media.player(0);
+    player.push(PlayerEvent::Duration(9_223_372_036_854.775));
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveMetadata));
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.duration"), "Infinity");
 }

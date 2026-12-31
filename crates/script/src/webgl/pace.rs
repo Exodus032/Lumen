@@ -9,6 +9,9 @@
 //!
 //! Everything else runs at full speed. Callbacks that draw no WebGL are
 //! never held back, and the time callbacks see is the real one.
+//!
+//! On the graphics card (`super::card`) drawing costs next to nothing; a loop
+//! there stands back only while a game has the screen.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -126,6 +129,8 @@ pub(crate) struct Loops {
     read: HashMap<u32, Instant>,
     /// The running callback.
     now: Option<Frame>,
+    /// The realm draws with the graphics card.
+    card: bool,
 }
 
 /// One run of a loop's callback.
@@ -146,6 +151,11 @@ impl Loops {
         self.tab = Some(tab.clone());
         self.joined.get_or_insert_with(Instant::now);
         self.notice = Some(notice);
+    }
+
+    /// A context of the realm is on the graphics card.
+    pub fn on_card(&mut self) {
+        self.card = true;
     }
 
     /// An animation frame callback runs.
@@ -222,6 +232,7 @@ impl Loops {
     /// When the next callback of loop `id`, or of any, may run (`None`: there
     /// is no such loop). The realm is told if that changes.
     pub fn due(&mut self, id: Option<u32>, now: Instant) -> Option<Instant> {
+        let yields = self.card && lumen_gpu::game_runs();
         let mut facts = self.tab.as_ref()?.watch.facts();
         let held = !facts.held.is_empty();
         let active = facts.active(now);
@@ -231,7 +242,7 @@ impl Loops {
                 || self.read.get(surface).is_some_and(|t| now < *t + SLOW)
         };
         let due = |frame: &Frame| {
-            if facts.hidden || !frame.surfaces.iter().any(seen) {
+            if yields || facts.hidden || !frame.surfaces.iter().any(seen) {
                 frame.start + SLOW
             } else if active {
                 frame.start

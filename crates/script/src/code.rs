@@ -212,6 +212,121 @@ pub(crate) fn id_of(text: &str) -> (usize, u64) {
     (text.len(), crate::fnsource::digest(text))
 }
 
+/// Every script of the browser's own as it is loaded, with the global
+/// variables it uses but does not declare (for `tests/own_globals.rs`).
+#[cfg(debug_assertions)]
+pub fn own_globals() -> Vec<OwnGlobals> {
+    use crate::natives;
+    unsafe extern "C" {
+        fn JS_GlobalNames(ctx: *mut qjs::JSContext, code: qjs::JSValueConst) -> qjs::JSValue;
+    }
+    fn names(ctx: &Ctx<'_>, name: &str, text: &str, strict: bool, worker: bool) -> OwnGlobals {
+        let file = OwnFile {
+            name,
+            id: id_of(text),
+            text: &|| text.into(),
+            strict,
+        };
+        let code = file.compile(ctx, name);
+        let code = code.unwrap_or_else(|_| panic!("{name}: {:?}", ctx.catch()));
+        // SAFETY: a live context whose lock is held; `code` is owned here,
+        // lent to the call and then freed; the result is an owned value.
+        let list = unsafe {
+            let raw = ctx.as_raw().as_ptr();
+            let list = JS_GlobalNames(raw, code);
+            qjs::JS_FreeValue(raw, code);
+            Value::from_raw(ctx.clone(), list)
+        };
+        let list: Vec<String> = list.get().expect("names");
+        let marked = |of: &[String], mark: char, n: &str| {
+            let mut all = of.iter();
+            all.any(|d| d.strip_prefix(mark) == Some(n))
+        };
+        let mut used: Vec<String> = Vec::new();
+        for function in list.split(|n| n.is_empty()) {
+            // (`typeof` a name first is how to ask whether it is there.)
+            let names = function.iter().filter(|n| !n.starts_with(['=', '?']));
+            let names = names.filter(|n| !marked(function, '?', n) && !marked(&list, '=', n));
+            used.extend(names.cloned());
+        }
+        used.sort();
+        used.dedup();
+        OwnGlobals {
+            file: name.to_owned(),
+            worker,
+            used,
+        }
+    }
+    let runtime = rquickjs::Runtime::new().expect("a runtime");
+    let context = rquickjs::Context::full(&runtime).expect("a context");
+    context.with(|ctx| {
+        let mut out = vec![
+            names(&ctx, "prelude", crate::context::prelude_text(), true, false),
+            names(&ctx, "primordials", natives::PRIMORDIALS, true, false),
+        ];
+        for chunk in natives::chunk_names() {
+            let text = natives::minify(natives::chunk_source(chunk).expect("a chunk"));
+            out.push(names(&ctx, chunk, &text, false, false));
+        }
+        let worker = crate::worker::prelude_text();
+        out.push(names(&ctx, "worker prelude", worker, true, true));
+        out.push(names(
+            &ctx,
+            "worker primordials",
+            natives::PRIMORDIALS,
+            true,
+            true,
+        ));
+        // (The two tables of `worker.js`.)
+        let from = worker.find("const WORKER_CHUNKS").expect("its chunks");
+        let end = from + worker[from..].find("\nfunction shape(").expect("its parts");
+        let tables = format!(
+            "{};[[...WORKER_CHUNKS], ...Object.entries(WORKER_PARTS).map(([k, [a, b]]) => [k, a, b])]",
+            &worker[from..end]
+        );
+        let tables = ctx.eval::<Vec<Vec<String>>, _>(tables);
+        let mut parts = tables.expect("the tables of worker.js");
+        let chunks = parts.remove(0);
+        // Those it runs at once.
+        let eager = worker
+            .split_once("for (const name of [")
+            .expect("its list")
+            .1;
+        let eager = eager.split_once(']').expect("the end of it").0;
+        let eager = eager
+            .split(',')
+            .map(|n| n.trim().trim_matches('\'').to_owned());
+        let chunks: Vec<String> = eager.chain(chunks).collect();
+        assert!(chunks.iter().any(|c| c == "net") && parts.len() > 5);
+        for chunk in chunks {
+            let text = natives::minify(natives::chunk_source(&chunk).expect("a chunk"));
+            out.push(names(&ctx, &format!("worker {chunk}"), &text, false, true));
+        }
+        for part in parts {
+            let [name, before, after] = &part[..] else {
+                panic!("{part:?}");
+            };
+            let text = natives::part_text(name, before, after).expect("a part");
+            out.push(names(
+                &ctx,
+                &format!("worker part {name}"),
+                &text,
+                false,
+                true,
+            ));
+        }
+        out
+    })
+}
+
+/// See [`own_globals`].
+#[cfg(debug_assertions)]
+pub struct OwnGlobals {
+    pub file: String,
+    pub worker: bool,
+    pub used: Vec<String>,
+}
+
 impl OwnFile<'_> {
     /// Compiled, owned by the caller.
     fn compile(&self, ctx: &Ctx<'_>, file: &str) -> Result<qjs::JSValue> {

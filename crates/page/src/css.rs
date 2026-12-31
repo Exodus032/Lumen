@@ -422,6 +422,18 @@ pub(crate) fn preload_link(doc: &Document, el: &ElementData) -> bool {
         .is_some_and(|h| doc.resolve_url(h).is_some())
 }
 
+/// The script of a `<link rel=modulepreload>`.
+pub(crate) fn preloaded_module(doc: &Document, el: &ElementData) -> Option<Url> {
+    let rel = el.attr("rel").filter(|_| el.is("link"))?;
+    let is = |t: &str| t.eq_ignore_ascii_case("modulepreload");
+    // (Workers and such have a graph of their own.)
+    let script = |a: &str| a.trim().is_empty() || a.eq_ignore_ascii_case("script");
+    if !rel.split_ascii_whitespace().any(is) || !el.attr("as").is_none_or(script) {
+        return None;
+    }
+    doc.resolve_url(el.attr("href").filter(|h| !h.trim().is_empty())?)
+}
+
 /// True when a media query list can only match media other than the screen
 /// (e.g. `print`): the fallback for `<source media>` lists the style
 /// engine cannot evaluate.

@@ -294,14 +294,14 @@ impl Icons {
     /// Where the record starts in the file; `None`: there is no file.
     fn append(&self, record: &[u8]) -> Option<u64> {
         let path = self.path.as_ref()?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).ok()?;
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()?;
+        let open = || OpenOptions::new().create(true).append(true).open(path);
+        let mut file = match open() {
+            Ok(file) => file,
+            Err(_) => {
+                fs::create_dir_all(path.parent()?).ok()?;
+                open().ok()?
+            }
+        };
         let mut end = file.seek(SeekFrom::End(0)).ok()?;
         if end == 0 {
             file.write_all(MAGIC).ok()?;

@@ -30,6 +30,7 @@ const PAGE: &str = r#"<!doctype html>
   .grid { display: grid; grid-template-columns: 1fr 2fr auto; gap: 3.3px }
   .cols { columns: 3; column-gap: 11px } .cols p { margin: 0 0 4.4px }
   table { border-spacing: 2.2px } td { padding: 1.7px 4px; vertical-align: middle; border: 1px solid }
+  .shared { border-collapse: collapse } .shared .big { border: 5px dotted } .shared .wide { border-collapse: separate }
   .rel { position: relative; padding: 2.5px 5% }
   .abs { position: absolute; top: 3.3px; right: 1.5px; width: 80px }
   .free { position: absolute; left: 4px; bottom: 0 }
@@ -53,10 +54,11 @@ const PAGE: &str = r#"<!doctype html>
 <div class="flex"><div><p>Item</p></div><div><p>Another item with more text</p><p>and more</p></div><div>text</div></div>
 <div class="grid"><div>a</div><div><p>cell with text</p></div><div><p>c</p></div><div>d</div><div><p>e</p></div></div>
 <table><tr><td>1<td><p>a cell with a paragraph</p><td>3<tr><td colspan="2"><p>wide</p><td><table><tr><td>in<td>it</table></table>
+<table class="shared"><tbody><tr><td>1<td><p>a cell with a paragraph</p><td rowspan="2">3 of<br>two rows<tr><td><p>second</p><td>row<tbody><tr><td colspan="2"><p>wide</p><td><b>last</b></table>
 <div class="cols"><p>Columns of text that go on for some time</p><p>and are cut into pieces</p><ul><li>one<li>two<li>three</ul><p>as they come.</p></div>
 <div class="num"><div>counted</div><div><p>counted too</p></div><div>and again</div></div>
 <section><p class="first">First line and letter of a paragraph that has more than one line of text, so that both show.</p><div class="stick"><p>Sticks</p></div></section>
-<form><input value="abc"><p>Label <textarea rows="2">text</textarea></p><button><span>Press</span></button><select><option>a</option></select></form>
+<form><input value="abc"><p>Label <textarea rows="2">text</textarea></p><button><span>Press</span></button> in a line <button style="overflow: auto; height: 31px">that <b>clips</b></button> with buttons<select><option>a</option></select></form>
 <div class="v"><p>Upright</p></div>
 <math><mfrac><mi>a</mi><mn>2</mn></mfrac></math><fieldset><legend>Legend</legend><p>In a fieldset</p></fieldset>
 <footer><p>The end</p><p>really</p></footer>"#;

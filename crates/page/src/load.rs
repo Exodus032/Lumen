@@ -30,8 +30,8 @@ use crate::scripts::ParserRun;
 pub(crate) const SCRIPT_BUDGET: Duration = Duration::from_millis(50);
 
 /// While parser scripts are ready to run, a frame is emitted at most this
-/// often (every one lays the page out again); while they are being fetched,
-/// frames are free.
+/// often (every one lays the page out again), but for the first
+/// ([`ParserRun::shown`]); while they are being fetched, frames are free.
 pub(crate) const FIRST_FRAME_DELAY: Duration = Duration::from_millis(200);
 
 pub(crate) enum Load {
@@ -211,7 +211,9 @@ impl Engine {
         match &self.load {
             Some(Load::Scripts(run)) => {
                 let since = self.last_frame.map_or(run.started, |t| t.max(run.started));
-                run.blocks_rendering() || (run.ready() && since.elapsed() <= FIRST_FRAME_DELAY)
+                let first = !self.painted && run.shown;
+                run.blocks_rendering()
+                    || (!first && run.ready() && since.elapsed() <= FIRST_FRAME_DELAY)
             }
             _ => false,
         }

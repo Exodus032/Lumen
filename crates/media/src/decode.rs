@@ -9,6 +9,7 @@
 pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, StoreCodec, StoreDecoder};
 
 #[cfg(windows)]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, LazyLock};
@@ -26,14 +27,17 @@ use crate::audio::wav::PcmFormat;
 #[cfg(windows)]
 use crate::av1::Av1Decoder;
 #[cfg(windows)]
-use crate::convert::Nv12Frame;
+use crate::convert::{FrameData, Nv12Frame};
 use crate::mp4::Codec;
 #[cfg(windows)]
 use crate::mp4::Colour;
 #[cfg(windows)]
+use crate::reduce::{Reducer, Shape};
 use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
 #[cfg(windows)]
 use crate::sys::card::{Pipe, Profile, Reader};
+#[cfg(windows)]
+use crate::track_buffer::Sample;
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
@@ -216,6 +220,16 @@ pub struct VideoDecoder {
     /// What the stream itself says about its colours.
     colour: Colour,
     reads: Reads,
+    /// Decodes the transparency, and the picture that waits for it.
+    alpha: Option<Box<VideoDecoder>>,
+    bare: Option<Nv12Frame>,
+    /// What to make the former of, for codecs that can have it.
+    codec: Option<Codec>,
+    /// How many times smaller the pictures are shown.
+    shrink: u32,
+    reducer: Reducer,
+    /// The last pictures that were handed out smaller, as they are.
+    kept: VecDeque<Nv12Frame>,
 }
 
 /// [`VideoDecoder::warm_up`]: the card stays ready until this is dropped.
@@ -337,6 +351,12 @@ impl VideoDecoder {
             ended: false,
             colour: Colour::default(),
             reads: if remote { Reads::Nothing } else { reads },
+            alpha: None,
+            bare: None,
+            codec: matches!(codec, Codec::Vp8 { .. } | Codec::Vp9 { .. }).then(|| codec.clone()),
+            shrink: 1,
+            reducer: Reducer::default(),
+            kept: VecDeque::new(),
         }
     }
 
@@ -345,13 +365,15 @@ impl VideoDecoder {
         self.claim.as_ref()
     }
 
-    /// The next pictures are shown this many times smaller. (Only those from
-    /// the graphics card come so, see [`Nv12Frame::reduced`].)
+    /// The next pictures are shown this many times smaller, and may come so
+    /// ([`Nv12Frame::reduced`]).
     pub fn show_at(&mut self, shrink: u32) {
         if let Some(pipe) = &mut self.pipe {
             pipe.show_at(shrink);
         } else if let Engine::Remote(decoder) = &mut self.engine {
             decoder.show_at(shrink);
+        } else {
+            self.shrink = shrink;
         }
     }
 
@@ -360,11 +382,63 @@ impl VideoDecoder {
         match (&mut self.pipe, &mut self.engine) {
             (Some(pipe), _) => pipe.whole(pts),
             (None, Engine::Remote(decoder)) => decoder.whole(pts),
-            _ => None,
+            _ => {
+                let at = self.kept.iter().position(|frame| frame.pts == pts)?;
+                self.kept.remove(at)
+            }
         }
     }
 
-    /// Feed one coded frame. `keyframe` is meaningful for H.264
+    /// Feed one coded frame, with its transparency if it has some.
+    pub fn push_sample(&mut self, sample: &Sample) -> Result<(), Error> {
+        let Some(alpha) = &sample.alpha else {
+            // (From here on it is opaque: what waits for more goes out.)
+            if let Some(alpha) = &mut self.alpha {
+                alpha.signal_eos()?;
+            }
+            return self.push(&sample.data, sample.pts, sample.dur, sample.keyframe);
+        };
+        if self.alpha.is_none() && sample.keyframe {
+            let made = self.codec.as_ref().map(VideoDecoder::new);
+            self.alpha = made.transpose()?.map(Box::new);
+        }
+        if let Some(decoder) = &mut self.alpha {
+            decoder.push(alpha, sample.pts, sample.dur, sample.keyframe)?;
+        }
+        self.push(&sample.data, sample.pts, sample.dur, sample.keyframe)
+    }
+
+    /// The next picture, once its transparency is there too.
+    pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
+        if self.alpha.is_none() {
+            return self.pull_picture();
+        }
+        let Some(mut frame) = self
+            .bare
+            .take()
+            .map_or_else(|| self.pull_picture(), |f| Ok(Some(f)))?
+        else {
+            return Ok(None);
+        };
+        while let Some(alpha) = &mut self.alpha {
+            match alpha.pull()? {
+                // (Of a picture that was left out.)
+                Some(of) if of.pts + 1e-4 < frame.pts => alpha.recycle(of),
+                Some(of) => {
+                    frame.alpha = Some(Box::new(of));
+                    break;
+                }
+                None if alpha.ended => break,
+                None => {
+                    self.bare = Some(frame);
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(frame))
+    }
+
+    /// Feed one coded picture. `keyframe` is meaningful for H.264
     /// and HEVC (parameter sets); the others are self-describing.
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
         if keyframe {
@@ -388,7 +462,7 @@ impl VideoDecoder {
         self.checked(done)
     }
 
-    pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
+    fn pull_picture(&mut self) -> Result<Option<Nv12Frame>, Error> {
         if self.pipe.is_none() {
             return self.pull_engine();
         }
@@ -409,17 +483,71 @@ impl VideoDecoder {
     }
 
     fn pull_engine(&mut self) -> Result<Option<Nv12Frame>, Error> {
+        // (A picture and its transparency are of one size.)
+        let shrink = match self.alpha {
+            None => self.shrink,
+            Some(_) => 1,
+        };
         let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.pull(),
             Engine::Store(decoder) => decoder.pull(),
-            Engine::Av1(decoder) => decoder.pull(),
-            Engine::Remote(decoder) => decoder.pull(),
+            Engine::Av1(decoder) => {
+                decoder.show_at(shrink);
+                decoder.pull()
+            }
+            Engine::Remote(decoder) => return decoder.pull(),
         };
-        self.checked(done)
+        let done = self.checked(done)?;
+        if self.pipe.is_some() || shrink < 2 {
+            return Ok(done);
+        }
+        Ok(done.map(|frame| match frame.reduced {
+            None => self.reduce(frame, shrink),
+            Some(_) => frame,
+        }))
+    }
+
+    /// `frame` as large as it is shown. The last ones are kept whole, for
+    /// who wants more of the one that is shown.
+    fn reduce(&mut self, frame: Nv12Frame, shrink: u32) -> Nv12Frame {
+        const KEPT: usize = 4;
+        let shape = Shape {
+            width: frame.width,
+            height: frame.height,
+            crop: frame.crop,
+            deep: frame.deep,
+        };
+        if frame.width < 2 || frame.height < 2 || shape.crop.width == 0 || shape.crop.height == 0 {
+            return frame;
+        }
+        let small = Nv12Frame {
+            pts: frame.pts,
+            dur: frame.dur,
+            ..self.reducer.reduce(&frame, shape, shrink)
+        };
+        if self.kept.len() == KEPT
+            && let Some(old) = self.kept.pop_front()
+        {
+            self.recycle(old);
+        }
+        self.kept.push_back(frame);
+        small
     }
 
     /// A frame the caller is done with: its memory serves the next one.
-    pub fn recycle(&mut self, frame: Nv12Frame) {
+    pub fn recycle(&mut self, mut frame: Nv12Frame) {
+        if let (Some(alpha), Some(of)) = (&mut self.alpha, frame.alpha.take()) {
+            alpha.recycle(*of);
+        }
+        if frame.reduced.is_some()
+            && self.pipe.is_none()
+            && matches!(self.engine, Engine::H264(_) | Engine::Store(_))
+        {
+            if let FrameData::Owned(data) = frame.data {
+                self.reducer.spare = data;
+            }
+            return;
+        }
         match &mut self.engine {
             Engine::H264(decoder) => decoder.recycle(frame),
             Engine::Store(decoder) => decoder.recycle(frame),
@@ -430,6 +558,9 @@ impl VideoDecoder {
 
     pub fn signal_eos(&mut self) -> Result<(), Error> {
         self.ended = true;
+        if let Some(alpha) = &mut self.alpha {
+            alpha.signal_eos()?;
+        }
         match &mut self.engine {
             Engine::H264(decoder) => decoder.signal_eos(),
             Engine::Store(decoder) => decoder.signal_eos(),
@@ -446,6 +577,9 @@ impl VideoDecoder {
     /// ones, 22 MB at 1080p, after each loop's first.)
     pub fn flush(&mut self) -> bool {
         self.ended = false;
+        // (The next one is as cheap as a flushed one.)
+        (self.alpha, self.bare) = (None, None);
+        self.kept.clear();
         if let Some(pipe) = &mut self.pipe {
             pipe.clear();
         }

@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
 use lumen_common::{EngineServices, Size, Url};
 
-struct Never;
+/// Only `seen.example` was visited.
+struct Seen;
 
-impl lumen_common::dom::VisitedLinks for Never {
-    fn is_visited(&self, _: &Url) -> bool {
-        false
+impl lumen_common::dom::VisitedLinks for Seen {
+    fn is_visited(&self, url: &Url) -> bool {
+        url.as_str().contains("seen.example/")
     }
 }
 
@@ -116,16 +117,20 @@ fn positioned_insets_are_used_values() {
 /// wide as its container), not its empty line fragments; `flex` serializes.
 const BLOCK_IN_INLINE: &str = r#"<!doctype html><body style="margin:0">
 <x-wrap id="w"><nav style="display:flex;width:300px;height:40px"></nav></x-wrap>
+<x-far id="f"><x-near><i style="display:contents"><nav style="height:30px"></nav></i></x-near></x-far>
+<div style="width:200px;padding:0 20px;transform:scale(.5);transform-origin:0 0"><x-wrap id="t"><p>a</p></x-wrap></div>
 <script>
 const w = document.getElementById('w'), r = w.getBoundingClientRect();
-document.title = [r.width, r.height, w.offsetWidth, getComputedStyle(w).flex].join('|');
+const t = document.getElementById('t').getBoundingClientRect();
+const f = document.getElementById('f').getBoundingClientRect();
+document.title = [r.width, r.height, w.offsetWidth, getComputedStyle(w).flex, f.width, f.height, t.x, t.width].join('|');
 </script>"#;
 
 #[test]
 fn inline_elements_measure_their_block_children() {
     assert_eq!(
         run_page(BLOCK_IN_INLINE).as_deref(),
-        Some("800|40|800|0 1 auto")
+        Some("800|40|800|0 1 auto|800|30|10|100")
     );
 }
 
@@ -285,7 +290,7 @@ fn run_page(page: &str) -> Option<String> {
         script: Some(Arc::new(lumen_script::ScriptEngine::new())),
         media: Arc::new(lumen_common::fakes::NoMedia),
         canvas: Arc::new(lumen_common::fakes::NoCanvas),
-        visited: Arc::new(Never),
+        visited: Arc::new(Seen),
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
@@ -326,4 +331,68 @@ fn run_page(page: &str) -> Option<String> {
     }
     let _ = tx.send(EngineCommand::Shutdown);
     title
+}
+
+/// Rules of a sheet made or changed by script are read as written: a
+/// shorthand with `var()` before one of its longhands is not lost (the font
+/// of Reddit's buttons).
+const SCRIPT_SHEETS: &str = r#"<!doctype html><style>div{font:600 12px/16px serif}</style>
+<style id="own">.o{font:var(--no);line-height:20px}</style>
+<div><button class="a"></button><button class="o"></button><button class="i"></button></div>
+<script>
+const sheet = new CSSStyleSheet();
+sheet.replaceSync('.a{font:var(--no);line-height:20px}');
+document.adoptedStyleSheets = [sheet];
+const own = document.getElementById('own').sheet;
+own.insertRule('.i{font:var(--no);line-height:22px}');
+const fonts = () => [...document.querySelectorAll('button')].map(b => {
+  const s = getComputedStyle(b);
+  return [s.fontSize, s.fontWeight, s.lineHeight].join(' ');
+}).join('|');
+const before = fonts();
+sheet.cssRules[0].style.fontSize = '9px';
+document.title = before + '#' + fonts();
+</script>"#;
+
+#[test]
+fn rules_of_script_keep_shorthands_with_variables() {
+    let title = run_page(SCRIPT_SHEETS).unwrap();
+    let (before, after) = title.split_once('#').unwrap();
+    assert_eq!(before, "12px 600 20px|12px 600 20px|12px 600 22px");
+    assert!(after.starts_with("9px "), "{after}");
+}
+
+/// Scripts cannot find out which links were visited: a visited one, what is
+/// in it, its pseudo-elements and its transitions answer like any other.
+const HISTORY: &str = r#"<!doctype html><style>
+a{color:rgb(1,1,1);transition:color .02s,border-color .02s;border:1px solid}
+a:visited{color:rgb(9,9,9);background-color:rgb(8,8,8)} a::before{content:'x'}
+a:visited b{color:rgb(7,7,7)} i{outline:1px solid;fill:currentColor}
+</style>
+<a href="https://seen.example/"><b>b</b><i>i</i><u>u</u></a>
+<a href="https://other.example/"><b>b</b><i>i</i><u>u</u></a>
+<a href="https://other.example/2" id="late"><b>b</b><i>i</i><u>u</u></a>
+<script>
+let events = 0;
+for (const type of ['transitionrun', 'transitionstart', 'transitionend']) addEventListener(type, () => events++, true);
+const every = s => ['color', 'backgroundColor', 'borderTopColor', 'borderLeftColor', 'outlineColor', 'fill', 'stroke',
+  'caretColor', 'columnRuleColor', 'textDecorationColor', 'textEmphasisColor', 'webkitTextFillColor'].map(name => s[name]).join(';');
+const told = a => [getComputedStyle(a), getComputedStyle(a, '::before'), ...[...a.children].map(c => getComputedStyle(c))].map(every).join();
+const [seen, other, late] = document.links;
+const same = told(seen) === told(other);
+const color = getComputedStyle(seen).color + getComputedStyle(seen.children[2]).color;
+document.body.offsetWidth;
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  late.href = 'https://seen.example/2';
+  const now = told(late) === told(other) && !late.matches(':visited') && !document.querySelector(':visited');
+  setTimeout(() => { document.title = [same, color, now, events, document.getAnimations().length].join('|'); }, 150);
+}));
+</script>"#;
+
+#[test]
+fn scripts_do_not_learn_which_links_were_visited() {
+    assert_eq!(
+        run_page(HISTORY).as_deref(),
+        Some("true|rgb(1, 1, 1)rgb(1, 1, 1)|true|0|0")
+    );
 }

@@ -376,3 +376,21 @@ fn inline_replaced_elements_have_a_client_size() {
         "30x20,300x150,52x42,300x100,24x16,0x0"
     );
 }
+
+/// An intersection observer finds its targets though an earlier one watched
+/// them with a root that was not looked for yet (Reddit's gallery hid the
+/// picture that shows).
+#[test]
+fn observers_of_the_same_targets_do_not_disturb_each_other() {
+    let page = Page::open(
+        "<!doctype html><style>body{margin:0}div{width:300px;height:50px;overflow:hidden}\
+         p{margin:0;height:50px}</style><div id=one><div id=two><p id=t>t</div></div>",
+    );
+    let seen = page.run(
+        "const seen = [], all = [null, one, two].map(root => new Promise(done => \
+         new IntersectionObserver(list => { seen.push(list[0].isIntersecting); done(); }, { root }).observe(t))); \
+         await Promise.all(all); return seen.join();",
+    );
+    assert_eq!(seen, "true,true,true");
+    page.close();
+}
