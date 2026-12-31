@@ -592,6 +592,7 @@ impl<'a> Builder<'a> {
                     .into_iter()
                     .map(|l| MaskPaint {
                         tiling: map_tiling(&xf, l.tiling),
+                        radii: map_radii(&xf, l.radii),
                         ..l
                     })
                     .collect(),
@@ -1258,9 +1259,11 @@ impl<'a> Builder<'a> {
         } else {
             (pad.max_x() - OVERLAY_WIDTH - 2.0, OVERLAY_WIDTH)
         };
-        let thumb_shown = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
-        if thumb_shown(f.style.overflow_y)
-            && scroll.height > client.height
+        // (Sizes count in whole pixels, as `scrollWidth` states them.)
+        let thumb_shown = |o: Overflow, scroll: f32, client: f32| {
+            matches!(o, Overflow::Auto | Overflow::Scroll) && scroll.round() > client.round()
+        };
+        if thumb_shown(f.style.overflow_y, scroll.height, client.height)
             && pad.height >= gutter_h
         {
             let track_len = (pad.height - gutter_h).max(0.0);
@@ -1290,7 +1293,7 @@ impl<'a> Builder<'a> {
         } else {
             (pad.max_y() - OVERLAY_WIDTH - 2.0, OVERLAY_WIDTH)
         };
-        if thumb_shown(f.style.overflow_x) && scroll.width > client.width && pad.width >= gutter_v {
+        if thumb_shown(f.style.overflow_x, scroll.width, client.width) && pad.width >= gutter_v {
             let track_len = (pad.width - gutter_v).max(0.0);
             let len = (track_len * client.width / scroll.width)
                 .max(20.0)
@@ -2308,6 +2311,22 @@ impl<'a> Builder<'a> {
                 k += run;
             }
         }
+        if let Some((width, color)) = style.text_stroke()
+            && !text.glyphs.is_empty()
+            && !color.with_opacity(op).is_transparent()
+        {
+            self.emit(
+                clip,
+                DisplayItem::TextStroke {
+                    run: Arc::new(GlyphRun {
+                        font_size: text.font_size,
+                        glyphs: text.glyphs.clone(),
+                    }),
+                    color: color.with_opacity(op),
+                    width,
+                },
+            );
+        }
         for deco in decorations.iter().filter(|d| d.line.line_through) {
             self.emit_decoration(clip, f, text, deco, DecorationLine::LineThrough, op);
         }
@@ -2831,6 +2850,7 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
                 .iter()
                 .map(|l| MaskPaint {
                     tiling: map_tiling(xf, l.tiling),
+                    radii: map_radii(xf, l.radii),
                     ..l.clone()
                 })
                 .collect();
@@ -2852,6 +2872,10 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
             *run = Arc::new(map_runs(xf, std::slice::from_ref(&**run))[0].clone());
             *offset = Point::new(offset.x * xf.scale_x, offset.y * xf.scale_y);
             *blur *= (xf.scale_x + xf.scale_y) * 0.5;
+        }
+        DisplayItem::TextStroke { run, width, .. } => {
+            *run = Arc::new(map_runs(xf, std::slice::from_ref(&**run))[0].clone());
+            *width *= (xf.scale_x + xf.scale_y) * 0.5;
         }
         DisplayItem::Decoration(run) => {
             let r = Arc::make_mut(run);
@@ -2977,6 +3001,24 @@ fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
             LayerBox::Padding => f.padding_box(),
             LayerBox::Content => f.content_box(),
         };
+        // (Its corners are cut like those of a background: buttons draw
+        // gradient borders as what is between two of these.)
+        let corners = |clip: LayerBox| {
+            let (border, padding) = (&f.border, &f.padding);
+            match clip {
+                LayerBox::Border => border_radii(f),
+                LayerBox::Padding => inner_radii(border_radii(f), border),
+                LayerBox::Content => inner_radii(
+                    border_radii(f),
+                    &Edges::new(
+                        border.top + padding.top,
+                        border.right + padding.right,
+                        border.bottom + padding.bottom,
+                        border.left + padding.left,
+                    ),
+                ),
+            }
+        };
         let mut any = false;
         let layers: Vec<MaskPaint> = layers
             .iter()
@@ -2998,6 +3040,7 @@ fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
                 Some(MaskPaint {
                     source,
                     tiling,
+                    radii: corners(l.clip),
                     composite: l.composite,
                 })
             })

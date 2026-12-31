@@ -57,6 +57,13 @@ pub enum DisplayItem {
         offset: Point,
         blur: f32,
     },
+    /// The outlines of the glyphs, drawn with a pen `width` wide
+    /// (`-webkit-text-stroke`).
+    TextStroke {
+        run: Arc<GlyphRun>,
+        color: Color,
+        width: f32,
+    },
     /// One line of a `text-decoration` under, over or through a text run.
     Decoration(Arc<DecorationRun>),
     /// Image scaled into `rect`. `opacity` in `0.0..=1.0` (accumulated
@@ -270,6 +277,12 @@ impl DisplayItem {
                     r.width + 2.0 * pad,
                     r.height + 2.0 * pad,
                 ))
+            }
+            // (Its corners are pointed, up to four times as far out.)
+            DisplayItem::TextStroke { run, width, .. } => {
+                let r = glyph_bounds(run.font_size, &run.glyphs)?;
+                let pad = width * 2.0;
+                Some(r.inflate(&EdgeSizes::new(pad, pad, pad, pad)))
             }
             DisplayItem::Glyphs {
                 font_size, glyphs, ..
@@ -492,6 +505,8 @@ pub enum Icon {
 pub struct MaskPaint {
     pub source: MaskSource,
     pub tiling: ImageTiling,
+    /// The corners of `tiling.area`.
+    pub radii: CornerRadii,
     pub composite: crate::style::MaskComposite,
 }
 
@@ -626,9 +641,10 @@ pub trait RemotePage: Send + Sync {
         None
     }
 
-    /// As [`Rasterizer::rasterize`]. What the other process does not paint in
-    /// time stays as it is in `target`.
-    fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams);
+    /// Draw the `parts` (device pixels) of the page that `page` puts into
+    /// `target`. What the other process does not paint in time stays there as
+    /// it is.
+    fn paint(&self, target: &mut FrameBufferMut<'_>, page: &RasterParams, parts: &[Rect]);
 }
 
 /// What is painted in the place of a frame of another process.

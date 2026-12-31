@@ -15,6 +15,22 @@ pub struct String<'js>(pub(crate) Value<'js>);
 impl<'js> String<'js> {
     /// Convert the JavaScript string to a Rust string.
     pub fn to_string(&self) -> Result<StdString> {
+        // Lumen patch: an ASCII string, as most are, is copied as it is.
+        extern "C" {
+            fn JS_GetString8(val: qjs::JSValueConst, len: *mut usize) -> *const u8;
+        }
+        let mut len = 0;
+        // SAFETY: a live value; the characters stay as long as it, and nothing
+        // runs before they are copied.
+        unsafe {
+            let ptr = JS_GetString8(self.0.as_js_value(), &mut len);
+            if !ptr.is_null() {
+                let bytes = slice::from_raw_parts(ptr, len);
+                if bytes.is_ascii() {
+                    return Ok(StdString::from(str::from_utf8_unchecked(bytes)));
+                }
+            }
+        }
         let string = self.clone().to_cstring()?;
         let bytes = string.as_bytes();
         if let Ok(valid) = str::from_utf8(bytes) {

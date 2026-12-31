@@ -888,7 +888,9 @@ pub(crate) struct Shared {
     pub blobs: RefCell<HashMap<String, (String, Vec<u8>)>>,
     console: RefCell<ConsoleLimiter>,
     /// Nodes that have a live (or not yet finalized) JS wrapper.
-    pub wrapped: RefCell<lumen_common::hash::QuickSet<NodeId>>,
+    pub wrapped: RefCell<NodeSet>,
+    /// The nodes whose wrappers have (or had) listeners.
+    pub hearing: RefCell<NodeSet>,
     /// Interrupt deadline of the running entry (shared with the handler).
     pub deadline: Rc<Cell<Option<Instant>>>,
     /// The interrupt handler fired during the running entry.
@@ -1214,6 +1216,7 @@ impl Shared {
                 suppressed: 0,
             }),
             wrapped: RefCell::default(),
+            hearing: RefCell::default(),
             deadline: Rc::new(Cell::new(None)),
             interrupted: Rc::new(Cell::new(false)),
             over: Rc::new(|| false),
@@ -1619,7 +1622,8 @@ impl Shared {
     /// `node`'s wrapper died: recycle its detached tree if nothing in it is
     /// wrapped any more.
     pub fn unwrapped(&self, node: NodeId) {
-        self.wrapped.borrow_mut().remove(&node);
+        self.wrapped.borrow_mut().remove(node);
+        self.hearing.borrow_mut().remove(node);
         self.observers.forget(node);
         let top = self.with_doc(|d| {
             if node.index() >= d.len() {
@@ -1681,13 +1685,47 @@ impl Shared {
         let mut trees = vec![top];
         while let Some(tree) = trees.pop() {
             for n in std::iter::once(tree).chain(doc.shadow_including_descendants(tree)) {
-                if wrapped.contains(&n) || Some(n) == current {
+                if wrapped.contains(n) || Some(n) == current {
                     return;
                 }
                 trees.extend(doc.existing_template_content(n));
             }
         }
         doc.recycle(top);
+    }
+}
+
+/// Nodes of a document, a bit for each it has.
+#[derive(Default)]
+pub(crate) struct NodeSet(Vec<u64>);
+
+impl NodeSet {
+    pub fn insert(&mut self, node: NodeId) {
+        let at = node.index() / 64;
+        if at >= self.0.len() {
+            self.0.resize(at + 1, 0);
+        }
+        self.0[at] |= 1 << (node.index() % 64);
+    }
+
+    pub fn remove(&mut self, node: NodeId) {
+        if let Some(bits) = self.0.get_mut(node.index() / 64) {
+            *bits &= !(1 << (node.index() % 64));
+        }
+    }
+
+    pub fn contains(&self, node: NodeId) -> bool {
+        self.0
+            .get(node.index() / 64)
+            .is_some_and(|bits| bits >> (node.index() % 64) & 1 == 1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = NodeId> {
+        self.0.iter().enumerate().flat_map(|(at, &bits)| {
+            (0..64)
+                .filter(move |bit| bits >> bit & 1 == 1)
+                .map(move |bit| NodeId::from_index(at * 64 + bit))
+        })
     }
 }
 

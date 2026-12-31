@@ -19,9 +19,9 @@
 //! carries quote depth through the whole document.
 //!
 //! Full layout lays a boundary out a second time on its own
-//! ([`layout_boundary`]), in its *snapped* border box from the main pass,
-//! and emits those fragments instead: the subtree's result then depends
-//! only on whole-pixel geometry that its old fragment records exactly. A
+//! ([`layout_boundary`]), in its border box from the main pass cut to the
+//! 1/64 px grid, and emits those fragments instead: the subtree's result
+//! then depends only on geometry that its old fragment records exactly. A
 //! subtree relayout repeats that same computation with the geometry read
 //! back from the previous tree and splices the result in, which is why it
 //! equals a full layout by construction. Only the outermost boundary
@@ -33,6 +33,7 @@ use lumen_common::dom::{Document, Namespace, NodeId as DomId};
 use lumen_common::geom::EdgeSizes;
 use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutDirty, LayoutInput, LayoutMemo, LayoutTree, Relayout,
+    layout_unit,
 };
 use lumen_common::style::{
     ComputedStyle, Display, LengthPercentage, LengthPercentageAuto, Position, StyleMap,
@@ -52,9 +53,9 @@ pub(crate) fn is_boundary_kind(kind: &BoxKind) -> bool {
     )
 }
 
-/// The boundary's geometry that does not depend on its content: snapped
-/// border box origin and width, snapped border and padding, and the
-/// snapped height when that is fixed too.
+/// The boundary's geometry that does not depend on its content, on the
+/// 1/64 px grid: border box origin and width, border and padding, and the
+/// height when that is fixed too.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame {
     x: f32,
@@ -66,39 +67,39 @@ pub(crate) struct Frame {
     /// Used margins of the box: the boundary is positioned by this frame,
     /// but the fragment carries the margin a full layout would give it.
     margin: EdgeSizes,
-    /// [`Fragment::sub`] of the box; a free bottom edge has the top's.
-    sub: [i8; 4],
 }
 
 impl Frame {
-    /// From the box's fragment, snapped or not (snapping is idempotent),
-    /// and its style. With a free height the snapped bottom edges would
-    /// depend on where the content ends, so the bottom border and padding
-    /// are the style's widths rounded instead (whole px from a whole-px
-    /// top, the same in every layout).
+    /// From the box's fragment, snapped or not (both give the same), and
+    /// its style.
     pub fn new(f: &Fragment, style: &ComputedStyle, fixed_height: bool) -> Frame {
-        let (r, mut border, mut padding) = emit::snap_box(f.rect, f.border, f.padding);
-        if !fixed_height {
-            border.bottom = emit::snap_width(style.border_width.bottom);
-            padding.bottom = match style.padding.bottom {
-                LengthPercentage::Px(px) => px.round(),
-                // Excluded by `fixed_geometry`.
-                _ => unreachable!("free-height boundary with a relative bottom padding"),
-            };
-        }
-        let mut sub = emit::sub_pixels(&f.exact_rect(), &r);
-        if !fixed_height {
-            sub[3] = sub[1];
-        }
+        let r = f.exact_rect();
+        // Snapped fragments have snapped borders and paddings only: what
+        // the style does not say in px is taken from there.
+        let (_, _, snapped) = emit::snap_box(f.rect, f.border, f.padding);
+        let padding = |v: LengthPercentage, snapped: f32| match v {
+            LengthPercentage::Px(px) => layout_unit(px),
+            _ => snapped,
+        };
+        let (b, p) = (&style.border_width, &style.padding);
         Frame {
-            x: r.x,
-            y: r.y,
-            width: r.width,
-            height: fixed_height.then_some(r.height),
-            border,
-            padding,
+            x: layout_unit(r.x),
+            y: layout_unit(r.y),
+            width: layout_unit(r.width),
+            height: fixed_height.then(|| layout_unit(r.height)),
+            border: EdgeSizes::new(
+                layout_unit(b.top),
+                layout_unit(b.right),
+                layout_unit(b.bottom),
+                layout_unit(b.left),
+            ),
+            padding: EdgeSizes::new(
+                padding(p.top, snapped.top),
+                padding(p.right, snapped.right),
+                padding(p.bottom, snapped.bottom),
+                padding(p.left, snapped.left),
+            ),
             margin: f.margin,
-            sub,
         }
     }
 }
@@ -237,9 +238,7 @@ fn emit_boundary(
     // The boundary is laid out with zero margins (the frame positions it);
     // the full layout's margin goes on the fragment so the scrollable
     // overflow of its ancestors matches a full layout.
-    let first = out.frags.get_mut(FragmentId(0));
-    first.margin = frame.margin;
-    first.sub = frame.sub;
+    out.frags.get_mut(FragmentId(0)).margin = frame.margin;
     out
 }
 

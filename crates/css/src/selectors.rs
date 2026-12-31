@@ -1760,6 +1760,12 @@ impl Selector {
         self.compounds[0].iter().any(mentions_host)
     }
 
+    /// The subject matches nothing but a shadow host: `:host` is not just one
+    /// of the alternatives of an `:is()`.
+    pub fn subject_is_host(&self) -> bool {
+        (self.compounds[0].iter()).any(|s| matches!(s, Simple::Host(_) | Simple::HostContext(_)))
+    }
+
     /// True if the selector can never match (e.g. an unsupported
     /// pseudo-element or state).
     pub fn never_matches(&self) -> bool {

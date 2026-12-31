@@ -1669,6 +1669,9 @@ impl Ctx<'_> {
                     offset,
                     blur,
                 } => self.text_shadow(clip, run, *color, *offset, *blur),
+                DisplayItem::TextStroke { run, color, width } => {
+                    self.text_stroke(clip, run, *color, *width)
+                }
                 DisplayItem::PopClip => self.pop_clip(),
                 DisplayItem::PushFixed => self.push_fixed(),
                 DisplayItem::PopFixed => self.pop_fixed(),
@@ -2236,11 +2239,15 @@ impl Ctx<'_> {
         let mut below: Option<Vec<u8>> = None;
         for layer in layers.iter().rev().filter(|_| w > 0 && h > 0) {
             let depth = self.clips.len();
+            if !layer.radii.is_zero() {
+                self.push_clip(&layer.tiling.area, &layer.radii);
+            }
             match &layer.source {
                 MaskSource::Image(image) => self.push_mask(image, &layer.tiling),
                 MaskSource::Gradient(g) => self.push_gradient_mask(g, &layer.tiling),
             }
-            let shown = self.clips[depth].rect.intersect(region);
+            let last = self.clip();
+            let shown = last.rect.intersect(region);
             self.clips.truncate(depth);
             let mut own = vec![0u8; stride * h];
             if !shown.is_empty() {
@@ -2253,8 +2260,8 @@ impl Ctx<'_> {
                     let row = &mut own[y as usize * stride..][..stride];
                     row[rows.x0 as usize..rows.x1 as usize].fill(255);
                 }
-                if let Some(ClipShape::Image(mask)) = self.shapes.get(parent.shapes as usize) {
-                    mask.apply(&mut own, stride, rows, region.y0);
+                for shape in &self.shapes[parent.shapes as usize..last.shapes as usize] {
+                    shape.apply(&mut own, stride, rows, region.y0);
                 }
             }
             below = Some(match below {
@@ -3472,6 +3479,25 @@ impl Ctx<'_> {
         }
         if let Some(path) = pb.finish() {
             self.fill_path(clip, &path, FillRule::Winding, color);
+        }
+    }
+
+    /// The outlines of the glyphs (`-webkit-text-stroke`).
+    fn text_stroke(&mut self, clip: Clip, run: &GlyphRun, color: Color, width: f32) {
+        let mut builder = PathBuilder::new();
+        for g in &run.glyphs {
+            if let Some(outline) = self.text.glyph_outline(g.font, g.glyph_id) {
+                let at = (g.x * self.scale + self.ox, g.y * self.scale + self.oy);
+                let scale = run.font_size * self.scale / outline.units_per_em.max(1.0);
+                crate::canvas::add_outline(&mut builder, &outline, at, scale);
+            }
+        }
+        let pen = Stroke {
+            width: width * self.scale,
+            ..Stroke::default()
+        };
+        if let Some(line) = builder.finish().and_then(|path| path.stroke(&pen, 1.0)) {
+            self.fill_path(clip, &line, FillRule::Winding, color);
         }
     }
 

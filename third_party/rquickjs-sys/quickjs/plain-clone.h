@@ -147,12 +147,44 @@ static int plain_put_quoted(StringBuffer *b, JSValueConst v)
 }
 
 static int plain_wire(PlainWalk *w, JSValueConst v);
+/* Writes `,["name",` at once; false when the name or the buffer needs care. */
+static bool plain_put_name(StringBuffer *b, JSString *name, bool first)
+{
+    const uint8_t *s = str8(name);
+    uint8_t *out;
+    uint32_t i, len = name->len;
+
+    if (name->is_wide_char || b->is_wide_char || b->error_status ||
+        (b->size - b->len < (int64_t)len + 5 && string_buffer_realloc(b, b->len + len + 5, 0)))
+        return false;
+    out = &str8(b->str)[b->len];
+    if (!first)
+        *out++ = ',';
+    *out++ = '[';
+    *out++ = '"';
+    for (i = 0; i < len; i++) {
+        if (s[i] < 32 || s[i] == '"' || s[i] == '\\')
+            return false;
+        out[i] = s[i];
+    }
+    out += len;
+    *out++ = '"';
+    *out++ = ',';
+    b->len = out - str8(b->str);
+    return true;
+}
+
 
 static int plain_wire_property(PlainWalk *w, JSAtom atom, JSValueConst v, bool first)
 {
     StringBuffer *b = w->b;
     int ret;
 
+    if (!__JS_AtomIsTaggedInt(atom) && plain_put_name(b, w->ctx->rt->atom_array[atom], first)) {
+        ret = plain_wire(w, v);
+        string_buffer_putc8(b, ']');
+        return ret;
+    }
     string_buffer_puts8(b, first ? "[" : ",[");
     if (__JS_AtomIsTaggedInt(atom)) {
         char buf[16];

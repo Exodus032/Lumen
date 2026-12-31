@@ -189,6 +189,114 @@ fn quirky_margins_and_cell_heights() {
     assert_eq!(standard.rect("h").height, 60.0);
 }
 
+/// In quirks mode percentages of a height pass by boxes that have none (the
+/// cookie window of Tumblr, written into an empty frame), and the body fills
+/// the window.
+#[test]
+fn quirky_percentage_heights() {
+    let body = "<body style='margin: 10px'><div><section>\
+         <div id=a style='height: 50%'></div></section></div>\
+         <div style='height: 200px; padding: 5px'><p style='margin: 0'><i id=b style='display: block; height: 50%'></i></p></div>\
+         <div style='display: flex'><b id=c style='height: 50%'></b></div>";
+    let room = VIEWPORT.height - 20.0;
+    let quirks = load(body);
+    assert_eq!(quirks.rect("a").height, room / 2.0);
+    assert_eq!(quirks.rect("b").height, 100.0);
+    assert_eq!(quirks.rect("c").height, 0.0);
+    assert_eq!(load("<body id=o style='margin: 10px'>").rect("o").height, room);
+    let standard = load(&format!("<!DOCTYPE html>{body}"));
+    assert_eq!(standard.rect("a").height, 0.0);
+    assert_eq!(standard.rect("b").height, 0.0);
+}
+
+/// `align-content` of a block does not push what is too tall out at the top
+/// (Bing's camera icon).
+#[test]
+fn block_content_too_tall_starts_at_the_start() {
+    for (value, y) in [("center", 0.0), ("end", 0.0)] {
+        let page = load(&format!(
+            "<!DOCTYPE html><div id=o style='height: 24px; align-content: {value}'>\
+             <p id=i style='margin: 0; height: 54px'></p></div>"
+        ));
+        assert_eq!(page.rect("i").y - page.rect("o").y, y, "{value}");
+    }
+}
+
+/// `calc-size(auto, size)` is `auto`, also where that stretches.
+#[test]
+fn automatic_calc_size_stretches() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: grid; width: 600px; grid-template-columns: 50px 1fr'>\
+         <p></p><div id=i style='width: calc-size(auto, size)'>x</div></div>",
+    );
+    assert_eq!(page.rect("i").width, 550.0);
+}
+
+/// What is in a positioned box begins and ends where the box does, not at
+/// whole pixels.
+#[test]
+fn positioned_boxes_lay_out_their_contents_in_their_own_size() {
+    let page = load(
+        "<!DOCTYPE html><div style='position: absolute; left: 0.25px; top: 56.75px; \
+         width: 100.5px; height: 46.5px; padding: 0.5px'><p id=i style='margin: 0; height: 100%'>x</p></div>",
+    );
+    let i = page.tree.fragments.iter().find(|f| f.node == Some(page.el("i")));
+    let r = i.expect("a box").exact_rect();
+    assert_eq!((r.x, r.y, r.width, r.height), (0.75, 57.25, 100.5, 46.5));
+}
+
+/// Six columns of `16.6667%` are no wider than what they are in
+/// (Rightmove's footer).
+#[test]
+fn columns_of_a_rounded_share_fit_in_a_row() {
+    let page = load(&format!(
+        "<!DOCTYPE html><style>p {{ float: left; margin: 0; width: 16.6667% }}</style>\
+         <div style='width: 1256px'><p id=a>x</p>{}<p id=b>x</p></div>",
+        "<p>x</p>".repeat(4)
+    ));
+    assert_eq!(page.rect("a").y, page.rect("b").y);
+}
+
+/// `fit-content` of a flex box is no wider than there is room (Netflix's
+/// footer).
+#[test]
+fn fit_content_of_flex_boxes_stays_in() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: flex; flex-direction: column; width: 300px'>\
+         <div id=a style='display: flex; flex-wrap: wrap; width: fit-content'>\
+         <p style='flex: 0 0 200px'>x</p><p style='flex: 0 0 200px'>x</p></div></div>\
+         <div style='width: 300px'><div id=b style='display: flex; flex-wrap: wrap; width: fit-content'>\
+         <p style='flex: 0 0 200px'>x</p><p style='flex: 0 0 200px'>x</p></div></div>",
+    );
+    assert_eq!(page.rect("a").width, 300.0);
+    assert_eq!(page.rect("b").width, 300.0);
+}
+
+/// A picture with a ratio but no size, as wide as a column that is as wide
+/// as it: 300px at most.
+#[test]
+fn pictures_with_only_a_ratio_size_their_column() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: grid; justify-content: center; width: 250px'>\
+         <svg id=a viewBox='0 0 300 100' style='width: 100%'></svg></div>\
+         <div style='display: grid; justify-content: start; width: 900px'>\
+         <svg id=b viewBox='0 0 300 100' style='width: 100%'></svg></div>",
+    );
+    assert_eq!(page.rect("a").width, 250.0);
+    assert_eq!(page.rect("b").width, 300.0);
+}
+
+/// Boxes that hold their margins in, too, make what they are in smaller with
+/// a negative one (GitLab's side bar).
+#[test]
+fn negative_margins_of_flex_boxes_count_in_widths() {
+    let page = load(
+        "<!DOCTYPE html><div id=o style='width: max-content'>\
+         <div style='display: flex; width: 240px; margin-left: -8px'>x</div></div>",
+    );
+    assert_eq!(page.rect("o").width, 232.0);
+}
+
 /// `width` of a `border-box` cell has its padding in it.
 #[test]
 fn border_box_cells() {

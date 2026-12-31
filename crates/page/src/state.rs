@@ -270,6 +270,8 @@ pub(crate) struct DocState {
     svgs: HashMap<NodeId, SvgEntry>,
     /// `<svg>`s whose subtree changed (or that are new): serialize again.
     svg_checks: Vec<NodeId>,
+    /// The files their `<use>`s name.
+    svg_files: svg::SvgFiles,
     /// Decoded inline SVGs by markup hash (`None`: failed to decode); many
     /// icons share one markup. Entries no `<svg>` uses are dropped after
     /// every check.
@@ -803,6 +805,7 @@ impl DocState {
             svgs: HashMap::new(),
             svg_checks,
             svg_cache: HashMap::new(),
+            svg_files: HashMap::new(),
             svg_restyled: false,
             fonts_requested: HashMap::new(),
             fonts_loaded: Vec::new(),
@@ -3007,6 +3010,10 @@ impl DocState {
                     self.flatten_sheets();
                     self.sheets_changed = true;
                 }
+                (Target::SvgFile(url), Payload::SvgFile(Some(file))) => {
+                    self.svg_files.insert(url, Some(file));
+                    self.svg_checks.extend(self.svgs_using_others());
+                }
                 (Target::Icon(url), Payload::Icon(icon)) => self.icon_arrived(&url, icon),
                 (Target::Font { face, source }, Payload::Font(data)) => {
                     self.font_arrived(face, source, data)
@@ -3549,15 +3556,21 @@ impl DocState {
                 style_engine.custom_property(doc, styles, element, name)
             };
             let mut laps = Laps::of("svg");
-            let markup = svg::markup(
+            let mut markup = svg::markup(
                 &self.doc,
                 svg,
                 color,
                 size,
                 &self.styles,
                 &self.images,
+                &self.svg_files,
                 &vars,
             );
+            for url in std::mem::take(&mut markup.wanted) {
+                self.svg_files.insert(url.clone(), None);
+                self.loader
+                    .push(Target::SvgFile(url.clone()), Work::SvgFile(url));
+            }
             entry.color = color;
             entry.size = size;
             entry.external_refs = markup.external_refs;

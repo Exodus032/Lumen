@@ -14192,8 +14192,10 @@ function loadData(data) {
 const refresh = data => { if (!data.txs && N.idbGen(data.name) !== data.gen) loadData(data); };
 function persist(k) {
   const data = k.data, version = k.versionchange ? k.db[KEY].version : data.version;
+  // (One put is all most transactions do; of the same record only the last one still waiting is written.)
+  const [op] = k.ops, slot = k.ops.length === 1 && op[0] === 'p' && (typeof op[2] === 'string' || typeof op[2] === 'number') ? `${op[1]}\n${typeof op[2]}\n${op[2]}` : '';
   let r;
-  try { r = N.idbAppend(data.name, data.gen, version, ser(['L', k.ops])); } catch (_) { return; }
+  try { r = N.idbAppend(data.name, data.gen, version, ser(['L', k.ops]), slot); } catch (_) { return; }
   data.gen = r[1] ? -1 : r[0];
   if (!r[2]) return;
   const stores = [];

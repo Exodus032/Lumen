@@ -16,6 +16,9 @@ use crate::Role;
 use crate::broker::Helper;
 use crate::sys::{self, Section};
 
+/// Most memory (commit) that all pages of a site get together.
+pub const MEMORY: usize = 8 << 30;
+
 /// The longest message (a form with files in it).
 pub const MAX_MESSAGE: usize = 256 << 20;
 
@@ -127,9 +130,9 @@ pub struct Partner {
 }
 
 impl Partner {
-    /// Start `program` (Lumen itself) for a site.
-    pub fn start(program: &Path) -> io::Result<(Partner, Outbox, Inbox)> {
-        let helper = Helper::start(&sys::where_now(program), Role::Site)?;
+    /// Start `program` (Lumen itself) for a site, with at most `memory` bytes.
+    pub fn start(program: &Path, memory: usize) -> io::Result<(Partner, Outbox, Inbox)> {
+        let helper = Helper::start(&sys::where_now(program), Role::Site, memory)?;
         let (rx, tx) = helper.pipes()?;
         Ok((Partner { helper }, Outbox::new(tx)?, Inbox(rx)))
     }

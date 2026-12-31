@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -175,6 +175,8 @@ pub struct Sites {
     processes: Mutex<HashMap<Site, Arc<Process>>>,
     /// Counts them.
     started: AtomicU32,
+    /// Most bytes each of them gets.
+    memory: AtomicUsize,
     pub(crate) windows: Mutex<Windows>,
     /// Tabs whose discarded page has not gone yet.
     leaving: Mutex<HashMap<TabId, Arc<Route>>>,
@@ -196,6 +198,7 @@ impl Sites {
             parts,
             processes: Mutex::default(),
             started: AtomicU32::new(0),
+            memory: AtomicUsize::new(lumen_sandbox::partner::MEMORY),
             windows: Mutex::default(),
             leaving: Mutex::default(),
             wishes: Mutex::default(),
@@ -211,6 +214,11 @@ impl Sites {
             });
         }
         sites
+    }
+
+    /// The next processes get so many bytes each at most.
+    pub fn limit_memory(&self, bytes: usize) {
+        self.memory.store(bytes, Ordering::Relaxed);
     }
 
     fn all(&self) -> Vec<Arc<Process>> {
@@ -278,7 +286,7 @@ impl Sites {
             return Ok(Arc::clone(process));
         }
         let process = Process::start(
-            &self.parts.program,
+            (&self.parts.program, self.memory.load(Ordering::Relaxed)),
             site.clone(),
             self.settings(site),
             Arc::clone(&self.parts.fetcher),
@@ -356,6 +364,7 @@ fn sweep(sites: Weak<Sites>) {
                 let Some(sites) = sites.upgrade() else { return };
                 for process in sites.all() {
                     process.check();
+                    process.easel.look();
                 }
                 let mut processes = lock(&sites.processes);
                 let mut old = Vec::new();
@@ -531,6 +540,8 @@ struct State {
     scroll: Point,
     /// Automation has asked a frame in it so often.
     asked: u32,
+    /// … and waits for so many answers of its page's process.
+    answers: u32,
     /// The last address the user himself sent it to.
     typed: Option<Url>,
     /// For the first engine, before there was one.
@@ -815,6 +826,11 @@ impl Route {
                         state.early.push(command);
                         return true;
                     }
+                }
+                if matches!(command, EngineCommand::Eval { .. })
+                    && matches!(state.seat, Seat::There(..))
+                {
+                    state.answers += 1;
                 }
                 state.seat.command(command);
             }
@@ -1204,6 +1220,7 @@ impl Route {
                 state.trip.take_if(|trip| trip.url == *url);
             }
             EngineEvent::Stayed => state.trip = None,
+            EngineEvent::EvalResult(_) => state.answers = state.answers.saturating_sub(1),
             EngineEvent::Exited => {
                 self.leave(&mut state);
                 let mut leaving = lock(&self.sites.leaving);
@@ -1483,6 +1500,10 @@ impl Tenant for Route {
         let mut state = lock(&self.state);
         if !state.seat.is(from, engine) {
             return;
+        }
+        for _ in 0..std::mem::take(&mut state.answers) {
+            let why = "the page's process has ended".to_owned();
+            self.emit(EngineEvent::EvalResult(Err(why)));
         }
         if state.over {
             state.seat = Seat::Empty;
