@@ -6,7 +6,7 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Size, Url};
 
 use support::Page;
@@ -60,7 +60,7 @@ fn animation_and_transition_events_fire() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
