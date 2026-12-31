@@ -888,7 +888,7 @@ pub(crate) struct Shared {
     pub blobs: RefCell<HashMap<String, (String, Vec<u8>)>>,
     console: RefCell<ConsoleLimiter>,
     /// Nodes that have a live (or not yet finalized) JS wrapper.
-    pub wrapped: RefCell<HashSet<NodeId>>,
+    pub wrapped: RefCell<lumen_common::hash::QuickSet<NodeId>>,
     /// Interrupt deadline of the running entry (shared with the handler).
     pub deadline: Rc<Cell<Option<Instant>>>,
     /// The interrupt handler fired during the running entry.
@@ -1213,7 +1213,7 @@ impl Shared {
                 count: 0,
                 suppressed: 0,
             }),
-            wrapped: RefCell::new(HashSet::new()),
+            wrapped: RefCell::default(),
             deadline: Rc::new(Cell::new(None)),
             interrupted: Rc::new(Cell::new(false)),
             over: Rc::new(|| false),

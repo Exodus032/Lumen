@@ -1644,13 +1644,13 @@ function reown(w, newId) {
   // `old` numbers a node of the other document: this table's entry under
   // it (if any) is another node's unless it is this wrapper.
   const e = table.get(old);
-  if (e && (e.s || e.r.deref()) === w) table.delete(old);
+  if (e && I.wrapperIn(e) === w) { I.letGo(e); table.delete(old); }
   // Registered like `adopt` (the page must know the node is wrapped, or
   // a detached subtree holding it could be recycled under the wrapper).
-  const t = { id: newId };
-  registry.register(w, t);
+  const entry = { id: newId, s: w, r: null };
+  registry.register(w, entry);
   N.wrap(newId);
-  table.set(newId, { s: w, r: new WeakRef(w), t });
+  table.set(newId, entry);
   I.dirty(newId);
   if (w[LS]) listenerIds.add(newId);
   N.markAdopted(w);
@@ -1667,7 +1667,8 @@ I.adoptOther = node => {
 function handOver(ids) {
   I.mark();
   return ids.map(id => {
-    const w = wrap(id);
+    const w = wrap(id), e = table.get(id);
+    if (e) I.letGo(e);
     table.delete(id);
     weakIds.delete(id);
     listenerIds.delete(id);

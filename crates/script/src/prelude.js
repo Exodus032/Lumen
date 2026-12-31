@@ -138,9 +138,12 @@ let epoch = 0;
 // How many of them changed attributes or text only, and how often a class
 // changed.
 let labels = 0, classed = 0;
+// (An entry: its node's number, the wrapper while it is held, and a weak
+// reference to it, made when it is no longer.)
+const wrapperIn = e => e.s || e.r.deref();
+const letGo = e => { if (e.s) { e.r ||= new WeakRef(e.s); e.s = null; } };
 const registry = new FinalizationRegistry(t => {
-  const e = table.get(t.id);
-  if (e && e.t === t) {
+  if (table.get(t.id) === t) {
     table.delete(t.id);
     weakIds.delete(t.id);
     listenerIds.delete(t.id);
@@ -171,13 +174,13 @@ function plant(list) {
   list.forEach((w, i) => { if (roots[i] !== w[ID]) joinTrees(wrap(roots[i]), w); });
 }
 function splitTree(id) {
-  const e = weakIds.size && table.get(id), w = e && (e.s || e.r.deref());
+  const e = weakIds.size && table.get(id), w = e && wrapperIn(e);
   if (w && w[TREE]) splitTrees.add(w[TREE]);
 }
 function adopt(id, w, connected, root = id) {
-  const t = { id };
-  registry.register(w, t);
-  table.set(id, { s: connected ? w : null, r: new WeakRef(w), t });
+  const e = { id, s: connected ? w : null, r: connected ? null : new WeakRef(w) };
+  registry.register(w, e);
+  table.set(id, e);
   if (connected) weakIds.delete(id); else weakIds.add(id);
   w[ID] = id;
   w[OWNER] = DOCID;
@@ -188,8 +191,9 @@ function wrap(id) {
   if (id == null) return null;
   const e = table.get(id);
   if (e) {
-    const w = e.s || e.r.deref();
+    const w = wrapperIn(e);
     if (w && w[OWNER] === DOCID) return w;
+    letGo(e);
     table.delete(id);
   }
   const info = N.wrap(id); // [kind, connected, name, ns, root]; null: recycled slot
@@ -243,7 +247,7 @@ function idOf(n, parameter = 1) {
 function promote(ids) {
   for (const id of N.keptAmong(ids)) {
     const e = table.get(id);
-    const w = e && e.r.deref();
+    const w = e && wrapperIn(e);
     if (w) { e.s = w; leaveTree(w); }
     weakIds.delete(id);
   }
@@ -281,7 +285,7 @@ I.sweep = () => {
   plant(loose);
   for (const id of gone) {
     const e = table.get(id);
-    if (e) { e.s = null; weakIds.add(id); }
+    if (e) { letGo(e); weakIds.add(id); }
   }
 };
 I.late = (chunk, name, arg) => { loadChunk(chunk); I[name](arg); };
@@ -346,7 +350,7 @@ function childListRecord(parentId, added, removed, prev, next) {
   if (merged && merged.id === parentId) { merged.added.push(...added); merged.removed.push(...removed); return; }
   const regs = interested('childList', parentId);
   if (!regs) return;
-  I.notify(regs, { type: 'childList', target: wrap(parentId), addedNodes: staticList(added.map(wrap)), removedNodes: staticList(removed.map(wrap)), previousSibling: wrap(prev), nextSibling: wrap(next) });
+  I.notify(regs, { type: 'childList', target: wrap(parentId), added: added.map(wrap), removed: removed.map(wrap), previousSibling: wrap(prev), nextSibling: wrap(next) });
 }
 // The parser got further: nodes `from..to` came into view.
 I.parsed = (from, to) => {
@@ -354,8 +358,17 @@ I.parsed = (from, to) => {
   if (observers.length) {
     const runs = N.parsed(from, to);
     for (let i = 0; i < runs.length;) {
-      const parent = runs[i], end = i + 2 + runs[i + 1], added = runs.slice(i + 2, end);
-      childListRecord(parent, added, [], N.prev(added[0]), null);
+      const parent = runs[i], end = i + 2 + runs[i + 1], regs = interested('childList', parent);
+      if (regs) {
+        // (One for each node, at the end of its parent.)
+        const target = wrap(parent);
+        let previousSibling = wrap(N.prev(runs[i + 2]));
+        for (let k = i + 2; k < end; k++) {
+          const w = wrap(runs[k]);
+          I.notify(regs, { type: 'childList', target, added: [w], previousSibling });
+          previousSibling = w;
+        }
+      }
       i = end;
     }
   }
@@ -371,16 +384,16 @@ function insertNode(parent, node, ref) {
   ref = I.adoptForeign(ref);
   const pid = idOf(parent), nid = idOf(node);
   const rid = ref == null ? null : idOf(ref, 2);
-  let observed = observers.length > 0, oldParent = null, prevSib = null, nextSib = null, moved = null;
+  const observed = observers.length > 0, fragment = N.kind(nid) === 11, oldParent = N.parent(nid);
+  let prevSib = null, nextSib = null, moved = null;
   if (observed) {
-    oldParent = N.parent(nid);
-    if (node.nodeType === 11) moved = N.childIds(nid);
+    if (fragment) moved = N.childIds(nid);
     else if (oldParent != null) { prevSib = N.prev(nid); nextSib = N.next(nid); }
   }
   const movedCE = I.ceMoveList ? I.ceMoveList(nid) : null;
   // (A fragment leaves its children's tree, another node the one it was in.)
-  const tree = node[TREE], fragment = node.nodeType === 11;
-  if (tree && (fragment || N.parent(nid) != null)) splitTrees.add(tree);
+  const tree = node[TREE];
+  if (tree && (fragment || oldParent != null)) splitTrees.add(tree);
   // (Before the insertion: inline scripts it connects run inside it.)
   epoch++;
   sweepDirty = true;
@@ -396,7 +409,10 @@ function insertNode(parent, node, ref) {
     childListRecord(pid, added, [], N.prev(added[0]), N.next(added[added.length - 1]));
   } : null);
   if (weakIds.size) {
-    if (N.kept(pid)) promote(tree ? Array.from(tree, w => w[ID]) : [nid]);
+    if (N.kept(pid)) {
+      if (tree) promote(Array.from(tree, w => w[ID]));
+      else if (!fragment && weakIds.delete(nid)) { const e = table.get(nid); if (e) e.s = node; }
+    }
     else if (tree || !fragment) joinTrees(parent, node);
   }
   if (I.ceIns && added.length) I.ceIns(pid, added, movedCE, from);
@@ -409,9 +425,8 @@ function together(id, prev, next, f) {
   try { f(); } finally { merged = null; }
   if (m.added.length || m.removed.length) childListRecord(id, m.added, m.removed, prev, next);
 }
-function removeNode(node) {
+function removeNode(node, p = N.parent(node[ID])) {
   const id = node[ID];
-  const p = N.parent(id);
   if (p == null) return;
   let prev = null, next = null;
   if (observers.length) { prev = N.prev(id); next = N.next(id); }
@@ -857,20 +872,22 @@ const handlerProxy = N.markLink(new Proxy(EventTarget.prototype, {
 }), 1);
 
 // The propagation path of `target` (only nodes that can have listeners).
-function eventPath(target, type, ids) {
-  if (target === G || !(ID in target)) return [target];
-  const withAttr = new Set(N.withAttr(ids, 'on' + type));
+// (`withAttr`: those with the attribute for a handler, or null.)
+function eventPath(target, type, ids, withAttr) {
+  if (ids === null) return [target];
   const path = [target];
   for (let i = 1; i < ids.length; i++) {
     const id = ids[i];
-    if (listenerIds.has(id) || withAttr.has(id) || id === 0) path.push(wrap(id));
+    if (listenerIds.has(id) || id === 0 || (withAttr !== null && withAttr.includes(id))) path.push(wrap(id));
   }
   if (ids[ids.length - 1] === 0 && type !== 'load') path.push(G);
   return path;
 }
 function invoke(t, ev, phase, wantCapture) {
   const s = ev[EV];
-  syncAttrHandler(t, s.type);
+  // (Nothing to look up on a node that has neither the attribute nor a
+  // handler, unless a listener before changed something.)
+  if (t === G || t[HS] || s.epoch !== epoch || (s.withAttr !== null && s.withAttr.includes(t[ID]))) syncAttrHandler(t, s.type);
   if (!t[LS]) return;
   const type = s.type;
   let list = t[LS].get(type);
@@ -905,8 +922,16 @@ function dispatch(target, ev, shown) {
   s.dispatching = true;
   s.target = shown || target;
   s.stop = s.stopImm = false;
-  const ids = target === G || !(ID in target) ? null : N.path(target[ID], s.composed);
-  let path = eventPath(target, s.type, ids);
+  let ids = null, withAttr = null;
+  if (target !== G && ID in target) {
+    // (With the attribute: at the end, then how many, negative.)
+    ids = N.path(target[ID], s.composed, 'on' + s.type);
+    const n = ids[ids.length - 1];
+    if (n < 0) { ids.length--; withAttr = ids.splice(ids.length + n); }
+  }
+  s.withAttr = withAttr;
+  s.epoch = epoch;
+  let path = eventPath(target, s.type, ids, withAttr);
   // Shadow trees (`wc` chunk): each listener sees the target retargeted
   // against its current node; nodes where target and relatedTarget
   // retarget to the same node are skipped (focus moving inside a shadow
@@ -967,6 +992,8 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   return sendTrusted(targetId, type, bubbles, cancelable, kind, d);
 };
 const sendTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+  // (Most frames have nobody who hears of it: no need for its interface.)
+  if ((type === 'pageshow' || type === 'pagehide') && targetId < 0 && !I.listens(G, type)) return false;
   const target = targetId < 0 ? G : wrap(targetId);
   if (!target) return false;
   let C = Event, init = {};
@@ -1020,7 +1047,7 @@ function errorInfo(e) {
   let text = i[0], file = i[1], shown = text;
   if (text === undefined) {
     try { text = `${e}`; } catch (_) { text = 'exception'; }
-    try { shown = (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
+    try { shown = (loadChunk('console'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
   }
   if (i[2] && /<anonymous>$/.test(file)) file = N.docUrl(); // code without a name
   return { text, shown, file, line: i[2], col: i[3], stack: stackTail(i[4]) };
@@ -1143,9 +1170,9 @@ defineProps(Node.prototype, {
   appendChild(node) { nid(this); return insertNode(this, node, null); },
   insertBefore(node, ref) { nid(this); return insertNode(this, node, ref == null ? null : ref); },
   removeChild(child) {
-    const cid = idOf(child);
-    if (N.parent(cid) !== nid(this)) throw domErr('NotFoundError', "The node to be removed is not a child of this node.");
-    removeNode(child);
+    const p = N.parent(idOf(child));
+    if (p !== nid(this)) throw domErr('NotFoundError', "The node to be removed is not a child of this node.");
+    removeNode(child, p);
     return child;
   },
   replaceChild(node, child) {
@@ -1426,6 +1453,8 @@ class Document extends Node {
   constructor() { loadChunk('dom'); return I.newDocument(); }
 }
 const docScope = d => nid(d);
+// The prototypes of the elements made so far, by tag.
+const tagProtos = new Map();
 const findIn = (scope, tag) => { const r = N.byTag(scope, tag); return r.length ? wrap(r[0]) : null; };
 getters(Document.prototype, Object.assign({
   documentElement() { const c = N.elementChildIds(docScope(this)); return c.length ? wrap(c[0]) : null; },
@@ -1455,14 +1484,22 @@ getters(Document.prototype, Object.assign({
   defaultView() { return this === document && !frameGone() ? G : null; },
 }, parentNodeGetters));
 defineProps(Document.prototype, Object.assign({
-  createElement(name) { return wrap(N.createElement(String(name), 0)); },
+  createElement(name) {
+    name = String(name);
+    const id = N.createElement(name, 0, true), proto = tagProtos.get(name);
+    if (proto !== undefined) return adopt(id, Object.create(proto), false);
+    const w = wrap(id);
+    // (The wrapper of a form is a proxy.)
+    if (name !== 'form' && name === name.toLowerCase() && tagProtos.size < 200) tagProtos.set(name, elementProto(name, 0));
+    return w;
+  },
   createElementNS(ns, qname) {
     const k = NS.indexOf(ns);
     qname = String(qname);
     if (k < 0 || qname.includes(':') || (!k && qname !== qname.toLowerCase())) { loadChunk('xml'); return I.createNS(ns, qname); }
     return wrap(N.createElement(qname, k));
   },
-  createTextNode(s) { return wrap(N.createText(String(s))); },
+  createTextNode(s) { return adopt(N.createText(String(s), true), Object.create(Text.prototype), false); },
   createComment(s) { return wrap(N.createComment(String(s))); },
   createDocumentFragment() { return wrap(N.createFragment()); },
   getElementById(v) { return wrap(N.byIdIn(docScope(this), String(v))); },
@@ -1559,7 +1596,7 @@ Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {
   has(t, k) { return hasMember(t, k) || (namedLookup(k) && !!docNamed(k)); },
 }), 2));
 
-// console, navigator and performance are built by the `win` chunk on first
+// console, navigator and performance are built by chunks on first
 // use (their implementations are large and an empty context never touches
 // them); these Proxies forward to the real objects.
 const lazyWin = () => { loadChunk('win'); return I; };
@@ -1578,7 +1615,7 @@ const lazyObject = make => {
   });
   return p;
 };
-const console = lazyObject(() => lazyWin().console);
+const console = lazyObject(() => { loadChunk('console'); return I.console; });
 // timers
 const timerCbs = new Map();
 function addTimer(cb, ms, args, repeat) {
@@ -1693,7 +1730,7 @@ getters(G, {
   event: [function () { return winEvent; }, function (v) { winEvent = v; }],
 });
 const navigator = lazyObject(() => lazyWin().navigator);
-const performance = lazyObject(() => lazyWin().performance);
+const performance = lazyObject(() => { loadChunk('perf'); return I.performance; });
 I.navigatorProxy = navigator;
 
 const argsErr = n => new TypeError(`Failed to execute '${n}' on 'Window': 1 argument required, but only 0 present.`);
@@ -1809,8 +1846,19 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // Names by chunk. (`natives::lazy_globals` cuts this statement out of the
 // script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
+  + 'drag DataTransfer;'
+  + 'css CSS;'
+  + 'crypto crypto Crypto CryptoKey SubtleCrypto;'
+  + 'perf Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceServerTiming PerformanceElementTiming PerformanceTiming PerformanceNavigation;'
+  + 'device DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SpeechSynthesisEvent SpeechSynthesisErrorEvent SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling CookieStore CookieChangeEvent cookieStore;'
+  + 'geometry DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix;'
+  + 'fonts FontFace FontFaceSet FontFaceSetLoadEvent;'
+  + 'walker TreeWalker NodeIterator NodeFilter;'
+  + 'xhr XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload;'
+  + 'sched TaskSignal TaskController Scheduler scheduler;'
+  + 'cache Cache CacheStorage caches;'
   + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext AudioSinkInfo OfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
-  + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
+  + 'net fetch Headers Request Response FormData Blob File FileReader AbortController AbortSignal;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
   + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline ScrollTimeline ViewTimeline;'
@@ -1819,9 +1867,10 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'urlpattern URLPattern;'
   + 'transition FragmentDirective ViewTransition ViewTransitionTypeSet PageSwapEvent PageRevealEvent;'
   + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher FeaturePolicy QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
-  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
-  + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
-  + 'named Image Audio Option;'
+  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent IdleDeadline DOMStringList webkitRequestAnimationFrame webkitCancelAnimationFrame;'
+  + 'dom DOMRectList;'
+  + 'named Image Option;'
+  + 'namedaudio Audio;'
   + 'net FileList;'
   + 'url webkitURL;'
   + 'extra ResizeObserverSize WebKitMutationObserver;'
@@ -1835,12 +1884,12 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
-  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
+  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
   + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Storage MediaQueryList matchMedia localStorage sessionStorage screen structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent AnimationEvent TransitionEvent ScreenOrientation StorageManager;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
@@ -1849,7 +1898,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'typed CSSStyleValue CSSNumericValue CSSUnitValue CSSNumericArray CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSKeywordValue CSSVariableReferenceValue CSSUnparsedValue CSSImageValue CSSTransformComponent CSSTranslate CSSScale CSSRotate CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent CSSTransformValue StylePropertyMapReadOnly StylePropertyMap;'
   + 'observable Observable Subscriber;'
   + 'reporting ReportingObserver ReportBody CSPViolationReportBody;'
-  + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
+  + 'win EventCounts InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
@@ -2093,7 +2142,7 @@ Object.assign(I, {
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
   DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
-  HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
+  HTMLDocument, liveNodes, wrapperIn, letGo, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty(id) { sweepDirty = true; if (id !== undefined) held.push(id); },

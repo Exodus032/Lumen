@@ -91,11 +91,12 @@ const INSPECT: &str = include_str!("inspect.js");
 
 /// The built-in script `file`, whose text is `built_in`. A debug build reads it
 /// from the folder `LUMEN_SCRIPT_SRC` if that is set: changes to the scripts
-/// can be tried without a build.
+/// can be tried without a build. (So does one built with `LUMEN_SCRIPT_TRY`,
+/// to measure them.)
 pub(crate) fn own_script(file: &'static str, built_in: &'static str) -> &'static str {
     use std::sync::{LazyLock, Mutex};
     static FOLDER: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
-        cfg!(debug_assertions)
+        (cfg!(debug_assertions) || option_env!("LUMEN_SCRIPT_TRY").is_some())
             .then(|| std::env::var_os("LUMEN_SCRIPT_SRC").map(Into::into))
             .flatten()
     });
@@ -130,7 +131,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "xml" | "trusted" | "urlpattern" | "misc" | "transition" | "svgmore" | "realms" => {
             ("interfaces.js", INTERFACES)
         }
-        "elements" | "svgparts" | "internals" | "named" => ("elements.js", ELEMENTS),
+        "elements" | "svgparts" | "internals" | "named" | "namedaudio" => ("elements.js", ELEMENTS),
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => {
             ("webapis.js", WEBAPIS)
         }
@@ -142,7 +143,10 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
     let src = own_script(file, text);
     // Tolerate CRLF: shared JS files are edited by several agents.
     let marker = format!("//# chunk {name}");
-    let at = src.find(&marker)?;
+    let at = src
+        .match_indices(&marker)
+        .map(|(at, _)| at)
+        .find(|at| src[at + marker.len()..].starts_with(['\r', '\n']))?;
     let start = at + src[at..].find('\n')? + 1;
     let rest = &src[start..];
     let end = rest
@@ -241,24 +245,25 @@ pub(crate) fn chunk_names() -> Vec<&'static str> {
 
 /// Part `name` with the code around it (`worker.js`), as a worker runs it.
 pub(crate) fn part_text(name: &str, before: &str, after: &str) -> Option<String> {
-    let part = minify(part_source(name)?);
+    let part = minify(&part_source(name)?);
     Some(format!(
         "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{part}\n{after}\n}}"
     ))
 }
 
 /// The source of a part of a page chunk that worker realms evaluate on its
-/// own: the lines between `//# part <name>` and the next `//# end part`.
-pub(crate) fn part_source(name: &str) -> Option<&'static str> {
+/// own: the lines between each `//# part <name>` and the next `//# end part`.
+pub(crate) fn part_source(name: &str) -> Option<String> {
     let marker = format!("//# part {name}");
-    [LAZY, INTERFACES].into_iter().find_map(|file| {
-        let at = file
-            .match_indices(&marker)
-            .map(|(i, _)| i + marker.len())
-            .find(|&i| file[i..].starts_with(['\r', '\n']))?;
-        let rest = &file[at..];
-        Some(&rest[..rest.find("//# end part")?])
-    })
+    let pieces = [LAZY, INTERFACES].into_iter().flat_map(|file| {
+        file.match_indices(&marker).filter_map(|(at, _)| {
+            let rest = &file[at + marker.len()..];
+            let piece = &rest[..rest.find("//# end part")?];
+            piece.starts_with(['\r', '\n']).then_some(piece)
+        })
+    });
+    let source: String = pieces.collect();
+    (!source.is_empty()).then_some(source)
 }
 
 /// The prelude statement listing the lazy globals: `'chunk Name …;'` strings.
@@ -770,6 +775,20 @@ fn insert(
         }
     }
     nodes
+}
+
+/// Whether the HTML parser makes a text of all of `markup` inside `id`, or
+/// nothing if it is empty: pages write numbers and labels this way.
+fn is_plain_text(doc: &Document, id: NodeId, markup: &str) -> bool {
+    const HOLD_TEXT: [&str; 28] = [
+        "a", "article", "b", "button", "code", "dd", "div", "dt", "em", "footer", "h1", "h2", "h3",
+        "h4", "h5", "h6", "header", "i", "label", "li", "main", "nav", "p", "section", "small",
+        "span", "strong", "td",
+    ];
+    let e = doc.element(id);
+    e.is_some_and(|e| e.namespace == Namespace::Html && HOLD_TEXT.contains(&&*e.name))
+        && !markup.contains(['<', '&', '\r', '\0'])
+        && !doc.in_xml_tree(id)
 }
 
 /// Detach all children of `id`, recycling those subtrees nothing refers to.
@@ -2567,9 +2586,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         |ctx, d, id| tree_ancestors(d, id).last().unwrap_or(id).index() as u32
     );
     doc_fn!("ancestors", |ctx, d, id| ids(tree_ancestors(d, id)));
-    doc_fn!("path", |ctx, d, id, composed: bool| ids(event_path(
-        d, id, composed
-    )));
+    // The event path of a node. With the name of an attribute: then those with
+    // it and how many they are as a negative number, if there are any.
+    doc_fn!("path", |ctx, d, id, composed: bool, attr: Opt<String>| {
+        let path = event_path(d, id, composed);
+        let mut found: Vec<i32> = path.iter().map(|n| n.index() as i32).collect();
+        if let Some(attr) = attr.0 {
+            let has = |n: &&NodeId| d.element(**n).is_some_and(|e| e.has_attr(&attr));
+            found.extend(path.iter().filter(has).map(|n| n.index() as i32));
+            if found.len() > path.len() {
+                found.push(path.len() as i32 - found.len() as i32);
+            }
+        }
+        found
+    });
     doc_fn!("closedRoot", |ctx, d, id| d
         .shadow_root_data(id)
         .is_some_and(
@@ -2599,17 +2629,6 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         Ok(crate::inner_text::inner_text(&sh, id))
     });
-    def!("withAttr", |sh, list: Vec<u32>, name: String| sh.with_doc(
-        |d| {
-            list.into_iter()
-                .filter(|&i| {
-                    (i as usize) < d.len()
-                        && d.element(NodeId::from_index(i as usize))
-                            .is_some_and(|e| e.has_attr(&name))
-                })
-                .collect::<Vec<u32>>()
-        }
-    ));
     {
         let sh = s.clone();
         n.set(
@@ -2653,7 +2672,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("createElement", |sh,
                            ctx: Ctx<'js>,
                            name: String,
-                           ns: u8|
+                           ns: u8,
+                           wrapped: Opt<bool>|
      -> Result<u32> {
         if !valid_element_name(&name) {
             return Err(dom_err(
@@ -2672,16 +2692,25 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             name
         };
-        Ok(sh.with_doc_mut(|d| {
+        let id = sh.with_doc_mut(|d| {
             d.create_node(NodeData::Element(ElementData {
                 namespace,
                 ..ElementData::new(name, Vec::new())
             }))
-            .index() as u32
-        }))
+        });
+        // (The caller makes the wrapper without asking `wrap`.)
+        if wrapped.0 == Some(true) {
+            sh.wrapped.borrow_mut().insert(id);
+        }
+        Ok(id.index() as u32)
     });
-    def!("createText", |sh, text: String| sh
-        .with_doc_mut(|d| d.create_text(text).index() as u32));
+    def!("createText", |sh, text: String, wrapped: Opt<bool>| {
+        let id = sh.with_doc_mut(|d| d.create_text(text));
+        if wrapped.0 == Some(true) {
+            sh.wrapped.borrow_mut().insert(id);
+        }
+        id.index() as u32
+    });
     def!("createComment", |sh, text: String| sh
         .with_doc_mut(
             |d| d.create_node(NodeData::Comment(text)).index() as u32
@@ -3147,6 +3176,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         let html = sh.services.html.clone();
         let nodes = sh.with_doc_mut(|d| {
+            if is_plain_text(d, id, &markup) {
+                // (What the parser would make of it.)
+                let text = (!markup.is_empty()).then(|| d.create_text(&markup));
+                return Some(text.into_iter().collect());
+            }
             if d.in_xml_tree(id) {
                 let named = |name: &str| xml_parse::named_entity(&*html, name);
                 return xml_parse::parse_fragment(d, id, &markup, &named);
@@ -6209,7 +6243,8 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         let _ = &sh;
         is_proxy(&value)
     });
-    // `window` stands for what `next` stood for from now on.
+    // `window` stands for what `next` stood for from now on. (Each a global
+    // object or a proxy: plain objects have no room for these.)
     def!("becomeWindow", |_sh,
                           ctx: Ctx<'js>,
                           window: Value<'js>,

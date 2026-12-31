@@ -749,7 +749,7 @@ impl JsContext {
                 })
                 .flatten();
                 let obj = precompiled.and_then(|bytes| {
-                    let read = read_bytecode(ctx, &bytes);
+                    let read = read_bytecode(ctx, bytes.into());
                     if read.is_err() {
                         let _ = ctx.catch();
                     }
@@ -1245,7 +1245,7 @@ fn eval_stripped<'js>(
     };
     let mut compiled = t0;
     let loaded_bytes = bytes.and_then(|bytes| {
-        let read = read_bytecode(ctx, &bytes);
+        let read = read_bytecode(ctx, bytes.into());
         if read.is_err() {
             // A stale entry: drop the error and compile instead.
             let _ = ctx.catch();
@@ -1302,8 +1302,9 @@ fn eval_stripped<'js>(
                 if let Some(key) = key {
                     crate::code_cache::store(key, bytes);
                 }
-                let obj = read_bytecode(ctx, bytes);
+                let bytes = Arc::from(bytes);
                 qjs::js_free(raw, buf.cast());
+                let obj = read_bytecode(ctx, bytes);
                 obj?
             };
             ("compile", obj)
@@ -1333,27 +1334,39 @@ fn eval_stripped<'js>(
 
 /// A compiled global script (`JS_WriteObject` bytecode) read into `ctx`,
 /// owned by the caller (consumed by [`run_bytecode`]); on failure the
-/// exception is pending in `ctx`.
+/// exception is pending in `ctx`. Its functions are read from `bytes` when they
+/// are first called: most never are.
 #[allow(unsafe_code)]
 pub(crate) fn read_bytecode(
     ctx: &Ctx<'_>,
-    bytes: &[u8],
+    bytes: Arc<[u8]>,
 ) -> rquickjs::Result<rquickjs::qjs::JSValue> {
     use rquickjs::qjs;
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn JS_ReadObjectLazy(
+            ctx: *mut qjs::JSContext,
+            buf: *const u8,
+            len: usize,
+            opaque: *mut c_void,
+            free: extern "C" fn(*mut c_void),
+        ) -> qjs::JSValue;
+    }
+    extern "C" fn free(bytes: *mut c_void) {
+        // SAFETY: the pointer made of the box below; called once.
+        drop(unsafe { Box::from_raw(bytes.cast::<Arc<[u8]>>()) });
+    }
+    let (buf, len) = (bytes.as_ptr(), bytes.len());
+    let owner = Box::into_raw(Box::new(bytes));
     // SAFETY: `ctx` is live and its runtime lock held (inside
     // `Context::with`). `bytes` is bytecode QuickJS wrote: in this runtime,
     // on a compile thread of this process (`precompile.rs`), or a disk cache
     // entry this same executable wrote (the key covers the build) whose
     // checksum matched, so it is well formed; QuickJS still bounds-checks it
-    // and fails with an exception otherwise. `JS_ReadObject` copies what it
-    // needs from `bytes`.
+    // and fails with an exception otherwise. `owner` keeps the bytes, which
+    // nobody changes, where they are until the engine calls `free`.
     unsafe {
-        let obj = qjs::JS_ReadObject(
-            ctx.as_raw().as_ptr(),
-            bytes.as_ptr(),
-            bytes.len() as _,
-            qjs::JS_READ_OBJ_BYTECODE as i32,
-        );
+        let obj = JS_ReadObjectLazy(ctx.as_raw().as_ptr(), buf, len, owner.cast(), free);
         if qjs::JS_IsException(obj) {
             Err(rquickjs::Error::Exception)
         } else {
