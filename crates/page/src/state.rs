@@ -5757,7 +5757,7 @@ impl ScriptHost for DocState {
         // Frames whose runtime the engine has not created yet still have a
         // WindowProxy (`contentWindow` right after appendChild); synthesize
         // their entry from the element.
-        for id in self.doc.shadow_including_descendants(NodeId::ROOT) {
+        for id in self.doc.frame_elements() {
             if out.iter().any(|f| f.element == id) {
                 continue;
             }
