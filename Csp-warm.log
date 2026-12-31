@@ -1,0 +1,352 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling smallvec v1.16.6
+   Compiling stable_deref_trait v1.2.1
+   Compiling cfg-if v1.0.5
+   Compiling utf_types v1.0.0
+   Compiling syn v3.0.10
+   Compiling find-msvc-tools v0.1.16
+   Compiling synstructure v0.14.0
+   Compiling litemap v0.8.3
+   Compiling shlex v2.0.1
+   Compiling writeable v0.6.4
+   Compiling cc v1.12.0
+   Compiling utf8_iter v1.1.0
+   Compiling icu_properties_data v2.4.0
+   Compiling icu_normalizer_data v2.4.0
+   Compiling foldhash v0.2.0
+   Compiling percent-encoding v2.3.2
+   Compiling form_urlencoded v1.2.3
+   Compiling simd-adler32 v0.3.10
+   Compiling adler2 v2.0.1
+   Compiling crc32fast v1.5.6
+   Compiling windows-link v0.2.1
+   Compiling libm v0.2.16
+   Compiling bitflags v2.13.2
+   Compiling miniz_oxide v0.9.1
+   Compiling flate2 v1.1.11
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling displaydoc v0.2.7
+   Compiling zerovec v0.11.9
+   Compiling zerotrie v0.2.5
+   Compiling allocator-api2 v0.2.22
+   Compiling tinystr v0.8.5
+   Compiling icu_locale_core v2.4.0
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling equivalent v1.0.3
+   Compiling hashbrown v0.17.2
+   Compiling rquickjs-sys v0.15.0 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\third_party\rquickjs-sys)
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling unicode-segmentation v1.13.3
+   Compiling url v2.5.9
+   Compiling lumen-common v0.1.0 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\crates\common)
+   Compiling winnow v1.0.5
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling indexmap v2.14.2
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling toml_edit v0.25.21+spec-1.1.0
+   Compiling windows-sys v0.61.2
+   Compiling wasmi_ir v2.0.5
+   Compiling relative-path v2.0.3
+   Compiling wasmparser v0.228.0
+   Compiling rquickjs-core v0.15.0
+   Compiling proc-macro-crate v3.5.0
+   Compiling convert_case v0.12.0
+   Compiling wasmi_core v2.0.5
+   Compiling wasmi v2.0.5
+   Compiling siphasher v1.0.4
+   Compiling rquickjs-macro v0.15.0
+   Compiling wasmi_collections v2.0.5
+   Compiling spin v0.9.9
+   Compiling rquickjs v0.15.0
+   Compiling log v0.4.35
+   Compiling lumen-script v0.1.0 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\crates\script)
+   Compiling phf_shared v0.14.0
+   Compiling fastrand v2.5.0
+   Compiling phf_generator v0.14.0
+   Compiling once_cell v1.21.4
+   Compiling windows-link v0.101.0
+   Compiling ring v0.17.14
+   Compiling zeroize v1.9.2
+   Compiling rustls-pki-types v1.16.0
+   Compiling windows-result v0.101.0
+   Compiling windows-strings v0.101.0
+   Compiling syn v2.0.119
+   Compiling memchr v2.8.3
+   Compiling arrayvec v0.7.8
+   Compiling windows-core v0.101.0
+   Compiling getrandom v0.2.17
+   Compiling untrusted v0.9.0
+   Compiling tinyvec v1.13.3
+   Compiling thiserror v2.0.21
+   Compiling itoa v1.0.19
+   Compiling polycool v0.4.0
+   Compiling thiserror-impl v2.0.21
+   Compiling phf_macros v0.14.0
+   Compiling rustls v0.23.46 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\third_party\rustls)
+warning: unexpected `cfg` condition value: `read_buf`
+ --> third_party\rustls\build.rs:6:12
+  |
+6 | #[cfg_attr(feature = "read_buf", rustversion::not(nightly))]
+  |            ^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+  = help: consider adding `read_buf` as a feature in `Cargo.toml`
+  = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+  = note: requested on the command line with `-W unexpected-cfgs`
+
+warning: unexpected `cfg` condition value: `read_buf`
+ --> third_party\rustls\build.rs:9:7
+  |
+9 | #[cfg(feature = "read_buf")]
+  |       ^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+  = help: consider adding `read_buf` as a feature in `Cargo.toml`
+  = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: `rustls` (build script) generated 2 warnings
+   Compiling kurbo v0.13.1
+   Compiling phf v0.14.0
+   Compiling rustls-webpki v0.103.17
+   Compiling webpki-roots v1.0.12
+   Compiling subtle v2.6.1
+warning: unexpected `cfg` condition value: `zlib`
+   --> third_party\rustls\src\compress.rs:126:7
+    |
+126 | #[cfg(feature = "zlib")]
+    |       ^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `zlib` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: requested on the command line with `-W unexpected-cfgs`
+
+warning: unexpected `cfg` condition value: `zlib`
+   --> third_party\rustls\src\compress.rs:197:7
+    |
+197 | #[cfg(feature = "zlib")]
+    |       ^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `zlib` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `brotli`
+   --> third_party\rustls\src\compress.rs:201:7
+    |
+201 | #[cfg(feature = "brotli")]
+    |       ^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `brotli` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `brotli`
+   --> third_party\rustls\src\compress.rs:290:7
+    |
+290 | #[cfg(feature = "brotli")]
+    |       ^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `brotli` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `brotli`
+   --> third_party\rustls\src\compress.rs:471:21
+    |
+471 | #[cfg(all(test, any(feature = "brotli", feature = "zlib")))]
+    |                     ^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `brotli` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `zlib`
+   --> third_party\rustls\src\compress.rs:471:41
+    |
+471 | #[cfg(all(test, any(feature = "brotli", feature = "zlib")))]
+    |                                         ^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `zlib` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `brotli`
+  --> third_party\rustls\src\compress.rs:52:15
+   |
+52 |         #[cfg(feature = "brotli")]
+   |               ^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+   = help: consider adding `brotli` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `zlib`
+  --> third_party\rustls\src\compress.rs:54:15
+   |
+54 |         #[cfg(feature = "zlib")]
+   |               ^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+   = help: consider adding `zlib` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `brotli`
+  --> third_party\rustls\src\compress.rs:77:15
+   |
+77 |         #[cfg(feature = "brotli")]
+   |               ^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+   = help: consider adding `brotli` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `zlib`
+  --> third_party\rustls\src\compress.rs:79:15
+   |
+79 |         #[cfg(feature = "zlib")]
+   |               ^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+   = help: consider adding `zlib` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `aws_lc_rs`
+  --> third_party\rustls\src\crypto\mod.rs:33:7
+   |
+33 | #[cfg(feature = "aws_lc_rs")]
+   |       ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+   = help: consider adding `aws_lc_rs` as a feature in `Cargo.toml`
+   = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `aws_lc_rs`
+   --> third_party\rustls\src\crypto\mod.rs:697:11
+    |
+697 | #[cfg(all(feature = "aws_lc_rs", any(feature = "fips", rustls_docsrs)))]
+    |           ^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `aws_lc_rs` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `fips`
+   --> third_party\rustls\src\crypto\mod.rs:697:38
+    |
+697 | #[cfg(all(feature = "aws_lc_rs", any(feature = "fips", rustls_docsrs)))]
+    |                                      ^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `fips` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `aws_lc_rs`
+   --> third_party\rustls\src\crypto\mod.rs:272:17
+    |
+272 |             not(feature = "aws_lc_rs"),
+    |                 ^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `aws_lc_rs` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `aws_lc_rs`
+   --> third_party\rustls\src\crypto\mod.rs:280:13
+    |
+280 |             feature = "aws_lc_rs",
+    |             ^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `custom-provider`, `default`, `hashbrown`, `log`, `logging`, `ring`, `std`, and `tls12`
+    = help: consider adding `aws_lc_rs` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+   Compiling svgtypes v0.16.2
+warning: struct `NoopOpener` is never constructed
+  --> third_party\rustls\src\crypto\ring\hpke.rs:41:8
+   |
+41 | struct NoopOpener;
+   |        ^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling vp8-decoder v0.1.3
+   Compiling vp8-encoder v0.1.3
+   Compiling kodecs-opus v0.2.1
+   Compiling windows-time v0.101.0
+   Compiling windows-threading v0.101.0
+   Compiling dtoa v1.0.11
+   Compiling dtoa-short v0.3.5
+   Compiling windows-future v0.101.0
+   Compiling windows-reference v0.101.0
+   Compiling windows-collections v0.101.0
+warning: `rustls` (lib) generated 16 warnings
+   Compiling windows-numerics v0.101.0
+   Compiling cssparser-macros v0.7.1
+   Compiling byteorder v1.5.1
+   Compiling lewton v0.10.2
+   Compiling cssparser v0.38.0
+   Compiling windows v0.101.0
+   Compiling lumen-rtc v0.1.0 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\crates\rtc)
+   Compiling lumen-css v0.1.0 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\crates\css)
+   Compiling scopeguard v1.2.0
+   Compiling rustversion v1.0.23
+   Compiling encoding_rs v0.8.44
+   Compiling core_detect v1.0.0
+   Compiling simdutf8 v0.1.5
+   Compiling multiversion_no_op v1.0.0
+   Compiling lumen-page v0.1.0 (C:\Users\lukab\brwoser-rebuild\target\agent-Csp-src\crates\page)
+error[E0432]: unresolved import `lumen_common::integrity`
+  --> crates\page\src\loader.rs:19:19
+   |
+19 | use lumen_common::integrity::Integrity;
+   |                   ^^^^^^^^^ could not find `integrity` in `lumen_common`
+
+error[E0407]: method `link_sheet` is not a member of trait `ScriptHost`
+    --> crates\page\src\state.rs:3616:5
+     |
+3616 | /     fn link_sheet(&mut self, link: NodeId) -> Option<bool> {
+3617 | |         let source = self.sources.iter().find(|s| s.element == link)?;
+3618 | |         (source.failed || !source.sheets.is_empty()).then_some(!source.failed)
+3619 | |     }
+     | |_____^ not a member of trait `ScriptHost`
+
+error[E0599]: no method named `import_map_integrity` found for mutable reference `&mut dyn ScriptContext` in the current scope
+    --> crates\page\src\engine.rs:1489:56
+     |
+1489 | ...                   self.with_script(|ctx| ctx.import_map_integrity(&script.source, &base));
+     |                                                  ^^^^^^^^^^^^^^^^^^^^ method not found in `&mut dyn ScriptContext`
+
+error[E0599]: no method named `set_integrity` found for mutable reference `&mut lumen_common::net::Request` in the current scope
+   --> crates\page\src\loader.rs:101:21
+    |
+101 |             request.set_integrity(integrity.clone());
+    |                     ^^^^^^^^^^^^^ method not found in `&mut lumen_common::net::Request`
+
+error[E0599]: no method named `verify` found for struct `lumen_common::net::Request` in the current scope
+   --> crates\page\src\loader.rs:193:35
+    |
+193 |             let verdict = request.verify(response);
+    |                                   ^^^^^^ method not found in `lumen_common::net::Request`
+
+error[E0599]: no method named `import_map_integrity` found for mutable reference `&mut dyn ScriptContext` in the current scope
+   --> crates\page\src\scripts.rs:436:48
+    |
+436 |                         .with_script(|ctx| ctx.import_map_integrity(&source.text, &base))
+    |                                                ^^^^^^^^^^^^^^^^^^^^ method not found in `&mut dyn ScriptContext`
+
+Some errors have detailed explanations: E0407, E0432, E0599.
+For more information about an error, try `rustc --explain E0407`.
+error: could not compile `lumen-page` (lib) due to 6 previous errors
+warning: build failed, waiting for other jobs to finish...
