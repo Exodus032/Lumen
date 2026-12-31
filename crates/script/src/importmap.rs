@@ -389,7 +389,9 @@ pub(crate) fn set_meta<'js>(
             )
         })
     };
-    let resolve = Function::new(meta.ctx().clone(), resolve)?.with_name("resolve")?;
+    let resolve = Function::new(meta.ctx().clone(), resolve)?
+        .with_name("resolve")?
+        .with_length(1)?;
     meta.set("resolve", resolve)
 }
 
