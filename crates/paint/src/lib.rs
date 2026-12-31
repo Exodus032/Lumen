@@ -153,7 +153,7 @@ impl Rasterizer for Painter {
         params: &RasterParams,
     ) {
         if let Some(page) = &list.remote {
-            return page.paint(target, params);
+            return page.paint(target, params, &[params.dest]);
         }
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         raster::rasterize(&mut scratch, list, text, target, params);
@@ -169,7 +169,7 @@ impl Rasterizer for Painter {
         moving: &Moving<'_>,
     ) {
         if let Some(remote) = &list.remote {
-            return (regions.iter()).for_each(|&dest| remote.paint(target, &page.part(dest)));
+            return remote.paint(target, page, regions);
         }
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         raster::rasterize_moving(&mut scratch, list, text, target, page, regions, moving);

@@ -610,6 +610,40 @@ fn a_lost_process_is_blamed_on_the_right_page() {
     assert_eq!(browser.eval(1, here), "?there,5");
 }
 
+/// A page that takes all the memory its site may have ends its own process;
+/// the one of another site does not notice, and it can be loaded again.
+#[cfg(windows)]
+#[test]
+fn a_page_without_memory_takes_only_its_site_with_it() {
+    let mut browser = Browser::new();
+    let Some(sites) = browser.sites.clone() else {
+        return;
+    };
+    sites.limit_memory(256 << 20);
+    browser.open("run.html?none");
+    browser.eval(0, "window.kept = 7; 0");
+    let url = Url::parse(&format!("http://localhost:{}/child.html", browser.port)).unwrap();
+    let site = lumen_site::guard::Site::of(&url).unwrap();
+    let open = OpenMode::Foreground;
+    browser.tabs.open_tab(url, open, None, Instant::now());
+    browser.shown();
+    let process = sites.of(&site).unwrap();
+    // (The document's memory: script would only hear that there is none left.)
+    let eats = "window.all = 1; setTimeout(() => {
+        const text = 'a long text '.repeat(1 << 21);
+        for (;;) document.body.append(text);
+      }); 0";
+    browser.eval(1, eats);
+    browser.until("its end", |_| process.is_over());
+    browser.until("the message", |b| b.is_message(1));
+    assert_eq!(browser.eval(0, "String(kept)"), "7");
+    browser.tabs.reload(lumen_common::msg::LoadKind::Reload);
+    browser.until("the page again", |b| {
+        !b.is_message(1) && b.eval(1, "String(window.all) + childFn(1)") == "undefinedchild got 1"
+    });
+    assert_eq!(browser.eval(0, "String(kept)"), "7");
+}
+
 /// A window gone takes nobody with it.
 #[test]
 fn the_others_live_on() {

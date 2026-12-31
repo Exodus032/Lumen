@@ -133,8 +133,12 @@ fn canvases_laid_out_before_their_first_frame_show() {
         let EngineEvent::FrameReady(frame) = event else {
             return false;
         };
-        let items = &frame.display_list.items;
-        items.iter().any(|i| matches!(i, DisplayItem::Image { .. }))
+        let list = &frame.display_list;
+        match &list.remote {
+            // (Painted in its own process, which says only that much.)
+            Some(page) => !page.is_empty(),
+            None => (list.items.iter()).any(|i| matches!(i, DisplayItem::Image { .. })),
+        }
     });
     page.close();
 }
