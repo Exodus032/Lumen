@@ -73,6 +73,9 @@ const VECTOR_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// again for the next one.
 const VECTOR_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
+/// Copying so many pixels takes as long as drawing one.
+const COPY_SHARE: u64 = 8;
+
 /// See [`VECTOR_FRAME_BYTES`].
 const RECENT: u32 = 4;
 
@@ -217,7 +220,13 @@ impl VectorCache {
             });
             Some(places.filter(|[_, _, w, h]| *w > 0 && *h > 0).collect())
         };
-        // The version closest to it, of the latest few.
+        // The version closest to it, of the latest few. (The pixels of one
+        // that is still shown have to be copied: rather draw a little more
+        // onto those of the one before.)
+        let copied = |e: &VectorEntry| match Arc::strong_count(&e.source) {
+            1 => 0,
+            _ => size(columns, rows) / COPY_SHARE,
+        };
         let alike = |e: &VectorEntry| (e.width, e.height, e.part) == (width, height, part);
         let olds = self.entries.iter().enumerate().rev();
         let (drawn, n, areas) = olds
@@ -225,13 +234,11 @@ impl VectorCache {
             .take(4)
             .filter_map(|(n, e)| {
                 let areas = areas(e)?;
-                Some((
-                    areas.iter().map(|a| size(a[2], a[3])).sum::<u64>(),
-                    n,
-                    areas,
-                ))
+                let drawn = areas.iter().map(|a| size(a[2], a[3])).sum::<u64>();
+                Some(((drawn, copied(e)), n, areas))
             })
-            .min_by_key(|(drawn, ..)| *drawn)?;
+            .min_by_key(|((drawn, copied), ..)| drawn + copied)?;
+        let (drawn, _) = drawn;
         if drawn * 2 > size(columns, rows) {
             return None;
         }

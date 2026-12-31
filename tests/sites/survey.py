@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHROME = next(iter(sorted(Path.home().glob(".omp/puppeteer/chrome/*/chrome-win64/chrome.exe"), reverse=True)), None)
 FIREFOX = Path(r"C:\Program Files\Mozilla Firefox\firefox.exe")
 SIZE = (1280, 900)
+VIEWPORT = (SIZE[0], SIZE[1] - 76)  # what Lumen's own bars leave: the same for all
 
 ALL = "const all=(r=document,o=[])=>{for(const e of r.querySelectorAll('*')){o.push(e);if(e.shadowRoot)all(e.shadowRoot,o);if(e.tagName=='IFRAME'){try{e.contentDocument&&all(e.contentDocument,o)}catch(_){}}}return o};"
 PROBE = "(()=>{" + ALL + """const a=all(),vis=e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8};
@@ -190,7 +191,7 @@ class Chrome(Remote):
     def __init__(s, _, prof): s.prof = prof
     async def open(s, url):
         s.http = aiohttp.ClientSession(); n = port()
-        p = subprocess.Popen([str(CHROME), "--headless=new", f"--remote-debugging-port={n}", f"--user-data-dir={s.prof}", "--mute-audio", "--no-first-run", "--no-default-browser-check", f"--window-size={SIZE[0]},{SIZE[1]}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([str(CHROME), "--headless=new", f"--remote-debugging-port={n}", f"--user-data-dir={s.prof}", "--mute-audio", "--no-first-run", "--no-default-browser-check", f"--window-size={VIEWPORT[0] + 16},{VIEWPORT[1] + 151}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         s.meter = Meter(p.pid)
         for _ in range(100):
             try:
@@ -246,7 +247,7 @@ class Firefox(Remote):
             except aiohttp.ClientError: await asyncio.sleep(.2)
         await s.connect(ws); await s.call("session.new", capabilities={})
         s.tab = (await s.call("browsingContext.getTree"))["contexts"][0]["context"]
-        await s.call("browsingContext.setViewport", context=s.tab, viewport={"width": SIZE[0], "height": SIZE[1] - 80})
+        await s.call("browsingContext.setViewport", context=s.tab, viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]})
         try: await s.call("browsingContext.navigate", 35, context=s.tab, url=url, wait="complete")
         except asyncio.TimeoutError: pass
     async def child(s, session): pass
