@@ -226,7 +226,9 @@ impl Waker {
         if let Some(to) = self.abroad {
             return crate::abroad::say(crate::abroad::Word::Command { to, command });
         }
+        lumen_common::jitter::point();
         let _ = self.tx.send(command);
+        lumen_common::jitter::point();
         if let Some(parent) = &self.parent {
             parent.wake();
         }
@@ -1026,6 +1028,7 @@ impl Engine {
                         | InputEvent::MouseDown { .. }
                 ) | EngineCommand::Paste(_)
             );
+            lumen_common::jitter::point();
             self.guarded(|e| e.handle(cmd));
             if writes && let Some(state) = self.state() {
                 state.borrow_mut().check_spelling(false);
@@ -1555,13 +1558,15 @@ impl Engine {
                 let result = self
                     .with_script(|script| script.eval_to_string(&source))
                     .unwrap_or_else(|| {
-                        if let Content::Page(page) = &self.content {
-                            // (Such as the page that says why a site did not load.)
-                            let title = page.state.borrow().doc.title().unwrap_or_default();
-                            Err(format!("no scripts in this document: {title}"))
-                        } else {
-                            Err("No document".to_owned())
-                        }
+                        let Some(state) = self.state() else {
+                            return Err("No document".to_owned());
+                        };
+                        let st = state.borrow();
+                        Err(match st.error_page {
+                            // (There are no scripts in it; it says why.)
+                            true => format!("no page: {}", st.doc.text_content(NodeId::ROOT)),
+                            false => "no scripts in this document".to_owned(),
+                        })
                     });
                 self.emit(EngineEvent::EvalResult(result));
             }
@@ -2029,6 +2034,7 @@ impl Engine {
     }
 
     fn turn_step(&mut self, step: &str) {
+        lumen_common::jitter::point();
         let now = Instant::now();
         match step {
             "frames" => {

@@ -21,7 +21,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -1748,18 +1748,7 @@ fn run_module<'js>(
     url: &str,
 ) -> rquickjs::Result<()> {
     let m = Module::declare(ctx.clone(), url.to_owned(), source)?;
-    let meta = m.meta()?;
-    meta.set("url", url)?;
-    let base = url.to_owned();
-    meta.set(
-        "resolve",
-        Function::new(ctx.clone(), move |spec: String| -> String {
-            Url::parse(&base)
-                .ok()
-                .and_then(|b| b.join(&spec).ok())
-                .map_or(spec.clone(), |u| u.as_str().to_owned())
-        })?,
-    )?;
+    crate::importmap::set_meta(&m, url, Weak::new())?;
     let (_, promise) = m.eval()?;
     i.get::<_, Function>("watch")?.call::<_, ()>((promise,))
 }
@@ -2906,18 +2895,7 @@ impl Loader for WorkerLoader {
             source
         };
         let m = Module::declare(ctx.clone(), name.to_owned(), source)?;
-        let meta = m.meta()?;
-        meta.set("url", name)?;
-        let base = name.to_owned();
-        meta.set(
-            "resolve",
-            Function::new(ctx.clone(), move |spec: String| -> String {
-                Url::parse(&base)
-                    .ok()
-                    .and_then(|b| b.join(&spec).ok())
-                    .map_or(spec.clone(), |u| u.as_str().to_owned())
-            })?,
-        )?;
+        crate::importmap::set_meta(&m, name, Weak::new())?;
         Ok(m)
     }
 }
