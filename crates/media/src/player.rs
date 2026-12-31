@@ -871,10 +871,12 @@ impl Player {
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(body)
-        .expect("spawn media worker")
+    let body = move || {
+        // (See `guard`.)
+        let _expendable = lumen_memory::expendable();
+        body();
+    };
+    lumen_memory::spawn(name, None, body).expect("spawn media worker")
 }
 
 fn guard(name: &str, shared: Arc<Shared>, body: impl FnOnce()) {

@@ -662,6 +662,7 @@ choice!(EngineEvent {
     66 => WheelPassed { dx, dy },
     67 => Inspect(a),
     68 => Tools(a),
+    69 => OutOfMemory,
 });
 
 // --- accessibility -----------------------------------------------------------

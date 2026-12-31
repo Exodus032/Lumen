@@ -51,6 +51,15 @@ pub(crate) struct Review {
     visible: bool,
     /// Some pixels will have rested then.
     due: Option<Instant>,
+    /// Memory is short: only what is on the screen stays, at the next look.
+    tight: bool,
+}
+
+impl Review {
+    pub(crate) fn relieve(&mut self, now: Instant) {
+        self.tight = true;
+        self.due = Some(now);
+    }
 }
 
 /// What one display list wants of a picture.
@@ -257,7 +266,12 @@ impl Engine {
         } else if (moved < SCROLLED || hidden) && seen.due.is_none_or(|due| due > now) {
             return;
         }
-        let rest = if hidden { HIDDEN_REST } else { REST };
+        let tight = seen.tight;
+        let rest = match hidden {
+            _ if tight => Duration::ZERO,
+            true => HIDDEN_REST,
+            false => REST,
+        };
         if seen.visible && hidden {
             // The rest begins now.
             seen.visible = false;
@@ -271,6 +285,7 @@ impl Engine {
             viewport: self.viewport,
             visible: !hidden,
             due: None,
+            tight: false,
         };
 
         let view = Rect::new(
@@ -297,7 +312,7 @@ impl Engine {
         }
         near.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         far.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
-        let mut room = FAR_BYTES;
+        let mut room = if tight { 0 } else { FAR_BYTES };
         for (key, want) in far {
             let bytes = match (&want.image.stored, &want.image.animation) {
                 (Some(stored), _) if stored.pixel_bytes() > 0 => stored.level_bytes(want.level),
@@ -446,7 +461,10 @@ fn staff() {
     let started = std::thread::Builder::new()
         .name("lumen-decode".to_owned())
         .stack_size(FETCH_STACK_SIZE)
-        .spawn(work);
+        .spawn(|| {
+            let _expendable = lumen_memory::expendable();
+            work();
+        });
     if started.is_err() {
         // No thread to be had: here, then.
         work();

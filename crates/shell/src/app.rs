@@ -314,6 +314,7 @@ pub fn run(deps: ShellDeps, args: Vec<String>) -> lumen_common::Result<()> {
             })
             .ok();
     }
+    sys::watch_memory();
     let mut browser = Browser::new(deps, proxy, options);
     event_loop
         .run_app(&mut browser)
@@ -4214,8 +4215,18 @@ impl App {
             }
         }
         gfx.size = (w, h);
-        if let Err(e) = gfx.surface.resize(w_nz, h_nz) {
-            eprintln!("lumen: surface resize: {e}");
+        // (Without memory softbuffer panics; the window tries again.)
+        let room = !size_changed || lumen_memory::room(w as usize * h as usize * 4);
+        let resized = room
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gfx.surface.resize(w_nz, h_nz)
+            }))
+            .is_ok_and(|done| done.is_ok());
+        if !resized {
+            eprintln!("lumen: no surface of {w} x {h}");
+            gfx.size = (0, 0);
+            self.surface_ready = false;
+            self.request_redraw();
             return;
         }
         self.surface_ready = true;
@@ -5136,6 +5147,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::CopiedSession(_)
         | EngineEvent::NextWindow { .. }
         | EngineEvent::PlaceWindow(_)
+        | EngineEvent::OutOfMemory
         | EngineEvent::Asleep(_)
         | EngineEvent::Inspect(_)
         | EngineEvent::Tools(_)

@@ -126,6 +126,8 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
         }
     }
 
+    // (Its engines are asked to give back; discarding is up to the browser.)
+    lumen_memory::start(|| ());
     let Ok((outbox, inbox)) = lumen_sandbox::partner::connect(to) else {
         return;
     };

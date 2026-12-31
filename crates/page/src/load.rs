@@ -84,6 +84,7 @@ impl<J: Send + 'static, T: Send + 'static> Jobs<J, T> {
         drop(shared);
         let (shared, work, wake) = (self.shared.clone(), self.work.clone(), self.wake.clone());
         let run = move || {
+            let _expendable = lumen_memory::expendable();
             loop {
                 let (index, job) = {
                     let mut shared = lock(&shared);
@@ -100,11 +101,9 @@ impl<J: Send + 'static, T: Send + 'static> Jobs<J, T> {
                 wake.wake();
             }
         };
-        std::thread::Builder::new()
-            .name("lumen-fetch".to_owned())
-            .stack_size(FETCH_STACK_SIZE)
-            .spawn(run)
-            .expect("failed to spawn a fetch thread");
+        if lumen_memory::spawn("lumen-fetch", Some(FETCH_STACK_SIZE), run).is_err() {
+            lumen_memory::give_up();
+        }
     }
 
     /// The next finished job. A panic of the job goes on here.

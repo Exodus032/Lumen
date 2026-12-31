@@ -24,7 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::EngineServices;
 use lumen_common::canvas::{
-    CanvasImage, ElementImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+    CanvasImage, CanvasService, CanvasSources, ElementImage, HitTest, PictureFormat, TextPlace,
 };
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Size;

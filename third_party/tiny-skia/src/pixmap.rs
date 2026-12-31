@@ -44,11 +44,8 @@ impl Pixmap {
         let size = IntSize::from_wh(width, height)?;
         let data_len = data_len_for_size(size)?;
 
-        // We cannot check that allocation was successful yet.
-        // We have to wait for https://github.com/rust-lang/rust/issues/48043
-
         Some(Pixmap {
-            data: vec![0; data_len],
+            data: zeroed(data_len)?,
             size,
         })
     }
@@ -609,4 +606,19 @@ fn compute_data_len(size: IntSize, row_bytes: usize) -> Option<usize> {
 fn data_len_for_size(size: IntSize) -> Option<usize> {
     let row_bytes = min_row_bytes(size)?;
     compute_data_len(size, row_bytes.get())
+}
+
+/// Lumen patch: `None` instead of the end of the process without memory. The
+/// pages are made when they are touched, as with `vec![0; len]`.
+pub(crate) fn zeroed(len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = core::alloc::Layout::array::<u8>(len).ok()?;
+    // SAFETY: the layout has a size; the bytes come from the global allocator
+    // with the layout of a `Vec<u8>` of that capacity, initialised.
+    unsafe {
+        let p = alloc::alloc::alloc_zeroed(layout);
+        (!p.is_null()).then(|| Vec::from_raw_parts(p, len, len))
+    }
 }
