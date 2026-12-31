@@ -384,7 +384,7 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
                     same_origin: false,
                     ..sight
                 });
-                nest.say(&Word::Placed { to, sight });
+                nest.told(Word::Placed { to, sight });
             }
         }
         Word::Wants { frame, .. } => {
@@ -568,6 +568,7 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
             seat: None,
             before: None,
             standing: Vec::new(),
+            sights: Vec::new(),
             document: None,
             going: None,
             replaces: false,
@@ -598,6 +599,9 @@ struct State {
     /// Still seen until the next one has a picture.
     before: Option<(Arc<Process>, u64)>,
     standing: Vec<EngineCommand>,
+    /// What the page around it last said of where it is and whether it is
+    /// seen: for every engine it gets.
+    sights: Vec<Word>,
     /// For the engine when it asks.
     document: Option<(Url, Document)>,
     going: Option<Going>,
@@ -673,6 +677,9 @@ impl Nest {
         state.scroll = Point::ZERO;
         for command in state.standing.clone() {
             process.command(engine, command);
+        }
+        for word in &state.sights {
+            say(&process, word);
         }
         if let Some(storage) = self.route.upgrade().and_then(|r| r.storage()) {
             process.command(engine, EngineCommand::SetSessionStorage(storage));
@@ -1029,8 +1036,16 @@ impl Nest {
                 return;
             }
             lock(&self.state).start.container = (**container).clone();
+            return self.say(&word);
         }
-        self.say(&word);
+        // (With the lock: an engine that starts now hears it once, and last.)
+        let mut state = lock(&self.state);
+        if let Some((process, _)) = &state.seat {
+            say(process, &word);
+        }
+        let kind = std::mem::discriminant(&word);
+        state.sights.retain(|w| std::mem::discriminant(w) != kind);
+        state.sights.push(word);
     }
 
     /// To the page around it: nothing it could not see anyway.
