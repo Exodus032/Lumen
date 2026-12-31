@@ -5,7 +5,7 @@ use lumen_common::Url;
 use lumen_common::permissions::{PermissionName, Setting};
 
 use crate::context_menu::{MenuAction, MenuEntry, TabAction};
-use crate::keys::{Action, FindKey};
+use crate::keys::{Action, FindKey, ToolsKey};
 use crate::tabs::Tab;
 use crate::zoom::ZoomStep;
 
@@ -43,6 +43,11 @@ pub fn app(web: bool, closed: bool) -> Vec<MenuEntry> {
             "Clear browsing data\u{2026}",
             Some("Ctrl+Shift+Del"),
             Action::ClearBrowsingData,
+        ),
+        run(
+            "Developer tools",
+            Some("Ctrl+Shift+I"),
+            Action::Tools(ToolsKey::Toggle),
         ),
         MenuEntry::item("Settings", None, MenuAction::OpenSettings),
     ]

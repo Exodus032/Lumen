@@ -93,6 +93,7 @@ mod other;
 mod properties;
 mod selectors;
 mod sheet;
+mod source;
 mod subst;
 mod values;
 
@@ -101,6 +102,7 @@ use std::sync::{Arc, Mutex};
 
 use cssparser::Parser;
 use lumen_common::dom::{ChangeLog, Document, NodeId};
+use lumen_common::inspect::{SheetSource, SourceDecl};
 use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     Color, ColorOrigin, ColorScheme, ComputedStyle, CssDecl, FontFace, MediaContext, MotionControl,
@@ -459,6 +461,17 @@ impl StyleEngine for CssEngine {
             return None;
         }
         Some(spec.resolve_full(current, None, ColorScheme::Light))
+    }
+
+    fn source(&self, css: Option<&str>, quirks: bool) -> Option<Arc<dyn SheetSource>> {
+        Some(Arc::new(source::Source::parse(
+            css.unwrap_or(UA_CSS),
+            quirks,
+        )))
+    }
+
+    fn source_block(&self, css: &str, quirks: bool) -> Vec<SourceDecl> {
+        source::block(css, quirks)
     }
 
     fn cssom_parse(&self, text: &str, quirks: bool, descriptors: bool) -> Vec<CssDecl> {

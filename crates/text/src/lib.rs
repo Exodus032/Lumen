@@ -445,6 +445,10 @@ impl TextSystem for LumenTextSystem {
         self.shared.fonts().outline(font, glyph_id)
     }
 
+    fn face_name(&self, font: FontKey) -> Option<(String, bool)> {
+        self.shared.fonts().name(font)
+    }
+
     fn face_glyphs(&self, font: FontKey) -> Option<lumen_common::text::FaceGlyphs> {
         self.shared.fonts().glyphs(font)
     }

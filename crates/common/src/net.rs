@@ -394,30 +394,38 @@ pub enum ReferrerPolicy {
 }
 
 impl ReferrerPolicy {
+    const ALL: [(&str, ReferrerPolicy); 8] = [
+        ("no-referrer", ReferrerPolicy::NoReferrer),
+        (
+            "no-referrer-when-downgrade",
+            ReferrerPolicy::NoReferrerWhenDowngrade,
+        ),
+        ("same-origin", ReferrerPolicy::SameOrigin),
+        ("origin", ReferrerPolicy::Origin),
+        ("strict-origin", ReferrerPolicy::StrictOrigin),
+        (
+            "origin-when-cross-origin",
+            ReferrerPolicy::OriginWhenCrossOrigin,
+        ),
+        (
+            "strict-origin-when-cross-origin",
+            ReferrerPolicy::StrictOriginWhenCrossOrigin,
+        ),
+        ("unsafe-url", ReferrerPolicy::UnsafeUrl),
+    ];
+
     /// One policy (`referrerpolicy="…"`).
     pub fn parse(text: &str) -> Option<ReferrerPolicy> {
-        const ALL: [(&str, ReferrerPolicy); 8] = [
-            ("no-referrer", ReferrerPolicy::NoReferrer),
-            (
-                "no-referrer-when-downgrade",
-                ReferrerPolicy::NoReferrerWhenDowngrade,
-            ),
-            ("same-origin", ReferrerPolicy::SameOrigin),
-            ("origin", ReferrerPolicy::Origin),
-            ("strict-origin", ReferrerPolicy::StrictOrigin),
-            (
-                "origin-when-cross-origin",
-                ReferrerPolicy::OriginWhenCrossOrigin,
-            ),
-            (
-                "strict-origin-when-cross-origin",
-                ReferrerPolicy::StrictOriginWhenCrossOrigin,
-            ),
-            ("unsafe-url", ReferrerPolicy::UnsafeUrl),
-        ];
         let text = text.trim();
-        let found = ALL.iter().find(|(name, _)| name.eq_ignore_ascii_case(text));
+        let found = Self::ALL
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(text));
         found.map(|&(_, policy)| policy)
+    }
+
+    pub fn name(self) -> &'static str {
+        let found = Self::ALL.iter().find(|(_, policy)| *policy == self);
+        found.map_or("", |(name, _)| name)
     }
 
     /// The last known policy of a `Referrer-Policy` header.
@@ -601,7 +609,8 @@ impl Initiator {
     }
 }
 
-/// The browser's own pages (any query); they run no script.
+/// The browser's own pages (any query). They run no script, but for the
+/// developer tools in the tab the shell made for them.
 pub fn is_internal_page(url: &Url) -> bool {
     url.scheme() == "about"
         && matches!(
@@ -612,6 +621,7 @@ pub fn is_internal_page(url: &Url) -> bool {
                 | "history"
                 | "downloads"
                 | "credits"
+                | "devtools"
                 | "certificate"
         )
 }
@@ -718,6 +728,55 @@ pub struct Request {
     pub unbounded: bool,
     /// Takes the bodies no document shows.
     pub divert: Option<Divert>,
+    /// The developer tools follow it.
+    pub watch: Option<Watch>,
+}
+
+/// Hears of every hop of a request, from the thread that fetches.
+pub trait RequestWatch: Send + Sync {
+    /// It goes out with these headers, all there are.
+    fn sent(&self, url: &Url, method: Method, headers: &[(String, String)]);
+    /// The answer's head came by `protocol` (redirects, too).
+    fn answered(&self, status: u16, headers: &[(String, String)], protocol: &'static str);
+    /// Nothing goes out: the cache has the answer.
+    fn cached(&self);
+    /// What asked for it (`Fetch`, `XHR`) and where script did (`address:line`).
+    fn origin(&self) -> Option<(&'static str, &str)> {
+        None
+    }
+}
+
+/// Of a request script makes while the developer tools look: who asked. They
+/// put their own watch in its place.
+pub struct AskedBy {
+    pub kind: &'static str,
+    pub place: String,
+}
+
+impl RequestWatch for AskedBy {
+    fn sent(&self, _: &Url, _: Method, _: &[(String, String)]) {}
+    fn answered(&self, _: u16, _: &[(String, String)], _: &'static str) {}
+    fn cached(&self) {}
+    fn origin(&self) -> Option<(&'static str, &str)> {
+        Some((self.kind, &self.place))
+    }
+}
+
+#[derive(Clone)]
+pub struct Watch(pub Arc<dyn RequestWatch>);
+
+impl PartialEq for Watch {
+    fn eq(&self, other: &Watch) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Watch {}
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Watch")
+    }
 }
 
 /// A part of a body, or why the rest does not come.
@@ -779,6 +838,7 @@ impl Request {
             keepalive: false,
             unbounded: false,
             divert: None,
+            watch: None,
         }
     }
 
@@ -1134,6 +1194,11 @@ pub trait Fetcher: Send + Sync {
     /// Perform the request, following redirects (max 10). Must enforce a body
     /// size limit (→ [`crate::Error::TooLarge`]) and a timeout (→ [`crate::Error::Timeout`]).
     fn fetch(&self, request: &Request) -> Result<Response>;
+
+    /// Whose requests these are without the developer tools' watching.
+    fn plain(&self) -> Option<Arc<dyn Fetcher>> {
+        None
+    }
 
     /// How the last response from `url` (the one requested, before
     /// redirects) came, if it came from the network lately.
