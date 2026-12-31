@@ -3640,6 +3640,24 @@ fn events_find_handlers_set_on_the_way() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// Listeners that a listener adds further along the way are called, those it
+/// adds or takes where the event is wait for the next one (as in Chrome).
+#[test]
+fn events_reach_listeners_added_on_the_way() {
+    let mut f = fixture();
+    f.run(
+        "document.body.innerHTML = '<div id=o><p id=m><b id=t></b></p></div>'; const seen = [];
+         const $ = i => document.getElementById(i), t = $('t'), m = $('m'), o = $('o'), say = n => () => seen.push(n);
+         const gone = say('gone'), go = () => t.dispatchEvent(new Event('go', { bubbles: true }));
+         t.addEventListener('go', () => { seen.push('t'); t.removeEventListener('go', gone); t.addEventListener('go', say('t2'));
+           o.addEventListener('go', say('o')); }, { once: true });
+         t.addEventListener('go', gone);
+         go(); seen.push('|'); go();",
+    );
+    assert_eq!(f.eval("seen.join()"), "t,o,|,t2,o");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
 /// Text without markup is set without the parser, and is what the parser makes.
 #[test]
 fn plain_inner_html_is_what_the_parser_makes() {

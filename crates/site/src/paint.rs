@@ -1,8 +1,8 @@
 //! Pages painted where they live.
 //!
 //! The window asks for the part of a page that it has to draw, as it would ask
-//! the rasterizer; the page's process paints it into shared memory, band by
-//! band, on a thread of its own ([`Painter`]) that knows nothing of scripts.
+//! the rasterizer; the page's process paints it into shared memory, which has
+//! room for all of the page area, on a thread of its own ([`Painter`]) that knows nothing of scripts.
 //! So a page scrolls while its script is busy, and what the browser process
 //! gets from a page is pixels, of which every value is as good as another.
 
@@ -23,16 +23,18 @@ use lumen_sandbox::partner::Given;
 use crate::fetch::Send;
 use crate::{choice, plain, record};
 
-/// The shared memory of a process. More is painted in bands, but not in more
-/// than [`BANDS`].
+/// The least shared memory of a process, and the most: a larger page area is
+/// painted piece by piece.
 const WINDOW: usize = 1 << 20;
-const BANDS: usize = 4;
+const LARGEST: usize = 64 << 20;
 
-/// So much around a part of a page is painted along, CSS px, if
-/// [`Look::mixed`].
+/// So much around such a piece is painted along, CSS px, if [`Look::mixed`].
 const AROUND: f32 = 64.0;
 
-/// Frames of other processes in one band of a page.
+/// Nothing was painted for so long: the shared memory goes.
+const UNUSED: Duration = Duration::from_secs(5);
+
+/// Frames of other processes in one picture of a page.
 const GAPS: usize = 64;
 
 /// The longest side of what is painted.
@@ -91,8 +93,108 @@ pub struct Memory {
 }
 record!(Memory { there, len });
 
-/// Paint `width` × `height` pixels of the page of `tab` from the beginning of
-/// the memory on, as [`RasterParams`] says.
+/// Pixels of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+record!(Part {
+    x,
+    y,
+    width,
+    height
+});
+
+impl Part {
+    /// The pixels of `rect` that a picture of this size has, if any.
+    fn of(rect: &Rect, (width, height): (u32, u32)) -> Option<Part> {
+        let side = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most).min(MAX_SIDE);
+        let (x, y) = (side(rect.x, width), side(rect.y, height));
+        let (x1, y1) = (side(rect.max_x(), width), side(rect.max_y(), height));
+        (x1 > x && y1 > y).then_some(Part {
+            x,
+            y,
+            width: x1 - x,
+            height: y1 - y,
+        })
+    }
+
+    fn meet(&self, other: &Part) -> Option<Part> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let x1 = (self.x + self.width).min(other.x + other.width);
+        let y1 = (self.y + self.height).min(other.y + other.height);
+        (x1 > x && y1 > y).then_some(Part {
+            x,
+            y,
+            width: x1 - x,
+            height: y1 - y,
+        })
+    }
+
+    fn has(&self, other: &Part) -> bool {
+        self.meet(other) == Some(*other)
+    }
+
+    /// With `by` pixels more at each side.
+    fn wider(&self, by: u32) -> Part {
+        let (x, y) = (self.x.saturating_sub(by), self.y.saturating_sub(by));
+        Part {
+            x,
+            y,
+            width: self.x + self.width + by - x,
+            height: self.y + self.height + by - y,
+        }
+    }
+
+    /// The same pixels of a picture that begins at `x`, `y` of this one.
+    fn within(&self, (x, y): (u32, u32)) -> Part {
+        Part {
+            x: self.x - x,
+            y: self.y - y,
+            ..*self
+        }
+    }
+
+    fn pixels(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    fn rect(&self) -> Rect {
+        let [x, y, w, h] = [self.x, self.y, self.width, self.height].map(|v| v as f32);
+        Rect::new(x, y, w, h)
+    }
+
+    /// Its rows in a buffer of rows of `stride` pixels.
+    fn rows(self, stride: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (self.y..self.y + self.height).map(move |y| {
+            let from = y as usize * stride + self.x as usize;
+            from..from + self.width as usize
+        })
+    }
+
+    fn read(self, from: &FrameBufferMut<'_>) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.pixels());
+        for row in self.rows(from.width as usize) {
+            out.extend_from_slice(&from.pixels[row]);
+        }
+        out
+    }
+
+    fn write(self, to: &mut FrameBufferMut<'_>, pixels: &[u32]) {
+        let rows = self.rows(to.width as usize);
+        for (row, pixels) in rows.zip(pixels.chunks_exact(self.width as usize)) {
+            to.pixels[row].copy_from_slice(pixels);
+        }
+    }
+}
+
+/// Paint `parts` of the page of `tab` into the memory, which shows `width` ×
+/// `height` pixels, laid out in them as `page` says. (So its place there stays
+/// the same however small a part is, and what stands still can be kept.)
+/// Without parts: nothing is wanted for a while.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paint {
     pub tab: u64,
@@ -101,9 +203,8 @@ pub struct Paint {
     pub memory: Option<Memory>,
     pub width: u32,
     pub height: u32,
-    pub scroll: Point,
-    pub scale: f32,
-    pub fixed_offset: Point,
+    pub page: RasterParams,
+    pub parts: Vec<Part>,
     /// In place of the frames of other processes.
     pub gaps: GapFill,
     /// What a transparent page lies on.
@@ -115,11 +216,16 @@ record!(Paint {
     memory,
     width,
     height,
-    scroll,
-    scale,
-    fixed_offset,
+    page,
+    parts,
     gaps,
     under
+});
+record!(RasterParams {
+    dest,
+    scroll,
+    scale,
+    fixed_offset
 });
 plain!(GapFill {
     Black,
@@ -176,6 +282,7 @@ struct Done {
 /// A gap for the page of a frame, with how the page around it covers it.
 struct Opening {
     gap: GapSeen,
+    at: Part,
     /// Per pixel and channel: how much of the frame is seen, 0 to 255.
     clear: Vec<u32>,
     /// What shines through a transparent frame, as much as is seen of it.
@@ -189,13 +296,14 @@ pub trait Inlay: std::marker::Send + Sync {
     /// The page there lies on nothing: one sees through it.
     fn is_transparent(&self, frame: u32) -> bool;
 
-    /// The page of `frame` goes into `target` as `params` say, on `under` if
-    /// it is transparent. `false`: not all of it.
+    /// The `parts` of `target` get the page of `frame`, which is there as
+    /// `params` say, on `under` if it is transparent. `false`: not all of it.
     fn draw(
         &self,
         frame: u32,
         target: &mut FrameBufferMut<'_>,
         params: &InlayParams,
+        parts: &[Rect],
         under: Color,
     ) -> bool;
 }
@@ -223,6 +331,7 @@ struct How<'a> {
 struct Canvas {
     pixels: Option<(Box<dyn Pixels>, usize)>,
     order: u64,
+    used: Option<Instant>,
 }
 
 impl Easel {
@@ -248,212 +357,235 @@ impl Easel {
         self.ready.notify_all();
     }
 
-    /// No page of the process is on the screen.
-    pub fn rest(&self) {
-        lock(&self.canvas).pixels = None;
+    /// Let go of memory that is not used for now.
+    pub fn look(&self) {
+        // (Somebody is drawing: it is used.)
+        let Ok(mut canvas) = self.canvas.try_lock() else {
+            return;
+        };
+        if canvas.pixels.is_some() && canvas.used.is_none_or(|at| at.elapsed() > UNUSED) {
+            canvas.pixels = None;
+            let nothing = Rect::ZERO;
+            self.studio.order(Paint {
+                tab: 0,
+                order: canvas.order,
+                memory: None,
+                width: 0,
+                height: 0,
+                page: RasterParams {
+                    dest: nothing,
+                    scroll: Point::ZERO,
+                    scale: 1.0,
+                    fixed_offset: Point::ZERO,
+                },
+                parts: Vec::new(),
+                gaps: GapFill::Black,
+                under: Color::WHITE,
+            });
+        }
     }
 
-    /// Draw the page of `tab`; `false`: not all of it came in time. What it
-    /// leaves to the pages of frames goes to `openings`.
+    /// Draw the `regions` of the page of `tab`, which lies in `target` as
+    /// `page` says; `false`: not all of it came in time. What it leaves to
+    /// the pages of frames goes to `openings`.
     fn draw(
         &self,
         tab: u64,
         target: &mut FrameBufferMut<'_>,
-        params: &RasterParams,
+        page: &RasterParams,
+        regions: &[Rect],
         how: &How<'_>,
         openings: &mut Vec<Opening>,
     ) -> bool {
-        let &How {
-            patience,
-            under: page_under,
-            mixed,
-            transparent,
-        } = how;
-        let stride = target.width as usize;
-        let side = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most).min(MAX_SIDE);
-        let (left, top) = (
-            side(params.dest.x, target.width),
-            side(params.dest.y, target.height),
-        );
-        let width = side(params.dest.x + params.dest.width, target.width) - left;
-        let height = side(params.dest.y + params.dest.height, target.height) - top;
-        if width == 0 || height == 0 {
+        let size = (target.width, target.height);
+        let Some(area) = Part::of(&page.dest, size) else {
+            return true;
+        };
+        let part = |r: &Rect| Part::of(r, size)?.meet(&area);
+        let parts: Vec<Part> = regions.iter().filter_map(part).collect();
+        if parts.is_empty() {
             return true;
         }
+        let end = Instant::now() + how.patience;
         let mut canvas = lock(&self.canvas);
-        let around = match mixed {
-            true => (AROUND * params.scale).ceil() as u32,
+        canvas.used = Some(Instant::now());
+        if area.pixels() * 4 <= LARGEST {
+            return self.paint(
+                &mut canvas,
+                tab,
+                target,
+                (page, area, &parts),
+                how,
+                end,
+                openings,
+            );
+        }
+        let around = match how.mixed {
+            true => (AROUND * page.scale).ceil() as u32,
             false => 0,
         };
-        let (wide, high) = (width + 2 * around, height + 2 * around);
-        let row = wide as usize * 4;
-        let all = row * high as usize;
-        // Whole rows, in few bands.
-        let bands = if mixed { 1 } else { BANDS };
-        let len = WINDOW.max(all.div_ceil(bands)).max(row);
+        for part in parts {
+            let row = (part.width + 2 * around) as usize * 4;
+            let rows = ((LARGEST / row) as u32).saturating_sub(2 * around).max(16);
+            let mut y = part.y;
+            while y < part.y + part.height {
+                let piece = Part {
+                    y,
+                    height: rows.min(part.y + part.height - y),
+                    ..part
+                };
+                let seen = piece.wider(around).meet(&area).unwrap_or(piece);
+                let what = (page, seen, &[piece][..]);
+                if !self.paint(&mut canvas, tab, target, what, how, end, openings) {
+                    return false;
+                }
+                y += piece.height;
+            }
+        }
+        true
+    }
+
+    /// [`Self::draw`] for the pixels `area` of the target, which the memory
+    /// has room for. If not everything comes, the target stays as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &self,
+        canvas: &mut Canvas,
+        tab: u64,
+        target: &mut FrameBufferMut<'_>,
+        (page, area, parts): (&RasterParams, Part, &[Part]),
+        how: &How<'_>,
+        end: Instant,
+        openings: &mut Vec<Opening>,
+    ) -> bool {
+        let begin = (area.x, area.y);
+        let len = (area.pixels() * 4).max(WINDOW).next_multiple_of(64 << 10);
         let mut memory = None;
-        if canvas.pixels.as_ref().is_none_or(|(_, have)| *have < len) {
+        let fits = |have: usize| have >= len && have <= 4 * len;
+        if canvas.pixels.as_ref().is_none_or(|(_, have)| !fits(*have)) {
             canvas.pixels = None;
-            let len = len.next_multiple_of(64 << 10);
             let Some((pixels, made)) = self.studio.memory(len) else {
                 return false;
             };
             canvas.pixels = Some((pixels, len));
             memory = Some(made);
         }
-        let Some((_, have)) = canvas.pixels else {
-            return false;
-        };
-        let rows = (have / row) as u32;
-        let end = Instant::now() + patience;
-        let mut y = 0;
-        while y < high {
-            let band = rows.min(high - y);
+        let mut order = |canvas: &mut Canvas, parts: Vec<Part>, gaps| {
             canvas.order += 1;
             let order = canvas.order;
-            let (left_out, down) = (
-                -(around as f32) / params.scale,
-                (y as f32 - around as f32) / params.scale,
-            );
-            let paint = Paint {
+            let ordered = self.studio.order(Paint {
                 tab,
                 order,
                 memory: memory.take(),
-                width: wide,
-                height: band,
-                scroll: Point::new(params.scroll.x + left_out, params.scroll.y + down),
-                scale: params.scale,
-                fixed_offset: Point::new(
-                    params.fixed_offset.x + left_out,
-                    params.fixed_offset.y + down,
-                ),
-                gaps: GapFill::Black,
-                under: page_under,
-            };
-            let ordered = self.studio.order(paint.clone());
-            let Some(gaps) = ordered.then(|| self.wait(order, end)).flatten() else {
+                width: area.width,
+                height: area.height,
+                page: RasterParams {
+                    dest: page.dest.translate(-(area.x as f32), -(area.y as f32)),
+                    ..*page
+                },
+                parts,
+                gaps,
+                under: how.under,
+            });
+            let seen = ordered.then(|| self.wait(order, end)).flatten();
+            if seen.is_none() {
                 // (It may still paint: that memory is not ours any more.)
                 canvas.pixels = None;
-                return false;
-            };
-            // Until the frames are in it, what was there is not lost.
-            let first = around.max(y);
-            let last = (y + band).min(high - around);
-            let inner = first..last.max(first);
-            let at = |line: u32| (top + line - around) as usize * stride + left as usize;
-            let before: Vec<u32> = match gaps.is_empty() {
-                true => Vec::new(),
-                false => (inner.clone())
-                    .flat_map(|line| &target.pixels[at(line)..][..width as usize])
-                    .copied()
-                    .collect(),
-            };
-            let restore = |target: &mut FrameBufferMut<'_>| {
-                let rows = before.chunks_exact(width as usize);
-                for (line, before) in inner.clone().zip(rows) {
-                    target.pixels[at(line)..][..width as usize].copy_from_slice(before);
-                }
-            };
-            let done = openings.len();
+            }
+            seen
+        };
+        let read = |canvas: &Canvas, part: Part, out: &mut Vec<u32>| {
+            out.clear();
+            out.resize(part.pixels(), 0);
             if let Some((pixels, _)) = &canvas.pixels {
-                for line in inner.clone() {
-                    let out = &mut target.pixels[at(line)..][..width as usize];
-                    pixels.copy(((line - y) * wide + around) as usize, out);
+                let rows = part.within(begin).rows(area.width as usize);
+                for (row, out) in rows.zip(out.chunks_exact_mut(part.width as usize)) {
+                    pixels.copy(row.start, out);
                 }
             }
-            for gap in gaps.into_iter().take(GAPS) {
-                let inside = |at: u32, len: u32, all: u32| len > 0 && at < all && len <= all - at;
-                if !inside(gap.x, gap.width, wide) || !inside(gap.y, gap.height, band) {
-                    continue;
+        };
+        let own = parts.iter().map(|p| p.within(begin)).collect();
+        let Some(seen) = order(canvas, own, GapFill::Black) else {
+            return false;
+        };
+        let mut found: Vec<Opening> = Vec::new();
+        for gap in seen {
+            let at = Part {
+                x: gap.x.min(MAX_SIDE) + area.x,
+                y: gap.y.min(MAX_SIDE) + area.y,
+                width: gap.width.min(MAX_SIDE),
+                height: gap.height.min(MAX_SIDE),
+            };
+            for at in parts.iter().filter_map(|part| part.meet(&at)) {
+                if found.len() == GAPS {
+                    break;
                 }
-                // The part of it that is wanted, from there on.
-                let cut = |at: u32, len: u32, all: u32| {
-                    let (from, to) = (at.max(around), (at + len).min(all - around));
-                    (to > from).then(|| (from - around, to - from))
-                };
-                let (Some((x, w)), Some((v, h))) =
-                    (cut(gap.x, gap.width, wide), cut(gap.y, gap.height, band))
-                else {
-                    continue;
-                };
-                let gap = GapSeen {
-                    x,
-                    y: v,
-                    width: w,
-                    height: h,
-                    left: gap.left - around as f32,
-                    top: gap.top - around as f32,
-                    ..gap
-                };
-                let off = |px: u32| (px + around) as f32 / params.scale;
-                let (dx, dy) = (off(gap.x), off(gap.y));
-                // How much more there is with these gaps than with black ones.
-                let mut more = |fill: GapFill| {
-                    canvas.order += 1;
-                    let order = canvas.order;
-                    let ordered = self.studio.order(Paint {
-                        order,
-                        width: gap.width,
-                        height: gap.height,
-                        scroll: Point::new(paint.scroll.x + dx, paint.scroll.y + dy),
-                        fixed_offset: Point::new(
-                            paint.fixed_offset.x + dx,
-                            paint.fixed_offset.y + dy,
-                        ),
-                        gaps: fill,
-                        memory: None,
-                        ..paint.clone()
-                    });
-                    if !ordered || self.wait(order, end).is_none() {
-                        canvas.pixels = None;
-                        return None;
-                    }
-                    let (pixels, _) = canvas.pixels.as_ref()?;
-                    let mut more = vec![0; gap.width as usize * gap.height as usize];
-                    pixels.copy(0, &mut more);
-                    for (line, more) in more.chunks_exact_mut(gap.width as usize).enumerate() {
-                        let from = (top + y + gap.y) as usize + line;
-                        let from = from * stride + (left + gap.x) as usize;
-                        for (more, black) in more.iter_mut().zip(&target.pixels[from..]) {
-                            *more = each(*more, *black, u32::saturating_sub);
-                        }
-                    }
-                    Some(more)
-                };
-                let clear = more(GapFill::White);
-                let see_through = clear.is_some() && transparent(gap.frame);
-                let under = see_through.then(|| more(GapFill::Nothing));
-                let (Some(clear), false) = (clear, matches!(under, Some(None))) else {
-                    openings.truncate(done);
-                    restore(target);
-                    return false;
-                };
-                let under = under.flatten();
-                let before = {
-                    let rows = before.chunks_exact(width as usize);
-                    let rows = rows.skip((y + gap.y - inner.start) as usize);
-                    let part = gap.x as usize..(gap.x + gap.width) as usize;
-                    rows.take(gap.height as usize)
-                        .flat_map(|row| &row[part.clone()])
-                        .copied()
-                        .collect()
-                };
-                let gap = GapSeen {
-                    x: left + gap.x,
-                    y: top + y + gap.y,
-                    left: left as f32 + gap.left,
-                    top: (top + y) as f32 + gap.top,
-                    ..gap
-                };
-                openings.push(Opening {
-                    gap,
-                    clear,
-                    under,
-                    before,
+                found.push(Opening {
+                    gap: GapSeen {
+                        x: at.x,
+                        y: at.y,
+                        width: at.width,
+                        height: at.height,
+                        left: gap.left + area.x as f32,
+                        top: gap.top + area.y as f32,
+                        ..gap
+                    },
+                    at,
+                    clear: Vec::new(),
+                    under: None,
+                    before: at.read(target),
                 });
             }
-            y += band;
         }
+        let mut black: Vec<Vec<u32>> = Vec::new();
+        for opening in &found {
+            let mut pixels = Vec::new();
+            read(canvas, opening.at, &mut pixels);
+            black.push(pixels);
+        }
+        // How much more there is with these gaps than with black ones.
+        let more = |canvas: &Canvas, at, black: &[u32]| {
+            let mut more = Vec::new();
+            read(canvas, at, &mut more);
+            for (more, black) in more.iter_mut().zip(black) {
+                *more = each(*more, *black, u32::saturating_sub);
+            }
+            more
+        };
+        if !found.is_empty() {
+            let all = found.iter().map(|o| o.at.within(begin)).collect();
+            if order(canvas, all, GapFill::White).is_none() {
+                return false;
+            }
+            for (opening, black) in found.iter_mut().zip(&black) {
+                opening.clear = more(canvas, opening.at, black);
+            }
+        }
+        let through = |o: &Opening| (how.transparent)(o.gap.frame);
+        let through: Vec<bool> = found.iter().map(through).collect();
+        if through.contains(&true) {
+            let some = found.iter().zip(&through).filter(|(_, t)| **t);
+            let some = some.map(|(o, _)| o.at.within(begin)).collect();
+            if order(canvas, some, GapFill::Nothing).is_none() {
+                return false;
+            }
+            let all = found.iter_mut().zip(&black).zip(&through);
+            for ((opening, black), _) in all.filter(|(_, through)| **through) {
+                opening.under = Some(more(canvas, opening.at, black));
+            }
+        }
+        if let Some((pixels, _)) = &canvas.pixels {
+            for part in parts {
+                let from = part.within(begin).rows(area.width as usize);
+                for (from, to) in from.zip(part.rows(target.width as usize)) {
+                    pixels.copy(from.start, &mut target.pixels[to]);
+                }
+            }
+        }
+        for (opening, black) in found.iter().zip(&black) {
+            opening.at.write(target, black);
+        }
+        openings.append(&mut found);
         true
     }
 
@@ -480,21 +612,21 @@ fn each(a: u32, b: u32, f: impl Fn(u32, u32) -> u32) -> u32 {
 impl Opening {
     /// The frame did not paint in time: as it was.
     fn undo(&self, target: &mut FrameBufferMut<'_>) {
-        let width = self.gap.width as usize;
-        for (line, before) in self.before.chunks_exact(width).enumerate() {
-            let from = (self.gap.y as usize + line) * target.width as usize + self.gap.x as usize;
-            target.pixels[from..from + width].copy_from_slice(before);
-        }
+        self.at.write(target, &self.before);
+    }
+
+    /// Nothing of the page lies over it, not even in part.
+    fn is_clear(&self) -> bool {
+        self.under.is_none() && self.clear.iter().all(|p| p & 0xFF_FFFF == 0xFF_FFFF)
     }
 
     /// Put more in, under what the page has over it: `pixels`, as much of
     /// each as `share` says.
     fn fill(&self, target: &mut FrameBufferMut<'_>, share: &[u32], pixels: &[u32]) {
-        let width = self.gap.width as usize;
-        let rows = share.chunks_exact(width);
-        for (line, (share, pixels)) in rows.zip(pixels.chunks_exact(width)).enumerate() {
-            let from = (self.gap.y as usize + line) * target.width as usize + self.gap.x as usize;
-            let out = &mut target.pixels[from..from + width];
+        let width = self.at.width as usize;
+        let all = share.chunks_exact(width).zip(pixels.chunks_exact(width));
+        for (row, (share, pixels)) in self.at.rows(target.width as usize).zip(all) {
+            let out = &mut target.pixels[row];
             for ((out, share), pixel) in out.iter_mut().zip(share).zip(pixels) {
                 let seen = each(*share, *pixel, |share, pixel| (share * pixel + 127) / 255);
                 *out = each(*out, seen, |over, under| over + under);
@@ -507,6 +639,17 @@ struct Changes {
     /// The serial of a change and what it changed, in order.
     list: VecDeque<(u64, Damage)>,
     look: Look,
+    /// Counts the changes of the page itself, without those of its frames.
+    own: u64,
+}
+
+/// Frames nothing lies over: their pages go into the window at once.
+#[derive(Default)]
+struct Bare {
+    /// [`Changes::own`], and the place of the page.
+    of: Option<(u64, RasterParams)>,
+    /// The frame, where nothing covers it, and where it begins.
+    frames: Vec<(u32, Part, f32, f32)>,
 }
 
 /// Writes a job as a PDF file.
@@ -530,6 +673,7 @@ pub struct View {
     /// Where the frames of other processes were seen last, in the page (or
     /// the window, if they stay where they are).
     gaps: Mutex<HashMap<u32, (Rect, Point, bool)>>,
+    bare: Mutex<Bare>,
 }
 
 impl View {
@@ -555,11 +699,13 @@ impl View {
                     empty: true,
                     mixed: false,
                 },
+                own: 0,
             }),
             late,
             paper: None,
             frames,
             gaps: Mutex::default(),
+            bare: Mutex::default(),
         })
     }
 
@@ -581,11 +727,15 @@ impl View {
     /// the frame for the window, if that shows it.
     pub fn frame_changed(self: &Arc<View>, frame: u32, parts: Option<&[Rect]>) -> Option<Frame> {
         let (seen, begin, fixed) = *lock(&self.gaps).get(&frame)?;
-        let part = |part: &Rect| part.translate(begin.x, begin.y).intersection(&seen);
+        // (With what its antialiasing may reach; no pixel beside the frame.)
+        let part = |r: &Rect| {
+            let wide = Rect::new(r.x - 2.0, r.y - 2.0, r.width + 4.0, r.height + 4.0);
+            wide.translate(begin.x, begin.y).intersection(&seen)
+        };
         let area = |rect| Area {
             rect,
             fixed,
-            sharp: false,
+            sharp: true,
         };
         let areas = match parts {
             None => vec![area(seen)],
@@ -593,24 +743,49 @@ impl View {
         };
         let look = lock(&self.changes).look.clone();
         let damage = Damage { all: false, areas };
-        Some(self.changed(Look { damage, ..look }))
+        Some(self.shown(Look { damage, ..look }))
     }
 
-    /// Draw the page and the frames in it; `false`: not all of it.
+    /// Draw the `regions` of the page and the frames in it, which lies in
+    /// `target` as `page` says; `false`: not all of it.
     pub fn draw(
         &self,
         target: &mut FrameBufferMut<'_>,
-        params: &RasterParams,
+        page: &RasterParams,
+        regions: &[Rect],
         under: Color,
     ) -> bool {
+        let (mixed, own) = {
+            let changes = lock(&self.changes);
+            (changes.look.mixed, changes.own)
+        };
+        let size = (target.width, target.height);
+        let mut whole = true;
+        let mut rest: Vec<Rect> = Vec::new();
+        let of = Some((own, *page));
+        for region in regions {
+            let bare = {
+                let bare = lock(&self.bare);
+                let part = Part::of(region, size).filter(|_| bare.of == of);
+                part.and_then(|part| bare.frames.iter().find(|f| f.1.has(&part)).copied())
+            };
+            match bare.filter(|(frame, ..)| !self.frames.is_transparent(*frame)) {
+                Some((frame, _, left, top)) => {
+                    let scale = page.scale;
+                    let there = InlayParams { left, top, scale };
+                    let part = std::slice::from_ref(region);
+                    whole &= (self.frames).draw(frame, target, &there, part, Color::WHITE);
+                }
+                None => rest.push(*region),
+            }
+        }
         let mut openings = Vec::new();
         let transparent = |frame| self.frames.is_transparent(frame);
-        let easel = &self.easel;
-        let mixed = lock(&self.changes).look.mixed;
-        let all = easel.draw(
+        whole &= self.easel.draw(
             self.tab,
             target,
-            params,
+            page,
+            &rest,
             &How {
                 patience: match self.paper {
                     Some(_) => PAPER_PATIENCE,
@@ -623,22 +798,21 @@ impl View {
             &mut openings,
         );
         // (With nothing locked: a frame may have one of this process in it.)
-        let mut whole = all;
         for opening in &openings {
             let gap = &opening.gap;
             let place = |x: f32, y: f32| {
                 let shift = match gap.fixed {
-                    true => params.fixed_offset,
-                    false => params.scroll,
+                    true => page.fixed_offset,
+                    false => page.scroll,
                 };
                 Point::new(
-                    (x - params.dest.x) / params.scale + shift.x,
-                    (y - params.dest.y) / params.scale + shift.y,
+                    (x - page.dest.x) / page.scale + shift.x,
+                    (y - page.dest.y) / page.scale + shift.y,
                 )
             };
             let at = place(gap.x as f32, gap.y as f32);
-            let size = |px: u32| px as f32 / params.scale;
-            let seen = Rect::new(at.x, at.y, size(gap.width), size(gap.height));
+            let side = |px: u32| px as f32 / page.scale;
+            let seen = Rect::new(at.x, at.y, side(gap.width), side(gap.height));
             let begin = place(gap.left, gap.top);
             {
                 let mut gaps = lock(&self.gaps);
@@ -652,20 +826,32 @@ impl View {
                 };
                 gaps.insert(gap.frame, (seen, begin, gap.fixed));
             }
+            if opening.is_clear() {
+                let mut bare = lock(&self.bare);
+                if bare.of != of {
+                    (bare.of, bare.frames) = (of, Vec::new());
+                }
+                let known = |f: &(u32, Part, f32, f32)| f.1.has(&opening.at);
+                if bare.frames.len() < GAPS && !bare.frames.iter().any(known) {
+                    let entry = (gap.frame, opening.at, gap.left, gap.top);
+                    bare.frames.push(entry);
+                }
+            }
             let there = InlayParams {
                 left: gap.left - gap.x as f32,
                 top: gap.top - gap.y as f32,
-                scale: params.scale,
+                scale: page.scale,
             };
             let mut came = true;
             let mut draw = |under: Color| {
-                let mut pixels = vec![0x00FF_FFFF; gap.width as usize * gap.height as usize];
+                let mut pixels = vec![0x00FF_FFFF; opening.at.pixels()];
                 let mut inlay = FrameBufferMut {
                     width: gap.width,
                     height: gap.height,
                     pixels: &mut pixels,
                 };
-                came &= self.frames.draw(gap.frame, &mut inlay, &there, under);
+                let all = Rect::new(0.0, 0.0, gap.width as f32, gap.height as f32);
+                came &= (self.frames).draw(gap.frame, &mut inlay, &there, &[all], under);
                 pixels
             };
             let first = draw(match opening.under {
@@ -703,7 +889,12 @@ impl View {
     }
 
     /// It looks like this now: the frame for the window.
-    pub fn changed(self: &Arc<View>, mut look: Look) -> Frame {
+    pub fn changed(self: &Arc<View>, look: Look) -> Frame {
+        lock(&self.changes).own += 1;
+        self.shown(look)
+    }
+
+    fn shown(self: &Arc<View>, mut look: Look) -> Frame {
         let positive = |v: f32| v.max(0.0);
         look.size = Size::new(positive(look.size.width), positive(look.size.height));
         let mut changes = lock(&self.changes);
@@ -781,8 +972,8 @@ impl RemotePage for Shot {
         self.view.paper.as_ref()?(job)
     }
 
-    fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams) {
-        if !self.view.draw(target, params, Color::WHITE) {
+    fn paint(&self, target: &mut FrameBufferMut<'_>, page: &RasterParams, parts: &[Rect]) {
+        if !self.view.draw(target, page, parts, Color::WHITE) {
             (self.view.late)();
         }
     }
@@ -829,6 +1020,39 @@ struct Page {
     serial: u64,
     /// The part of it that the window shows.
     viewport: Rect,
+    /// What has changed since it was painted last.
+    changed: Changed,
+    /// The items with frames of other processes in them.
+    gaps: Vec<u32>,
+}
+
+impl Page {
+    fn change(&mut self, changed: Changed) {
+        /// So many are no longer single items.
+        const MANY: usize = 4096;
+        if changed.moved_on || self.changed.items.len() > MANY {
+            self.changed = changed;
+            self.changed.moved_on = true;
+        } else {
+            self.changed.items.extend(changed.items);
+        }
+    }
+
+    /// Videos and moving pictures show others at `now`.
+    fn moved(&mut self, now: Instant) -> Damage {
+        let mut changed = Changed::default();
+        let damage = self.live.damage(&self.list, now, &mut changed);
+        self.change(changed);
+        damage
+    }
+}
+
+fn has_gap(item: &DisplayItem) -> bool {
+    let DisplayItem::Frame { content, .. } = item else {
+        return false;
+    };
+    let (list, ..) = content.snapshot();
+    list.is_some_and(|list| list.gap.is_some() || list.items.iter().any(has_gap))
 }
 
 fn is_mixed(list: &DisplayList) -> bool {
@@ -876,6 +1100,8 @@ impl Painter {
             pages: HashMap::new(),
             memory: None,
             sheet,
+            movers: Movers::default(),
+            last: None,
         };
         std::thread::Builder::new()
             .name("lumen-paint".to_owned())
@@ -925,6 +1151,9 @@ struct Workshop {
     pages: HashMap<TabId, Page>,
     memory: Option<Given>,
     sheet: Arc<GapSheet>,
+    /// What moves in the page painted last, and which that was, where.
+    movers: Movers,
+    last: Option<(TabId, RasterParams, u32, u32)>,
 }
 
 impl Workshop {
@@ -948,6 +1177,9 @@ impl Workshop {
         match job {
             Job::Show(tab, frame) => self.show(tab, frame.display_list),
             Job::Paint(paint) => {
+                if paint.parts.is_empty() {
+                    return self.rest();
+                }
                 let order = paint.order;
                 self.sheet.begin(paint.gaps);
                 self.paint(paint);
@@ -957,7 +1189,7 @@ impl Workshop {
             Job::Visible(tab, visible) => {
                 self.page(tab).visible = visible;
                 if self.pages.values().all(|p| !p.visible) {
-                    self.memory = None;
+                    self.rest();
                 }
             }
             Job::Scrolled(tab, to) => {
@@ -975,12 +1207,20 @@ impl Workshop {
                 let now = Instant::now();
                 for (tab, page) in &mut self.pages {
                     if page.visible && page.live.moved(&page.list, page.viewport) {
-                        let damage = (page.live).damage(&page.list, now, &mut Changed::default());
+                        let damage = page.moved(now);
                         look(&self.send, *tab, page, damage, now);
                     }
                 }
             }
         }
+    }
+
+    /// Nothing is painted for a while.
+    fn rest(&mut self) {
+        self.memory = None;
+        self.last = None;
+        self.movers.clear();
+        self.rasterizer.rest();
     }
 
     fn page(&mut self, tab: TabId) -> &mut Page {
@@ -990,6 +1230,8 @@ impl Workshop {
             visible: true,
             serial: 0,
             viewport: Rect::ZERO,
+            changed: Changed::default(),
+            gaps: Vec::new(),
         })
     }
 
@@ -997,15 +1239,17 @@ impl Workshop {
         let now = Instant::now();
         let send = Arc::clone(&self.send);
         let page = self.page(tab);
+        let mut changed = Changed::default();
         let damage = if page.serial == 0 {
+            changed.moved_on = true;
             Damage::ALL
         } else {
-            list_damage(&page.list, &list).and((page.live).damage(
-                &list,
-                now,
-                &mut Changed::default(),
-            ))
+            let live = page.live.damage(&list, now, &mut changed);
+            changes(&page.list, &list, &mut changed).and(live)
         };
+        page.change(changed);
+        let gaps = list.items.iter().enumerate().filter(|(_, i)| has_gap(i));
+        page.gaps = gaps.map(|(n, _)| n as u32).collect();
         page.list = list;
         look(&send, tab, page, damage, now);
     }
@@ -1019,7 +1263,7 @@ impl Workshop {
             }
             let (due, then) = page.live.images_due(&page.list, page.viewport, now);
             if due {
-                let damage = (page.live).damage(&page.list, now, &mut Changed::default());
+                let damage = page.moved(now);
                 look(&self.send, *tab, page, damage, now);
             }
             next = match (next, then) {
@@ -1043,45 +1287,66 @@ impl Workshop {
         let Some(pixels) = memory.pixels_mut().get_mut(..len) else {
             return;
         };
-        let (width, height) = (paint.width as f32, paint.height as f32);
         let mut target = FrameBufferMut {
             width: paint.width,
             height: paint.height,
             pixels,
         };
-        let params = RasterParams {
-            dest: Rect::new(0.0, 0.0, width, height),
-            scroll: paint.scroll,
-            scale: paint.scale,
-            fixed_offset: paint.fixed_offset,
-        };
-        let list = &page.list;
+        let parts: Vec<Rect> = paint.parts.iter().map(Part::rect).collect();
+        let (place, list) = (paint.page, &page.list);
         if list.background.a == 255 {
-            (self.rasterizer).rasterize(list, &*self.text, &mut target, &params);
+            let last = (TabId(paint.tab), place, paint.width, paint.height);
+            if self.last.replace(last) != Some(last) {
+                self.movers.clear();
+                self.rasterizer.rest();
+            }
+            let mut changed = std::mem::take(&mut page.changed);
+            // (Those have to be found where they are, each time.)
+            changed.items.extend(&page.gaps);
+            let moving = self.movers.step(changed, Instant::now());
+            (self.rasterizer).rasterize_moving(
+                list,
+                &*self.text,
+                &mut target,
+                &place,
+                &parts,
+                &moving,
+            );
             return;
         }
         // Transparent, as pages of frames may be: a frame on what is under it.
-        let size = Size::new(width / paint.scale, height / paint.scale);
+        let size = Size::new(
+            paint.width as f32 / place.scale,
+            paint.height as f32 / place.scale,
+        );
         let mut table = DisplayList::new(size, paint.under);
         let content = FrameContentRef::new();
-        let shift = paint.fixed_offset;
-        let scroll = Point::new(paint.scroll.x - shift.x, paint.scroll.y - shift.y);
+        let shift = place.fixed_offset;
+        let scroll = Point::new(place.scroll.x - shift.x, place.scroll.y - shift.y);
         content.set(Some(Arc::clone(list)), scroll, list.size);
+        let begin = Point::new(
+            place.dest.x / place.scale - shift.x,
+            place.dest.y / place.scale - shift.y,
+        );
         table.push(DisplayItem::Frame {
             rect: Rect::new(
-                -shift.x,
-                -shift.y,
-                size.width + shift.x,
-                size.height + shift.y,
+                begin.x,
+                begin.y,
+                size.width - begin.x,
+                size.height - begin.y,
             ),
             content,
         });
-        let params = RasterParams {
+        let whole = RasterParams {
+            dest: Rect::new(0.0, 0.0, paint.width as f32, paint.height as f32),
             scroll: Point::ZERO,
+            scale: place.scale,
             fixed_offset: Point::ZERO,
-            ..params
         };
-        (self.rasterizer).rasterize(&table, &*self.text, &mut target, &params);
+        for part in parts {
+            let part = whole.part(part);
+            (self.rasterizer).rasterize(&table, &*self.text, &mut target, &part);
+        }
     }
 }
 
@@ -1123,7 +1388,7 @@ mod tests {
             params: &RasterParams,
         ) {
             if let Some(page) = &list.remote {
-                return page.paint(target, params);
+                return page.paint(target, params, &[params.dest]);
             }
             for y in 0..params.dest.height as usize {
                 for x in 0..params.dest.width as usize {
@@ -1169,7 +1434,14 @@ mod tests {
             false
         }
 
-        fn draw(&self, _: u32, _: &mut FrameBufferMut<'_>, _: &InlayParams, _: Color) -> bool {
+        fn draw(
+            &self,
+            _: u32,
+            _: &mut FrameBufferMut<'_>,
+            _: &InlayParams,
+            _: &[Rect],
+            _: Color,
+        ) -> bool {
             panic!("no frame here")
         }
     }
@@ -1202,13 +1474,33 @@ mod tests {
                 height: paint.height,
                 pixels: &mut pixels[..len],
             };
-            let params = RasterParams {
-                dest: Rect::new(0.0, 0.0, paint.width as f32, paint.height as f32),
-                scroll: paint.scroll,
-                scale: paint.scale,
-                fixed_offset: paint.fixed_offset,
-            };
-            Flat.rasterize(&lock(&self.list), &FixedWidthText, &mut target, &params);
+            let list = lock(&self.list);
+            for part in &paint.parts {
+                let params = paint.page.part(part.rect());
+                Flat.rasterize(&list, &FixedWidthText, &mut target, &params);
+                for item in &list.items {
+                    if let DisplayItem::Frame { rect, content } = item
+                        && let Some(gap) = content.snapshot().0.and_then(|list| list.gap.clone())
+                        && let Some(at) = Part::of(rect, (paint.width, paint.height))
+                        && let Some(at) = at.meet(part)
+                    {
+                        // (A page that is not scrolled or scaled.)
+                        let fill = gap.sheet.filling().unwrap_or(Color::rgb(9, 9, 9));
+                        let pixel = u32::from(fill.r) * 0x01_0101;
+                        at.write(&mut target, &vec![pixel; at.pixels()]);
+                        gap.sheet.saw(GapSeen {
+                            frame: gap.frame,
+                            x: at.x,
+                            y: at.y,
+                            width: at.width,
+                            height: at.height,
+                            left: rect.x,
+                            top: rect.y,
+                            fixed: false,
+                        });
+                    }
+                }
+            }
             drop(pixels);
             self.easel
                 .get()
@@ -1288,10 +1580,112 @@ mod tests {
             let here = paint(&lock(&table.list).clone());
             assert!(paint(&frame.display_list) == here, "{dest:?}");
         }
-        // Few bands, and one memory for all of it.
+        // One order for each, and less memory for one that is far smaller.
         let orders = lock(&table.orders);
-        assert!(orders.len() <= 2 * BANDS + 2, "{} orders", orders.len());
-        assert_eq!(orders.iter().filter(|o| o.memory.is_some()).count(), 1);
+        assert_eq!(orders.len(), 3);
+        let made: Vec<bool> = orders.iter().map(|o| o.memory.is_some()).collect();
+        assert_eq!(made, [true, false, true]);
+    }
+
+    /// A frame that is red.
+    struct Red(AtomicU64);
+
+    impl Inlay for Red {
+        fn is_transparent(&self, _: u32) -> bool {
+            false
+        }
+
+        fn draw(
+            &self,
+            frame: u32,
+            target: &mut FrameBufferMut<'_>,
+            at: &InlayParams,
+            parts: &[Rect],
+            _: Color,
+        ) -> bool {
+            assert_eq!(frame, 8);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let size = (target.width, target.height);
+            let place = Rect::new(at.left, at.top, 300.0, 200.0);
+            for part in parts.iter().filter_map(|part| part.intersection(&place)) {
+                if let Some(part) = Part::of(&part, size) {
+                    part.write(target, &vec![0xFF_0000; part.pixels()]);
+                }
+            }
+            true
+        }
+    }
+
+    /// Frames are put in where they are, in pages that take in what is around
+    /// them, too; what only a frame changes costs the page no order.
+    #[test]
+    fn frames_are_put_into_their_gaps() {
+        let (table, easel) = table(false);
+        let content = FrameContentRef::new();
+        let mut inside = DisplayList::new(Size::new(300.0, 200.0), Color::WHITE);
+        inside.gap = Some(Gap {
+            frame: 8,
+            sheet: Arc::clone(&table.sheet),
+        });
+        content.set(Some(Arc::new(inside)), Point::ZERO, Size::new(300.0, 200.0));
+        Arc::make_mut(&mut lock(&table.list)).push(DisplayItem::Frame {
+            rect: Rect::new(40.0, 100.0, 300.0, 200.0),
+            content,
+        });
+        let red = Arc::new(Red(AtomicU64::new(0)));
+        let late = Box::new(|| panic!("in time"));
+        let view = View::new(TabId(3), easel, late, Arc::clone(&red) as _);
+        for mixed in [false, true] {
+            let look = Look {
+                mixed,
+                ..look_at(Damage::ALL)
+            };
+            let list = view.changed(look).display_list;
+            let page = RasterParams {
+                dest: Rect::new(0.0, 80.0, 500.0, 400.0),
+                scroll: Point::ZERO,
+                scale: 1.0,
+                fixed_offset: Point::ZERO,
+            };
+            let mut pixels = vec![1u32; 500 * 480];
+            let mut paint = |parts: &[Rect]| {
+                let mut target = FrameBufferMut {
+                    width: 500,
+                    height: 480,
+                    pixels: &mut pixels,
+                };
+                list.remote
+                    .as_ref()
+                    .unwrap()
+                    .paint(&mut target, &page, parts);
+                pixels.clone()
+            };
+            // A part of it first, then everything.
+            let part = paint(&[Rect::new(0.0, 200.0, 60.0, 20.0)]);
+            assert_eq!(part[200 * 500 + 40], 0xFF_0000);
+            assert_ne!(part[200 * 500 + 39], 0xFF_0000);
+            assert_eq!((part[199 * 500 + 40], part[220 * 500 + 40]), (1, 1));
+            let all = paint(&[page.dest]);
+            for (at, pixel) in all.iter().enumerate() {
+                let (x, y) = (at % 500, at / 500);
+                let framed = (40..340).contains(&x) && (180..380).contains(&y);
+                assert_eq!(*pixel == 0xFF_0000, framed, "{x},{y}: {pixel:x}");
+            }
+            // The frame changes: nobody asks the page.
+            let orders = lock(&table.orders).len();
+            let shown = view.frame_changed(8, Some(&[Rect::new(10.0, 10.0, 9.0, 9.0)]));
+            let areas = Live::of(&list, Instant::now()).damage(
+                &shown.unwrap().display_list,
+                Instant::now(),
+                &mut Changed::default(),
+            );
+            assert_eq!(areas.areas.len(), 1);
+            assert!(areas.areas[0].sharp && !areas.all);
+            let drawn = red.0.load(Ordering::Relaxed);
+            paint(&[Rect::new(48.0, 188.0, 13.0, 13.0)]);
+            assert_eq!(lock(&table.orders).len(), orders);
+            assert_eq!(red.0.load(Ordering::Relaxed), drawn + 1);
+        }
     }
 
     #[test]

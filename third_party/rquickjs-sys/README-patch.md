@@ -519,6 +519,19 @@ back when no function waits for it any more. For that the format (`BC_VERSION`
 its length. Functions with a tagged template are read at once: the collector
 and `JS_IsShareableCode()` have to know the template's object.
 
+## The wrappers of a document's nodes
+
+`node-table.h` has a class of its own for the objects script sees for nodes, by
+the node's number: an entry holds its object (a node of the document) or goes
+with it. `JS_NewNodeTable()` makes one; its functions are for the prelude only.
+`free_object()` tells the table (`JSObject.is_node`), which queues one job for
+all that die until it runs. This replaces a `Map`, `WeakRef`s and a
+`FinalizationRegistry` made by script: a quarter of the time per element.
+
+A computed member whose name is a symbol has a cached place like a named one
+(`find_own_symbol_at()`): the browser's scripts keep their state there.
+`JS_GetString8()` lends the characters of a flat 8-bit string.
+
 ## When to collect
 
 `JS_RunGC()` lowers the threshold of the next automatic collection to 1.5
