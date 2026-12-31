@@ -37,6 +37,7 @@ fn member_names() -> String {
         include_str!("../src/webgl.js"),
         include_str!("../src/mstream.js"),
         include_str!("../src/worker.js"),
+        include_str!("../src/inspect.js"),
     ];
     let mut names = BTreeSet::new();
     names.insert("__lumenChunk".to_owned());

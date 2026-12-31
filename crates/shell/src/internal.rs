@@ -600,6 +600,10 @@ impl Fetcher for Pages {
                     let body = crate::certificate::body(&host, shown);
                     return Ok(self.page(&request.url, "Certificate", &body));
                 }
+                "devtools" => {
+                    let theme = lock(&self.theme).clone();
+                    return Ok(html_response(&request.url, crate::tools::html(&theme)));
+                }
                 "credits" => {
                     let (title, body) = crate::credits::page(request.url.query());
                     return Ok(self.page(&request.url, &esc(&title), &body));

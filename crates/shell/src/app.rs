@@ -48,7 +48,7 @@ use crate::files::{self, FileChooser, OsDrop};
 use crate::find::{FindBar, FindHit, FindInput, FindLayout};
 use crate::frame::{self, CaptionState};
 use crate::internal::{self, Applied, BOOKMARKS_URL, ImportRequest, Pages, SETTINGS_URL};
-use crate::keys::{self, Action, FindKey, KeyContext, PendingShortcut, Route};
+use crate::keys::{self, Action, FindKey, KeyContext, PendingShortcut, Route, ToolsKey};
 use crate::listing::{self, DOWNLOADS_URL, DownloadRow, HISTORY_URL, ListAction};
 use crate::omnibox::{self, Edit, NEW_TAB_URL, Omnibox};
 use crate::popup::{PopupGeometry, PopupInput};
@@ -93,6 +93,8 @@ mod app_share;
 mod app_small;
 #[path = "app_suggest.rs"]
 mod app_suggest;
+#[path = "app_tools.rs"]
+mod app_tools;
 #[path = "app_windows.rs"]
 mod app_windows;
 
@@ -545,6 +547,8 @@ struct App {
     printing: Printing,
     /// Files dragged from the OS over the window.
     os_drop: OsDrop,
+    /// The developer tools beside the page.
+    tools: app_tools::ToolsUi,
 }
 
 impl App {
@@ -716,6 +720,7 @@ impl App {
             print_ui: app_print::PrintUi::default(),
             printing: Printing::default(),
             os_drop: OsDrop::default(),
+            tools: app_tools::ToolsUi::default(),
         }
     }
 
@@ -1236,14 +1241,8 @@ impl App {
 
     /// The page viewport in document CSS px.
     fn page_viewport(&self) -> Size {
-        let Some(g) = &self.gfx else {
-            return Size::ZERO;
-        };
-        let s = self.page_scale();
-        Size::new(
-            g.size.0 as f32 / s,
-            g.size.1.saturating_sub(self.chrome_px()) as f32 / s,
-        )
+        let (area, s) = (self.page_px(), self.page_scale());
+        Size::new(area.w as f32 / s, area.h as f32 / s)
     }
 
     /// Device px per document CSS px.
@@ -1254,6 +1253,7 @@ impl App {
     /// The active tab's document ↔ window mapping.
     fn page_map(&self) -> PageMap {
         PageMap {
+            left: 0.0,
             top: self.page_top(),
             scroll: self.tabs.active().map_or(Point::ZERO, |t| t.scroll()),
             zoom: self.page_zoom,
@@ -1548,7 +1548,8 @@ impl App {
 
     /// Show the cursor the page asks for.
     fn apply_page_cursor(&mut self) {
-        self.set_cursor(self.page_cursor());
+        let cursor = self.tabs.active().map_or(Cursor::Auto, |t| t.cursor());
+        self.set_cursor(cursor_icon(cursor));
         self.hide_cursor(
             self.tabs
                 .active()
@@ -1563,47 +1564,6 @@ impl App {
             if let Some(g) = &self.gfx {
                 g.window.set_cursor(icon);
             }
-        }
-    }
-
-    fn page_cursor(&self) -> CursorIcon {
-        match self.tabs.active().map_or(Cursor::Auto, |t| t.cursor()) {
-            Cursor::Auto | Cursor::Default => CursorIcon::Default,
-            Cursor::Pointer => CursorIcon::Pointer,
-            Cursor::Text => CursorIcon::Text,
-            Cursor::Wait => CursorIcon::Wait,
-            Cursor::Progress => CursorIcon::Progress,
-            Cursor::Move => CursorIcon::Move,
-            Cursor::NotAllowed => CursorIcon::NotAllowed,
-            Cursor::Crosshair => CursorIcon::Crosshair,
-            Cursor::Help => CursorIcon::Help,
-            // Hidden by `apply_page_cursor`.
-            Cursor::None => CursorIcon::Default,
-            Cursor::ContextMenu => CursorIcon::ContextMenu,
-            Cursor::Alias => CursorIcon::Alias,
-            Cursor::Copy => CursorIcon::Copy,
-            Cursor::NoDrop => CursorIcon::NoDrop,
-            Cursor::Cell => CursorIcon::Cell,
-            Cursor::VerticalText => CursorIcon::VerticalText,
-            Cursor::AllScroll => CursorIcon::AllScroll,
-            Cursor::ZoomIn => CursorIcon::ZoomIn,
-            Cursor::ZoomOut => CursorIcon::ZoomOut,
-            Cursor::Grab => CursorIcon::Grab,
-            Cursor::Grabbing => CursorIcon::Grabbing,
-            Cursor::ColResize => CursorIcon::ColResize,
-            Cursor::RowResize => CursorIcon::RowResize,
-            Cursor::NResize => CursorIcon::NResize,
-            Cursor::EResize => CursorIcon::EResize,
-            Cursor::SResize => CursorIcon::SResize,
-            Cursor::WResize => CursorIcon::WResize,
-            Cursor::NeResize => CursorIcon::NeResize,
-            Cursor::NwResize => CursorIcon::NwResize,
-            Cursor::SeResize => CursorIcon::SeResize,
-            Cursor::SwResize => CursorIcon::SwResize,
-            Cursor::EwResize => CursorIcon::EwResize,
-            Cursor::NsResize => CursorIcon::NsResize,
-            Cursor::NeswResize => CursorIcon::NeswResize,
-            Cursor::NwseResize => CursorIcon::NwseResize,
         }
     }
 
@@ -1994,6 +1954,13 @@ impl App {
                 return;
             }
         }
+        if self.tools_pointer(p) {
+            if self.hover != Hit::None {
+                self.hover = Hit::None;
+                self.request_redraw();
+            }
+            return;
+        }
         if p.y < self.page_top() && !self.page_pressed {
             if self.pointer_in_page {
                 self.pointer_in_page = false;
@@ -2040,6 +2007,7 @@ impl App {
             return;
         }
         self.pointer = None;
+        self.tools_pointer_left();
         if self.pointer_in_page {
             self.pointer_in_page = false;
             self.tabs.send_input(InputEvent::MouseLeave);
@@ -2053,14 +2021,8 @@ impl App {
 
     /// The page area in window CSS px.
     fn page_rect(&self) -> Rect {
-        let (w, h) = self.gfx.as_ref().map_or((0, 0), |g| g.size);
-        let s = self.scale as f32;
-        Rect::new(
-            0.0,
-            self.page_top(),
-            w as f32 / s,
-            h.saturating_sub(self.chrome_px()) as f32 / s,
-        )
+        let (area, s) = (self.page_px(), self.scale as f32);
+        Rect::new(0.0, self.page_top(), area.w as f32 / s, area.h as f32 / s)
     }
 
     /// Geometry of the active tab's dialog, if one is shown.
@@ -2123,6 +2085,14 @@ impl App {
                     }
                     key => key,
                 };
+                if self.tools_focused() && !self.key_context().popup_shown {
+                    let text = match key {
+                        msg::Key::Character(c) => Some(c.to_string()),
+                        _ => None,
+                    };
+                    self.tools_press(key, modifiers, (text.as_deref(), false), None);
+                    return;
+                }
                 // Same routing as a real key press: shell shortcuts, then an
                 // open context menu, select list, page dialog or the focused
                 // find bar take the key before the page.
@@ -2232,7 +2202,7 @@ impl App {
                     if self.picker_key(&msg::Key::Character(c), Modifiers::default()) {
                         continue;
                     }
-                    self.tabs.send_input(InputEvent::Text(c));
+                    self.typed_into_mut().send_input(InputEvent::Text(c));
                 }
             }
             // The IME commands replay what winit delivers on Windows.
@@ -2814,13 +2784,16 @@ impl App {
         if self.tabs.dialog().is_some() {
             return;
         }
-        let entries = context_menu::build_items(
+        let mut entries = context_menu::build_items(
             req,
             active.can_go_back(),
             active.can_go_forward(),
             omnibox::view_source_url(active.url()).is_some(),
             self.settings.search_name(),
         );
+        entries.push(context_menu::MenuEntry::Separator);
+        let inspect = MenuAction::Run(Action::Tools(ToolsKey::Clicked));
+        entries.push(context_menu::MenuEntry::item("Inspect", None, inspect));
         self.open_menu(entries, at);
     }
 
@@ -2973,8 +2946,9 @@ impl App {
             },
             repeat: false,
         };
-        self.tabs.send_input(InputEvent::KeyDown(event));
-        self.tabs.send_input(InputEvent::KeyUp(event));
+        let page = self.typed_into_mut();
+        page.send_input(InputEvent::KeyDown(event));
+        page.send_input(InputEvent::KeyUp(event));
     }
 
     /// Page-area CSS px → window CSS px, then the normal pointer-move path
@@ -3005,6 +2979,13 @@ impl App {
             || self.picker_button(state, button)
             || self.popup_button(state, button)
             || self.find_button(state, button)
+        {
+            return;
+        }
+        if !self.page_pressed
+            && self
+                .pointer
+                .is_some_and(|p| self.tools_button(state, button, p))
         {
             return;
         }
@@ -3306,6 +3287,19 @@ impl App {
         if self.share_wheel(delta) || self.preview_wheel(delta) {
             return;
         }
+        // Window CSS px; the document moves `1 / zoom` as far.
+        let (mut dx, mut dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (-x * LINE_SCROLL, -y * LINE_SCROLL),
+            MouseScrollDelta::PixelDelta(p) => {
+                ((-p.x / self.scale) as f32, (-p.y / self.scale) as f32)
+            }
+        };
+        if self.modifiers.shift_key() && dx == 0.0 {
+            (dx, dy) = (dy, 0.0);
+        }
+        if self.tools_wheel(dx, dy) {
+            return;
+        }
         if self.modifiers.control_key() && self.pointer.is_some_and(|p| p.y >= self.page_top()) {
             // Ctrl+wheel over the page zooms (one level per notch, per 100
             // px of smooth scrolling); the page gets no wheel event.
@@ -3384,17 +3378,7 @@ impl App {
         {
             return; // over the find bar
         }
-        // Window CSS px; the document moves `1 / zoom` as far.
-        let (mut dx, mut dy) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (-x * LINE_SCROLL, -y * LINE_SCROLL),
-            MouseScrollDelta::PixelDelta(p) => {
-                ((-p.x / self.scale) as f32, (-p.y / self.scale) as f32)
-            }
-        };
         (dx, dy) = (dx / self.page_zoom, dy / self.page_zoom);
-        if self.modifiers.shift_key() && dx == 0.0 {
-            (dx, dy) = (dy, 0.0);
-        }
         // The engine decides: wheel over an iframe scrolls that frame, over
         // the page it answers with `ScrollTo`.
         if let Some(p) = self.pointer.filter(|p| p.y >= self.page_top()) {
@@ -3413,7 +3397,8 @@ impl App {
         let focused = self.window_focused
             && !self.omnibox.is_focused()
             && !self.find_focused()
-            && !self.bubble_field_focused();
+            && !self.bubble_field_focused()
+            && !self.tools_focused();
         self.tabs.set_page_focus(focused);
     }
 
@@ -3439,6 +3424,7 @@ impl App {
             self.pages.set_theme(theme.clone());
             self.theme = theme;
             self.tabs.reload_where(|t| t.url().as_str() == NEW_TAB_URL);
+            self.tools_theme();
         }
         self.frame_theme_changed();
         self.request_redraw();
@@ -3521,6 +3507,13 @@ impl App {
             self.close_downloads();
             return;
         }
+        if self.tools_focused() && !ctx.dialog_shown && !ctx.popup_shown {
+            if let Some(key) = keys::dom_key_or_text(&event.logical_key, text) {
+                let typed = (text, event.repeat);
+                self.tools_press(key, m, typed, Some(event.physical_key));
+            }
+            return;
+        }
         match keys::route(&event.logical_key, m, ctx) {
             Route::Shell(action) => self.run_action(action),
             Route::PageFirst(action) => {
@@ -3578,6 +3571,9 @@ impl App {
 
     /// A key release: forwarded only if its press went to the page.
     fn on_key_up(&mut self, event: &KeyEvent) {
+        if self.tools_key_up(event.physical_key, keys::dom_key(&event.logical_key)) {
+            return;
+        }
         let Some(i) = self.keys_down.iter().position(|k| *k == event.physical_key) else {
             return;
         };
@@ -3644,6 +3640,7 @@ impl App {
                 self.request_redraw();
             }
             Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Tools(key) => self.tools_key(key),
             Action::History => self.open_list_page(HISTORY_URL),
             Action::Downloads => self.open_list_page(DOWNLOADS_URL),
             Action::BookmarkManager => self.open_list_page(BOOKMARKS_URL),
@@ -3818,7 +3815,7 @@ impl App {
                 // or the end of the composition (`Disabled`) follows.
                 if !s.is_empty() {
                     self.page_composing = true;
-                    self.tabs.send_input(InputEvent::Composition {
+                    self.typed_into_mut().send_input(InputEvent::Composition {
                         text: s,
                         cursor: cursor.map(|c| c.1),
                     });
@@ -3829,7 +3826,7 @@ impl App {
             }
             Ime::Commit(s) if self.page_composing || self.ime_to_page() => {
                 self.page_composing = false;
-                self.tabs
+                self.typed_into_mut()
                     .send_input(InputEvent::CompositionEnd { committed: s });
                 if let Some(trace) = &mut self.trace {
                     trace.key(Instant::now());
@@ -3860,7 +3857,7 @@ impl App {
                     && self.context_menu.is_none()
                 {
                     for c in s.chars().filter(|c| !c.is_control()) {
-                        self.tabs.send_input(InputEvent::Text(c));
+                        self.typed_into_mut().send_input(InputEvent::Text(c));
                     }
                     if let Some(trace) = &mut self.trace {
                         trace.key(Instant::now());
@@ -3885,13 +3882,13 @@ impl App {
             && self.tabs.popup().is_none()
             && self.context_menu.is_none()
             && !self.bubble_field_focused()
-            && self.tabs.text_input().is_some()
+            && self.typed_into().text_input().is_some()
     }
 
     /// The IME ended without a commit: cancel the page's composition.
     fn cancel_page_composition(&mut self) {
         if std::mem::take(&mut self.page_composing) {
-            self.tabs.send_input(InputEvent::Composition {
+            self.typed_into_mut().send_input(InputEvent::Composition {
                 text: String::new(),
                 cursor: None,
             });
@@ -3913,14 +3910,7 @@ impl App {
 
     /// The page area in device px.
     fn page_px(&self) -> PxRect {
-        let (w, h) = self.gfx.as_ref().map_or((0, 0), |g| g.size);
-        let top = self.chrome_px();
-        PxRect {
-            x: 0,
-            y: top,
-            w,
-            h: h.saturating_sub(top),
-        }
+        self.areas().0
     }
 
     /// Where (device px) and in which color the caret is drawn now, if at all.
@@ -3929,15 +3919,15 @@ impl App {
             return None;
         }
         let state = self.caret.state()?;
-        let scroll = self.tabs.active()?.scroll();
-        let rect = caret::device_rect(state, scroll, self.page_px(), self.page_scale())?;
+        let (area, map, scale) = self.typed_area();
+        let rect = caret::device_rect(state, map.scroll, area, scale)?;
         Some((rect, state.color))
     }
 
     /// Take the active tab's caret state (a tab switch or new document
     /// changes it) and whether it may blink now.
     fn update_caret_state(&mut self, now: Instant) {
-        let state = self.tabs.text_input().copied();
+        let state = self.typed_into().text_input().copied();
         if self.caret.state() != state.as_ref() {
             self.caret.set(state, now);
         }
@@ -3987,7 +3977,7 @@ impl App {
     /// Allow the IME only while a non-password text control of the active
     /// page has keyboard focus, and keep its candidate window at the caret.
     fn sync_ime(&mut self) {
-        let state = self.tabs.text_input().copied();
+        let state = self.typed_into().text_input().copied();
         let allowed = self.window_focused
             && !self.omnibox.is_focused()
             && self.tabs.dialog().is_none()
@@ -4000,18 +3990,13 @@ impl App {
             self.ime_area = None;
             if !allowed {
                 // A page composition the IME can no longer end is canceled.
-                if std::mem::take(&mut self.page_composing) {
-                    self.tabs.send_input(InputEvent::Composition {
-                        text: String::new(),
-                        cursor: None,
-                    });
-                }
+                self.cancel_page_composition();
                 if self.preedit.take().is_some() {
                     self.request_redraw();
                 }
             }
         }
-        let (Some(state), true) = (state, allowed) else {
+        let (Some(state), true, Some(gfx)) = (state, allowed, &self.gfx) else {
             return;
         };
         let area = self.caret_window_rect(&state);
@@ -4026,7 +4011,7 @@ impl App {
 
     /// The caret rect of `state` in window CSS px.
     fn caret_window_rect(&self, state: &msg::TextInputState) -> Rect {
-        let r = self.page_map().to_window(state.caret);
+        let r = self.typed_area().1.to_window(state.caret);
         Rect::new(r.x, r.y, r.width.max(1.0), r.height)
     }
 
@@ -4064,6 +4049,7 @@ impl App {
         let page_top = self.page_top();
         let page_rect = self.page_rect();
         let page_scale = self.page_scale();
+        let (page_px_rect, tools_px) = self.areas();
         let dialog_layout = self.dialog_layout();
         let bookmarked = self.star_state();
         let share_lines = self.share_lines();
@@ -4150,7 +4136,7 @@ impl App {
                 &self.fonts,
             )
         });
-        let preedit = match (&self.preedit, self.tabs.text_input()) {
+        let preedit = match (&self.preedit, self.typed_into().text_input()) {
             (Some((s, cursor)), Some(state)) => Some(chrome::build_preedit(
                 s,
                 *cursor,
@@ -4189,6 +4175,8 @@ impl App {
             && let Some((_, shown)) = &self.page_shown
             && !shown.overlays
             && !size_changed
+            // (Whole rows are kept.)
+            && shown.dest.w == w
             && !self.resize_stretched
             && self.surface_ready
             && let Ok(buffer) = gfx.surface.buffer_mut()
@@ -4373,12 +4361,7 @@ impl App {
             // The buffer already shows the previous frame stretched, with
             // fresh chrome; the page area waits for the engine's frame.
         } else if h > chrome_px {
-            let dest = PxRect {
-                x: 0,
-                y: chrome_px,
-                w,
-                h: h - chrome_px,
-            };
+            let dest = page_px_rect;
             let frame = active.and_then(|t| t.frame().map(|f| (&f.display_list, t.scroll())));
             let (list, scroll) = frame.map_or((&self.blank, Point::ZERO), |(l, s)| (&**l, s));
             // A blank page gets an explanation instead of a white rectangle.
@@ -4472,10 +4455,10 @@ impl App {
                 }
                 _ => vec![dest],
             };
-            if regions == [dest] {
+            if plan == Redraw::Full {
                 self.overlay.forget();
             } else {
-                // The rest of the page stays: restore what the caret hid.
+                // What is not drawn again stays: restore what the caret hid.
                 damage.extend(self.overlay.erase(&mut buffer, w));
             }
             let mut target = FrameBufferMut {
@@ -4526,6 +4509,15 @@ impl App {
             });
             damage.extend(regions);
             damage.extend(&covered);
+            if let Some(area) = tools_px {
+                damage.extend(self.tools.draw(
+                    (&*self.rasterizer, &*self.text),
+                    &mut target,
+                    (area, scale),
+                    &self.blank,
+                    (plan == Redraw::Page, !over.is_empty()),
+                ));
+            }
             self.covered = covered;
             self.page_shown = frame.map(|(l, _)| (Arc::clone(l), shown));
             self.page_of = active.map(|t| t.id());
@@ -4585,6 +4577,24 @@ impl App {
         }
     }
 
+    /// `tab`'s page has no use for `key`: the browser acts if it is a shortcut
+    /// that waits for this. (Answers come in order; the page kept what was
+    /// pressed before.)
+    fn shortcut_answered(&mut self, tab: TabId, key: &msg::KeyEvent) -> bool {
+        let now = Instant::now();
+        let pending = &mut self.pending_shortcuts;
+        let answered = pending
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| Some((i, p.answer(tab, key, now)?)));
+        let Some((i, action)) = answered else {
+            return false;
+        };
+        pending.drain(..=i);
+        self.run_action(action);
+        true
+    }
+
     /// An engine event of one of this window's tabs.
     fn engine_event(&mut self, tab: TabId, epoch: u64, event: EngineEvent) {
         if self.automation_wait_load
@@ -4597,20 +4607,13 @@ impl App {
             self.automation_wait_load = false;
             eprintln!("lumen-wait-load: done");
         }
-        if let EngineEvent::KeyUnhandled(key) = &event {
-            // The page let the shortcut through: the browser acts. (Answers
-            // come in order; the page kept what was pressed before.)
-            let now = Instant::now();
-            let pending = &mut self.pending_shortcuts;
-            let answered = pending
-                .iter()
-                .enumerate()
-                .find_map(|(i, p)| Some((i, p.answer(tab, key, now)?)));
-            if let Some((i, action)) = answered {
-                pending.drain(..=i);
-                self.run_action(action);
-                return;
-            }
+        if let EngineEvent::KeyUnhandled(key) = &event
+            && self.shortcut_answered(tab, key)
+        {
+            return;
+        }
+        if self.tools_hear(tab, &event) {
+            return;
         }
         if self.page_places(tab, epoch, &event) {
             return;
@@ -4767,7 +4770,9 @@ impl App {
             self.a11y_update();
         }
         if handled {
-            if text_input {
+            if text_input && self.tools_focused() {
+                // (The caret is in the tools.)
+            } else if text_input {
                 // Caret moves cost only an overlay update; every
                 // `TextInput` restarts the blink's "on" phase.
                 let now = Instant::now();
@@ -4898,6 +4903,7 @@ impl App {
         self.check_pointer_lock();
         self.check_page_full();
         self.sync_zoom();
+        self.sync_tools();
         self.send_viewport(now);
         self.expire_zoom_bubble(now);
         self.expire_message(now);
@@ -4949,6 +4955,48 @@ impl App {
         .into_iter()
         .flatten()
         .min()
+    }
+}
+
+/// The system's pointer for a page's `cursor`.
+fn cursor_icon(cursor: Cursor) -> CursorIcon {
+    match cursor {
+        Cursor::Auto | Cursor::Default => CursorIcon::Default,
+        Cursor::Pointer => CursorIcon::Pointer,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::Wait => CursorIcon::Wait,
+        Cursor::Progress => CursorIcon::Progress,
+        Cursor::Move => CursorIcon::Move,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+        Cursor::Crosshair => CursorIcon::Crosshair,
+        Cursor::Help => CursorIcon::Help,
+        // Hidden by `apply_page_cursor`.
+        Cursor::None => CursorIcon::Default,
+        Cursor::ContextMenu => CursorIcon::ContextMenu,
+        Cursor::Alias => CursorIcon::Alias,
+        Cursor::Copy => CursorIcon::Copy,
+        Cursor::NoDrop => CursorIcon::NoDrop,
+        Cursor::Cell => CursorIcon::Cell,
+        Cursor::VerticalText => CursorIcon::VerticalText,
+        Cursor::AllScroll => CursorIcon::AllScroll,
+        Cursor::ZoomIn => CursorIcon::ZoomIn,
+        Cursor::ZoomOut => CursorIcon::ZoomOut,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::Grabbing => CursorIcon::Grabbing,
+        Cursor::ColResize => CursorIcon::ColResize,
+        Cursor::RowResize => CursorIcon::RowResize,
+        Cursor::NResize => CursorIcon::NResize,
+        Cursor::EResize => CursorIcon::EResize,
+        Cursor::SResize => CursorIcon::SResize,
+        Cursor::WResize => CursorIcon::WResize,
+        Cursor::NeResize => CursorIcon::NeResize,
+        Cursor::NwResize => CursorIcon::NwResize,
+        Cursor::SeResize => CursorIcon::SeResize,
+        Cursor::SwResize => CursorIcon::SwResize,
+        Cursor::EwResize => CursorIcon::EwResize,
+        Cursor::NsResize => CursorIcon::NsResize,
+        Cursor::NeswResize => CursorIcon::NeswResize,
+        Cursor::NwseResize => CursorIcon::NwseResize,
     }
 }
 
@@ -5089,6 +5137,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::NextWindow { .. }
         | EngineEvent::PlaceWindow(_)
         | EngineEvent::Asleep(_)
+        | EngineEvent::Inspect(_)
+        | EngineEvent::Tools(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
@@ -5117,10 +5167,11 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
 }
 
 /// The page area's mapping between window CSS px and document CSS px: the
-/// area starts at window y `top`, shows the document from `scroll`, and a
+/// area starts at window (`left`, `top`), shows the document from `scroll`, and a
 /// document px is `zoom` window px (page zoom; the chrome is not zoomed).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PageMap {
+    left: f32,
     top: f32,
     scroll: Point,
     zoom: f32,
@@ -5130,7 +5181,7 @@ impl PageMap {
     /// The document point under window point `p`.
     fn to_document(self, p: Point) -> Point {
         Point::new(
-            p.x / self.zoom + self.scroll.x,
+            (p.x - self.left) / self.zoom + self.scroll.x,
             (p.y - self.top) / self.zoom + self.scroll.y,
         )
     }
@@ -5138,7 +5189,7 @@ impl PageMap {
     /// Where document rect `r` is shown, in window CSS px.
     fn to_window(self, r: Rect) -> Rect {
         Rect::new(
-            (r.x - self.scroll.x) * self.zoom,
+            self.left + (r.x - self.scroll.x) * self.zoom,
             self.top + (r.y - self.scroll.y) * self.zoom,
             r.width * self.zoom,
             r.height * self.zoom,
@@ -5492,6 +5543,7 @@ mod tests {
     fn page_zoom_maps_window_points_to_the_document() {
         // 2× zoom, page area from window y 80, scrolled to (0, 50).
         let map = PageMap {
+            left: 0.0,
             top: 80.0,
             scroll: Point::new(0.0, 50.0),
             zoom: 2.0,
@@ -5538,6 +5590,7 @@ mod tests {
         );
         // Same place as the window mapping (CSS px × scale).
         let map = PageMap {
+            left: 0.0,
             top: 120.0 / 1.5,
             scroll: Point::new(0.0, 10.0),
             zoom: 2.0,

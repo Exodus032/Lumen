@@ -1,0 +1,64 @@
+<header id="bar">
+<button id="pick" class="tool" title="Pick an element of the page (Ctrl+Shift+C)" aria-label="Pick an element"><svg><use href="#i-pick"/></svg></button>
+<nav role="tablist">
+<button role="tab" data-view="elements">Elements</button>
+<button role="tab" data-view="console">Console<span id="errors"></span></button>
+<button role="tab" data-view="network">Network</button>
+</nav>
+<button id="dock" class="tool"><svg><use href="#i-bottom"/></svg></button>
+<button id="close" class="tool" title="Close (F12)" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+</header>
+<main>
+<section id="elements" class="view">
+<div id="tree-side">
+<div id="tree" tabindex="0" role="tree" aria-label="Elements"></div>
+<div id="find" hidden><input id="find-text" placeholder="Text, tag or selector" aria-label="Find" spellcheck="false"><span id="find-count"></span>
+<button class="tool" id="find-up" title="Previous (Shift+Enter)" aria-label="Previous"><svg><use href="#i-up"/></svg></button>
+<button class="tool" id="find-down" title="Next (Enter)" aria-label="Next"><svg><use href="#i-down"/></svg></button>
+<button class="tool" id="find-close" title="Close (Escape)" aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
+<div id="crumbs"></div>
+</div>
+<div id="style-side">
+<div class="strip"><nav role="tablist"><button role="tab" data-pane="styles">Styles</button><button role="tab" data-pane="computed">Computed</button></nav>
+<input id="style-filter" class="field" placeholder="Filter" aria-label="Filter properties" spellcheck="false">
+<button id="states" class="tool wide" title="Hold a state like :hover" aria-expanded="false">State</button>
+<button id="new-rule" class="tool" title="New rule for this element" aria-label="New rule"><svg><use href="#i-plus"/></svg></button></div>
+<div id="state-row" hidden></div>
+<div id="styles" class="pane"></div>
+<div id="computed" class="pane" hidden></div>
+</div>
+</section>
+<section id="console" class="view" hidden>
+<div class="strip"><button id="console-clear" class="tool" title="Clear (Ctrl+L)" aria-label="Clear"><svg><use href="#i-clear"/></svg></button>
+<button id="context" class="tool wide" title="The document that code runs in" hidden></button>
+<input id="console-filter" class="field" placeholder="Filter" aria-label="Filter messages" spellcheck="false">
+<div id="levels" class="chips"></div></div>
+<div id="log" role="log"></div>
+<div id="prompt"><svg><use href="#i-right"/></svg><textarea id="code" rows="1" aria-label="Run JavaScript" placeholder="JavaScript" spellcheck="false"></textarea></div>
+</section>
+<section id="network" class="view" hidden>
+<div class="strip"><button id="network-clear" class="tool" title="Clear (Ctrl+L)" aria-label="Clear"><svg><use href="#i-clear"/></svg></button>
+<input id="network-filter" class="field" placeholder="Filter" aria-label="Filter requests" spellcheck="false">
+<label title="Keep the requests of the page before"><input type="checkbox" id="keep-log">Keep log</label>
+<label title="Load everything from the server while the tools are open"><input type="checkbox" id="no-cache">No cache</label>
+<button id="speed" class="tool wide" title="Slow the network down">Full speed</button></div>
+<div id="kinds" class="chips"></div>
+<div id="requests"><div id="table"><div class="request head"><span>Name</span><span>Status</span><span>Type</span><span>Started by</span><span class="num">Size</span><span class="num">Time</span><span class="wave">Timeline</span></div><div id="rows" tabindex="0"></div></div>
+<div id="detail" hidden></div></div>
+<div id="sum"></div>
+</section>
+</main>
+<div id="menu" role="menu" hidden></div>
+<svg id="icons" aria-hidden="true">
+<symbol id="i-pick" viewBox="0 0 24 24"><path d="M12.03 12.68a.5.5 0 0 1 .65-.65l9 3.5a.5.5 0 0 1-.06.95l-3.44.89a2 2 0 0 0-1.44 1.44l-.89 3.44a.5.5 0 0 1-.95.06zM5 3a2 2 0 0 0-2 2M19 3a2 2 0 0 1 2 2M5 21a2 2 0 0 1-2-2M9 3h1M9 21h2M14 3h1M3 9v1M21 9v2M3 14v1"/></symbol>
+<symbol id="i-bottom" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 15h18"/></symbol>
+<symbol id="i-side" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+<symbol id="i-clear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.7 5.7 12.6 12.6"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+<symbol id="i-error" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></symbol>
+<symbol id="i-warning" viewBox="0 0 24 24"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3M12 9v4M12 17h.01"/></symbol>
+</svg>

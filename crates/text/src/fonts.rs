@@ -1437,6 +1437,22 @@ impl FontState {
         })
     }
 
+    /// The family of face `key`, and whether it is a web font.
+    pub(crate) fn name(&self, key: FontKey) -> Option<(String, bool)> {
+        let spec = &self.face(key)?.spec;
+        Some(match spec.id {
+            FaceId::System(id) => (self.db.face(id)?.families.first()?.0.clone(), false),
+            FaceId::Web(i) => (
+                self.web
+                    .get(&spec.scope)?
+                    .get(i as usize)?
+                    .family
+                    .to_string(),
+                true,
+            ),
+        })
+    }
+
     /// The characters and widths of the glyphs of face `key`.
     pub(crate) fn glyphs(&self, key: FontKey) -> Option<FaceGlyphs> {
         let face = self.face(key)?;
