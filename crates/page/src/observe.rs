@@ -95,7 +95,7 @@ impl DocState {
     }
 
     pub(crate) fn observed_sizes(&mut self, nodes: &[NodeId]) -> Vec<BoxSizes> {
-        self.update_style_query();
+        self.update_style_sizes();
         self.flush_layout();
         self.with_boxes(nodes.iter().copied(), |boxes, scene, _| {
             nodes.iter().map(|&n| boxes.sizes(scene, n)).collect()

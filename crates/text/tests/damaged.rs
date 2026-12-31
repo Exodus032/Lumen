@@ -36,7 +36,10 @@ fn read(bytes: &[u8]) -> bool {
             settings: None,
             order: 0,
         };
-        if text.register_web_font(scope, &face, bytes.to_vec()).is_err() {
+        if text
+            .register_web_font(scope, &face, bytes.to_vec())
+            .is_err()
+        {
             return false;
         }
         for (size, weight, style) in [

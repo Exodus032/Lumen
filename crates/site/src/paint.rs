@@ -83,7 +83,12 @@ record!(Look {
     mixed
 });
 record!(Damage { all, areas });
-record!(Area { rect, fixed, sharp });
+record!(Area {
+    rect,
+    fixed,
+    sharp,
+    item
+});
 
 /// Memory for pixels: its name in the page's process, and its size in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -736,6 +741,7 @@ impl View {
             rect,
             fixed,
             sharp: true,
+            item: 0,
         };
         let areas = match parts {
             None => vec![area(seen)],
@@ -1303,7 +1309,9 @@ impl Workshop {
             let mut changed = std::mem::take(&mut page.changed);
             // (Those have to be found where they are, each time.)
             changed.items.extend(&page.gaps);
-            let moving = self.movers.step(changed, Instant::now());
+            // (The parts reach over all panes that show a change.)
+            let areas: Vec<(u32, Rect)> = parts.iter().map(|&part| (0, part)).collect();
+            let moving = self.movers.step(changed, &areas, Instant::now());
             (self.rasterizer).rasterize_moving(
                 list,
                 &*self.text,
@@ -1747,6 +1755,7 @@ mod tests {
                     rect,
                     fixed: false,
                     sharp: false,
+                    item: 0,
                 })
                 .collect(),
         };

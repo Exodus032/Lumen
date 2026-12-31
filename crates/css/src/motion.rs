@@ -1312,6 +1312,15 @@ impl Motion {
         }
     }
 
+    /// A pseudo-element of `node` has one, or has values one gave it.
+    pub(crate) fn has_pseudo(&self, node: NodeId) -> bool {
+        let of = |s: &Subject| s.node == node && s.pseudo.is_some();
+        self.anims.keys().any(of)
+            || self.trans.keys().any(of)
+            || self.scripted.keys().any(of)
+            || self.animated.keys().any(of)
+    }
+
     /// The element has a running animation or transition (its computed
     /// style depends on the node, not only on its matched rules).
     pub(crate) fn has(&self, node: Subject) -> bool {

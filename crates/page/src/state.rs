@@ -1038,6 +1038,12 @@ impl DocState {
         self.restyle(Some(Asked::Boxes));
     }
 
+    /// [`Self::update_style_query`] for a question about sizes and scroll
+    /// offsets only.
+    pub(crate) fn update_style_sizes(&mut self) {
+        self.restyle(Some(Asked::Sizes));
+    }
+
     /// [`Self::update_style_query`] for a question about one node.
     fn update_node_style(&mut self, node: NodeId) {
         self.restyle(Some(Asked::Node(node)));
@@ -1285,10 +1291,12 @@ impl DocState {
             self.motion_plan.ticked(now, false);
             return;
         }
+        let mut unseen = false;
         if let Some(asked) = asked {
             nodes.extend(self.motion_plan.settle(now));
             if visible {
                 // What shows keeps the values of the last frame.
+                unseen = nodes.is_empty();
                 nodes.extend(self.motion_plan.take_behind(asked, &self.doc, now));
             }
         } else if visible {
@@ -1297,7 +1305,10 @@ impl DocState {
         if !nodes.is_empty() {
             nodes.sort_unstable();
             nodes.dedup();
+            let dirty = self.paint_dirty;
             self.tick_motion(Some(&nodes));
+            // (The next picture has it; it needs none of its own.)
+            self.paint_dirty &= dirty || !unseen;
             if asked.is_none() {
                 self.motion_plan.ticked(now, true);
             }
@@ -1381,6 +1392,10 @@ impl DocState {
             return;
         }
         self.refresh_fragments(&changes);
+        if changes.iter().any(|c| c.damage != StyleDamage::None) {
+            // (What flattens a 3D scene, too, takes no layout.)
+            self.geometry = std::mem::take(&mut self.geometry).transformed();
+        }
         for c in &changes {
             // The text and parts inside a control have styles derived from
             // the control's by layout.
@@ -1421,7 +1436,6 @@ impl DocState {
             if self.lazy_images.waits_for(inside) {
                 self.lazy_images.moved();
             }
-            self.geometry = std::mem::take(&mut self.geometry).transformed();
             self.geometry_epoch += u64::from(seen);
             if replan {
                 self.motion_plan.moved();
@@ -1650,7 +1664,6 @@ impl DocState {
                 false => format!("layout full {:?} {roots:?}", at.map(|l| l.line())),
             });
         }
-        self.layout_epoch += 1;
         if let Some(why) = why
             && started.elapsed().as_millis() >= 10
         {
@@ -1711,6 +1724,14 @@ impl DocState {
                 }
                 layout.relayout_controls(&input, &mut self.layout, &controls)
             });
+        if done == Relayout::Same && patched && controls.is_empty() {
+            #[cfg(debug_assertions)]
+            self.check_layout(&touched);
+            self.layout_dirty = false;
+            self.geometry.renamed();
+            return true;
+        }
+        self.layout_epoch += 1;
         if patched {
             if !controls.is_empty() {
                 // Their fragments were patched in place: refresh the
@@ -1727,6 +1748,7 @@ impl DocState {
                     roots.extend(boxes);
                     roots.extend(controls);
                 }
+                (Relayout::Same, Some(roots)) => roots.extend(controls),
                 _ => self.rebuild_list(),
             }
             // Splicing a grown subtree in doubles the fragment vector (a
@@ -3929,7 +3951,7 @@ impl DocState {
         if self.transition_hit(Point::new(point.x - scroll.x, point.y - scroll.y)) {
             return self.doc.document_element();
         }
-        let hit = self.layout.hit_test_detail(point, scroll)?;
+        let hit = self.layout.hit_test_detail(point, scroll, &self.geometry)?;
         if let Some(area) = self.map_area_at(&hit) {
             return Some(area);
         }
@@ -4702,7 +4724,7 @@ impl ScriptHost for DocState {
     }
 
     fn take_motion(&mut self) -> Vec<lumen_common::style::MotionEvent> {
-        self.update_style_query();
+        self.update_style_sizes();
         std::mem::take(&mut self.motion)
     }
 
@@ -5061,7 +5083,7 @@ impl ScriptHost for DocState {
         self.fit_frame();
         // (A layout may scroll along with what it moves, see `anchoring`.)
         if self.viewport.scroll.y > 0.0 {
-            self.update_style_query();
+            self.update_style_sizes();
             self.flush_layout();
         }
     }
