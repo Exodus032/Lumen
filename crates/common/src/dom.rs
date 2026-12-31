@@ -53,7 +53,6 @@
 //! [`Document::has_shadow_roots`] is false on pages without shadow DOM, and
 //! every flat-tree helper then equals its light-tree counterpart.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -41,7 +41,7 @@ use crate::code::OwnFile;
 use crate::hub::Parcel;
 use crate::net::{self, ScriptRequest, ScriptResponse};
 use crate::shared::{
-    MAX_HISTORY_STATE_BYTES, MAX_PARALLEL_FETCHES, NetDone, NetRealm, ReadyState, Shared,
+    MAX_HISTORY_STATE_BYTES, MAX_PARALLEL_FETCHES, NetDone, NetRealm, NodeSet, ReadyState, Shared,
     StreamConn, StreamEvent, StreamHead,
 };
 use crate::{base64, css};
@@ -544,6 +544,26 @@ fn event_path(doc: &Document, target: NodeId, composed: bool) -> Vec<NodeId> {
     }
 }
 
+/// See the native `hearers`.
+fn hearers(
+    doc: &Document,
+    hearing: &NodeSet,
+    path: &[NodeId],
+    attr: Option<&str>,
+    found: &mut Vec<u32>,
+) {
+    let before = found.len();
+    let mut attrs = 0;
+    for (i, &n) in path.iter().enumerate() {
+        let has = attr.is_some_and(|attr| doc.element(n).is_some_and(|e| e.has_attr(attr)));
+        attrs |= u32::from(has);
+        if i > 0 && (has || hearing.contains(n)) {
+            found.push(i as u32);
+        }
+    }
+    found.push((found.len() - before) as u32 * 2 + attrs);
+}
+
 fn compare_position(doc: &Document, a: NodeId, b: NodeId) -> u16 {
     const DISCONNECTED: u16 = 1;
     const PRECEDING: u16 = 2;
@@ -771,6 +791,68 @@ fn insert(
         }
     }
     nodes
+}
+
+/// Who hears of an insertion: `note(ids)` before anything of it runs, `report`
+/// of the errors of scripts (none run without), `frame_loaded(id)` of frames
+/// that started.
+struct Insertion<'js> {
+    report: Option<Function<'js>>,
+    frame_loaded: Option<Function<'js>>,
+    note: Option<Function<'js>>,
+}
+
+/// Insert `child`, with `move_children` the children if it is a fragment, and
+/// do what follows from that before script goes on; returns the inserted nodes.
+fn insert_at_once<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Rc<Shared>,
+    parent: u32,
+    child: u32,
+    reference: Option<u32>,
+    move_children: bool,
+    hooks: Insertion<'js>,
+) -> Result<Vec<NodeId>> {
+    // (What moves is removed first.)
+    let moved = sh.with_doc(|d| node(ctx, d, child))?;
+    crate::leave::removing(sh, &[moved]);
+    let (parent, added, steps) = sh.with_doc_mut(|d| {
+        let (p, c) = (node(ctx, d, parent)?, node(ctx, d, child)?);
+        let r = reference.map(|r| node(ctx, d, r)).transpose()?;
+        check_insert(ctx, d, p, c, r.filter(|&r| r != c), false)?;
+        let added = insert(d, p, c, r, move_children && is_fragment(d, c));
+        settle_policies(d, &added);
+        let steps = if hooks.report.is_some() {
+            connected_steps(d, &added)
+        } else {
+            Vec::new()
+        };
+        Ok::<_, rquickjs::Error>((p, added, steps))
+    })?;
+    sync_policies(ctx, sh);
+    // (Observers know before anything of it runs.)
+    if let Some(note) = hooks.note
+        && !added.is_empty()
+    {
+        note.call::<_, ()>((ids(added.clone()),))?;
+    }
+    report_sources(sh, parent, &added);
+    // Post-connection steps in tree order: inline scripts of the
+    // inserted subtrees run, `about:blank` iframes get their browsing
+    // context and fire `load` (`frame_loaded`), as in browsers.
+    if let Some(report) = hooks.report {
+        for id in steps {
+            let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is_frame()));
+            if !frame {
+                run_inserted_scripts(ctx, sh, &[id], &report)?;
+            } else if !start_frames(sh, vec![id], true).is_empty()
+                && let Some(loaded) = &hooks.frame_loaded
+            {
+                loaded.call::<_, ()>((id.index() as u32,))?;
+            }
+        }
+    }
+    Ok(added)
 }
 
 /// Whether the HTML parser makes a text of all of `markup` inside `id`, or
@@ -2075,6 +2157,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             },
         )?,
     )?;
+    // The wrappers of the nodes, whose number and document they have under
+    // these symbols (`node-table.h` of the vendored QuickJS).
+    let sh = s.clone();
+    n.set(
+        "nodeTable",
+        Function::new(ctx.clone(), move |id: Value<'js>, owner: Value<'js>| {
+            crate::realm::node_table(sh.doc_id, &id, &owner)
+        })?,
+    )?;
     // Objects whose members load when inspected (`realm.rs`).
     n.set(
         "lateOwnHook",
@@ -2369,10 +2460,18 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.host.borrow_mut().lock_pointer(id, unadjusted);
         Ok(true)
     });
-    def!("unwrapped", |sh, raw: u32| {
-        if (raw as usize) < sh.with_doc(Document::len) {
-            sh.unwrapped(NodeId::from_index(raw as usize));
+    // The wrappers of these nodes died.
+    def!("unwrapped", |sh, list: Vec<u32>| {
+        let len = sh.with_doc(Document::len);
+        for raw in list.into_iter().map(|i| i as usize).filter(|&i| i < len) {
+            sh.unwrapped(NodeId::from_index(raw));
         }
+    });
+    // The wrapper of this node has listeners (`path`).
+    def!("hears", |sh, raw: u32| {
+        sh.hearing
+            .borrow_mut()
+            .insert(NodeId::from_index(raw as usize));
     });
     def!("keptAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
         list.into_iter()
@@ -2402,14 +2501,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     trees.retain(|&n| n.index() < d.len() && !is_kept(d, n));
                     while let Some(tree) = trees.pop() {
                         for n in std::iter::once(tree).chain(d.shadow_including_descendants(tree)) {
-                            if wrapped.contains(&n) {
+                            if wrapped.contains(n) {
                                 found.push(n);
                             }
                             trees.extend(d.existing_template_content(n));
                         }
                     }
                 }
-                None => found.extend(wrapped.iter().filter(|&&n| !is_kept(d, n))),
+                None => found.extend(wrapped.iter().filter(|&n| !is_kept(d, n))),
             }
             found.sort_unstable();
             found.dedup();
@@ -2581,19 +2680,41 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         |ctx, d, id| tree_ancestors(d, id).last().unwrap_or(id).index() as u32
     );
     doc_fn!("ancestors", |ctx, d, id| ids(tree_ancestors(d, id)));
-    // The event path of a node. With the name of an attribute: then those with
-    // it and how many they are as a negative number, if there are any.
-    doc_fn!("path", |ctx, d, id, composed: bool, attr: Opt<String>| {
-        let path = event_path(d, id, composed);
-        let mut found: Vec<i32> = path.iter().map(|n| n.index() as i32).collect();
-        if let Some(attr) = attr.0 {
-            let has = |n: &&NodeId| d.element(**n).is_some_and(|e| e.has_attr(&attr));
-            found.extend(path.iter().filter(has).map(|n| n.index() as i32));
-            if found.len() > path.len() {
-                found.push(path.len() as i32 - found.len() as i32);
+    // The event path of a node. With the name of a handler's attribute or
+    // null: then what `hearers` tells of it.
+    def!("path", |sh,
+                  ctx: Ctx<'js>,
+                  raw: u32,
+                  composed: bool,
+                  attr: Opt<Option<String>>|
+     -> Result<Vec<u32>> {
+        sh.with_doc(|d| {
+            let path = event_path(d, node(&ctx, d, raw)?, composed);
+            let mut found = ids(path.iter().copied());
+            if let Some(attr) = attr.0 {
+                let hearing = sh.hearing.borrow();
+                hearers(d, &hearing, &path, attr.as_deref(), &mut found);
             }
-        }
-        found
+            Ok(found)
+        })
+    });
+    // The places in an event path, but for the first, of the nodes with
+    // listeners or the attribute; then how many, doubled, and one if any node
+    // has the attribute.
+    def!("hearers", |sh,
+                     ctx: Ctx<'js>,
+                     path: Vec<u32>,
+                     attr: Option<String>|
+     -> Result<Vec<u32>> {
+        sh.with_doc(|d| {
+            let path: Vec<NodeId> = path
+                .into_iter()
+                .map(|raw| node(&ctx, d, raw))
+                .collect::<Result<_>>()?;
+            let mut found = Vec::new();
+            hearers(d, &sh.hearing.borrow(), &path, attr.as_deref(), &mut found);
+            Ok(found)
+        })
     });
     doc_fn!("closedRoot", |ctx, d, id| d
         .shadow_root_data(id)
@@ -2667,8 +2788,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("createElement", |sh,
                            ctx: Ctx<'js>,
                            name: String,
-                           ns: u8,
-                           wrapped: Opt<bool>|
+                           ns: u8|
      -> Result<u32> {
         if !valid_element_name(&name) {
             return Err(dom_err(
@@ -2693,18 +2813,30 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 ..ElementData::new(name, Vec::new())
             }))
         });
-        // (The caller makes the wrapper without asking `wrap`.)
-        if wrapped.0 == Some(true) {
-            sh.wrapped.borrow_mut().insert(id);
-        }
         Ok(id.index() as u32)
     });
-    def!("createText", |sh, text: String, wrapped: Opt<bool>| {
+    def!("createText", |sh, text: String| sh
+        .with_doc_mut(|d| d.create_text(text).index() as u32));
+    // The wrapper, with prototype `proto`, of a new HTML element whose
+    // (lowercase) name is known to be valid; `nodes`: the table of wrappers.
+    def!("element", |sh,
+                     nodes: Value<'js>,
+                     proto: Value<'js>,
+                     name: String|
+     -> Result<Value<'js>> {
+        let id = sh
+            .with_doc_mut(|d| d.create_node(NodeData::Element(ElementData::new(name, Vec::new()))));
+        sh.wrapped.borrow_mut().insert(id);
+        crate::realm::new_wrapper(&nodes, &proto, id.index() as u32)
+    });
+    def!("textNode", |sh,
+                      nodes: Value<'js>,
+                      proto: Value<'js>,
+                      text: String|
+     -> Result<Value<'js>> {
         let id = sh.with_doc_mut(|d| d.create_text(text));
-        if wrapped.0 == Some(true) {
-            sh.wrapped.borrow_mut().insert(id);
-        }
-        id.index() as u32
+        sh.wrapped.borrow_mut().insert(id);
+        crate::realm::new_wrapper(&nodes, &proto, id.index() as u32)
     });
     def!("createComment", |sh, text: String| sh
         .with_doc_mut(
@@ -2757,48 +2889,51 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
      -> Result<Vec<u32>> {
         let mut hooks = hooks.0.into_iter();
         let mut hook = || hooks.next().flatten();
-        let (report, frame_loaded, note) = (hook(), hook(), hook());
-        // (What moves is removed first.)
-        let moved = sh.with_doc(|d| node(&ctx, d, child))?;
-        crate::leave::removing(&sh, &[moved]);
-        let (added, steps) = sh.with_doc_mut(|d| {
-            let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
-            let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
-            check_insert(&ctx, d, p, c, r.filter(|&r| r != c), false)?;
-            let added = insert(d, p, c, r, move_children && is_fragment(d, c));
-            settle_policies(d, &added);
-            let steps = if report.is_some() {
-                connected_steps(d, &added)
-            } else {
-                Vec::new()
-            };
-            Ok::<_, rquickjs::Error>((added, steps))
-        })?;
-        sync_policies(&ctx, &sh);
-        // (Observers know before anything of it runs.)
-        if let Some(note) = note
-            && !added.is_empty()
-        {
-            note.call::<_, ()>((ids(added.clone()),))?;
-        }
-        let media = sh.with_doc(|d| node(&ctx, d, parent))?;
-        report_sources(&sh, media, &added);
-        // Post-connection steps in tree order: inline scripts of the
-        // inserted subtrees run, `about:blank` iframes get their browsing
-        // context and fire `load` (`frame_loaded`), as in browsers.
-        if let Some(report) = report {
-            for id in steps {
-                let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is_frame()));
-                if !frame {
-                    run_inserted_scripts(&ctx, &sh, &[id], &report)?;
-                } else if !start_frames(&sh, vec![id], true).is_empty()
-                    && let Some(loaded) = &frame_loaded
-                {
-                    loaded.call::<_, ()>((id.index() as u32,))?;
-                }
-            }
-        }
+        let hooks = Insertion {
+            report: hook(),
+            frame_loaded: hook(),
+            note: hook(),
+        };
+        let added = insert_at_once(&ctx, &sh, parent, child, reference, move_children, hooks)?;
         Ok(ids(added))
+    });
+    // `insert` for script nobody watches, with `report` and `frame_loaded`: 0
+    // if the children of a fragment moved, else whether the node is in the
+    // document now (2) or not (1).
+    def!("put", |sh,
+                 ctx: Ctx<'js>,
+                 parent: u32,
+                 child: u32,
+                 reference: Option<u32>,
+                 report: Function<'js>,
+                 frame_loaded: Function<'js>|
+     -> Result<u8> {
+        let hooks = Insertion {
+            report: Some(report),
+            frame_loaded: Some(frame_loaded),
+            note: None,
+        };
+        insert_at_once(&ctx, &sh, parent, child, reference, true, hooks)?;
+        sh.with_doc(|d| {
+            let (parent, child) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
+            Ok(match is_fragment(d, child) {
+                true => 0,
+                false => 1 + u8::from(is_kept(d, parent)),
+            })
+        })
+    });
+    // `remove`, unless something has the focus, which may have to go first.
+    def!("take", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+        let (id, focused) = sh.with_doc(|d| {
+            let id = node(&ctx, d, raw)?;
+            Ok::<_, rquickjs::Error>((id, d.focused().is_some()))
+        })?;
+        if focused {
+            return Ok(false);
+        }
+        crate::leave::removing(&sh, &[id]);
+        sh.with_doc_mut(|d| d.detach(id));
+        Ok(true)
     });
     def!("remove", |sh, ctx: Ctx<'js>, raw: u32| -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
