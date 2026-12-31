@@ -13,21 +13,28 @@ use lumen_common::disk::Stores;
 use lumen_common::display::DisplayList;
 use lumen_common::display_capture::{self, Answer};
 use lumen_common::forms::{LENT, SelectedFile};
-use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, PrintJob, TabId};
+use lumen_common::media::VideoSurfaceRef;
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, InputEvent, PictureInPicture, PrintJob, TabId,
+};
 use lumen_common::net::{Destination, Fetcher, Initiator, Request, Response, Tainting};
 use lumen_common::permissions::{
     NotificationAction, NotificationEventKind, PermissionName, PermissionPrompt,
 };
+use lumen_common::rtc;
 use lumen_common::shown::Damage;
 use lumen_common::tracks::TrackKind;
 use lumen_page::abroad::{ELSEWHERE, FrameStart};
+use lumen_sandbox::Role;
+use lumen_sandbox::broker::Lending;
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
 use crate::engine::PRINTED;
 use crate::fetch::{Ask, Asked, Network, Tell, violations};
+use crate::film::{Film, Reel};
 use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
-use crate::keep::Keeper;
+use crate::keep::{Got, Keeper, Want};
 use crate::live::{Hold, Shelf};
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite};
 use crate::paint::{Easel, Inlay, Look, Memory, News, Pixels, Studio, View};
@@ -101,6 +108,10 @@ pub struct Process {
     /// Its cameras, microphones and shared displays.
     shelf: Arc<Shelf>,
     uses: Mutex<Uses>,
+    /// Its conversations with helpers, by number.
+    loans: Mutex<HashMap<u64, Lending>>,
+    /// The videos of its tabs in windows of their own.
+    films: Mutex<HashMap<u64, Weak<Film>>>,
     keeper: OnceLock<Keeper>,
     /// Files its pages were given, by the number in their name.
     lent: Mutex<Vec<PathBuf>>,
@@ -128,6 +139,8 @@ struct Uses {
     said: HashMap<u64, (bool, bool)>,
     /// The marks on the tabs.
     marks: Vec<capture_use::Guard>,
+    /// The tabs that are connected to other browsers.
+    connected: HashMap<u64, rtc::InUse>,
 }
 
 struct Tenants {
@@ -213,6 +226,8 @@ impl Process {
                 )
             },
             uses: Mutex::default(),
+            loans: Mutex::default(),
+            films: Mutex::default(),
             keeper: OnceLock::new(),
             lent: Mutex::default(),
             files: Mutex::default(),
@@ -762,6 +777,11 @@ impl Process {
             }
             FromSite::Wish(wish) => return self.wishes(wish),
             FromSite::Hold(hold) => self.holds(hold),
+            FromSite::Pictured { tab, size } => self.pictured(tab, size),
+            FromSite::Shot(shot) => {
+                let film = lock(&self.films).get(&shot.tab).and_then(Weak::upgrade);
+                return film.is_none_or(|film| film.shot(shot));
+            }
             FromSite::Finished => {
                 *lock(&self.finished.0) = true;
                 self.finished.1.notify_all();
@@ -784,6 +804,93 @@ impl Process {
             }
         }
         true
+    }
+
+    /// A page of its wants a window for a video.
+    fn pictured(self: &Arc<Process>, tab: u64, size: (u32, u32)) {
+        let Some(tenant) = self.tenant(tab) else {
+            return;
+        };
+        let own = Arc::downgrade(self);
+        let film = Film::new(
+            (size.0.max(1), size.1.max(1)),
+            Box::new(move |reel| {
+                let Some(process) = own.upgrade() else { return };
+                // (Its end is that of the last window, not of a later one.)
+                let newer = || {
+                    lock(&process.films)
+                        .get(&tab)
+                        .is_some_and(|f| f.strong_count() > 0)
+                };
+                if reel != Reel::End || !newer() {
+                    process.tell(&ToSite::Reel { tab, reel });
+                }
+            }),
+        );
+        lock(&self.films).insert(tab, Arc::downgrade(&film));
+        let video = PictureInPicture {
+            surface: VideoSurfaceRef(film),
+            size,
+        };
+        tenant.event(self, tab, EngineEvent::PictureInPicture(Some(video)));
+    }
+
+    /// Conversations with helper processes: `false`, if `want` is something
+    /// else.
+    fn talks(self: &Arc<Process>, id: u64, want: &Want) -> bool {
+        /// Contexts and films at a time.
+        const MOST: usize = 64;
+        let answer = move |process: &Process, got| {
+            process.tell(&ToSite::Net(Tell::Got { id, got }));
+        };
+        match *want {
+            Want::HangUp(number) => {
+                drop(lock(&self.loans).remove(&number));
+                answer(self, Got::Done);
+            }
+            Want::Converse(role) => {
+                let own = Arc::downgrade(self);
+                // (The helper may have to start first.)
+                let started = std::thread::Builder::new()
+                    .name("lumen-lend".to_owned())
+                    .stack_size(256 << 10)
+                    .spawn(move || {
+                        let Some(process) = own.upgrade() else { return };
+                        let got = process.lends(role, MOST);
+                        answer(&process, got.unwrap_or(Got::Nothing));
+                    });
+                if started.is_err() {
+                    answer(self, Got::Nothing);
+                }
+            }
+            Want::Memory(number, len) => {
+                let loans = lock(&self.loans);
+                let made = loans.get(&number).map(|l| l.memory(&self.partner, len));
+                drop(loans);
+                answer(
+                    self,
+                    match made {
+                        Some(Ok((here, there))) => Got::Memory(here, there),
+                        _ => Got::Nothing,
+                    },
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn lends(&self, role: Role, most: usize) -> Option<Got> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let broker = self.sites.upgrade()?.helper(role)?;
+        let (lending, [rx, tx]) = broker.lend(&self.partner).ok()?;
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut loans = lock(&self.loans);
+        if loans.len() >= most || self.is_over() {
+            return None;
+        }
+        loans.insert(number, lending);
+        Some(Got::Pipes(number, rx, tx))
     }
 
     fn holds(self: &Arc<Process>, hold: Hold) {
@@ -816,6 +923,17 @@ impl Process {
                 };
                 if let Some(tenant) = self.tenant(tab) {
                     tenant.event(self, tab, EngineEvent::DisplayCapture(request));
+                }
+            }
+            Hold::Connected { tab, on } => {
+                let route = self.tenant(tab).and_then(|t| t.route());
+                let mut uses = lock(&self.uses);
+                match route.filter(|_| on) {
+                    Some(route) => {
+                        let used = rtc::InUse::new(route.tab());
+                        uses.connected.insert(tab, used);
+                    }
+                    None => drop(uses.connected.remove(&tab)),
                 }
             }
             Hold::Uses {
@@ -871,6 +989,9 @@ impl Process {
             return;
         };
         if let Ask::Want { id, want } = ask {
+            if self.talks(id, &want) {
+                return;
+            }
             if let Some(keeper) = self.keeper.get() {
                 keeper.wanted(id, want);
             }
@@ -1036,6 +1157,15 @@ impl Process {
     fn lost(self: &Arc<Process>) {
         self.partner.end();
         self.shelf.clear();
+        if let Some(network) = self.network.get() {
+            network.hang_up();
+        }
+        lock(&self.loans).clear();
+        lock(&self.uses).connected.clear();
+        let films = std::mem::take(&mut *lock(&self.films));
+        for film in films.values().filter_map(Weak::upgrade) {
+            film.over();
+        }
         lock(&self.files).clear();
         // (Whoever waits for its pixels waits no longer.)
         self.easel.painted(0, Vec::new());

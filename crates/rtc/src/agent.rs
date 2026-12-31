@@ -6,16 +6,19 @@
 //! something happens or a timer is due. Dropping the [`Handle`] ends it all.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lumen_common::rtc::{Candidate, ChannelInit, Configuration, Event, Shown, Stat, StatValue};
+use lumen_common::rtc::{
+    Alias, Candidate, ChannelInit, Configuration, Datagrams, Event, Net, Shown, Stat, StatValue,
+    StreamWriter,
+};
 
 use crate::candidate::{self, Kind, RelayProtocol, Remote};
 use crate::cert::{Certificate, Fingerprint, hex};
@@ -25,11 +28,11 @@ use crate::mdns;
 use crate::media::{Feed, Media, MediaConfig, Out};
 use crate::rtp;
 use crate::sctp::{self, Delivery, Sctp};
-use crate::servers::{self, ServerUrl};
+use crate::servers::ServerUrl;
 use crate::session::Waker;
 use crate::srtp::{self, Srtp};
+use crate::turn;
 use crate::wire::{Reader, put16, put32};
-use crate::{Tunnel, turn};
 
 /// Received bytes the page may lag behind before the peer is slowed down.
 pub(crate) const BACKLOG_STOP: usize = 512 * 1024;
@@ -89,7 +92,7 @@ enum Input {
     Found(Remote, Vec<IpAddr>),
     /// A STUN or TURN/UDP server has these addresses.
     Server(usize, Vec<SocketAddr>),
-    StreamUp(usize, SocketAddr, servers::Writer),
+    StreamUp(usize, SocketAddr, Box<dyn StreamWriter>),
     StreamData(usize, Vec<u8>),
     StreamDown(usize, String),
     /// A media thread's frame or request: transceiver and epoch.
@@ -160,9 +163,7 @@ pub(crate) struct Start {
     pub shown: Shown,
     pub cert: Arc<Certificate>,
     pub waker: Waker,
-    /// The way through a proxy, when there is one: then nothing else is
-    /// used, and nothing but relays over TCP and TLS works.
-    pub tunnel: Option<Tunnel>,
+    pub net: Arc<dyn Net>,
     pub backlog: Arc<AtomicUsize>,
 }
 
@@ -218,91 +219,8 @@ pub(crate) fn start(start: Start) -> Handle {
 // ----------------------------------------------------------------- sockets
 
 struct Socket {
-    udp: Arc<UdpSocket>,
+    udp: Box<dyn Datagrams>,
     local: SocketAddr,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Wakes the reader.
-        let own: IpAddr = if self.local.is_ipv4() {
-            Ipv4Addr::LOCALHOST.into()
-        } else {
-            Ipv6Addr::LOCALHOST.into()
-        };
-        let _ = self.udp.send_to(&[], (own, self.local.port()));
-    }
-}
-
-/// The addresses to use: those of the default routes (all a page may learn
-/// of in Chrome without capture permission), loopback without any.
-fn local_addresses() -> Vec<IpAddr> {
-    if std::env::var_os("LUMEN_RTC_LOOPBACK").is_some() {
-        return vec![Ipv4Addr::LOCALHOST.into()];
-    }
-    // Connecting a UDP socket sends nothing; it asks for the route.
-    let route = |bind: &str, to: &str| -> Option<IpAddr> {
-        let s = UdpSocket::bind(bind).ok()?;
-        s.connect(to).ok()?;
-        let ip = s.local_addr().ok()?.ip();
-        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
-    };
-    let mut out: Vec<IpAddr> = [
-        route("0.0.0.0:0", "8.8.8.8:53"),
-        route("[::]:0", "[2001:4860:4860::8888]:53"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if out.is_empty() {
-        out.push(Ipv4Addr::LOCALHOST.into());
-    }
-    out
-}
-
-fn read_socket(
-    number: usize,
-    udp: &UdpSocket,
-    stop: &AtomicBool,
-    tx: &Sender<Input>,
-    queued: &Queued,
-) {
-    let mut buf = [0; 2048];
-    let mut errors = 0;
-    loop {
-        let got = udp.recv_from(&mut buf);
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match got {
-            Ok((0, _)) => {}
-            Ok((n, from)) => {
-                errors = 0;
-                if !queued.add(n) {
-                    continue;
-                }
-                if tx
-                    .send(Input::Packet(number, from, buf[..n].to_vec()))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            // An unreachable peer or an oversized datagram shows up here;
-            // only a socket that never works again ends the thread.
-            Err(_) => {
-                errors += 1;
-                if errors > 1000 {
-                    return;
-                }
-                if errors > 10 {
-                    thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------- channels
@@ -375,15 +293,15 @@ struct Agent {
     tx: Sender<Input>,
     events: Sender<Event>,
     waker: Waker,
-    tunnel: Option<Tunnel>,
+    net: Arc<dyn Net>,
     backlog: Arc<AtomicUsize>,
     queued: Arc<Queued>,
     sockets: Vec<Socket>,
-    _names: Vec<mdns::Name>,
+    _names: Vec<Box<dyn Alias>>,
     ice: Ice,
     servers: Vec<(ServerUrl, lumen_common::rtc::IceServer)>,
     /// TCP connections by server: the relay's number and the writer.
-    streams: HashMap<usize, (usize, servers::Writer)>,
+    streams: HashMap<usize, (usize, Box<dyn StreamWriter>)>,
     lookups: usize,
     remote: Option<(Vec<Fingerprint>, Role)>,
     data: bool,
@@ -421,7 +339,7 @@ impl Agent {
         let feed = tx.clone();
         let feed = move |id, epoch, f| feed.send(Input::Media(id, epoch, f)).is_ok();
         let media = Media::new(Arc::new(feed), now);
-        let relay_only = start.config.relay_only || start.tunnel.is_some();
+        let relay_only = start.config.relay_only || start.net.streams_only();
         let mut agent = Agent {
             ice: Ice::new(start.controlling, start.creds, relay_only, now),
             config: start.config,
@@ -430,7 +348,7 @@ impl Agent {
             tx,
             events,
             waker: start.waker,
-            tunnel: start.tunnel,
+            net: start.net,
             backlog: start.backlog,
             queued: Arc::default(),
             sockets: Vec::new(),
@@ -478,43 +396,29 @@ impl Agent {
     }
 
     fn open_sockets(&mut self, shown: Shown) {
-        if self.tunnel.is_some() {
+        if self.net.streams_only() {
             return;
         }
-        for ip in local_addresses() {
-            // Bound to every interface, like Chrome's: the candidate names
-            // the default route's address, but a peer on another network
-            // (beside a VPN, say) is still reached from there.
-            let any: IpAddr = match ip {
-                _ if ip.is_loopback() => ip,
-                IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        for ip in self.net.addresses() {
+            let number = self.sockets.len();
+            let (tx, queued) = (self.tx.clone(), Arc::clone(&self.queued));
+            let got = move |from, data: &[u8]| {
+                !queued.add(data.len())
+                    || tx.send(Input::Packet(number, from, data.to_vec())).is_ok()
             };
-            let Ok(udp) = UdpSocket::bind((any, 0)) else {
-                continue;
-            };
-            let Ok(port) = udp.local_addr().map(|a| a.port()) else {
+            let Some((udp, port)) = self.net.bind(ip, Box::new(got)) else {
                 continue;
             };
             let local = SocketAddr::new(ip, port);
-            let (udp, stop) = (Arc::new(udp), Arc::new(AtomicBool::new(false)));
-            let number = self.sockets.len();
-            let reader = {
-                let (udp, stop) = (Arc::clone(&udp), Arc::clone(&stop));
-                let (tx, queued) = (self.tx.clone(), Arc::clone(&self.queued));
-                thread::Builder::new()
-                    .name("lumen-rtc-udp".into())
-                    .stack_size(SMALL_STACK)
-                    .spawn(move || read_socket(number, &udp, &stop, &tx, &queued))
-            };
-            if reader.is_err() {
+            let name = (!shown.addresses).then(|| self.net.name(ip)).flatten();
+            // (Never the address itself where it was to be hidden.)
+            if name.is_none() && !shown.addresses {
                 continue;
             }
-            let name = (!shown.addresses).then(|| mdns::Name::new(ip));
             self.ice
-                .add_socket(number, local, name.as_ref().map(|n| n.0.clone()));
+                .add_socket(number, local, name.as_ref().map(|n| n.as_str().to_owned()));
             self._names.extend(name);
-            self.sockets.push(Socket { udp, local, stop });
+            self.sockets.push(Socket { udp, local });
         }
     }
 
@@ -533,35 +437,28 @@ impl Agent {
                 continue;
             }
             let datagrams = matches!(url.relay, None | Some(RelayProtocol::Udp));
-            let tunnel = self.tunnel.clone();
-            if datagrams && tunnel.is_some() {
+            if datagrams && self.net.streams_only() {
                 continue;
             }
             let number = self.servers.len();
             self.servers.push((url.clone(), server.clone()));
             self.ice.expect_server();
             let (tx, queued) = (self.tx.clone(), Arc::clone(&self.queued));
+            let net = Arc::clone(&self.net);
             let run = move || {
                 if datagrams {
-                    let _ = tx.send(Input::Server(number, url.resolve()));
+                    let _ = tx.send(Input::Server(number, net.resolve(&url.host, url.port)));
                     return;
                 }
-                let connection = match tunnel {
-                    Some(dial) => dial(&url.host, url.port),
-                    None => servers::connect(&url.resolve()),
-                };
-                let secure = url.relay == Some(RelayProtocol::Tls);
-                let result = connection.and_then(|c| {
-                    servers::run_stream(
-                        c,
-                        secure.then(|| servers::tls_to(&url.host)).transpose()?,
-                        |at, writer| tx.send(Input::StreamUp(number, at, writer)).is_ok(),
-                        |data| {
-                            queued.add_waiting(data.len())
-                                && tx.send(Input::StreamData(number, data.to_vec())).is_ok()
-                        },
-                    )
-                });
+                let result = net.stream(
+                    (&url.host, url.port),
+                    url.relay == Some(RelayProtocol::Tls),
+                    &mut |at, writer| tx.send(Input::StreamUp(number, at, writer)).is_ok(),
+                    &mut |data| {
+                        queued.add_waiting(data.len())
+                            && tx.send(Input::StreamData(number, data.to_vec())).is_ok()
+                    },
+                );
                 let why = match result {
                     Ok(()) => "The TURN server closed the connection.".to_owned(),
                     Err(e) => format!("Cannot reach the TURN server: {e}"),
@@ -831,15 +728,18 @@ impl Agent {
         }
         if let Some(addr) = c.socket_address() {
             self.add_remote(&c, addr, true, now);
-        } else if self.tunnel.is_none() && mdns::is_name(&c.address) && self.lookups < MAX_LOOKUPS {
+        } else if !self.net.streams_only()
+            && mdns::is_name(&c.address)
+            && self.lookups < MAX_LOOKUPS
+        {
             self.lookups += 1;
-            let tx = self.tx.clone();
+            let (tx, net) = (self.tx.clone(), Arc::clone(&self.net));
             let _ = thread::Builder::new()
                 .name("lumen-rtc-mdns".into())
                 .stack_size(4 * SMALL_STACK)
                 .spawn(move || {
                     // Our own names are lower case, the peer's as it says.
-                    let ips = mdns::resolve(&c.address);
+                    let ips = net.find(&c.address);
                     let _ = tx.send(Input::Found(c, ips));
                 });
         }
@@ -1209,7 +1109,7 @@ impl Agent {
                 Transmit::Datagram(socket, to, data) => {
                     if let Some(s) = self.sockets.get(socket) {
                         // A datagram that cannot be sent is a lost one.
-                        let _ = s.udp.send_to(&data, to);
+                        s.udp.send_to(&data, to);
                     }
                 }
                 Transmit::Stream(relay, data) => {
@@ -1624,7 +1524,7 @@ mod tests {
         let now = Instant::now();
         let (events, rx) = mpsc::channel();
         let backlog = Arc::new(AtomicUsize::new(0));
-        let nowhere: Tunnel = Arc::new(|_, _| Err(std::io::ErrorKind::Other.into()));
+        let nowhere: crate::Tunnel = Arc::new(|_, _| Err(std::io::ErrorKind::Other.into()));
         let start = Start {
             creds: Credentials::random(),
             controlling: true,
@@ -1632,7 +1532,9 @@ mod tests {
             shown: Shown { addresses: false },
             cert: Arc::new(Certificate::generate(Duration::from_secs(60))),
             waker: None,
-            tunnel: Some(nowhere),
+            net: Arc::new(crate::net::Own {
+                tunnel: Some(nowhere),
+            }),
             backlog: Arc::clone(&backlog),
         };
         let mut agent = Agent::new(start, mpsc::channel().0, events);

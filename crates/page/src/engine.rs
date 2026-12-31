@@ -47,7 +47,9 @@ pub(crate) const MAX_PARALLEL: usize = 32;
 fn has_paint_content(list: &DisplayList) -> bool {
     list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
-        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => !run.glyphs.is_empty(),
+        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => {
+            !run.glyphs.is_empty()
+        }
         DisplayItem::Image { .. }
         | DisplayItem::Video { .. }
         | DisplayItem::TiledImage { .. }
@@ -273,10 +275,10 @@ pub(crate) fn command_channel(name: &str, host: HostLink) -> (Sender<EngineComma
         gone: Arc::default(),
     };
     let port = CommandPort::on(host, line.clone());
-    std::thread::Builder::new()
-        .name(format!("{name}-cmd"))
-        .stack_size(FORWARDER_STACK_SIZE)
-        .spawn(move || {
+    lumen_memory::spawn(
+        format!("{name}-cmd"),
+        Some(FORWARDER_STACK_SIZE),
+        move || {
             let send = |cmd| {
                 // (Sent under the lock: whoever changes `to` has everything
                 // that went the old way.)
@@ -295,8 +297,9 @@ pub(crate) fn command_channel(name: &str, host: HostLink) -> (Sender<EngineComma
             }
             line.gone.store(true, Ordering::Release);
             send(EngineCommand::Wake);
-        })
-        .expect("failed to spawn command forwarder thread");
+        },
+    )
+    .expect("failed to spawn command forwarder thread");
     (owner_tx, port)
 }
 
@@ -960,9 +963,14 @@ impl Engine {
             }));
         }
         let before = patience::set(self.patience.clone());
-        let end = self.round();
+        // (`round` catches what the page's own work does; without memory
+        // anything can fail.)
+        let end = panic::catch_unwind(AssertUnwindSafe(|| self.round()));
         patience::set(before);
-        end
+        end.unwrap_or_else(|payload| {
+            self.crash(panic_message(payload.as_ref()));
+            None
+        })
     }
 
     /// One round of the event loop, if there is something to do: the commands
@@ -1547,8 +1555,10 @@ impl Engine {
                 let result = self
                     .with_script(|script| script.eval_to_string(&source))
                     .unwrap_or_else(|| {
-                        if matches!(self.content, Content::Page(_)) {
-                            Err("JavaScript is disabled".to_owned())
+                        if let Content::Page(page) = &self.content {
+                            // (Such as the page that says why a site did not load.)
+                            let title = page.state.borrow().doc.title().unwrap_or_default();
+                            Err(format!("no scripts in this document: {title}"))
                         } else {
                             Err("No document".to_owned())
                         }
@@ -1639,6 +1649,21 @@ impl Engine {
             if let Some(rt) = &slot.runtime {
                 let _ = rt.commands.send(EngineCommand::SetVisible(visible));
             }
+        }
+    }
+
+    /// Memory is short: garbage, and pixels that are not on the screen, go.
+    pub(crate) fn relieve(&mut self) {
+        let now = Instant::now();
+        self.pictures.relieve(now);
+        self.gc_at = Some(self.gc_at.map_or(now, |at| at.min(now)));
+    }
+
+    /// There is no memory for the page (any more).
+    pub(crate) fn run_out(&mut self) {
+        if matches!(self.content, Content::Page(_)) {
+            lumen_memory::clear_up();
+            self.crash(lumen_memory::MESSAGE.to_owned());
         }
     }
 
@@ -2764,6 +2789,9 @@ impl Engine {
         self.drop_frames();
         let last = self.state().map(|s| s.borrow().doc.origin());
         self.content = Content::Crashed(message.clone());
+        if message == lumen_memory::MESSAGE && self.frame_parent.is_none() {
+            self.emit(EngineEvent::OutOfMemory);
+        }
         if let Some(origin) = last {
             self.host.left(&origin, self.place.id());
         }

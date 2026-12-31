@@ -2,6 +2,7 @@
 'use strict';
 {
 const { I, N } = this;
+if (!I.MessageEvent) I.loadChunk('win');
 const { KEY, EventTarget, Event, MessageEvent, dispatch, domErr, defineProps, getters, getHandler, setHandler, illegal } = I;
 const G = globalThis;
 const SWN = N.sw();

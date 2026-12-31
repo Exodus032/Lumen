@@ -8,6 +8,7 @@
 //! there arrives as [`Event`]s.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -422,6 +423,63 @@ pub trait RtcService: Send + Sync {
 
     /// A new ECDSA P-256 certificate (`RTCPeerConnection.generateCertificate`).
     fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn Certificate>;
+
+    /// The network its connections use.
+    fn net(&self) -> Option<Arc<dyn Net>> {
+        None
+    }
+}
+
+/// Takes the datagrams of a socket; `false`: no more.
+pub type Got = Box<dyn FnMut(SocketAddr, &[u8]) -> bool + Send>;
+
+/// The network under connections: this process's own, or the browser's for a
+/// process without one. Every call may block.
+pub trait Net: Send + Sync {
+    /// Nothing but [`Net::stream`] may be used (there is a proxy).
+    fn streams_only(&self) -> bool;
+
+    /// The addresses to use: those of the default routes (all a page may
+    /// learn of in Chrome without capture permission), loopback without any.
+    fn addresses(&self) -> Vec<IpAddr>;
+
+    /// A socket for the address `at`, and its port.
+    fn bind(&self, at: IpAddr, got: Got) -> Option<(Box<dyn Datagrams>, u16)>;
+
+    /// A name for `at` that says nothing of it, until dropped.
+    fn name(&self, at: IpAddr) -> Option<Box<dyn Alias>>;
+
+    /// The addresses behind such a name of a peer.
+    fn find(&self, name: &str) -> Vec<IpAddr>;
+
+    /// Those of a server.
+    fn resolve(&self, host: &str, port: u16) -> Vec<SocketAddr>;
+
+    /// Connect to a TURN server, inside TLS if `secure`; hand its address and
+    /// the way there to `up`, then what it says to `data`, until either says
+    /// no or the connection ends.
+    fn stream(
+        &self,
+        server: (&str, u16),
+        secure: bool,
+        up: &mut dyn FnMut(SocketAddr, Box<dyn StreamWriter>) -> bool,
+        data: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> std::io::Result<()>;
+}
+
+/// A socket, until dropped.
+pub trait Datagrams: Send {
+    /// (One that cannot be sent is a lost one.)
+    fn send_to(&self, data: &[u8], to: SocketAddr);
+}
+
+/// The way to a server. Dropping it ends the connection.
+pub trait StreamWriter: Send {
+    fn send(&mut self, data: &[u8]) -> std::io::Result<()>;
+}
+
+pub trait Alias: Send {
+    fn as_str(&self) -> &str;
 }
 
 // --- tabs in use --------------------------------------------------------------
@@ -437,13 +495,38 @@ pub fn in_use(tab: TabId) -> bool {
     connected().contains_key(&tab)
 }
 
+type Listener = Arc<dyn Fn(TabId, bool) + Send + Sync>;
+
+static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
+
+/// Call `listener` whenever a tab gets its first connection or loses its last
+/// one (one listener).
+pub fn listen(listener: impl Fn(TabId, bool) + Send + Sync + 'static) {
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
+}
+
+fn changed(tab: TabId, used: bool) {
+    let listener = (LISTENER.lock().unwrap_or_else(|e| e.into_inner())).clone();
+    if let Some(listener) = listener {
+        listener(tab, used);
+    }
+}
+
 /// A connection of a tab, until dropped.
 #[derive(Debug)]
 pub struct InUse(TabId);
 
 impl InUse {
     pub fn new(tab: TabId) -> InUse {
-        *connected().entry(tab).or_default() += 1;
+        let first = {
+            let mut all = connected();
+            let count = all.entry(tab).or_default();
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            changed(tab, true);
+        }
         InUse(tab)
     }
 }
@@ -455,6 +538,8 @@ impl Drop for InUse {
             *n -= 1;
             if *n == 0 {
                 all.remove(&self.0);
+                drop(all);
+                changed(self.0, false);
             }
         }
     }

@@ -136,6 +136,8 @@ pub enum Hold {
         camera: bool,
         microphone: bool,
     },
+    /// The page of `tab` is connected to another browser, or no longer.
+    Connected { tab: u64, on: bool },
 }
 choice!(Hold {
     0 => Read { id, demand },
@@ -145,6 +147,7 @@ choice!(Hold {
     4 => Share { tab, number, origin, options },
     5 => Focus { number },
     6 => Uses { tab, camera, microphone },
+    7 => Connected { tab, on },
 });
 
 plain!(TrackKind { Audio, Video });

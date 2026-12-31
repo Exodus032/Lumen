@@ -3,6 +3,7 @@
 //! origin: script has it at once. Where its next document belongs is known when
 //! the response is there; then another engine may take over ([`Engine::seat`]).
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +19,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::{EngineServices, Origin, Url, external, site};
 
 use crate::engine::{CommandPort, Content, Engine, Outbox, command_channel};
-use crate::frames::{FrameMessage, FrameParent};
+use crate::frames::{FrameMessage, FrameParent, InView};
 use crate::framing;
 use crate::group::{OpenerPolicy, Place};
 use crate::host::{Host, Reservation};
@@ -258,6 +259,10 @@ struct FrameRole {
     scripting: Option<bool>,
     parent: Option<FrameParent>,
     inbox: Option<std::sync::mpsc::Receiver<FrameMessage>>,
+    /// Taken from it, not yet dealt with.
+    early: VecDeque<FrameMessage>,
+    /// (The document around it says this only when it changes.)
+    in_view: InView,
 }
 
 impl Successor {
@@ -289,6 +294,8 @@ impl Successor {
             engine.frame_scripting = frame.scripting;
             engine.frame_parent = frame.parent;
             engine.frame_inbox = frame.inbox;
+            engine.frame_early = frame.early;
+            engine.in_view = frame.in_view;
             engine.from_abroad = true;
         }
         engine.continue_load(self.arrival);
@@ -438,6 +445,8 @@ impl Engine {
                 scripting: self.frame_scripting,
                 parent: self.frame_parent.clone(),
                 inbox: self.frame_inbox.take(),
+                early: std::mem::take(&mut self.frame_early),
+                in_view: self.in_view,
             }),
             arrival,
         };

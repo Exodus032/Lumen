@@ -40,6 +40,12 @@ impl Name {
     }
 }
 
+impl lumen_common::rtc::Alias for Name {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl Drop for Name {
     fn drop(&mut self) {
         NAMES

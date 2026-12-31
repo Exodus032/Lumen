@@ -26,11 +26,12 @@ use crate::mp4::{Codec, Colour, Matrix, SampleRange};
 
 /// The processes to use instead of this one.
 struct Processes {
-    media: Arc<Broker>,
+    /// (`None`: this process has no more rights than those would.)
+    media: Option<Arc<Broker>>,
     /// For video on the graphics card and nothing else: its driver needs
     /// more than the others.
     video: Arc<Broker>,
-    pdf: Arc<Broker>,
+    pdf: Option<Arc<Broker>>,
 }
 
 static PROCESSES: OnceLock<Processes> = OnceLock::new();
@@ -40,12 +41,26 @@ static PROCESSES: OnceLock<Processes> = OnceLock::new();
 /// [`lumen_sandbox::Role::Media`], `video`: [`lumen_sandbox::Role::Video`],
 /// `pdf`: [`lumen_sandbox::Role::Pdf`]).
 pub fn isolate(media: Arc<Broker>, video: Arc<Broker>, pdf: Arc<Broker>) {
-    let _ = PROCESSES.set(Processes { media, video, pdf });
+    let _ = PROCESSES.set(Processes {
+        media: Some(media),
+        video,
+        pdf: Some(pdf),
+    });
+}
+
+/// The graphics card is in the process of `video` from now on, everything
+/// else stays here: for a process without rights.
+pub fn isolate_card(video: Arc<Broker>) {
+    let _ = PROCESSES.set(Processes {
+        media: None,
+        video,
+        pdf: None,
+    });
 }
 
 /// Where sound and video are decoded, unless that is here.
 fn media() -> Option<&'static Arc<Broker>> {
-    let broker = &PROCESSES.get()?.media;
+    let broker = PROCESSES.get()?.media.as_ref()?;
     (!broker.given_up()).then_some(broker)
 }
 
@@ -1041,7 +1056,7 @@ fn open_document(
 impl RemotePdf {
     /// The document and its pages' sizes; `None`: render in this process.
     pub(crate) fn open(source: &PdfSource) -> Option<Result<(RemotePdf, Vec<Size>), Error>> {
-        let broker = PROCESSES.get()?.pdf.clone();
+        let broker = PROCESSES.get()?.pdf.clone()?;
         let open = || {
             let mut session = broker.session().map_err(stopped)?;
             let mut sizes = open_document(&mut session, source);
@@ -1059,7 +1074,7 @@ impl RemotePdf {
             Ok((pdf, sizes))
         };
         let result = open();
-        unless_given_up(&PROCESSES.get()?.pdf, result)
+        unless_given_up(PROCESSES.get()?.pdf.as_ref()?, result)
     }
 
     /// The caller has checked the size of the request.

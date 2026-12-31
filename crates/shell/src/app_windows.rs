@@ -273,6 +273,21 @@ pub(super) struct Browser {
     picture: Option<PictureWindow>,
 }
 
+impl Browser {
+    /// Memory is short, and will be asked about again in a moment if this does
+    /// not help: the background tab nobody used for longest is discarded.
+    fn relieve(&mut self) {
+        let oldest = (self.windows.iter().enumerate())
+            .filter_map(|(i, w)| Some((w.tabs.longest_unused()?, i)))
+            .min();
+        match oldest {
+            Some((_, i)) => self.windows[i].tabs.discard_longest_unused(),
+            // Every handle trims the one process-wide shape cache.
+            None => lumen_text::LumenTextSystem::new().trim_caches(),
+        }
+    }
+}
+
 /// The service workers of a profile reach the browser through its event loop.
 struct WorkerHost {
     incognito: bool,
@@ -1240,6 +1255,9 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.windows[i].tabs.set_kin(kin);
             }
         }
+        if sys::memory_is_short() {
+            self.relieve();
+        }
         for w in &mut self.windows {
             deadline = [deadline, w.about_to_wait(now)].into_iter().flatten().min();
             live += w.tabs.live_count() + w.tools.count();
@@ -1258,7 +1276,8 @@ impl ApplicationHandler<UserEvent> for Browser {
                 lumen_text::LumenTextSystem::new().trim_caches();
             }
             // (It goes through all the heaps: not on this thread.)
-            std::thread::spawn(sys::compact_heaps);
+            let thread = std::thread::Builder::new().name("lumen-compact".to_owned());
+            let _ = thread.spawn(lumen_memory::compact_heaps);
         }
         let session = self.note_session(now);
         match [deadline, self.compaction.deadline(), session]

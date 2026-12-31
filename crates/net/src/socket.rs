@@ -208,7 +208,8 @@ fn ws_session(
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog = stream.socket().try_clone().ok().map(|sock| {
         let done = done.clone();
-        std::thread::spawn(move || {
+        // (Without a thread nobody ends a handshake that hangs.)
+        lumen_memory::spawn("lumen-ws-watch", None, move || {
             let deadline = Instant::now() + TIMEOUT;
             while Instant::now() < deadline {
                 if done.load(std::sync::atomic::Ordering::Relaxed) {

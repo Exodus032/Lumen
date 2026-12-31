@@ -103,7 +103,8 @@ pub(crate) trait Room {
 
 impl Room for Vec<u8> {
     fn room(&mut self, len: usize) -> Result<&mut [u8]> {
-        *self = vec![0; len];
+        *self = lumen_memory::zeroed(len)
+            .ok_or_else(|| Error::Decode("no memory for its pixels".to_owned()))?;
         Ok(self)
     }
 }

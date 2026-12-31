@@ -871,10 +871,12 @@ impl Player {
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(body)
-        .expect("spawn media worker")
+    let body = move || {
+        // (See `guard`.)
+        let _expendable = lumen_memory::expendable();
+        body();
+    };
+    lumen_memory::spawn(name, None, body).expect("spawn media worker")
 }
 
 fn guard(name: &str, shared: Arc<Shared>, body: impl FnOnce()) {
@@ -3285,9 +3287,12 @@ fn sample_crypt(
     Ok(Some(Arc::new(crypt)))
 }
 
-/// A file of fragments that does not say how long it is, but has an index at
-/// its end or is no longer than this (bytes), is looked at for that.
+/// A file of fragments that does not say how long it is is looked at for
+/// that: in its index, or from fragment to fragment. That is all of a file no
+/// longer than this (bytes)…
 const LOOK_THROUGH: u64 = 8 << 20;
+/// …and this many boxes of a longer one, where each costs a request.
+const LOOK_AT: usize = 128;
 
 /// Where the fragments from `first` on end (seconds), as Chromium finds out
 /// before it plays.
@@ -3310,12 +3315,27 @@ fn fragments_end(
         let index = loader.read(total - u64::from(size), size as usize)?;
         place = mp4::fragment::last_indexed(&index).filter(|at| (first..total).contains(at));
     }
-    let Some(mut place) = place.or((total <= LOOK_THROUGH).then_some(first)) else {
+    let short = total <= LOOK_THROUGH;
+    if place.is_none() && !short && !loader.jumps() {
         return Ok(None);
-    };
+    }
+    let mut place = place.unwrap_or(first);
     let mut next = std::collections::HashMap::new();
     let mut end = None::<f64>;
+    let mut looked = 0;
     while let Some(header) = mp4::boxes::read_header(&loader.read(place, 16)?, 0) {
+        looked += 1;
+        if looked > LOOK_AT && !short {
+            return Ok(None);
+        }
+        if &header.kind == b"sidx" && header.size <= MAX_MOOV {
+            let index = loader.read(place, header.size as usize)?;
+            if let Some((end, rest)) = mp4::fragment::indexed_end(&index)
+                && place + header.size + rest == total
+            {
+                return Ok(Some(end));
+            }
+        }
         if &header.kind == b"moof" && header.size <= MAX_MOOV {
             let moof = loader.read(place, header.size as usize)?;
             let ends = mp4::fragment::end_time(&moof, &init, &mut next);
@@ -3325,6 +3345,9 @@ fn fragments_end(
     }
     Ok(end.filter(|&end| end > 0.0))
 }
+
+/// So much of a fragment's media is read before its samples go on.
+const FRAGMENT_PIECE: u64 = 256 << 10;
 
 /// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the
 /// `moov` box through the bounded range loader into the track buffers. Seeks
@@ -3356,7 +3379,7 @@ fn fetch_fragments(
     let mut seen_seek = 0;
     let mut at_end = false;
     let mut last_progress = 0;
-    loop {
+    'boxes: loop {
         if shared.stop() {
             return Ok(());
         }
@@ -3450,35 +3473,49 @@ fn fetch_fragments(
                 if header.size > MAX_MOOV {
                     return Err(lumen_common::Error::TooLarge);
                 }
-                let bytes = loader.read(cursor, header.size as usize)?;
-                let parsed = parser.append(&bytes).map_err(|e| bad(&e))?;
-                let samples = parsed.samples;
-                let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                for sample in samples {
-                    let track = init.tracks.iter().find(|t| t.id == sample.track_id);
-                    let kind = track.filter(|t| ids.contains(&t.id));
-                    let Some(slot) = slots
-                        .iter_mut()
-                        .find(|s| kind.is_some_and(|t| t.kind == s.kind))
-                    else {
-                        continue;
-                    };
-                    let buffer = slot.buffer.file();
-                    shared.advance(buffer);
-                    buffer
-                        .insert([crate::track_buffer::Sample {
-                            dts: sample.dts,
-                            pts: sample.pts,
-                            dur: sample.dur,
-                            keyframe: sample.keyframe,
-                            data: sample.data,
-                            codec: None,
-                            span: None,
-                            crypt: sample.crypt,
-                            alpha: sample.alpha,
-                        }])
-                        .map_err(|_| lumen_common::Error::Other("media buffer quota".to_owned()))?;
-                    buffer.evict_older();
+                // (Samples play as they arrive: a fragment may take seconds.)
+                let mut at = cursor;
+                while at < end {
+                    if shared.stop() || shared.seek_generation() != seen_seek {
+                        continue 'boxes;
+                    }
+                    let bytes = loader.read(at, (end - at).min(FRAGMENT_PIECE) as usize)?;
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    at += bytes.len() as u64;
+                    let parsed = parser.append(&bytes).map_err(|e| bad(&e))?;
+                    let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                    for sample in parsed.samples {
+                        let track = init.tracks.iter().find(|t| t.id == sample.track_id);
+                        let kind = track.filter(|t| ids.contains(&t.id));
+                        let Some(slot) = slots
+                            .iter_mut()
+                            .find(|s| kind.is_some_and(|t| t.kind == s.kind))
+                        else {
+                            continue;
+                        };
+                        let buffer = slot.buffer.file();
+                        shared.advance(buffer);
+                        buffer
+                            .insert([crate::track_buffer::Sample {
+                                dts: sample.dts,
+                                pts: sample.pts,
+                                dur: sample.dur,
+                                keyframe: sample.keyframe,
+                                data: sample.data,
+                                codec: None,
+                                span: None,
+                                crypt: sample.crypt,
+                                alpha: sample.alpha,
+                            }])
+                            .map_err(|_| {
+                                lumen_common::Error::Other("media buffer quota".to_owned())
+                            })?;
+                        buffer.evict_older();
+                    }
+                    drop(slots);
+                    signal.notify();
                 }
             }
             // `sidx`, `styp`, `mfra`, …

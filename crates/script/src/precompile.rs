@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -261,6 +262,7 @@ pub(crate) fn any() -> bool {
 /// A compile thread: runs queued jobs until the queue is empty, then exits
 /// (dropping its runtime).
 fn worker() {
+    let _expendable = lumen_memory::expendable();
     // `pool.threads` was counted by the spawner while holding the lock.
     let mut compiler: Option<Compiler> = None;
     loop {
@@ -275,9 +277,13 @@ fn worker() {
             }
             job
         };
-        let cached = job.disk.and_then(crate::code_cache::load);
-        let hit = cached.is_some();
-        let result = cached.or_else(|| {
+        let mut made = || {
+            if let Some(disk) = job.disk
+                && let Some(cached) = crate::code_cache::load(disk)
+            {
+                crate::code_cache::touch(disk);
+                return Some(cached);
+            }
             if compiler.is_none() {
                 compiler = Compiler::new();
             }
@@ -286,10 +292,12 @@ fn worker() {
                 crate::code_cache::store(disk, &bytes);
             }
             Some(bytes)
+        };
+        // (Without memory it fails; somebody waits for an answer.)
+        let result = panic::catch_unwind(AssertUnwindSafe(&mut made)).unwrap_or_else(|_| {
+            compiler = None;
+            None
         });
-        if hit && let Some(disk) = job.disk {
-            crate::code_cache::touch(disk);
-        }
         let mut pool = pool();
         pool.queued_bytes -= job.source.len();
         if let Some(i) = pool.position(job.key) {

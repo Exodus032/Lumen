@@ -1,0 +1,5 @@
+# One unstable feature of the standard library for one crate: what happens when
+# an allocation fails (`crates/memory`). Without this line everything builds,
+# but a page that finds no memory ends the browser instead of its tab.
+[env]
+RUSTC_BOOTSTRAP = "lumen_memory"

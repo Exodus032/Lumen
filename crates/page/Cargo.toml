@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+lumen-memory.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 unicode-segmentation.workspace = true

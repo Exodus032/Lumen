@@ -21,6 +21,7 @@ use lumen_common::style::Color;
 use lumen_common::{Rect, Size};
 
 use crate::fetch::{Ask, Bytes, Tell};
+use crate::film::{Reel, Shot};
 use crate::guard::Site;
 use crate::keep::Kept;
 use crate::live::{Hold, Live};
@@ -85,6 +86,11 @@ pub enum ToSite {
     /// Write everything that is still to be stored, and say so.
     Finish,
     Live(Live),
+    /// Of the video in the window of this tab.
+    Reel {
+        tab: u64,
+        reel: Reel,
+    },
     /// Has a service worker an answer to this request for a document?
     Serve {
         id: u64,
@@ -117,6 +123,7 @@ choice!(ToSite {
     16 => Serve { id, request },
     17 => WindowOpened { request, tab, url },
     18 => Live(a),
+    19 => Reel { tab, reel },
 });
 
 /// A site's process → the browser.
@@ -164,6 +171,12 @@ pub enum FromSite {
     },
     Wish(Wish),
     Hold(Hold),
+    /// [`EngineEvent::PictureInPicture`] with a video of this size.
+    Pictured {
+        tab: u64,
+        size: (u32, u32),
+    },
+    Shot(Shot),
 }
 choice!(FromSite {
     0 => Event { tab, event },
@@ -179,6 +192,8 @@ choice!(FromSite {
     10 => Served { id, served },
     11 => Wish(a),
     12 => Hold(a),
+    13 => Pictured { tab, size },
+    14 => Shot(a),
 });
 choice!(Served { 0 => Passes, 1 => Answer(a, b), 2 => Fails(a) });
 choice!(Wish { 0 => Notification(a), 1 => Open(a, b), 2 => Focus(a) });
@@ -346,6 +361,8 @@ impl Printed {
 pub struct Settings {
     pub prefs: Prefs,
     pub scripts: bool,
+    /// Its pages may be heard.
+    pub audible: bool,
     pub incognito: bool,
     /// Its windows and frames are numbered from here on.
     pub first: u32,
@@ -356,6 +373,7 @@ pub struct Settings {
 record!(Settings {
     prefs,
     scripts,
+    audible,
     incognito,
     first,
     site,
@@ -644,6 +662,7 @@ choice!(EngineEvent {
     66 => WheelPassed { dx, dy },
     67 => Inspect(a),
     68 => Tools(a),
+    69 => OutOfMemory,
 });
 
 // --- accessibility -----------------------------------------------------------

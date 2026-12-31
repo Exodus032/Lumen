@@ -313,6 +313,7 @@ pub(crate) fn send_away(ticket: u64, start: FrameStart, wake: Waker) -> Option<R
         place: Arc::clone(&place),
         asked: Vec::new(),
     };
+    let gone = Arc::clone(&place);
     frames().out.insert(frame, parent);
     say(Word::Start(ticket, Box::new(start)));
     let relay = |run: Box<dyn FnOnce() + Send>| {
@@ -325,8 +326,12 @@ pub(crate) fn send_away(ticket: u64, start: FrameStart, wake: Waker) -> Option<R
         for command in to_go {
             say(Word::Command { to: frame, command });
         }
-        // (The parent has let go of it.)
-        frames().out.remove(&frame);
+        // (The parent has let go of it; it may have come back and left again.)
+        let mut all = frames();
+        if (all.out.get(&frame)).is_some_and(|p| Arc::ptr_eq(&p.place, &gone)) {
+            all.out.remove(&frame);
+        }
+        drop(all);
         say(Word::Command {
             to: frame,
             command: EngineCommand::Shutdown,
@@ -396,6 +401,7 @@ pub fn open(
     let (messages, inbox) = channel();
     let (parent, up) = channel::<FrameMessage>();
     let placed = Arc::new(FramePlace::abroad(frame));
+    let gone = Arc::clone(&placed);
     frames().here.insert(frame, (messages, Arc::clone(&placed)));
     let told = std::thread::Builder::new()
         .name("lumen-abroad".to_owned())
@@ -406,7 +412,11 @@ pub fn open(
                     say(Word::Committed { frame, url, origin });
                 }
             }
-            frames().here.remove(&frame);
+            // (A later engine for the frame has an entry of its own.)
+            let mut all = frames();
+            if (all.here.get(&frame)).is_some_and(|(_, place)| Arc::ptr_eq(place, &gone)) {
+                all.here.remove(&frame);
+            }
         });
     if let Err(e) = told {
         eprintln!("lumen: no thread for a frame: {e}");

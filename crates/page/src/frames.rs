@@ -110,7 +110,8 @@ impl FrameSpecs {
         if self.key.as_ref() != Some(&key) {
             self.list.clear();
             self.list.extend(
-                doc.shadow_including_descendants(NodeId::ROOT)
+                doc.frame_elements()
+                    .into_iter()
                     .filter_map(|id| Some((id, FrameSpec::read(doc, id)?))),
             );
             self.key = Some(key);
@@ -1261,6 +1262,7 @@ impl Engine {
             | EngineEvent::FocusWindow
             | EngineEvent::WindowsCut
             | EngineEvent::PlaceWindow(_)
+            | EngineEvent::OutOfMemory
             | EngineEvent::Asleep(_) => {}
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),

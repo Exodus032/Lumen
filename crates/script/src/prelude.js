@@ -1725,15 +1725,32 @@ const lazyWin = () => { loadChunk('win'); return I; };
 // The receiver matters when the proxy is a prototype (`Object.create(console)`
 // then `obj.log = wrapper` must define on `obj`, not on the real console).
 const lazyObject = make => {
+  // A proxy may only call fixed what is fixed on its target too: the target
+  // gets a copy of such properties, and of all once nothing may be added.
+  const copy = (t, k) => {
+    const d = Reflect.getOwnPropertyDescriptor(make(), k);
+    if (d && (!d.configurable || !Reflect.isExtensible(t))) Reflect.defineProperty(t, k, d);
+    return d;
+  };
   const p = new Proxy({}, {
     get(t, k, r) { const o = make(); return readFrom(o, k, r === p ? o : r); },
     getPrototypeOf() { return protoOf(make()); },
     set(t, k, v, r) { const o = make(); return writeTo(o, k, v, r === p ? o : r); },
     has(t, k) { return k in make(); },
-    defineProperty(t, k, d) { return Reflect.defineProperty(make(), k, d); },
-    deleteProperty(t, k) { return Reflect.deleteProperty(make(), k); },
-    getOwnPropertyDescriptor(t, k) { return Object.getOwnPropertyDescriptor(make(), k); },
+    defineProperty(t, k, d) {
+      if (!Reflect.defineProperty(make(), k, d)) return false;
+      copy(t, k);
+      return true;
+    },
+    deleteProperty(t, k) { return Reflect.deleteProperty(make(), k) && Reflect.deleteProperty(t, k); },
+    getOwnPropertyDescriptor(t, k) { return copy(t, k); },
     ownKeys() { return Reflect.ownKeys(make()); },
+    preventExtensions(t) {
+      const o = make();
+      if (!Reflect.preventExtensions(o)) return false;
+      for (const k of Reflect.ownKeys(o)) Reflect.defineProperty(t, k, Reflect.getOwnPropertyDescriptor(o, k));
+      return Reflect.setPrototypeOf(t, protoOf(o)) && Reflect.preventExtensions(t);
+    },
   });
   return p;
 };
@@ -2006,7 +2023,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
-  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
+  + 'style CSSStyleDeclaration;dom Attr NamedNodeMap DOMTokenList DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
   + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
@@ -2039,10 +2056,10 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
 // removes the proxy again. Form-associated classes get such a layer for
 // the `forms` chunk when they are created.
 const layers = [];
-// `only`: the names (between spaces) that load it.
+// `only`: the names (between spaces) that load it, none of which is below.
 function lazyLayer(upper, chunk, only) {
   const lower = protoOf(upper);
-  const missing = k => typeof k === 'string' && !(chunk in loaded) && (!only || only.includes(` ${k} `)) && !(k in lower);
+  const missing = k => typeof k === 'string' && !(chunk in loaded) && (only ? only.includes(` ${k} `) : !(k in lower));
   const layer = N.markLink(new Proxy(lower, {
     get(t, k, r) { if (missing(k)) { loadChunk(chunk); return r[k]; } return readFrom(t, k, r); },
     set(t, k, v, r) { if (missing(k)) { loadChunk(chunk); r[k] = v; return true; } return writeTo(t, k, v, r); },
@@ -2155,9 +2172,9 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
 {
   const lower = EventTarget.prototype;
   // What script finds above `Window.prototype`: the elements and frames that
-  // have names, nothing else (its traps are in the `win` chunk).
+  // have names, nothing else (its traps are in the `above` chunk).
   const properties = new Proxy(Object.create(lower, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } }),
-    new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
+    new Proxy({ __proto__: null }, { get(t, k) { loadChunk('above'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
   // (null: neither the name of a lazy global nor maybe of an element.)
   // (A digit starts the number of a frame.)
@@ -2235,6 +2252,7 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
     toLocaleLowerCase(l = undefined) { return II().caseMap(l, false, String(this)); },
   }, false);
 }
+lazyLayer(HTMLElement.prototype, 'style', ' style ');
 lazyLayer(Element.prototype, 'dom');
 lazyLayer(Document.prototype, 'dom');
 lazyLayer(Node.prototype, 'dom');

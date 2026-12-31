@@ -75,12 +75,6 @@ impl ServerUrl {
     pub fn port_allowed(&self) -> bool {
         matches!(self.port, 53 | 80 | 443) || self.port >= 1024
     }
-
-    pub fn resolve(&self) -> Vec<SocketAddr> {
-        let mut all = lumen_common::dns::resolve(&self.host, self.port).unwrap_or_default();
-        all.truncate(4);
-        all
-    }
 }
 
 static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
@@ -157,6 +151,12 @@ impl Writer {
                 self.socket.write_all(&sealed)
             }
         }
+    }
+}
+
+impl lumen_common::rtc::StreamWriter for Writer {
+    fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+        Writer::send(self, data)
     }
 }
 

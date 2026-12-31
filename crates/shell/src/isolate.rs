@@ -81,11 +81,19 @@ pub struct Decoders {
     pub pdf: Arc<Broker>,
 }
 
+#[cfg(windows)]
+static DECODERS: OnceLock<Decoders> = OnceLock::new();
+
+/// Those there are, if helpers are used.
+#[cfg(windows)]
+pub fn running() -> Option<&'static Decoders> {
+    DECODERS.get()
+}
+
 /// From now on `program` (Lumen itself) decodes, in helpers. No process
 /// starts before there is something to do.
 #[cfg(windows)]
 pub fn start(program: PathBuf) -> &'static Decoders {
-    static DECODERS: OnceLock<Decoders> = OnceLock::new();
     DECODERS.get_or_init(|| {
         let fallback = if forced() {
             Fallback::Never
@@ -116,11 +124,17 @@ pub fn start(program: PathBuf) -> &'static Decoders {
 /// The whole life of a helper process; `false` when this is the browser.
 #[cfg(windows)]
 pub fn run_helper(args: &[String]) -> bool {
-    broker::run_helper(args, |role, to| match role {
-        Role::Pictures => pictures(to),
-        Role::Webgl => lumen_gpu::serve(to),
-        Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
-        Role::Site => crate::site_processes::serve(to),
+    broker::run_helper(args, |role, to| {
+        // (A site's process has pages, not a decoder: it starts more.)
+        if role != Role::Site {
+            lumen_memory::start_helper();
+        }
+        match role {
+            Role::Pictures => pictures(to),
+            Role::Webgl => lumen_gpu::serve(to),
+            Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
+            Role::Site => crate::site_processes::serve(to),
+        }
     })
 }
 

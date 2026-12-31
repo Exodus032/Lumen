@@ -414,6 +414,8 @@ I.activationTo = ([navigationType, key, id, url, index, state]) => {
 {
 const { I, N } = this;
 I.loadChunk('perf');
+// (For `DOMRectReadOnly`.)
+I.loadChunk('dom');
 // What `PerformanceObserver` reports beyond the timeline: event timing (the
 // `win` chunk records it), the largest paint, layout shifts and long tasks
 // (`page/src/vitals.rs`).
