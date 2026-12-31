@@ -389,9 +389,22 @@ impl OwnFile<'_> {
                             if let Some(disk) = crate::code_cache::own_key(key) {
                                 crate::code_cache::store(disk, &bytes);
                             }
-                            remember_own(key, bytes);
+                            remember_own(key, bytes.clone());
+                            // (Read again its functions wait for their first call.)
+                            match read_bytecode(ctx, bytes) {
+                                Ok(read) => {
+                                    // SAFETY: owned here, and not used again.
+                                    unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), code) };
+                                    read
+                                }
+                                Err(_) => {
+                                    let _ = ctx.catch();
+                                    code
+                                }
+                            }
+                        } else {
+                            code
                         }
-                        code
                     }
                 };
                 if let Some((cache, doc)) = cache {
