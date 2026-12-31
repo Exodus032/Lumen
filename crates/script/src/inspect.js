@@ -109,7 +109,10 @@ I.toolsStart = () => {
     const now = Math.floor(N.now() / 1000);
     if (now !== second) { second = now; said = 0; }
     if (++said > MOST_PER_SECOND) return;
-    send({ method: 'Runtime.consoleAPICalled', params: { text: cut(text), values: args.filter(isObject).slice(0, 20).map(remote), place: place() } });
+    // (With a format the text is not simply its parts.)
+    const plain = !(typeof args[0] === 'string' && args[0].includes('%'));
+    const some = args.some(isObject) ? (plain ? args : args.filter(isObject)).slice(0, 20) : [];
+    send({ method: 'Runtime.consoleAPICalled', params: { text: cut(text), plain, values: some.map(v => typeof v === 'string' && plain ? { text: cut(v) } : remote(v)), place: place() } });
   };
   I.toolsCleared = () => send({ method: 'Runtime.consoleCleared', params: {} });
 };

@@ -580,7 +580,13 @@ const styles = (() => {
   }
   function select(now) {
     if (now.type !== 1) { none(); return; }
-    if (now !== node) { node = now; seen = ''; box.scrollTop = 0; drawStates(); }
+    if (now !== node) {
+      if (!node) computed.replaceChildren();
+      node = now;
+      seen = '';
+      box.scrollTop = 0;
+      drawStates();
+    }
     refresh();
   }
   // Something changed: look again soon, not at every picture of an animation.
@@ -648,7 +654,8 @@ const styles = (() => {
     const out = [];
     const add = blocks => { for (const b of [...blocks].reverse()) { const rule = drawRule(b); if (rule) out.push(rule); } };
     add(own);
-    for (const p of pseudos) { out.push(h('div', 'group', `Pseudo-element ::${p.name}`)); add(p.blocks); }
+    // (The browser has rules for `::backdrop` and others of every element.)
+    for (const p of pseudos.filter(p => p.blocks.some(b => b.rule.origin !== 'user-agent'))) { out.push(h('div', 'group', `Pseudo-element ::${p.name}`)); add(p.blocks); }
     for (const a of above) {
       const name = click(h('button', '', nameOf(a.node)), () => elements.reveal(node.s, a.node));
       const at = out.length;
@@ -678,7 +685,9 @@ const styles = (() => {
     const selector = h('span', '');
     if (rule) {
       const matching = new Set(found.matchingSelectors);
-      rule.selectorList.selectors.forEach((s, i) => selector.append(i ? ', ' : '', h('span', matching.has(i) ? '' : 'quiet', s.text)));
+      // (Of the browser's long lists only what is about this element.)
+      const named = rule.selectorList.selectors.map((s, i) => [s.text, matching.has(i)]).filter(([, is]) => id || is);
+      named.forEach(([text, is], i) => selector.append(i ? ', ' : '', h('span', is ? '' : 'quiet', text)));
       if (id) click(selector, () => edit(selector, rule.selectorList.text, {
         done: text => tell(node.s, 'CSS.setRuleSelector', { styleSheetId: id, range: rule.selectorRange, selector: text.trim() || rule.selectorList.text }).then(again),
         undone: again,
@@ -958,8 +967,8 @@ const consoles = views.console = (() => {
       if (p.values.length && e.times === 1) {
         e.values = p.values;
         const end = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
-        if (p.values.length === 1 && p.values[0].text === e.text) e.said.replaceChildren();
-        for (const v of p.values) e.said.append(value(from, v));
+        if (p.plain) e.said.replaceChildren();
+        for (const v of p.values) e.said.append(v.type ? value(from, v) : h('span', '', v.text), ' ');
         if (end) log.scrollTop = log.scrollHeight;
       }
       return;

@@ -109,11 +109,22 @@ use lumen_common::style::{
 /// Default canvas color when the root's used color scheme is dark.
 pub const DARK_CANVAS: Color = Color::rgb(0x12, 0x12, 0x12);
 
-/// Classic scrollbar track/thumb (light theme).
-const SCROLLBAR_TRACK: Color = Color::rgb(0xf1, 0xf1, 0xf1);
-const SCROLLBAR_THUMB: Color = Color::rgb(0xc1, 0xc1, 0xc1);
-/// Overlay scrollbar thumb (`overflow: auto`, see the module docs).
-const OVERLAY_THUMB: Color = Color::rgba(0x00, 0x00, 0x00, 0x55);
+/// Classic scrollbar track and thumb, and the overlay scrollbar's thumb
+/// (`overflow: auto`, see the module docs), by the box's used color scheme.
+fn scrollbar_colors(scheme: ColorScheme) -> [Color; 3] {
+    match scheme {
+        ColorScheme::Light => [
+            Color::rgb(0xf1, 0xf1, 0xf1),
+            Color::rgb(0xc1, 0xc1, 0xc1),
+            Color::rgba(0x00, 0x00, 0x00, 0x55),
+        ],
+        ColorScheme::Dark => [
+            Color::rgb(0x2c, 0x2c, 0x2c),
+            Color::rgb(0x9f, 0x9f, 0x9f),
+            Color::rgba(0xff, 0xff, 0xff, 0x55),
+        ],
+    }
+}
 /// Overlay scrollbar thickness.
 const OVERLAY_WIDTH: f32 = 8.0;
 
@@ -1198,6 +1209,7 @@ impl<'a> Builder<'a> {
         if f.style.scrollbar_width == ScrollbarWidth::None {
             return;
         }
+        let [track_color, thumb, overlay_thumb] = scrollbar_colors(f.style.color_scheme);
         let offset = self.tree.scroll.offset(node);
         let (gutter_v, gutter_h) = f.style.scrollbar_gutters();
         let (vbar, hbar) = (gutter_v > 0.0, gutter_h > 0.0);
@@ -1219,7 +1231,7 @@ impl<'a> Builder<'a> {
                             gutter_v,
                             (pad.height - gutter_h).max(0.0),
                         ),
-                        color: SCROLLBAR_TRACK,
+                        color: track_color,
                         radii: CornerRadii::ZERO,
                     },
                 );
@@ -1234,7 +1246,7 @@ impl<'a> Builder<'a> {
                             (pad.width - gutter_v).max(0.0),
                             gutter_h,
                         ),
-                        color: SCROLLBAR_TRACK,
+                        color: track_color,
                         radii: CornerRadii::ZERO,
                     },
                 );
@@ -1262,7 +1274,7 @@ impl<'a> Builder<'a> {
             } else {
                 0.0
             };
-            let color = if vbar { SCROLLBAR_THUMB } else { OVERLAY_THUMB };
+            let color = if vbar { thumb } else { overlay_thumb };
             self.emit(
                 clip,
                 DisplayItem::Rect {
@@ -1288,7 +1300,7 @@ impl<'a> Builder<'a> {
             } else {
                 0.0
             };
-            let color = if hbar { SCROLLBAR_THUMB } else { OVERLAY_THUMB };
+            let color = if hbar { thumb } else { overlay_thumb };
             self.emit(
                 clip,
                 DisplayItem::Rect {

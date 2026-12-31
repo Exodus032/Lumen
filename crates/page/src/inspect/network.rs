@@ -255,9 +255,14 @@ impl Following {
             // (A service worker or the browser answered.)
             let network = s.answered.is_some();
             let sent = s.sent;
+            // (Of a page asked about again: 304, with the body kept before.)
+            let status = match s.raw_status {
+                raw if raw != 0 && !s.cached => raw,
+                _ => status,
+            };
             let mut response = obj! {
                 "url": url.as_str(),
-                "status": if s.raw_status != 0 && !s.cached { s.raw_status } else { status },
+                "status": status,
                 "statusText": reason(status),
                 "headers": headers(list),
                 "mimeType": mime.as_str(),

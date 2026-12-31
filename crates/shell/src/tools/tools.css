@@ -52,6 +52,7 @@ input[type=checkbox]{width:12px;height:12px;accent-color:var(--accent)}
 .row:hover{background:color-mix(in srgb,var(--hover) 45%,transparent)}
 .row.on{background:var(--hover)}
 #tree:focus .row.on{background:var(--selection)}
+#tree:focus .row.on span{color:var(--text)}
 .twist{position:absolute;left:calc(var(--deep)*12px + 2px);top:2px;width:16px;height:16px;color:var(--muted)}
 .twist svg{width:12px;height:12px;margin:2px;transition:transform .12s}
 .open>.row>.twist svg{transform:rotate(90deg)}
@@ -118,8 +119,9 @@ button.from:hover{color:var(--text);text-decoration:underline}
 .entry.debug,.entry.ran{color:var(--muted)}
 .entry .times{align-self:flex-start;margin-top:2px;min-width:16px;height:16px;line-height:16px;padding:0 4px;border-radius:4px;background:var(--hover);color:var(--text);text-align:center;font-size:11px}
 .v-string{color:var(--string)}.v-number,.v-bigint,.v-boolean{color:var(--number)}.v-undefined,.v-null,.v-accessor{color:var(--muted)}.v-symbol,.v-function{color:var(--keyword)}.v-node{color:var(--tag)}
-.object{color:var(--text)}
-.object>button{display:inline-flex;text-align:left;font:inherit;gap:4px;max-width:100%}
+.object{color:var(--text);display:inline-block;max-width:100%;vertical-align:top}
+.object.open{display:block}
+.object>button{display:flex;text-align:left;font:inherit;gap:4px;max-width:100%}
 .object>button svg{width:12px;height:12px;margin:4px 0;color:var(--muted);transition:transform .12s}
 .object.open>button svg{transform:rotate(90deg)}
 .object .text{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
@@ -133,8 +135,8 @@ button.from:hover{color:var(--text);text-decoration:underline}
 #kinds{padding:4px 8px;border-bottom:1px solid var(--line);flex:none;overflow:hidden}
 #requests{flex:1;min-height:0;display:flex}
 #table{flex:1;min-width:0;display:flex;flex-direction:column}
-#rows{flex:1;overflow-y:scroll}
-.request{display:grid;grid-template-columns:minmax(120px,3fr) 64px 72px minmax(72px,1.2fr) 64px 64px minmax(80px,2fr);height:24px;line-height:24px;font-variant-numeric:tabular-nums}
+#rows{flex:1;overflow:hidden auto}
+.request{display:grid;grid-template-columns:minmax(120px,3fr) 64px 80px minmax(72px,1.2fr) 64px 64px minmax(80px,2fr);height:24px;line-height:24px;font-variant-numeric:tabular-nums}
 .request>span{padding:0 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .request>span:first-child{color:var(--text)}
 .request.head{border-bottom:1px solid var(--line);flex:none;padding-right:var(--bar-width,0)}
@@ -147,7 +149,7 @@ button.from:hover{color:var(--text);text-decoration:underline}
 .wave{position:relative}
 .wave i{position:absolute;top:8px;height:8px;min-width:2px;border-radius:2px;background:color-mix(in srgb,var(--muted) 55%,transparent)}
 .wave i+i{background:var(--accent)}
-@media (max-width:719px){.request{grid-template-columns:minmax(100px,3fr) 56px 64px 60px 60px minmax(64px,1.6fr)}.request>span:nth-child(4){display:none}}
+@media (max-width:719px){.request{grid-template-columns:minmax(100px,3fr) 56px 80px 60px 60px minmax(64px,1.6fr)}.request>span:nth-child(4){display:none}}
 .split #table{flex:0 0 38%;min-width:140px}
 .split .request{grid-template-columns:1fr 56px}
 .split .request>span:nth-child(n+3){display:none}

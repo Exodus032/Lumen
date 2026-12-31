@@ -133,7 +133,12 @@ impl DocState {
             rows.push(("Color", hex(style.color), Some(style.color)));
             let family = match style.font_family.first() {
                 Some(FontFamily::Named(name)) => name.to_string(),
-                Some(other) => format!("{other:?}").to_lowercase(),
+                Some(FontFamily::Serif) => "serif".to_owned(),
+                Some(FontFamily::SansSerif) => "sans-serif".to_owned(),
+                Some(FontFamily::Monospace) => "monospace".to_owned(),
+                Some(FontFamily::Cursive) => "cursive".to_owned(),
+                Some(FontFamily::Fantasy) => "fantasy".to_owned(),
+                Some(FontFamily::SystemUi) => "system-ui".to_owned(),
                 None => String::new(),
             };
             let px = |v: f32| format!("{}", (v * 100.0).round() / 100.0);
