@@ -5,8 +5,9 @@
  * Script made this of a Map, WeakRefs and a FinalizationRegistry: 400 bytes
  * and half of the time of making a node. Here an entry is a pointer that
  * either holds its object (a node of the document) or not (the entry goes with
- * the object, and `gone()` tells the number). An object knows its entry by its
- * properties for the number and the document, a proxy by JSProxyData.
+ * the object, and a job tells the numbers of those that went). An object knows
+ * its entry by its properties for the number and the document, a proxy by
+ * JSProxyData.
  */
 
 #define NODES_OF_PAGE 64
@@ -24,9 +25,15 @@ typedef struct JSNodeTable {
     uint32_t loose; /* entries that do not hold their object */
     uint32_t page_count;
     JSNodePage **pages; /* NULL where there is no entry */
-    uint32_t *gone;
+    uint32_t *gone; /* for `bury`, by a job that is on its way if `told` */
     uint32_t gone_count, gone_size;
+    bool told;
+    JSContext *ctx;
+    JSObject *object; /* the table itself, not counted */
+    JSValue bury;
 } JSNodeTable;
+
+static JSValue js_node_job(JSContext *ctx, int argc, JSValueConst *argv);
 
 static JSNodePage *node_page(JSNodeTable *t, uint32_t id)
 {
@@ -140,6 +147,12 @@ static no_inline void js_node_freed(JSRuntime *rt, JSObject *p)
             t->gone_size = n;
         }
         t->gone[t->gone_count++] = id;
+        /* (As for a FinalizationRegistry: not when all of it goes.) */
+        if (!t->told && !rt->in_free && JS_IsObject(t->bury) &&
+            !t->object->free_mark && !JS_GC_MARK(t->object)) {
+            JSValueConst table = JS_MKPTR(JS_TAG_OBJECT, t->object);
+            t->told = js_enqueue_job(t->ctx, js_node_job, 1, &table) == 0;
+        }
         return;
     }
 }
@@ -164,6 +177,9 @@ static void js_node_table_finalizer(JSRuntime *rt, JSValueConst val)
     }
     js_free_rt(rt, t->pages);
     js_free_rt(rt, t->gone);
+    JS_FreeValueRT(rt, t->bury);
+    if (t->ctx)
+        JS_FreeContext(t->ctx);
     JS_FreeAtomRT(rt, t->id_atom);
     JS_FreeAtomRT(rt, t->owner_atom);
     js_free_rt(rt, t);
@@ -176,6 +192,9 @@ static void js_node_table_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mar
 
     if (!t)
         return;
+    JS_MarkValue(rt, t->bury, mark_func);
+    if (t->ctx)
+        mark_func(rt, &t->ctx->header);
     for (i = 0; i < t->page_count; i++) {
         JSNodePage *g = t->pages[i];
         uint64_t held = g ? g->held : 0;
@@ -333,18 +352,27 @@ static JSValue js_node_loose(JSContext *ctx, JSValueConst this_val, int argc, JS
     return t ? js_uint32(t->loose) : JS_EXCEPTION;
 }
 
-/* gone(): the numbers whose wrappers died since the last call and that have
-   no new one; undefined for none */
-static JSValue js_node_gone(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+/* bury(f): `f(list)` is called with the numbers whose wrappers died and that
+   have no new one */
+static JSValue js_node_bury(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JSNodeTable *t = JS_GetOpaque2(ctx, this_val, JS_CLASS_NODE_TABLE);
-    uint32_t *gone, i, n = 0, count;
-    JSValue list;
 
     if (!t)
         return JS_EXCEPTION;
-    if (t->gone_count == 0)
-        return JS_UNDEFINED;
+    set_value(ctx, &t->bury, js_dup(argv[0]));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_node_job(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    JSNodeTable *t = JS_GetOpaque2(ctx, argv[0], JS_CLASS_NODE_TABLE);
+    uint32_t *gone, i, n = 0, count;
+    JSValue list, ret;
+
+    if (!t)
+        return JS_EXCEPTION;
+    t->told = false;
     /* (A collection while the array is made may add to them.) */
     gone = t->gone;
     count = t->gone_count;
@@ -359,7 +387,11 @@ static JSValue js_node_gone(JSContext *ctx, JSValueConst this_val, int argc, JSV
         }
     }
     js_free(ctx, gone);
-    return list;
+    if (JS_IsException(list))
+        return list;
+    ret = JS_Call(ctx, t->bury, JS_UNDEFINED, 1, vc(&list));
+    JS_FreeValue(ctx, list);
+    return ret;
 }
 
 /* event(object, key, state, name, getter): a new event object gets its state
@@ -414,7 +446,7 @@ static const JSCFunctionListEntry js_node_table_funcs[] = {
     JS_CFUNC_DEF("put", 3, js_node_put),
     JS_CFUNC_DEF("make", 3, js_node_make),
     JS_CFUNC_DEF("loose", 0, js_node_loose),
-    JS_CFUNC_DEF("gone", 0, js_node_gone),
+    JS_CFUNC_DEF("bury", 1, js_node_bury),
     JS_CFUNC_DEF("event", 5, js_node_event),
     JS_CFUNC_DEF("own", 2, js_node_own),
 };
@@ -439,6 +471,9 @@ JSValue JS_NewNodeTable(JSContext *ctx, uint32_t doc, JSValueConst id, JSValueCo
     if (!t)
         goto fail;
     t->doc = doc;
+    t->ctx = JS_DupContext(ctx);
+    t->object = JS_VALUE_GET_OBJ(obj);
+    t->bury = JS_UNDEFINED;
     t->id_atom = JS_ValueToAtom(ctx, id);
     t->owner_atom = JS_ValueToAtom(ctx, owner);
     list_add_tail(&t->link, &rt->node_tables);

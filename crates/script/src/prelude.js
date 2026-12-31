@@ -139,12 +139,14 @@ let epoch = 0;
 // changed.
 let labels = 0, classed = 0;
 // Nodes whose wrappers died.
-function bury(gone) {
+T.bury(gone => {
   if (!gone.length) return;
   N.unwrapped(gone);
-  if (I.ceGone) gone.forEach(I.ceGone);
-  if (I.mediaGone) gone.forEach(I.mediaGone);
-}
+  for (let i = 0; i < gone.length; i++) {
+    if (I.ceGone) I.ceGone(gone[i]);
+    if (I.mediaGone) I.mediaGone(gone[i]);
+  }
+});
 // One wrapper of each ring that lost nodes: `I.sweep` divides those.
 const splitTrees = new Set();
 function joinTrees(a, b) {
@@ -267,8 +269,6 @@ const guards = (type = 'beforeunload') => {
 I.hears = guards;
 I.sweep = () => {
   if (guards() !== guarded) N.guard(guarded = !guarded);
-  const dead = T.gone();
-  if (dead !== undefined) bury(dead);
   if (!sweepDirty) return;
   sweepDirty = false;
   const loose = [];
