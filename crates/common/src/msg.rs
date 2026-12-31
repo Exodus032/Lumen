@@ -892,6 +892,10 @@ pub enum EngineCommand {
     /// [`EngineEvent::PrintRequest`]: the document returns to the screen,
     /// `afterprint` fires and `window.print()` returns.
     PrintDone,
+    /// Of the developer tools that look at this tab.
+    Inspect(crate::inspect::InspectCommand),
+    /// This tab is those tools: something for their page.
+    Tools(crate::inspect::ToolsMessage),
     /// The tab closes: tell the page (`pagehide` & co.), drop everything and
     /// end the thread; the engine replies with [`EngineEvent::Exited`].
     Shutdown,
@@ -1361,6 +1365,10 @@ pub enum EngineEvent {
     /// `window.print()`: answer with [`EngineCommand::Print`] to print or
     /// [`EngineCommand::PrintDone`] to refuse (script waits for either).
     PrintRequest,
+    /// To the developer tools that look at this tab.
+    Inspect(crate::inspect::InspectEvent),
+    /// What the page of the developer tools wants.
+    Tools(crate::inspect::ToolsRequest),
     /// The pages of a print job ([`EngineCommand::Print`]); the engine
     /// waits for [`EngineCommand::PrintDone`].
     PrintJob(Box<PrintJob>),

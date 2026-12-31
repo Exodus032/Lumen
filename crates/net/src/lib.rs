@@ -190,7 +190,8 @@ impl Underway {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let keys = self.of.keys.lock();
-        keys.unwrap_or_else(PoisonError::into_inner).remove(self.key);
+        keys.unwrap_or_else(PoisonError::into_inner)
+            .remove(self.key);
         self.of.ended.notify_all();
     }
 }
@@ -515,12 +516,7 @@ impl NetFetcher {
 
     /// The cached response this request may see: to be used ([`Found::Fresh`]),
     /// or to ask the server about.
-    fn cached(
-        &self,
-        request: &Request,
-        walk: &mut Walk<'_>,
-        key: &str,
-    ) -> Result<Option<Found>> {
+    fn cached(&self, request: &Request, walk: &mut Walk<'_>, key: &str) -> Result<Option<Found>> {
         let mode = cache_mode(request);
         let found = match mode {
             CacheMode::NoStore | CacheMode::Reload => None,
@@ -583,7 +579,12 @@ impl NetFetcher {
             }
         }
         let stored = match found {
-            Some(Found::Fresh(hit)) => return Ok(hit),
+            Some(Found::Fresh(hit)) => {
+                if let Some(watch) = &request.watch {
+                    watch.0.cached();
+                }
+                return Ok(hit);
+            }
             Some(Found::Stale(hit)) => Some(hit),
             None => None,
         };
@@ -700,7 +701,13 @@ impl NetFetcher {
                 partition: &partition,
             };
             let (started, asked) = (Instant::now(), SystemTime::now());
+            if let Some(watch) = &request.watch {
+                watch.0.sent(&walk.url, walk.method, &exchange.headers);
+            }
             let mut hop = self.send(&exchange, buffered)?;
+            if let Some(watch) = &request.watch {
+                watch.0.answered(hop.status, &hop.headers, hop.protocol());
+            }
             let sent = exchange.headers;
             if with_cookies {
                 let context = walk.site_context();
@@ -1507,7 +1514,12 @@ impl NetFetcher {
     ) -> Result<()> {
         let key = Self::cache_key(request, &walk);
         let stored = match self.cached(request, &mut walk, &key)? {
-            Some(Found::Fresh(hit)) => return stream_buffered(hit, out),
+            Some(Found::Fresh(hit)) => {
+                if let Some(watch) = &request.watch {
+                    watch.0.cached();
+                }
+                return stream_buffered(hit, out);
+            }
             Some(Found::Stale(hit)) => Some(hit),
             None => None,
         };
@@ -2092,10 +2104,7 @@ impl NetFetcher {
         let started = Instant::now();
         let tls = self.tcp.quic_config(x.anonymous);
         // (A server that says nothing at all gets half the time.)
-        let deadlines = [
-            started + self.h3_timeout / 2,
-            started + self.h3_timeout,
-        ];
+        let deadlines = [started + self.h3_timeout / 2, started + self.h3_timeout];
         match h3_exchange(x, &alt, &self.tcp.quic, tls, deadlines) {
             Ok(hop) => {
                 self.alt_svc().worked(Instant::now());

@@ -1822,6 +1822,27 @@ pub trait ScriptContext {
         let _ = violation;
     }
 
+    /// The developer tools look at the document: tell them of what script
+    /// does ([`crate::msg::EngineEvent::Inspect`]).
+    fn inspect_start(&mut self) {}
+
+    /// One of their commands about script.
+    fn inspect(&mut self, json: &str) {
+        let _ = json;
+    }
+
+    /// They are gone.
+    fn inspect_stop(&mut self) {}
+
+    /// The document is the page of the developer tools: it gets the way to
+    /// the tab they look at ([`crate::msg::EngineEvent::Tools`]).
+    fn be_tools(&mut self) {}
+
+    /// For that page.
+    fn tools_messages(&mut self, messages: &[crate::inspect::ToolsMessage]) {
+        let _ = messages;
+    }
+
     /// Run a classic script. `url` is the script URL (inline: the document
     /// URL); `element` is the `<script>` element (`document.currentScript`),
     /// `None` for synthetic scripts.

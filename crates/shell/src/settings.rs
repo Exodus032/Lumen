@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use lumen_common::Url;
 use lumen_common::address::{Address, AddressField};
+use lumen_common::inspect::ToolsPlace;
 use lumen_common::net::Initiator;
 use lumen_common::prefs::Prefs;
 use lumen_common::security::{Sandbox, parse_origin};
@@ -317,6 +318,12 @@ pub struct Settings {
     /// The graphics card decodes large videos.
     pub hardware_video: bool,
 
+    // Developer tools (where the user last put them).
+    pub tools_place: ToolsPlace,
+    /// Their width at the right and height at the bottom, CSS px; 0: as suits.
+    pub tools_width: u16,
+    pub tools_height: u16,
+
     /// Keys this version does not know, in file order (forward compat).
     pub unknown: Vec<(String, String)>,
 }
@@ -351,6 +358,9 @@ impl Default for Settings {
             discard_after_minutes: 0,
             throttle_background: true,
             hardware_video: true,
+            tools_place: ToolsPlace::Right,
+            tools_width: 0,
+            tools_height: 0,
             unknown: Vec::new(),
         }
     }
@@ -459,6 +469,11 @@ impl Settings {
                 "hardware_video" => {
                     s.hardware_video = parse_bool(value).unwrap_or(defaults.hardware_video);
                 }
+                "tools_place" => {
+                    s.tools_place = ToolsPlace::parse(value).unwrap_or(defaults.tools_place);
+                }
+                "tools_width" => s.tools_width = value.parse().unwrap_or(0),
+                "tools_height" => s.tools_height = value.parse().unwrap_or(0),
                 "throttle_background" => {
                     s.throttle_background =
                         parse_bool(value).unwrap_or(defaults.throttle_background);
@@ -522,6 +537,9 @@ impl Settings {
         );
         put("throttle_background", b(self.throttle_background));
         put("hardware_video", b(self.hardware_video));
+        put("tools_place", self.tools_place.as_str());
+        put("tools_width", &self.tools_width.to_string());
+        put("tools_height", &self.tools_height.to_string());
         for (key, value) in &self.unknown {
             put(key, value);
         }
@@ -1216,6 +1234,9 @@ mod tests {
             discard_after_minutes: 0,
             throttle_background: false,
             hardware_video: false,
+            tools_place: ToolsPlace::Bottom,
+            tools_width: 640,
+            tools_height: 320,
             unknown: vec![("future_key".into(), "value\twith tab".into())],
         }
     }
