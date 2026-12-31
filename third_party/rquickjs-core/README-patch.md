@@ -20,6 +20,8 @@ Changes are marked `Lumen patch`.
   takes) turns lone surrogates into U+FFFD instead of failing: `'😀'.slice(0, 1)`
   as a node's text threw a `TypeError`. ASCII strings are copied from the
   engine's own characters, without a C string between.
+- `src/allocator/rust.rs`: a request whose size overflows gets null; the panic
+  could not leave the C code and ended the process.
 - `src/value/module.rs`: `Module::declare_without_source`, which passes the
   engine's `JS_EVAL_FLAG_STRIP_SOURCE`.
 - `src/value/module.rs`: `Module::from_value` and `Module::as_raw`, for modules

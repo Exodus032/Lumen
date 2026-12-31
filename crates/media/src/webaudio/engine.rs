@@ -1212,10 +1212,8 @@ impl WebAudioEngine {
             (rate as f64, (channels as usize).clamp(1, MAX_CHANNELS))
         });
         let (tx, rx) = channel();
-        std::thread::Builder::new()
-            .name("lumen-webaudio".to_owned())
-            .spawn(move || run_engine(rx, device_rate, device_channels))
-            .expect("spawn web audio thread");
+        let run = move || run_engine(rx, device_rate, device_channels);
+        lumen_memory::spawn("lumen-webaudio", None, run).expect("spawn web audio thread");
         WebAudioEngine {
             tx,
             device_rate,

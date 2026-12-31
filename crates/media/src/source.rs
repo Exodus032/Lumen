@@ -152,6 +152,10 @@ pub struct RangeLoader {
     ranges: Option<bool>,
     total: Option<u64>,
     held: usize,
+    /// Up to where bytes were dropped, and whether some of them were wanted
+    /// again: a film that loops.
+    dropped: u64,
+    again: bool,
     fetched: u64,
     /// The last [`ByteSource::probe`]: offset and bytes.
     probed: (u64, Vec<u8>),
@@ -182,6 +186,8 @@ impl RangeLoader {
             ranges: None,
             total: None,
             held: 0,
+            dropped: 0,
+            again: false,
             fetched: 0,
             probed: (0, Vec::new()),
         }
@@ -195,6 +201,11 @@ impl RangeLoader {
         Ok(self.total)
     }
 
+    /// Whether reading further on does not fetch what is in between.
+    pub fn jumps(&self) -> bool {
+        self.ranges == Some(true)
+    }
+
     /// Bytes actually transferred so far.
     pub fn fetched_bytes(&self) -> u64 {
         self.fetched
@@ -203,6 +214,7 @@ impl RangeLoader {
     /// Read `len` bytes at `offset`. Short only at end of resource.
     pub fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         let end = offset.saturating_add(len as u64);
+        self.again |= offset < self.dropped;
         // Lengths stated in a file may be anything; what is there is not.
         let present = self
             .total
@@ -484,9 +496,13 @@ impl RangeLoader {
         }
     }
 
-    /// A file that stays, because its server cannot give parts of it again.
+    /// A file that stays, because its server cannot give parts of it again,
+    /// or because it is short and played again and again.
     fn whole(&self) -> bool {
-        self.ranges == Some(false) && self.total.is_none_or(|total| total <= WHOLE_LIMIT)
+        match self.ranges {
+            Some(false) => self.total.is_none_or(|total| total <= WHOLE_LIMIT),
+            _ => self.again && self.total.is_some_and(|total| total <= MAX_HELD as u64),
+        }
     }
 
     /// Nothing is read for now: requests that have waited for long give
@@ -506,6 +522,7 @@ impl RangeLoader {
             if piece.key() + piece.get().len() as u64 > offset {
                 break;
             }
+            self.dropped = piece.key() + piece.get().len() as u64;
             self.held -= piece.remove().len();
         }
     }
@@ -741,6 +758,26 @@ mod tests {
             assert_eq!(loader.read(at, 9).unwrap(), data[at as usize..][..9]);
             loader.drop_before(at);
             assert!(loader.held <= MAX_HELD);
+        }
+    }
+
+    /// Playing through it once keeps nothing, looping keeps a short one; a
+    /// long one is fetched each time.
+    #[test]
+    fn a_short_file_that_loops_is_fetched_no_third_time() {
+        for (len, kept) in [(5u64 << 20, true), (20 << 20, false)] {
+            let (mut loader, _) = loader(bytes(len), true);
+            let mut fetched = Vec::new();
+            for _ in 0..4 {
+                for at in (0..len).step_by(1 << 20) {
+                    loader.read(at, 1 << 20).unwrap();
+                    loader.drop_before(at + (1 << 20));
+                }
+                fetched.push(loader.fetched_bytes());
+            }
+            assert_eq!(fetched[0], len);
+            assert_eq!(fetched[1], 2 * len);
+            assert_eq!(fetched[3] == fetched[1], kept, "{fetched:?}");
         }
     }
 

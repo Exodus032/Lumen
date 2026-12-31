@@ -1187,6 +1187,8 @@ pub enum EngineEvent {
     PlaceWindow(WindowPlace),
     /// The discarded engine's window is known to others.
     Asleep(SleepingWindow),
+    /// The page ended because there was no memory for it.
+    OutOfMemory,
     /// Hovered link target (for the status bubble); `None` when leaving a link.
     LinkHovered(Option<Url>),
     CursorChanged(Cursor),

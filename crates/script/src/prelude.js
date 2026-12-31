@@ -1725,15 +1725,32 @@ const lazyWin = () => { loadChunk('win'); return I; };
 // The receiver matters when the proxy is a prototype (`Object.create(console)`
 // then `obj.log = wrapper` must define on `obj`, not on the real console).
 const lazyObject = make => {
+  // A proxy may only call fixed what is fixed on its target too: the target
+  // gets a copy of such properties, and of all once nothing may be added.
+  const copy = (t, k) => {
+    const d = Reflect.getOwnPropertyDescriptor(make(), k);
+    if (d && (!d.configurable || !Reflect.isExtensible(t))) Reflect.defineProperty(t, k, d);
+    return d;
+  };
   const p = new Proxy({}, {
     get(t, k, r) { const o = make(); return readFrom(o, k, r === p ? o : r); },
     getPrototypeOf() { return protoOf(make()); },
     set(t, k, v, r) { const o = make(); return writeTo(o, k, v, r === p ? o : r); },
     has(t, k) { return k in make(); },
-    defineProperty(t, k, d) { return Reflect.defineProperty(make(), k, d); },
-    deleteProperty(t, k) { return Reflect.deleteProperty(make(), k); },
-    getOwnPropertyDescriptor(t, k) { return Object.getOwnPropertyDescriptor(make(), k); },
+    defineProperty(t, k, d) {
+      if (!Reflect.defineProperty(make(), k, d)) return false;
+      copy(t, k);
+      return true;
+    },
+    deleteProperty(t, k) { return Reflect.deleteProperty(make(), k) && Reflect.deleteProperty(t, k); },
+    getOwnPropertyDescriptor(t, k) { return copy(t, k); },
     ownKeys() { return Reflect.ownKeys(make()); },
+    preventExtensions(t) {
+      const o = make();
+      if (!Reflect.preventExtensions(o)) return false;
+      for (const k of Reflect.ownKeys(o)) Reflect.defineProperty(t, k, Reflect.getOwnPropertyDescriptor(o, k));
+      return Reflect.setPrototypeOf(t, protoOf(o)) && Reflect.preventExtensions(t);
+    },
   });
   return p;
 };

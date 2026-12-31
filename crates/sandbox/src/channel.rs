@@ -24,7 +24,7 @@ const MAX_WINDOW: usize = 4 << 20;
 
 /// The largest window a helper gets to put a picture straight into
 /// ([`Answerer::room`]): the largest picture.
-const MAX_ROOM: usize = 128 << 20;
+pub(crate) const MAX_ROOM: usize = 128 << 20;
 
 /// Smallest step of a window's size: the next picture, a little larger, has
 /// room as well.
@@ -119,19 +119,21 @@ impl Asker {
         }
     }
 
-    /// The question is `fields`, then `data`. `give` lets the helper use a
-    /// block of memory.
+    /// The question is `fields`, then `data`. `make` gives a
+    /// block of memory to both, and its name in the helper.
     pub(crate) fn ask(
         &mut self,
         tag: u8,
         fields: &[u8],
         data: &[u8],
-        give: impl Fn(&Section) -> io::Result<u64>,
+        make: impl Fn(usize) -> io::Result<(Section, u64)>,
     ) -> io::Result<Answer> {
         if self.waiting != 0 || !self.ready.is_empty() {
             return Err(broken("pixels not fetched"));
         }
-        self.pipes.send(tag, fields, data)?;
+        // (It was gone before this question.)
+        let gone = |e| io::Error::new(io::ErrorKind::NotConnected, e);
+        self.pipes.send(tag, fields, data).map_err(gone)?;
         let (tag, mut body) = loop {
             let (tag, body) = self.pipes.receive(MAX_ANSWER + 16)?;
             if tag != ROOM {
@@ -140,7 +142,7 @@ impl Asker {
             let wanted = Reader::new(&body).u64().ok();
             let wanted = wanted.and_then(|len| usize::try_from(len).ok());
             let wanted = wanted.filter(|len| (self.window_len() + 1..=MAX_ROOM).contains(len));
-            self.open_window(wanted.ok_or(broken("no such room"))?, &give)?;
+            self.open_window(wanted.ok_or(broken("no such room"))?, &make)?;
         };
         let lengths = body.split_off(body.len().checked_sub(16).ok_or(broken("no length"))?);
         let mut lengths = Reader::new(&lengths);
@@ -166,14 +168,14 @@ impl Asker {
     fn open_window(
         &mut self,
         len: usize,
-        give: impl Fn(&Section) -> io::Result<u64>,
+        make: impl Fn(usize) -> io::Result<(Section, u64)>,
     ) -> io::Result<()> {
         // (The old one goes first.)
         self.window = None;
         let len = len.next_multiple_of(WINDOW_STEP);
-        let window = Section::new(len)?;
+        let (window, there) = make(len)?;
         let mut body = [0; 16];
-        body[..8].copy_from_slice(&give(&window)?.to_le_bytes());
+        body[..8].copy_from_slice(&there.to_le_bytes());
         body[8..].copy_from_slice(&(len as u64).to_le_bytes());
         self.pipes.send(WINDOW, &body, &[])?;
         self.window = Some(window);
@@ -181,26 +183,26 @@ impl Asker {
     }
 
     /// The next `len` bytes of the last answer's pixels, into `out` (what it
-    /// held is gone). `give` lets the helper use a block of memory.
+    /// held is gone). `make` gives a block of memory.
     pub(crate) fn pixels(
         &mut self,
         len: usize,
         out: &mut Vec<u8>,
-        give: impl Fn(&Section) -> io::Result<u64>,
+        make: impl Fn(usize) -> io::Result<(Section, u64)>,
     ) -> io::Result<()> {
         out.clear();
         out.reserve_exact(len);
-        self.parts(len, give, |window, part| window.append_to(part, out))
+        self.parts(len, make, |window, part| window.append_to(part, out))
     }
 
     /// The next pixels of the last answer: as many as `out` has room for.
     pub(crate) fn pixels_to(
         &mut self,
         out: &mut [u8],
-        give: impl Fn(&Section) -> io::Result<u64>,
+        make: impl Fn(usize) -> io::Result<(Section, u64)>,
     ) -> io::Result<()> {
         let mut at = 0;
-        self.parts(out.len(), give, |window, part| {
+        self.parts(out.len(), make, |window, part| {
             let to = at..at + part.len();
             at = to.end;
             window.copy_to(part, &mut out[to]);
@@ -211,7 +213,7 @@ impl Asker {
     fn parts(
         &mut self,
         mut len: usize,
-        give: impl Fn(&Section) -> io::Result<u64>,
+        make: impl Fn(usize) -> io::Result<(Section, u64)>,
         mut take: impl FnMut(&Section, Range<usize>),
     ) -> io::Result<()> {
         if len > self.waiting.saturating_add(self.ready.len()) {
@@ -219,7 +221,7 @@ impl Asker {
         }
         while len > 0 {
             if self.ready.is_empty() {
-                self.next_part(&give)?;
+                self.next_part(&make)?;
             }
             let start = self.ready.start;
             let part = start..start + len.min(self.ready.len());
@@ -232,10 +234,10 @@ impl Asker {
         Ok(())
     }
 
-    fn next_part(&mut self, give: impl Fn(&Section) -> io::Result<u64>) -> io::Result<()> {
+    fn next_part(&mut self, make: impl Fn(usize) -> io::Result<(Section, u64)>) -> io::Result<()> {
         let wanted = self.waiting.min(MAX_WINDOW);
         if self.window_len() < wanted {
-            self.open_window(wanted, give)?;
+            self.open_window(wanted, make)?;
         } else {
             self.pipes.send(MORE, &[], &[])?;
         }
@@ -385,8 +387,10 @@ mod tests {
     }
 
     /// Both ends live in this process: the "helper" gets a duplicate.
-    fn give(section: &Section) -> io::Result<u64> {
-        section.give(None)
+    fn give(len: usize) -> io::Result<(Section, u64)> {
+        let section = Section::new(len)?;
+        let there = section.give(None)?;
+        Ok((section, there))
     }
 
     fn pattern(len: usize) -> Vec<u8> {

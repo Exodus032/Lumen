@@ -63,7 +63,7 @@ pub struct Footprint {
     asked: Option<Instant>,
     /// Tests put theirs here.
     look: fn() -> Memory,
-    /// Private bytes of the browser.
+    /// Private bytes of the browser, and of the processes with its pages.
     used: fn() -> Option<u64>,
 }
 
@@ -74,7 +74,7 @@ impl Footprint {
             looked: None,
             asked: None,
             look: crate::sys::memory,
-            used: crate::sys::process_private_bytes,
+            used: crate::sys::pages_private_bytes,
         }
     }
 
@@ -94,6 +94,9 @@ impl Footprint {
             _ => {
                 let memory = (self.look)();
                 self.looked = Some((now, memory));
+                if memory.is_short() {
+                    lumen_memory::press();
+                }
                 memory
             }
         }

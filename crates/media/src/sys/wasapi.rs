@@ -31,6 +31,11 @@ pub fn enable_sound() {
     AUDIBLE.store(true, Ordering::Relaxed);
 }
 
+/// Whether [`enable_sound`] was called.
+pub fn is_audible() -> bool {
+    AUDIBLE.load(Ordering::Relaxed)
+}
+
 /// Sample rate of the default render endpoint's shared-mode mix format
 /// (`None` when there is no output device, e.g. on a build server).
 pub fn device_format() -> Option<(u32, u16)> {

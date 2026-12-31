@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use crate::channel::{Answer, Answerer, Asker, MAX_QUESTION};
-use crate::sys::{self, Contained, Limits};
+use crate::channel::{Answer, Answerer, Asker, MAX_QUESTION, MAX_ROOM};
+use crate::sys::{self, Contained, Limits, Section};
 use crate::{Failure, HELPER_ARG, Role};
 
 /// An idle helper stays this long.
@@ -151,10 +151,71 @@ impl Helper {
     }
 }
 
+/// Gives a process without rights conversations with helpers that the browser
+/// started ([`Broker::lent`]).
+pub trait Lender: Send + Sync {
+    /// A new one: its number, and both pipes.
+    fn converse(&self, role: Role) -> Option<(u64, [u64; 2])>;
+    /// Memory for it: its name here, and in the helper.
+    fn memory(&self, number: u64, len: usize) -> Option<(u64, u64)>;
+    /// It is over.
+    fn close(&self, number: u64);
+}
+
+/// A conversation that somebody else holds the helper of.
+struct Loan {
+    lender: Arc<dyn Lender>,
+    number: u64,
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.lender.close(self.number);
+    }
+}
+
+/// Who is at the other end.
+enum Partner {
+    Own(Arc<Helper>),
+    Lent(Loan),
+}
+
+impl Partner {
+    /// Memory for both sides, and its name over there.
+    fn window(&self, len: usize) -> io::Result<(Section, u64)> {
+        match self {
+            Partner::Own(helper) => {
+                let section = Section::new(len)?;
+                let there = section.give(Some(&helper.process.process))?;
+                Ok((section, there))
+            }
+            Partner::Lent(loan) => {
+                let made = loan.lender.memory(loan.number, len);
+                let (here, there) = made.ok_or(io::ErrorKind::OutOfMemory)?;
+                Ok((sys::given_section(here, len)?, there))
+            }
+        }
+    }
+
+    fn is_usable(&self) -> bool {
+        match self {
+            Partner::Own(helper) => helper.is_usable(),
+            Partner::Lent(_) => true,
+        }
+    }
+
+    fn end(&self) {
+        // (A process without rights ends nobody: the browser looks itself.)
+        if let Partner::Own(helper) = self {
+            helper.process.end();
+        }
+    }
+}
+
 /// One conversation. Dropping it ends the thread at the other end.
 pub struct Session {
     asker: Asker,
-    helper: Arc<Helper>,
+    partner: Partner,
     id: u64,
     guilty: bool,
 }
@@ -162,19 +223,26 @@ pub struct Session {
 impl Session {
     fn timed<T>(
         &mut self,
-        run: impl FnOnce(&mut Asker, &Helper) -> io::Result<T>,
+        run: impl FnOnce(&mut Asker, &Partner) -> io::Result<T>,
     ) -> Result<T, Failure> {
-        if self.helper.process.ended() {
-            return Err(Failure::Lost);
+        if let Partner::Own(helper) = &self.partner {
+            if helper.process.ended() {
+                return Err(Failure::Lost);
+            }
+            lock(&helper.asked).push((self.id, helper.looks.load(Ordering::Relaxed)));
         }
-        lock(&self.helper.asked).push((self.id, self.helper.looks.load(Ordering::Relaxed)));
-        let result = run(&mut self.asker, &self.helper);
-        lock(&self.helper.asked).retain(|(id, _)| *id != self.id);
+        let result = run(&mut self.asker, &self.partner);
+        if let Partner::Own(helper) = &self.partner {
+            lock(&helper.asked).retain(|(id, _)| *id != self.id);
+            if result.is_err() {
+                helper.broken.store(true, Ordering::Release);
+            }
+        }
         result.map_err(|e| {
-            self.guilty = true;
-            self.helper.broken.store(true, Ordering::Release);
+            let lent = matches!(self.partner, Partner::Lent(_));
+            self.guilty = !lent || e.kind() != io::ErrorKind::NotConnected;
             if e.kind() == io::ErrorKind::InvalidData {
-                self.helper.process.end();
+                self.partner.end();
             }
             Failure::Lost
         })
@@ -185,35 +253,25 @@ impl Session {
         if fields.len().saturating_add(data.len()) > MAX_QUESTION {
             return Err(Failure::Unavailable);
         }
-        self.timed(|asker, helper| {
-            asker.ask(tag, fields, data, |section| {
-                section.give(Some(&helper.process.process))
-            })
-        })
+        self.timed(|asker, partner| asker.ask(tag, fields, data, |len| partner.window(len)))
     }
 
     /// The next `len` bytes of the last answer's pixels, into `out`. All of
     /// them have to be fetched before the next question; the caller has
     /// checked [`Answer::pixels`] against what the answer's fields say.
     pub fn pixels(&mut self, len: usize, out: &mut Vec<u8>) -> Result<(), Failure> {
-        self.timed(|asker, helper| {
-            asker.pixels(len, out, |section| {
-                section.give(Some(&helper.process.process))
-            })
-        })
+        self.timed(|asker, partner| asker.pixels(len, out, |len| partner.window(len)))
     }
 
     /// The next pixels of the last answer: as many as `out` has room for.
     pub fn pixels_to(&mut self, out: &mut [u8]) -> Result<(), Failure> {
-        self.timed(|asker, helper| {
-            asker.pixels_to(out, |section| section.give(Some(&helper.process.process)))
-        })
+        self.timed(|asker, partner| asker.pixels_to(out, |len| partner.window(len)))
     }
 
     /// The helper sent something that makes no sense: end it.
     pub fn distrust(&mut self) -> Failure {
         self.guilty = true;
-        self.helper.process.end();
+        self.partner.end();
         Failure::Lost
     }
 
@@ -221,6 +279,22 @@ impl Session {
     /// conversation (or at the same moment), not before it.
     pub fn guilty(&self) -> bool {
         self.guilty
+    }
+}
+
+/// A conversation that a process for a site has with a helper; the helper is
+/// in use as long as this is there.
+pub struct Lending(Arc<Helper>);
+
+impl Lending {
+    /// Memory for both: its name in the process of `to`, and in the helper.
+    pub fn memory(&self, to: &crate::partner::Partner, len: usize) -> io::Result<(u64, u64)> {
+        if len > MAX_ROOM {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let section = Section::new(len)?;
+        let here = section.give(Some(to.process()))?;
+        Ok((here, section.give(Some(&self.0.process.process))?))
     }
 }
 
@@ -267,6 +341,8 @@ pub struct Broker {
     /// who asks again after a crash. So a crash counts against what caused it.
     turn: RwLock<()>,
     starts: AtomicU64,
+    /// The browser has the helpers, not this process.
+    lender: Option<Arc<dyn Lender>>,
 }
 
 impl Broker {
@@ -286,12 +362,87 @@ impl Broker {
             state: Mutex::default(),
             turn: RwLock::default(),
             starts: AtomicU64::new(0),
+            lender: None,
         })
+    }
+
+    /// For a process that starts none itself: `lender` has them.
+    pub fn lent(role: Role, lender: Arc<dyn Lender>) -> Arc<Broker> {
+        Arc::new(Broker {
+            program: PathBuf::new(),
+            role,
+            fallback: Fallback::Never,
+            on_failure: |_, _, _| {},
+            given_up: AtomicBool::new(false),
+            state: Mutex::default(),
+            turn: RwLock::default(),
+            starts: AtomicU64::new(0),
+            lender: Some(lender),
+        })
+    }
+
+    /// The helper, a new one if there is none.
+    fn helper(self: &Arc<Broker>, state: &mut State) -> Result<Arc<Helper>, Failure> {
+        if let Some(helper) = &state.helper
+            && helper.is_usable()
+        {
+            return Ok(helper.clone());
+        }
+        state.idle.clear();
+        let program = sys::where_now(&self.program);
+        let helper = Helper::start(&program, self.role, MEMORY).map_err(|e| {
+            let here = self.fallback == Fallback::Here && self.starts() == 0;
+            self.given_up.store(here, Ordering::Release);
+            (self.on_failure)(self.role, here, &e);
+            Failure::Unavailable
+        })?;
+        let helper = Arc::new(helper);
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        if state.helper.replace(helper.clone()).is_none() {
+            keep(Arc::downgrade(self));
+        }
+        Ok(helper)
+    }
+
+    /// A new conversation for the process `to`, and the names of its pipes
+    /// there.
+    pub fn lend(
+        self: &Arc<Broker>,
+        to: &crate::partner::Partner,
+    ) -> Result<(Lending, [u64; 2]), Failure> {
+        let mut state = lock(&self.state);
+        state.used = Some(Instant::now());
+        for _ in 0..2 {
+            let helper = self.helper(&mut state)?;
+            let given = helper.pipes().and_then(|(rx, tx)| {
+                let rx = sys::give_pipe(rx, to.process())?;
+                Ok([rx, sys::give_pipe(tx, to.process())?])
+            });
+            if let Ok(pipes) = given {
+                return Ok((Lending(helper), pipes));
+            }
+            helper.process.end();
+            state.helper = None;
+        }
+        Err(Failure::Unavailable)
     }
 
     /// A new conversation, in a new helper if there is none.
     pub fn session(self: &Arc<Broker>) -> Result<Session, Failure> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
+        let session = |asker, partner| Session {
+            asker,
+            partner,
+            guilty: false,
+            id: COUNT.fetch_add(1, Ordering::Relaxed),
+        };
+        if let Some(lender) = &self.lender {
+            let lent = lender.converse(self.role);
+            let (number, [rx, tx]) = lent.ok_or(Failure::Unavailable)?;
+            let asker = Asker::new(sys::given_pipe(rx), sys::given_pipe(tx));
+            let lender = Arc::clone(lender);
+            return Ok(session(asker, Partner::Lent(Loan { lender, number })));
+        }
         let mut state = lock(&self.state);
         if self.given_up() {
             return Err(Failure::Unavailable);
@@ -299,32 +450,9 @@ impl Broker {
         state.used = Some(Instant::now());
         // (Twice: the helper may have ended a moment ago.)
         for _ in 0..2 {
-            let helper = match &state.helper {
-                Some(helper) if helper.is_usable() => helper.clone(),
-                _ => {
-                    state.idle.clear();
-                    let helper =
-                        Helper::start(&sys::where_now(&self.program), self.role, MEMORY).map_err(|e| {
-                            let here = self.fallback == Fallback::Here && self.starts() == 0;
-                            self.given_up.store(here, Ordering::Release);
-                            (self.on_failure)(self.role, here, &e);
-                            Failure::Unavailable
-                        })?;
-                    let helper = Arc::new(helper);
-                    self.starts.fetch_add(1, Ordering::Relaxed);
-                    if state.helper.replace(helper.clone()).is_none() {
-                        keep(Arc::downgrade(self));
-                    }
-                    helper
-                }
-            };
+            let helper = self.helper(&mut state)?;
             if let Ok(asker) = helper.converse() {
-                return Ok(Session {
-                    asker,
-                    helper,
-                    guilty: false,
-                    id: COUNT.fetch_add(1, Ordering::Relaxed),
-                });
+                return Ok(session(asker, Partner::Own(helper)));
             }
             helper.process.end();
             state.helper = None;
@@ -338,7 +466,7 @@ impl Broker {
     ) -> Result<T, Failure> {
         let kept = lock(&self.state).idle.pop();
         let mut session = match kept {
-            Some(session) if session.helper.is_usable() => session,
+            Some(session) if session.partner.is_usable() => session,
             _ => self.session()?,
         };
         let result = run(&mut session)?;
@@ -346,10 +474,9 @@ impl Broker {
         state.used = Some(Instant::now());
         if state.idle.len() < KEPT_SESSIONS
             && state.memory() + session.asker.window_len() <= KEPT_MEMORY
-            && state
-                .helper
-                .as_ref()
-                .is_some_and(|h| Arc::ptr_eq(h, &session.helper))
+            && state.helper.as_ref().is_some_and(
+                |h| matches!(&session.partner, Partner::Own(own) if Arc::ptr_eq(h, own)),
+            )
         {
             state.idle.push(session);
         }

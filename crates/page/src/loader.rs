@@ -590,6 +590,7 @@ impl Loader {
                 .name("lumen-fetch".to_owned())
                 .stack_size(FETCH_STACK_SIZE)
                 .spawn(move || {
+                    let _expendable = lumen_memory::expendable();
                     if let Ok(job) = job_rx.recv() {
                         work(job, &queue, &tx, &wake);
                     }

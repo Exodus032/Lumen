@@ -10,12 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_common::rtc::{
-    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Peer, Result, RtcError,
+    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Net, Peer, Result, RtcError,
     SdpKind, Shown, SourceInfo, TrackChange, Transceiver as Info, TransceiverInit, Which,
 };
 use lumen_common::tracks::Track;
 
-use crate::Tunnel;
 use crate::agent::{self, Command, Handle};
 use crate::candidate::Remote;
 use crate::cert::{Certificate, DEFAULT_LIFETIME, Fingerprint};
@@ -95,7 +94,7 @@ pub(crate) struct Session {
     config: Configuration,
     cert: Arc<Certificate>,
     waker: Waker,
-    tunnel: Option<Tunnel>,
+    net: Arc<dyn Net>,
     id: u64,
     version: u64,
     signaling: Signaling,
@@ -146,14 +145,14 @@ impl Session {
         config: Configuration,
         cert: Option<Arc<Certificate>>,
         waker: Waker,
-        tunnel: Option<Tunnel>,
+        net: Arc<dyn Net>,
     ) -> Session {
         let id = u64::from_be_bytes(random_array());
         Session {
             config,
             cert: cert.unwrap_or_else(|| Arc::new(Certificate::generate(DEFAULT_LIFETIME))),
             waker,
-            tunnel,
+            net,
             id: id >> 1,
             version: 1,
             signaling: Signaling::Stable,
@@ -617,7 +616,7 @@ impl Session {
                     shown,
                     cert: Arc::clone(&self.cert),
                     waker: self.waker.clone(),
-                    tunnel: self.tunnel.clone(),
+                    net: Arc::clone(&self.net),
                     backlog: Arc::clone(&self.backlog),
                 }));
             }

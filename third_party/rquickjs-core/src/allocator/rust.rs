@@ -38,7 +38,10 @@ unsafe impl Allocator for RustAllocator {
             return ptr::null_mut();
         }
 
-        let total_size = count.checked_mul(size).expect("overflow");
+        // Lumen patch: (a panic could not leave the C code.)
+        let Some(total_size) = count.checked_mul(size) else {
+            return ptr::null_mut();
+        };
         let total_size = round_size(total_size);
 
         let alloc_size = HEADER_SIZE + total_size;

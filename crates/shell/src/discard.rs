@@ -111,6 +111,16 @@ pub fn tabs_to_discard(tabs: &[TabActivity], now: Instant, rules: &Rules) -> Vec
     discard
 }
 
+/// The background tabs nobody used for longest (one, and those it holds on
+/// to), and when one of them was.
+pub fn longest_unused(tabs: &[TabActivity]) -> Option<(Instant, Vec<TabId>)> {
+    let tabs = together(tabs);
+    let spare = tabs.iter().filter(|t| t.live && !t.visible && !t.needed);
+    let oldest = spare.min_by_key(|t| t.last_used)?;
+    let family = tabs.iter().filter(|t| t.live && t.family == oldest.family);
+    Some((oldest.last_used, family.map(|t| t.id).collect()))
+}
+
 /// The tabs as active as the most active one of their family.
 fn together(tabs: &[TabActivity]) -> Vec<TabActivity> {
     let share = |t: &TabActivity| {
@@ -204,6 +214,28 @@ mod tests {
         tabs[2].hidden_since = None;
         let gone = tabs_to_discard(&tabs, now, 3, HIDDEN_TIMEOUT);
         assert_eq!(gone, [TabId(1), TabId(2)]);
+    }
+
+    #[test]
+    fn the_longest_unused_family_goes_first() {
+        let now = Instant::now() + Duration::from_secs(86_400);
+        let mut tabs = [
+            tab(1, true, true, 0, None, now),
+            tab(2, true, false, 900, Some(900), now),
+            tab(3, true, false, 500, Some(500), now),
+            tab(4, true, false, 400, Some(400), now),
+            tab(5, false, false, 5000, Some(5000), now),
+            tab(6, true, false, 5000, Some(5000), now),
+        ];
+        tabs[5].needed = true;
+        let ids = |tabs: &[TabActivity]| longest_unused(tabs).map(|(_, ids)| ids);
+        assert_eq!(ids(&tabs), Some(vec![TabId(2)]));
+        // A page as recent as the window it opened.
+        tabs[1].family = 4;
+        assert_eq!(ids(&tabs), Some(vec![TabId(3)]));
+        tabs[2].live = false;
+        assert_eq!(ids(&tabs), Some(vec![TabId(2), TabId(4)]));
+        assert_eq!(ids(&tabs[..1]), None);
     }
 
     #[test]

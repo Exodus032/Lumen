@@ -54,7 +54,8 @@ fn details_of_a_group_close_each_other() {
         page.run(&format!("b.open = true; {open}")),
         "true,true,true"
     );
-    assert_eq!(page.run(open), "false,true,true", "in the next task");
+    let later = format!("await new Promise(r => setTimeout(r, 0)); {open}");
+    assert_eq!(page.run(&later), "false,true,true", "in the next task");
     page.close();
 }
 

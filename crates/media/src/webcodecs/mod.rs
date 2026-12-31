@@ -153,9 +153,7 @@ impl CodecService for Codecs {
             slots: Arc::clone(&slots),
             stop: Arc::clone(&stop),
         };
-        std::thread::Builder::new()
-            .name("lumen-webcodecs".to_owned())
-            .spawn(move || run(config, &inbox, &out))
+        lumen_memory::spawn("lumen-webcodecs", None, move || run(config, &inbox, &out))
             .expect("spawn codec thread");
         Box::new(Session { jobs, slots, stop })
     }

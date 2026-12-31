@@ -376,7 +376,9 @@ impl PictureWindow {
         let (size, scale) = (self.size(), self.scale() as f32);
         let hot = self.pointer.map(|at| part_at(at, size));
         let list = list(&self.video, size, scale, hot);
-        if self.surface.resize(w, h).is_err() {
+        // (softbuffer panics without memory.)
+        let room = lumen_memory::room(width as usize * height as usize * 4);
+        if !room || self.surface.resize(w, h).is_err() {
             return;
         }
         let Ok(mut buffer) = self.surface.buffer_mut() else {

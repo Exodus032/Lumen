@@ -48,7 +48,7 @@ impl Mask {
     pub fn new(width: u32, height: u32) -> Option<Self> {
         let size = IntSize::from_wh(width, height)?;
         Some(Mask {
-            data: vec![0; width as usize * height as usize],
+            data: crate::pixmap::zeroed(width as usize * height as usize)?,
             size,
         })
     }
