@@ -1926,200 +1926,12 @@ I.IntersectionObserver = IntersectionObserver;
 ({ WebKitMutationObserver: MutationObserver, ResizeObserverSize, MutationObserver, MutationRecord, DOMParser, XMLSerializer, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, ResizeObserver, ResizeObserverEntry,
   Gamepad, GamepadButton, GamepadHapticActuator, GamepadPose, GamepadEvent });
 }
-//# chunk dom
+//# chunk style
 'use strict';
 {
+// `element.style`, which most scripts use that need little else of `dom`.
 const { I, N } = this;
-const G = globalThis;
-I.loadChunk('win');
-const { ID, KEY, ST, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, removeAttr, nid, wrap, insertNode, removeNode,
-  replaceChildrenWith, staticList, liveElements, scrollPos, scrollToPoint, document, dispatch, Event, PointerEvent, FocusEvent, SubmitEvent,
-  ownState, navigate, HTMLElement, SVGElement, Element, DocumentFragment, HTML_CLASSES, URLI, Node } = I;
-class DOMRectList {
-  constructor() { illegal(); }
-  get length() { return this[KEY]; }
-  item(i) { return this[i >>> 0] ?? null; }
-}
-DOMRectList.prototype[Symbol.iterator] = Array.prototype.values;
-// Array-like, not an Array, as in Chrome.
-const rectList = I.rectList = rects => {
-  const list = Object.assign(Object.create(DOMRectList.prototype), rects);
-  Object.defineProperty(list, KEY, { value: rects.length });
-  return list;
-};
-class DOMTokenList {
-  constructor() { illegal(); }
-}
-function tokenList(el, attr) {
-  const t = Object.create(DOMTokenList.prototype);
-  t[KEY] = [el[ID], attr];
-  return new Proxy(t, tokenTraps);
-}
-const tokenTraps = I.listTraps(t => tokens(t));
-const tokens = t => { const v = N.getAttr(t[KEY][0], t[KEY][1]); return v ? [...new Set(v.split(/[ \t\n\f\r]+/).filter(Boolean))] : []; };
-// The `<iframe sandbox>` keywords Chrome supports.
-const SANDBOX_TOKENS = ' allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-storage-access-by-user-activation allow-top-navigation allow-top-navigation-by-user-activation allow-top-navigation-to-custom-protocols ';
-const setTokens = (t, list) => { const v = [...new Set(list)].join(' '); if (v || N.getAttr(t[KEY][0], t[KEY][1]) !== null) setAttr(t[KEY][0], t[KEY][1], v); };
-// Attributes with a list of what they can be, but for `sandbox`.
-const LINK_TYPES = { link: ' alternate dns-prefetch expect icon manifest modulepreload next pingback preconnect prefetch preload prerender prev search stylesheet compression-dictionary ', a: ' noreferrer noopener opener ' };
-LINK_TYPES.area = LINK_TYPES.form = LINK_TYPES.a;
-const checkToken = s => {
-  s = String(s);
-  if (s === '') throw domErr('SyntaxError', 'The token provided must not be empty.');
-  if (/[ \t\n\f\r]/.test(s)) throw domErr('InvalidCharacterError', `The token provided ('${s}') contains HTML space characters, which are not valid in tokens.`);
-  return s;
-};
-getters(DOMTokenList.prototype, {
-  length() { return tokens(this).length; },
-  value: [function () { return N.getAttr(this[KEY][0], this[KEY][1]) || ''; }, function (v) { setAttr(this[KEY][0], this[KEY][1], String(v)); }],
-});
-defineProps(DOMTokenList.prototype, {
-  item(i) { return tokens(this)[i >>> 0] ?? null; },
-  contains(s) {
-    return N.hasToken(this[KEY][0], this[KEY][1], String(s));
-  },
-  add(...s) { s = s.map(checkToken); const t = tokens(this); setTokens(this, t.concat(s)); },
-  remove(...s) { s = s.map(checkToken); const t = tokens(this); if (N.getAttr(this[KEY][0], this[KEY][1]) !== null) setTokens(this, t.filter(x => !s.includes(x))); },
-  toggle(s, force) {
-    s = checkToken(s);
-    const has = tokens(this).includes(s);
-    if (has && force !== true) { this.remove(s); return false; }
-    if (!has && force !== false) { this.add(s); return true; }
-    return has;
-  },
-  replace(a, b) {
-    a = String(a); b = String(b);
-    if (b === '') checkToken(b);
-    checkToken(a); checkToken(b);
-    const t = tokens(this);
-    if (!t.includes(a)) return false;
-    setTokens(this, t.map(x => (x === a ? b : x)));
-    return true;
-  },
-  supports(s) {
-    const [id, attr] = this[KEY], known = attr === 'sandbox' ? SANDBOX_TOKENS : attr === 'rel' ? LINK_TYPES[N.name(id)] : null;
-    if (!known) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
-    return known.includes(' ' + String(s).toLowerCase() + ' ');
-  },
-  toString() { return this.value; },
-});
-I.arrayMethods(DOMTokenList);
-
-class Attr extends Node {
-  constructor() { illegal(); }
-}
-// An Attr is [owner element or null, name, value while detached, namespace
-// while detached].
-function attrNode(el, name, value = '', uri = '') {
-  const a = Object.create(Attr.prototype);
-  a[KEY] = [el, name, value, uri];
-  return a;
-}
-// Namespace natives without the rest of the `xml` chunk.
-const xmlN = () => I.X || (I.X = N.xml());
-const attrUri = a => { const [el, name, , uri] = a[KEY]; return el ? xmlN().attributeNamespace(el[ID], name) : uri; };
-getters(Attr.prototype, {
-  name() { return this[KEY][1]; },
-  localName() { const n = this[KEY][1]; return attrUri(this) ? n.slice(n.indexOf(':') + 1) : n; },
-  nodeName() { return this[KEY][1]; },
-  nodeType() { return 2; },
-  namespaceURI() { return attrUri(this) || null; },
-  prefix() { const n = this[KEY][1], i = n.indexOf(':'); return i > 0 && attrUri(this) ? n.slice(0, i) : null; },
-  specified() { return true; },
-  ownerElement() { return this[KEY][0]; },
-  // (Node's members, for a node outside of the tree.)
-  parentNode() { return null; },
-  parentElement() { return null; },
-  childNodes() { return memo(this, 'cn', () => staticList([])); },
-  firstChild() { return null; },
-  lastChild() { return null; },
-  previousSibling() { return null; },
-  nextSibling() { return null; },
-  isConnected() { const el = this[KEY][0]; return !!el && el.isConnected; },
-  ownerDocument() { const el = this[KEY][0]; return el ? el.ownerDocument : I.document; },
-  value: [function () {
-    const [el, name, value] = this[KEY];
-    return el ? N.getAttr(el[ID], name) ?? '' : value;
-  }, function (v) {
-    const s = this[KEY];
-    if (s[0]) s[0].setAttribute(s[1], v);
-    else s[2] = String(v);
-  }],
-});
-Object.defineProperty(Attr.prototype, 'nodeValue', Object.getOwnPropertyDescriptor(Attr.prototype, 'value'));
-Object.defineProperty(Attr.prototype, 'textContent', Object.getOwnPropertyDescriptor(Attr.prototype, 'value'));
-defineProps(Attr.prototype, {
-  hasChildNodes() { return false; },
-  getRootNode() { return this; },
-  contains(other) { return other === this; },
-  isSameNode(other) { return other === this; },
-  isEqualNode(other) { return !!other && other.nodeType === 2 && other.localName === this.localName && other.namespaceURI === this.namespaceURI && other.value === this.value; },
-  normalize() {},
-  cloneNode() { return attrNode(null, this[KEY][1], this.value, attrUri(this)); },
-  // (An element's declarations count for its attributes.)
-  lookupNamespaceURI(prefix) { const e = this.ownerElement; return e && e.lookupNamespaceURI(prefix); },
-  lookupPrefix(ns) { const e = this.ownerElement; return e && e.lookupPrefix(ns); },
-  isDefaultNamespace(ns) { return this.lookupNamespaceURI(null) === (ns == null || ns === '' ? null : String(ns)); },
-});
-class NamedNodeMap {
-  constructor() { illegal(); }
-}
-defineProps(NamedNodeMap.prototype, {
-  item(i) { return this[i >>> 0] ?? null; },
-  getNamedItem(n) { return this[KEY][0].getAttributeNode(n); },
-  getNamedItemNS(ns, n) { return this[KEY][0].getAttributeNodeNS(ns, n); },
-  removeNamedItem(n) { const a = this.getNamedItem(n); if (!a) throw domErr('NotFoundError'); I.removeAttr(a.ownerElement[ID], a.name); return a; },
-  setNamedItem(a) { return this[KEY][0].setAttributeNode(a); },
-  setNamedItemNS(a) { return this[KEY][0].setAttributeNode(a); },
-  removeNamedItemNS(ns, n) { const a = this.getNamedItemNS(ns, n); if (!a) throw domErr('NotFoundError'); return a.ownerElement.removeAttributeNode(a); },
-});
-getters(NamedNodeMap.prototype, { length() { return attrMapNames(this[KEY]).length; } });
-NamedNodeMap.prototype[Symbol.iterator] = Array.prototype.values;
-// `el.attributes`: one live map per element, as in Chrome (not an Array, no
-// own `length`; indices and legacy unenumerable named properties read the
-// element's current attributes; Attr nodes keep their identity while the
-// attribute exists; indices are read-only).
-function attrMapNames(state) {
-  // (Loops over the map ask for every item and the length each time.)
-  const now = I.epoch();
-  if (state[2] === now) return state[3];
-  const [el, nodes] = state;
-  const names = N.attrNames(nid(el));
-  if (nodes.size > names.length) for (const n of nodes.keys()) if (!names.includes(n)) nodes.delete(n);
-  state[2] = now;
-  return state[3] = names;
-}
-function attrMapNode(state, name) {
-  let a = state[1].get(name);
-  if (!a) state[1].set(name, (a = attrNode(state[0], name)));
-  return a;
-}
-const attrIndex = p => typeof p === 'string' && /^(0|[1-9]\d*)$/.test(p) ? +p : -1;
-const ATTR_MAP_TRAPS = {
-  get(t, p, r) {
-    const i = attrIndex(p);
-    if (i >= 0) { const names = attrMapNames(t[KEY]); return i < names.length ? attrMapNode(t[KEY], names[i]) : undefined; }
-    if (typeof p === 'string' && !(p in t)) { const names = attrMapNames(t[KEY]); if (names.includes(p)) return attrMapNode(t[KEY], p); }
-    return Reflect.get(t, p, r);
-  },
-  has(t, p) {
-    const i = attrIndex(p);
-    if (i >= 0) return i < attrMapNames(t[KEY]).length;
-    return Reflect.has(t, p) || (typeof p === 'string' && attrMapNames(t[KEY]).includes(p));
-  },
-  set(t, p, v, r) { return attrIndex(p) < 0 && Reflect.set(t, p, v, r); },
-  ownKeys(t) {
-    const names = attrMapNames(t[KEY]), own = Reflect.ownKeys(t);
-    return [...names.map((_, i) => String(i)), ...names.filter(n => !own.includes(n)), ...own];
-  },
-  getOwnPropertyDescriptor(t, p) {
-    const i = attrIndex(p), names = typeof p === 'string' ? attrMapNames(t[KEY]) : [];
-    if (i >= 0) return i < names.length ? { value: attrMapNode(t[KEY], names[i]), writable: false, enumerable: true, configurable: true } : undefined;
-    if (names.includes(p) && !Reflect.getOwnPropertyDescriptor(t, p)) return { value: attrMapNode(t[KEY], p), writable: false, enumerable: false, configurable: true };
-    return Reflect.getOwnPropertyDescriptor(t, p);
-  },
-};
-
+const { KEY, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, nid, HTMLElement } = I;
 // CSSOM declaration blocks (`el.style`, rule `style`) in the engine's model
 // (`N.cssParse`/`cssExpand`/`cssText`/`cssValue`; Chrome's: shorthands
 // expanded to longhands with canonical values, folded back into shorthands
@@ -2330,6 +2142,208 @@ I.styleBlock = state => {
   return new Proxy(t, styleHandler);
 };
 const styleDecl = (id, computed, pseudo) => I.styleBlock({ id, computed, pseudo });
+getters(HTMLElement.prototype, {
+  style: [function () { return memo(this, 'st', () => styleDecl(nid(this), false, null)); }, function (v) { this.style.cssText = nstr(v); }],
+});
+I.assign(I, { styleDecl, cssBlock, cssName, cssNamesOf, knownCss });
+({ CSSStyleDeclaration });
+}
+
+//# chunk dom
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('win');
+I.loadChunk('style');
+const { ID, KEY, ST, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, removeAttr, nid, wrap, insertNode, removeNode,
+  replaceChildrenWith, staticList, liveElements, scrollPos, scrollToPoint, document, dispatch, Event, PointerEvent, FocusEvent, SubmitEvent,
+  ownState, navigate, HTMLElement, SVGElement, Element, DocumentFragment, HTML_CLASSES, URLI, Node } = I;
+class DOMRectList {
+  constructor() { illegal(); }
+  get length() { return this[KEY]; }
+  item(i) { return this[i >>> 0] ?? null; }
+}
+DOMRectList.prototype[Symbol.iterator] = Array.prototype.values;
+// Array-like, not an Array, as in Chrome.
+const rectList = I.rectList = rects => {
+  const list = Object.assign(Object.create(DOMRectList.prototype), rects);
+  Object.defineProperty(list, KEY, { value: rects.length });
+  return list;
+};
+class DOMTokenList {
+  constructor() { illegal(); }
+}
+function tokenList(el, attr) {
+  const t = Object.create(DOMTokenList.prototype);
+  t[KEY] = [el[ID], attr];
+  return new Proxy(t, tokenTraps);
+}
+const tokenTraps = I.listTraps(t => tokens(t));
+const tokens = t => { const v = N.getAttr(t[KEY][0], t[KEY][1]); return v ? [...new Set(v.split(/[ \t\n\f\r]+/).filter(Boolean))] : []; };
+// The `<iframe sandbox>` keywords Chrome supports.
+const SANDBOX_TOKENS = ' allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-storage-access-by-user-activation allow-top-navigation allow-top-navigation-by-user-activation allow-top-navigation-to-custom-protocols ';
+const setTokens = (t, list) => { const v = [...new Set(list)].join(' '); if (v || N.getAttr(t[KEY][0], t[KEY][1]) !== null) setAttr(t[KEY][0], t[KEY][1], v); };
+// Attributes with a list of what they can be, but for `sandbox`.
+const LINK_TYPES = { link: ' alternate dns-prefetch expect icon manifest modulepreload next pingback preconnect prefetch preload prerender prev search stylesheet compression-dictionary ', a: ' noreferrer noopener opener ' };
+LINK_TYPES.area = LINK_TYPES.form = LINK_TYPES.a;
+const checkToken = s => {
+  s = String(s);
+  if (s === '') throw domErr('SyntaxError', 'The token provided must not be empty.');
+  if (/[ \t\n\f\r]/.test(s)) throw domErr('InvalidCharacterError', `The token provided ('${s}') contains HTML space characters, which are not valid in tokens.`);
+  return s;
+};
+getters(DOMTokenList.prototype, {
+  length() { return tokens(this).length; },
+  value: [function () { return N.getAttr(this[KEY][0], this[KEY][1]) || ''; }, function (v) { setAttr(this[KEY][0], this[KEY][1], String(v)); }],
+});
+defineProps(DOMTokenList.prototype, {
+  item(i) { return tokens(this)[i >>> 0] ?? null; },
+  contains(s) {
+    return N.hasToken(this[KEY][0], this[KEY][1], String(s));
+  },
+  add(...s) { s = s.map(checkToken); const t = tokens(this); setTokens(this, t.concat(s)); },
+  remove(...s) { s = s.map(checkToken); const t = tokens(this); if (N.getAttr(this[KEY][0], this[KEY][1]) !== null) setTokens(this, t.filter(x => !s.includes(x))); },
+  toggle(s, force) {
+    s = checkToken(s);
+    const has = tokens(this).includes(s);
+    if (has && force !== true) { this.remove(s); return false; }
+    if (!has && force !== false) { this.add(s); return true; }
+    return has;
+  },
+  replace(a, b) {
+    a = String(a); b = String(b);
+    if (b === '') checkToken(b);
+    checkToken(a); checkToken(b);
+    const t = tokens(this);
+    if (!t.includes(a)) return false;
+    setTokens(this, t.map(x => (x === a ? b : x)));
+    return true;
+  },
+  supports(s) {
+    const [id, attr] = this[KEY], known = attr === 'sandbox' ? SANDBOX_TOKENS : attr === 'rel' ? LINK_TYPES[N.name(id)] : null;
+    if (!known) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
+    return known.includes(' ' + String(s).toLowerCase() + ' ');
+  },
+  toString() { return this.value; },
+});
+I.arrayMethods(DOMTokenList);
+
+class Attr extends Node {
+  constructor() { illegal(); }
+}
+// An Attr is [owner element or null, name, value while detached, namespace
+// while detached].
+function attrNode(el, name, value = '', uri = '') {
+  const a = Object.create(Attr.prototype);
+  a[KEY] = [el, name, value, uri];
+  return a;
+}
+// Namespace natives without the rest of the `xml` chunk.
+const xmlN = () => I.X || (I.X = N.xml());
+const attrUri = a => { const [el, name, , uri] = a[KEY]; return el ? xmlN().attributeNamespace(el[ID], name) : uri; };
+getters(Attr.prototype, {
+  name() { return this[KEY][1]; },
+  localName() { const n = this[KEY][1]; return attrUri(this) ? n.slice(n.indexOf(':') + 1) : n; },
+  nodeName() { return this[KEY][1]; },
+  nodeType() { return 2; },
+  namespaceURI() { return attrUri(this) || null; },
+  prefix() { const n = this[KEY][1], i = n.indexOf(':'); return i > 0 && attrUri(this) ? n.slice(0, i) : null; },
+  specified() { return true; },
+  ownerElement() { return this[KEY][0]; },
+  // (Node's members, for a node outside of the tree.)
+  parentNode() { return null; },
+  parentElement() { return null; },
+  childNodes() { return memo(this, 'cn', () => staticList([])); },
+  firstChild() { return null; },
+  lastChild() { return null; },
+  previousSibling() { return null; },
+  nextSibling() { return null; },
+  isConnected() { const el = this[KEY][0]; return !!el && el.isConnected; },
+  ownerDocument() { const el = this[KEY][0]; return el ? el.ownerDocument : I.document; },
+  value: [function () {
+    const [el, name, value] = this[KEY];
+    return el ? N.getAttr(el[ID], name) ?? '' : value;
+  }, function (v) {
+    const s = this[KEY];
+    if (s[0]) s[0].setAttribute(s[1], v);
+    else s[2] = String(v);
+  }],
+});
+Object.defineProperty(Attr.prototype, 'nodeValue', Object.getOwnPropertyDescriptor(Attr.prototype, 'value'));
+Object.defineProperty(Attr.prototype, 'textContent', Object.getOwnPropertyDescriptor(Attr.prototype, 'value'));
+defineProps(Attr.prototype, {
+  hasChildNodes() { return false; },
+  getRootNode() { return this; },
+  contains(other) { return other === this; },
+  isSameNode(other) { return other === this; },
+  isEqualNode(other) { return !!other && other.nodeType === 2 && other.localName === this.localName && other.namespaceURI === this.namespaceURI && other.value === this.value; },
+  normalize() {},
+  cloneNode() { return attrNode(null, this[KEY][1], this.value, attrUri(this)); },
+  // (An element's declarations count for its attributes.)
+  lookupNamespaceURI(prefix) { const e = this.ownerElement; return e && e.lookupNamespaceURI(prefix); },
+  lookupPrefix(ns) { const e = this.ownerElement; return e && e.lookupPrefix(ns); },
+  isDefaultNamespace(ns) { return this.lookupNamespaceURI(null) === (ns == null || ns === '' ? null : String(ns)); },
+});
+class NamedNodeMap {
+  constructor() { illegal(); }
+}
+defineProps(NamedNodeMap.prototype, {
+  item(i) { return this[i >>> 0] ?? null; },
+  getNamedItem(n) { return this[KEY][0].getAttributeNode(n); },
+  getNamedItemNS(ns, n) { return this[KEY][0].getAttributeNodeNS(ns, n); },
+  removeNamedItem(n) { const a = this.getNamedItem(n); if (!a) throw domErr('NotFoundError'); I.removeAttr(a.ownerElement[ID], a.name); return a; },
+  setNamedItem(a) { return this[KEY][0].setAttributeNode(a); },
+  setNamedItemNS(a) { return this[KEY][0].setAttributeNode(a); },
+  removeNamedItemNS(ns, n) { const a = this.getNamedItemNS(ns, n); if (!a) throw domErr('NotFoundError'); return a.ownerElement.removeAttributeNode(a); },
+});
+getters(NamedNodeMap.prototype, { length() { return attrMapNames(this[KEY]).length; } });
+NamedNodeMap.prototype[Symbol.iterator] = Array.prototype.values;
+// `el.attributes`: one live map per element, as in Chrome (not an Array, no
+// own `length`; indices and legacy unenumerable named properties read the
+// element's current attributes; Attr nodes keep their identity while the
+// attribute exists; indices are read-only).
+function attrMapNames(state) {
+  // (Loops over the map ask for every item and the length each time.)
+  const now = I.epoch();
+  if (state[2] === now) return state[3];
+  const [el, nodes] = state;
+  const names = N.attrNames(nid(el));
+  if (nodes.size > names.length) for (const n of nodes.keys()) if (!names.includes(n)) nodes.delete(n);
+  state[2] = now;
+  return state[3] = names;
+}
+function attrMapNode(state, name) {
+  let a = state[1].get(name);
+  if (!a) state[1].set(name, (a = attrNode(state[0], name)));
+  return a;
+}
+const attrIndex = p => typeof p === 'string' && /^(0|[1-9]\d*)$/.test(p) ? +p : -1;
+const ATTR_MAP_TRAPS = {
+  get(t, p, r) {
+    const i = attrIndex(p);
+    if (i >= 0) { const names = attrMapNames(t[KEY]); return i < names.length ? attrMapNode(t[KEY], names[i]) : undefined; }
+    if (typeof p === 'string' && !(p in t)) { const names = attrMapNames(t[KEY]); if (names.includes(p)) return attrMapNode(t[KEY], p); }
+    return Reflect.get(t, p, r);
+  },
+  has(t, p) {
+    const i = attrIndex(p);
+    if (i >= 0) return i < attrMapNames(t[KEY]).length;
+    return Reflect.has(t, p) || (typeof p === 'string' && attrMapNames(t[KEY]).includes(p));
+  },
+  set(t, p, v, r) { return attrIndex(p) < 0 && Reflect.set(t, p, v, r); },
+  ownKeys(t) {
+    const names = attrMapNames(t[KEY]), own = Reflect.ownKeys(t);
+    return [...names.map((_, i) => String(i)), ...names.filter(n => !own.includes(n)), ...own];
+  },
+  getOwnPropertyDescriptor(t, p) {
+    const i = attrIndex(p), names = typeof p === 'string' ? attrMapNames(t[KEY]) : [];
+    if (i >= 0) return i < names.length ? { value: attrMapNode(t[KEY], names[i]), writable: false, enumerable: true, configurable: true } : undefined;
+    if (names.includes(p) && !Reflect.getOwnPropertyDescriptor(t, p)) return { value: attrMapNode(t[KEY], p), writable: false, enumerable: false, configurable: true };
+    return Reflect.getOwnPropertyDescriptor(t, p);
+  },
+};
+
 
 // dataset: data-* attributes, camelCased.
 class DOMStringMap {
@@ -2972,7 +2986,6 @@ getters(HTMLElement.prototype, {
     else if (!v || v !== v) removeAttr(nid(this), 'hidden');
     else setAttr(nid(this), 'hidden', '');
   }],
-  style: [function () { return memo(this, 'st', () => styleDecl(nid(this), false, null)); }, function (v) { this.style.cssText = nstr(v); }],
   dataset() { return memo(this, 'ds', () => dataset(this)); },
   tabIndex: [function () { const v = parseInt(N.getAttr(nid(this), 'tabindex'), 10); return isNaN(v) ? (TAB_STOPS.test(this.localName) || firstSummary(this) ? 0 : -1) : v; }, function (v) { setAttr(nid(this), 'tabindex', String(v | 0)); }],
   innerText: [function () { return N.innerText(nid(this)); }, function (v) {
@@ -3863,8 +3876,8 @@ defineProps(Text.prototype, {
     return rest;
   },
 });
-for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, cssNamesOf, knownCss, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
+for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+I.assign(I, { CDATASection, ProcessingInstruction, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
 // CSS animations and transitions (`I.motion` in the prelude, and
 // `getAnimations()`): rows [change, node, name, transition, delay, duration,
 // iterations, paused], times in seconds. Each run fires its events from a
@@ -3964,7 +3977,7 @@ I.fixLengths(I.ours.Node.prototype, 'lookupNamespaceURI:1 lookupPrefix:1');
 I.fixLengths(I.ours.Document.prototype, 'importNode:1 execCommand:1 queryCommandSupported:1 startViewTransition:0');
 I.fixLengths(Element.prototype, 'animate:1 scroll:0 scrollTo:0 scrollBy:0 scrollIntoView:0 scrollIntoViewIfNeeded:0');
 I.fixLengths(HTMLElement.prototype, 'togglePopover:0');
-({ Attr, NamedNodeMap, DOMTokenList, DOMRectList, CSSStyleDeclaration, DOMStringMap, DOMRect, DOMRectReadOnly, ToggleEvent, DOMImplementation, CDATASection, ProcessingInstruction });
+({ Attr, NamedNodeMap, DOMTokenList, DOMRectList, DOMStringMap, DOMRect, DOMRectReadOnly, ToggleEvent, DOMImplementation, CDATASection, ProcessingInstruction });
 }
 //# chunk geometry
 'use strict';
@@ -6981,6 +6994,29 @@ htmlClass('HTMLOutputElement', ['output'], p => {
 htmlClass('HTMLObjectElement', ['object'], p => { reflect(p, [['data', 'data', 'url'], ['codeBase', 'codebase', 'url'], ['type'], ['name'], ['width'], ['height']]); controlCommon(p, false); });
 ({ RadioNodeList, ValidityState, HTMLFormControlsCollection, HTMLOptionsCollection, HTMLAllCollection });
 }
+//# chunk above
+'use strict';
+{
+// The traps of `Object.getPrototypeOf(Window.prototype)`: the elements and
+// frames that have names. (Any name a page never declared gets here.)
+const { I } = this;
+const { get, has, getOwnPropertyDescriptor: describe } = Reflect, lower = I.EventTarget.prototype;
+const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
+const no = () => false;
+I.windowProperties = {
+  __proto__: null,
+  get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
+  has(t, k) { return has(t, k) || named(k) !== undefined; },
+  getOwnPropertyDescriptor(t, k) {
+    const value = has(t, k) ? undefined : named(k);
+    return value === undefined ? describe(t, k) : { value, writable: true, enumerable: false, configurable: true };
+  },
+  defineProperty: no, deleteProperty: no, preventExtensions: no,
+  setPrototypeOf(t, v) { return v === lower; },
+};
+({});
+}
+
 //# chunk win
 'use strict';
 {
@@ -7539,26 +7575,8 @@ getters(G, {
 });
 Object.defineProperty(G, 'location', { configurable: false });
 for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-// (`windowProperties` below.)
 const gopd = Object.getOwnPropertyDescriptor;
 const UA = N.userAgent();
-// The traps of `Object.getPrototypeOf(Window.prototype)`.
-{
-  const { get, has } = Reflect;
-  const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
-  const no = () => false;
-  I.windowProperties = {
-    __proto__: null,
-    get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
-    has(t, k) { return has(t, k) || named(k) !== undefined; },
-    getOwnPropertyDescriptor(t, k) {
-      const value = has(t, k) ? undefined : named(k);
-      return value === undefined ? gopd(t, k) : { value, writable: true, enumerable: false, configurable: true };
-    },
-    defineProperty: no, deleteProperty: no, preventExtensions: no,
-    setPrototypeOf(t, v) { return v === EventTarget.prototype; },
-  };
-}
 const PRIVACY = N.privacy();
 const LANG = N.language ? N.language() : 'en-US';
 // Pages served the Chrome-shaped UA (net.rs site interventions) get the rest
@@ -7762,13 +7780,16 @@ I.fixLengths(Navigator.prototype, 'sendBeacon:1 vibrate:1 registerProtocolHandle
 class EventCounts { constructor() { illegal('EventCounts'); } }
 const COUNTED = 'auxclick click contextmenu dblclick mousedown mouseenter mouseleave mouseout mouseover mouseup pointerover pointerenter pointerdown pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchcancel keydown keypress keyup beforeinput input compositionstart compositionupdate compositionend dragstart dragend dragenter dragleave dragover drop'.split(' ');
 {
-  const counts = new Map(COUNTED.map(t => [t, 0]));
+  // (The map is made when script asks for it: few pages do.)
+  const soFar = { __proto__: null };
+  let made = null;
+  const counts = () => made ??= new Map(COUNTED.map(t => [t, soFar[t] ?? 0]));
   const eventCounts = Object.create(EventCounts.prototype);
-  getters(EventCounts.prototype, { size() { return counts.size; } });
+  getters(EventCounts.prototype, { size() { return counts().size; } });
   defineProps(EventCounts.prototype, {
-    entries() { return counts.entries(); }, keys() { return counts.keys(); }, values() { return counts.values(); },
-    get(k) { needArgs(arguments.length, 1, 'get', 'EventCounts'); return counts.get(String(k)); }, has(k) { needArgs(arguments.length, 1, 'has', 'EventCounts'); return counts.has(String(k)); },
-    forEach(f, self) { counts.forEach((v, k) => f.call(self, v, k, this)); },
+    entries() { return counts().entries(); }, keys() { return counts().keys(); }, values() { return counts().values(); },
+    get(k) { needArgs(arguments.length, 1, 'get', 'EventCounts'); return counts().get(String(k)); }, has(k) { needArgs(arguments.length, 1, 'has', 'EventCounts'); return counts().has(String(k)); },
+    forEach(f, self) { counts().forEach((v, k) => f.call(self, v, k, this)); },
   });
   Object.defineProperty(EventCounts.prototype, Symbol.iterator, { value: EventCounts.prototype.entries, writable: true, configurable: true });
   Object.defineProperty(EventCounts.prototype, Symbol.toStringTag, { value: 'EventCounts', configurable: true });
@@ -7800,14 +7821,14 @@ const COUNTED = 'auxclick click contextmenu dblclick mousedown mouseenter mousel
   I.frameSent = () => finish(N.now());
   const dispatchTrusted = I.dispatchTrusted;
   I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
-    if (!counts.has(type)) return dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    if (!COUNTED.includes(type)) return dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
     const start = N.now(), target = targetId < 0 ? null : I.wrap(targetId);
     const result = dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
     const end = N.now();
     if (type === 'mousedown' || type === 'keydown') T.lastInput = start;
     if (!waiting.length) { N.frameWant(); I.addTimer(() => finish(0), 50, [], false); }
     for (const name of POINTERS[type] ? [POINTERS[type], type] : [type]) {
-      counts.set(name, counts.get(name) + 1);
+      if (made) made.set(name, made.get(name) + 1); else soFar[name] = (soFar[name] ?? 0) + 1;
       if (waiting.length < 200) waiting.push({ name, type: 'event', start, begin: start, end, duration: 0, cancelable, target, interactionId: interaction(name), entry: null });
     }
     return result;
@@ -13831,7 +13852,7 @@ getters(SVGElement.prototype, {
   ownerSVGElement() { for (let p = N.parent(this[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') return wrap(p); } return null; },
   viewportElement() { return this.ownerSVGElement; },
   className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: live => (live ? shown : N.getAttr)(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
-  style: [function () { I.loadChunk('dom'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { I.loadChunk('dom'); this.style.cssText = v == null ? '' : String(v); }],
+  style: [function () { I.loadChunk('style'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { this.style.cssText = v == null ? '' : String(v); }],
   tabIndex: [function () { const v = parseInt(N.getAttr(this[ID], 'tabindex'), 10); return isNaN(v) ? (this.localName === 'a' ? 0 : -1) : v; }, function (v) { I.setAttr(this[ID], 'tabindex', String(v | 0)); }],
 });
 const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: live => (live ? shown : N.getAttr)(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
