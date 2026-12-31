@@ -157,6 +157,7 @@ mod profile;
 #[allow(unsafe_code)]
 mod realm;
 mod rtc;
+mod scarce;
 mod shared;
 mod socket;
 mod storage;

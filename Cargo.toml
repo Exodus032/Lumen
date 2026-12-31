@@ -17,6 +17,7 @@ members = [
     "crates/text",
     "crates/layout",
     "crates/media",
+    "crates/memory",
     "crates/paint",
     "crates/page",
     "crates/import",
@@ -46,6 +47,7 @@ lumen-css = { path = "crates/css" }
 lumen-text = { path = "crates/text" }
 lumen-layout = { path = "crates/layout" }
 lumen-media = { path = "crates/media" }
+lumen-memory = { path = "crates/memory" }
 lumen-paint = { path = "crates/paint" }
 lumen-page = { path = "crates/page" }
 lumen-script = { path = "crates/script" }

@@ -233,38 +233,32 @@ pub fn unprotect_data(_blob: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Return free committed heap memory to the OS (`HeapCompact` on every
-/// process heap, then the caches in front of them). Called a moment after a
-/// tab's engine shut down or a page finished loading.
+/// From now on an allocation that fails waits, and [`memory_is_short`] says
+/// so. To be called on the thread of the event loop, which is woken.
 #[cfg(windows)]
-pub fn compact_heaps() {
-    use windows_sys::Win32::System::Memory::{
-        GetProcessHeaps, HeapCompact, HeapOptimizeResources, HeapSetInformation,
-    };
-    let mut heaps = [std::ptr::null_mut(); 64];
-    // SAFETY: `GetProcessHeaps` writes at most `heaps.len()` handles into the
-    // live array and returns the total count (clamped below); `HeapCompact`
-    // only coalesces free blocks of a valid heap handle of this process;
-    // `HeapSetInformation` reads the live 8 bytes it is given.
-    unsafe {
-        let n = (GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize).min(heaps.len());
-        for &heap in &heaps[..n] {
-            HeapCompact(heap, 0);
-        }
-        // `HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 }`,
-        // for all heaps of the process.
-        let info = [1u32, 0];
-        HeapSetInformation(
-            std::ptr::null_mut(),
-            HeapOptimizeResources,
-            info.as_ptr().cast(),
-            size_of_val(&info),
-        );
-    }
+pub fn watch_memory() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    // SAFETY: a plain call.
+    let shell = unsafe { GetCurrentThreadId() };
+    lumen_memory::start(move || {
+        SHORT.store(true, std::sync::atomic::Ordering::Relaxed);
+        // (Not through the event loop's proxy, which allocates.)
+        // SAFETY: a message without contents for this process's own thread.
+        unsafe { PostThreadMessageW(shell, WM_NULL, 0, 0) };
+    });
 }
 
 #[cfg(not(windows))]
-pub fn compact_heaps() {}
+pub fn watch_memory() {}
+
+static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether memory was short since the last call.
+pub fn memory_is_short() -> bool {
+    SHORT.load(std::sync::atomic::Ordering::Relaxed)
+        && SHORT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Timers at 1 ms resolution for this process. Windows' default tick is
 /// 15.6 ms and every timed wait of the engine loops rounds up to it: chained

@@ -963,24 +963,42 @@ fn runaway_script_is_interrupted() {
 }
 
 #[test]
-fn heap_limit_throws_instead_of_growing() {
+fn script_that_fills_the_heap_ends_its_page() {
     let engine = ScriptEngine::with_limits(ScriptLimits {
         memory_limit: 8 << 20,
         ..ScriptLimits::default()
     });
     let mut f = fixture_with(&engine, doc(), MapFetcher::new());
-    f.run("(function () { const keep = []; for (let i = 0; i < 1e7; i++) keep.push('x'.repeat(1000) + i); })(); console.log('not reached');");
-    assert!(f.host.borrow().logs().is_empty());
-    // QuickJS reports `out of memory` (an InternalError whose message may
-    // itself fail to allocate).
-    assert!(
-        f.errors().iter().any(|e| e.starts_with("Uncaught")),
-        "{:?}",
-        f.errors()
+    // What one request asks too much for is an error for script, as in Chrome.
+    f.run(
+        "const says = f => { try { f(); console.log('made'); } catch (e) { console.log(e.name + ': ' + e.message); } };\
+         says(() => new ArrayBuffer(1e8)); says(() => new Float64Array(1e7));\
+         says(() => new ArrayBuffer(8, { maxByteLength: 1e9 }).resize(1e8));\
+         says(() => 'ab'.repeat(5e6));",
     );
-    assert!(f.ctx.heap_bytes() <= 8 << 20, "{}", f.ctx.heap_bytes());
-    f.ctx.collect_garbage();
-    assert_eq!(f.eval("[1, 2].length"), "2", "context stays usable");
+    assert_eq!(
+        f.host.borrow().logs(),
+        [
+            "RangeError: Array buffer allocation failed",
+            "RangeError: Array buffer allocation failed",
+            "RangeError: ArrayBuffer.prototype.resize: Invalid length parameter",
+            "RangeError: Invalid string length",
+        ]
+    );
+    // Garbage does not count…
+    f.run("for (let i = 0; i < 2e5; i++) { const a = {}, b = { a, s: 'x'.repeat(100) + i }; a.b = b; }");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    // …and many small things end the page: no `catch` sees that.
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.run("try { const keep = []; for (let i = 0; i < 1e7; i++) keep.push('x'.repeat(1000) + i); } catch { console.log('caught'); }");
+    }));
+    assert_eq!(
+        ended.unwrap_err().downcast_ref::<&str>(),
+        Some(&lumen_memory::MESSAGE)
+    );
+    assert_eq!(f.host.borrow().logs().len(), 4, "nothing was caught");
+    // (Its context goes as any other does.)
+    drop(f);
 }
 
 #[test]
@@ -1802,7 +1820,10 @@ fn mutation_observers_hear_what_they_asked_for() {
     };
     let r = "const r = document.getElementById('r') || window.kept, q = document.getElementById('q'), p = document.getElementById('p');";
     let mut step = |js: &str| last(&format!("{r} {js}"));
-    assert_eq!(step("r.title = 'x'"), "all attrititle@r | filter attrititle@r");
+    assert_eq!(
+        step("r.title = 'x'"),
+        "all attrititle@r | filter attrititle@r"
+    );
     assert_eq!(
         step("p.className = 'x'"),
         "all attriclass@p | own attriclass@p"

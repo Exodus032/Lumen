@@ -37,6 +37,10 @@ static _load_config_used: LoadConfig = {
 #[repr(C, align(8))]
 struct LoadConfig(windows_sys::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64);
 
+/// Waits for memory instead of ending the browser.
+#[global_allocator]
+static ALLOCATOR: lumen_memory::Allocator = lumen_memory::Allocator;
+
 /// Turns JavaScript off for every tab (no `ScriptEngine` is created).
 const DISABLE_JS: &str = "--disable-javascript";
 

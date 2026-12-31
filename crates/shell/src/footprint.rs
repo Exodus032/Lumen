@@ -94,6 +94,9 @@ impl Footprint {
             _ => {
                 let memory = (self.look)();
                 self.looked = Some((now, memory));
+                if memory.is_short() {
+                    lumen_memory::press();
+                }
                 memory
             }
         }

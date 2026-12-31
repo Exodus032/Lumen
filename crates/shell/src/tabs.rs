@@ -2501,11 +2501,27 @@ impl TabManager {
             self.request_memory();
         }
         let (rules, tabs) = self.rules(now);
-        for id in discard::tabs_to_discard(&tabs, now, &rules) {
-            if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+        self.discard(&discard::tabs_to_discard(&tabs, now, &rules));
+    }
+
+    fn discard(&mut self, tabs: &[TabId]) {
+        for id in tabs {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == *id) {
                 self.shutdown_tab(idx, EngineCommand::Discard);
                 self.tabs[idx].discarded = true;
             }
+        }
+    }
+
+    /// When the background tab that would go first was used.
+    pub fn longest_unused(&self) -> Option<Instant> {
+        discard::longest_unused(&self.activities()).map(|(used, _)| used)
+    }
+
+    /// Memory is short: that tab goes.
+    pub fn discard_longest_unused(&mut self) {
+        if let Some((_, tabs)) = discard::longest_unused(&self.activities()) {
+            self.discard(&tabs);
         }
     }
 
@@ -2558,6 +2574,15 @@ impl TabManager {
             }
             EngineEvent::Guarded(guarded) => {
                 t.guarded = guarded;
+                return false;
+            }
+            // (Loads again when it is looked at. One that can be seen shows
+            // what happened.)
+            EngineEvent::OutOfMemory => {
+                let in_window = idx == self.active || self.kin.contains(&t.family);
+                if !in_window {
+                    self.discard(&[tab]);
+                }
                 return false;
             }
             EngineEvent::Entered => {
@@ -2658,6 +2683,7 @@ impl TabManager {
             EngineEvent::LoadStarted { .. }
             | EngineEvent::Stayed
             | EngineEvent::Guarded(_)
+            | EngineEvent::OutOfMemory
             | EngineEvent::Entered
             | EngineEvent::CopiedSession(_)
             | EngineEvent::NextWindow { .. }
@@ -4393,6 +4419,26 @@ mod tests {
                 .visits,
             3
         );
+    }
+
+    #[test]
+    fn a_hidden_page_without_memory_loads_again_when_shown() {
+        let mut h = harness();
+        for i in 0..2 {
+            h.open(&format!("https://t{i}.test/"), OpenMode::Foreground);
+            h.loaded();
+        }
+        page_event(&mut h, 1, EngineEvent::OutOfMemory);
+        assert!(h.mgr.tabs()[1].is_live(), "shows what happened");
+        page_event(&mut h, 0, EngineEvent::OutOfMemory);
+        assert!(!h.mgr.tabs()[0].is_live());
+        assert_eq!(h.mgr.longest_unused(), None, "nothing left to discard");
+        h.activate(0);
+        h.loaded();
+        assert_eq!(h.mgr.tabs()[0].title(), "Title t0.test");
+        assert!(h.mgr.longest_unused().is_some());
+        h.mgr.discard_longest_unused();
+        assert!(h.mgr.tabs()[0].is_live() && !h.mgr.tabs()[1].is_live());
     }
 
     #[test]

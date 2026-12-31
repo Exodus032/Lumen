@@ -1,0 +1,36 @@
+<!doctype html><meta charset=utf-8><title>heavy</title><body><p id=p>…</p>
+<script>
+// Each case takes more and more until something says no; `state` tells how far it is.
+const [name, much] = location.search.slice(1).split('&'), most = 1500 * (much || 1);
+let state = 'starts', mb = 0;
+document.title = name;
+const keep = [];
+const later = f => { const t = setInterval(() => {
+  try { if (mb >= most || f() === false) { clearInterval(t); state = `kept ${mb} MB`; } else state = `at ${mb} MB`; }
+  catch (e) { clearInterval(t); state = `${e.name}: ${e.message} at ${mb} MB`; }
+}, 10); };
+const CASES = {
+  little() { state = 'fine'; },
+  objects() { later(() => { const a = []; for (let i = 0; i < 1e5; i++) a.push({ i, s: 'x' + i, next: a[i - 1] }); keep.push(a); mb += 16; }); },
+  buffers() { later(() => { keep.push(new Uint8Array(32 << 20).fill(7)); mb += 32; }); },
+  strings() { later(() => { keep.push(String(keep.length).padEnd(20 << 20, 'ab')); mb += 20; }); },
+  dom() { later(() => { const d = document.createElement('div');
+    d.innerHTML = '<p class="a b">some <b>words</b> <i style="color:red">here</i> and <a href="#">there</a></p>'.repeat(2000);
+    document.body.append(d); d.offsetHeight; mb += 10; }); },
+  canvases() { later(() => { const c = document.createElement('canvas'); c.width = c.height = 2000; const x = c.getContext('2d');
+    if (!x) throw new Error('no context'); x.fillStyle = 'teal'; x.fillRect(0, 0, 2000, 2000); keep.push(c); if (keep.length < 4) document.body.append(c); mb += 16; }); },
+  async pictures() { const c = new OffscreenCanvas(3000, 3000), x = c.getContext('2d'); x.fillStyle = 'gold'; x.fillRect(9, 9, 2900, 2900);
+    const url = URL.createObjectURL(await c.convertToBlob());
+    later(() => { const i = new Image; i.src = url + '#' + keep.length; i.style.width = '40px'; document.body.append(i);
+      keep.push(createImageBitmap(c).catch(e => { state = String(e); })); mb += 36; }); },
+  wasm() { const m = new WebAssembly.Memory({ initial: 16, maximum: 65536 });
+    later(() => { if (keep.push(0), m.grow(512) < 0) return false; new Uint8Array(m.buffer, m.buffer.byteLength - (32 << 20)).fill(1); mb += 32; }); },
+  source() { later(() => { const n = keep.length; keep.push((0, eval)(`[${`function(a,b){return a+b*${n}},`.repeat(60000)}]`)); mb += 60; }); },
+  workers() { const code = URL.createObjectURL(new Blob(['const k=[];setInterval(()=>{const a=[];for(let i=0;i<1e5;i++)a.push({i});k.push(a);postMessage(1)},5)']));
+    let ended = 0;
+    for (let i = 0; i < 4; i++) { const w = new Worker(code); w.onmessage = () => { mb += 8; state = `${ended} ended at ${mb} MB`; };
+      w.onerror = e => { ended++; state = `${ended} ended, ${e.message}`; }; keep.push(w); } },
+  garbage() { later(() => { for (let i = 0; i < 2e5; i++) { const a = { i }, b = { a, s: 'y'.repeat(100) + i }; a.b = b; } mb += 30; }); },
+};
+CASES[name]();
+</script>

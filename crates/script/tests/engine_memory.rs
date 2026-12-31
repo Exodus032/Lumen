@@ -130,6 +130,103 @@ fn programs_leave_nothing_behind() {
     thread.spawn(run_all).unwrap().join().unwrap();
 }
 
+/// Windows has no memory left while the parser works or a context is made,
+/// which cannot deal with that: they are left, and the process lives.
+#[test]
+fn no_memory_for_the_parser_is_an_error() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use rquickjs::allocator::{Allocator, RustAllocator};
+    use rquickjs::{Context, Runtime};
+
+    /// Has nothing once `0` is down to zero.
+    struct Ends(Rc<Cell<u32>>);
+    impl Ends {
+        fn has(&self) -> bool {
+            self.0.set(self.0.get().saturating_sub(1));
+            self.0.get() > 0
+        }
+    }
+    // SAFETY: `RustAllocator`, or null.
+    unsafe impl Allocator for Ends {
+        fn alloc(&mut self, size: usize) -> *mut u8 {
+            if self.has() {
+                RustAllocator.alloc(size)
+            } else {
+                ptr::null_mut()
+            }
+        }
+        fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+            if self.has() {
+                RustAllocator.calloc(count, size)
+            } else {
+                ptr::null_mut()
+            }
+        }
+        unsafe fn dealloc(&mut self, p: *mut u8) {
+            unsafe { RustAllocator.dealloc(p) }
+        }
+        unsafe fn realloc(&mut self, p: *mut u8, size: usize) -> *mut u8 {
+            if self.has() {
+                unsafe { RustAllocator.realloc(p, size) }
+            } else {
+                ptr::null_mut()
+            }
+        }
+        unsafe fn usable_size(p: *mut u8) -> usize {
+            unsafe { RustAllocator::usable_size(p) }
+        }
+    }
+
+    let source = "(function(){ const o = { a: [1, 'two', /x+/g], f(a, b) { return a + b * 3 } }; \
+                  class K { #p = 1; get p() { return this.#p } } return o.f(1, new K().p); });\n"
+        .repeat(300);
+    let left = Rc::new(Cell::new(u32::MAX));
+    // How many allocations a context takes, and the parser.
+    let count = |work: &dyn Fn()| {
+        left.set(u32::MAX);
+        work();
+        u32::MAX - left.get()
+    };
+    let new_runtime = || {
+        left.set(u32::MAX);
+        Runtime::new_with_alloc(Ends(left.clone())).unwrap()
+    };
+    let runtime = new_runtime();
+    let contexts = count(&|| drop(Context::full(&runtime).unwrap()));
+    let context = Context::full(&runtime).unwrap();
+    let parse = |context: &Context| {
+        context.with(|ctx| ctx.eval::<rquickjs::Value, _>(source.as_str()).map(drop))
+    };
+    let parsing = count(&|| parse(&context).unwrap());
+    drop(context);
+    assert!(contexts > 20 && parsing > 20, "{contexts} {parsing}");
+
+    for end in (1..contexts).step_by(contexts as usize / 12) {
+        let runtime = new_runtime();
+        left.set(end);
+        assert!(Context::full(&runtime).is_err(), "{end} of {contexts}");
+        left.set(u32::MAX);
+        let context = Context::full(&runtime).unwrap();
+        assert_eq!(context.with(|ctx| ctx.eval::<i32, _>("6 * 7").unwrap()), 42);
+    }
+    for end in (1..parsing).step_by(parsing as usize / 25) {
+        let runtime = new_runtime();
+        let context = Context::full(&runtime).unwrap();
+        left.set(end);
+        assert!(parse(&context).is_err(), "{end} of {parsing}");
+        left.set(u32::MAX);
+        context.with(|ctx| {
+            while ctx.has_exception() {
+                ctx.catch();
+            }
+        });
+        runtime.run_gc();
+        assert_eq!(context.with(|ctx| ctx.eval::<i32, _>("6 * 7").unwrap()), 42);
+    }
+}
+
 /// Bytes the engine did not allocate itself count too: a page that streams
 /// video makes one small object for each megabyte.
 #[test]

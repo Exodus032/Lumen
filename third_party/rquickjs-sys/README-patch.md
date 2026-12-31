@@ -542,6 +542,26 @@ together costs 0.5 %. `-fstack-protector-strong` would cost 4 % more,
 `_FORTIFY_SOURCE=3` 2 %, a guard and zeroing in `JS_CallInternal()` up to 10 %
 of a call-heavy script; that function is exempt.
 
+## No memory left
+
+A failed allocation does one of these (`crates/memory` waits before one fails):
+
+- Something large that script asked for at once is a `RangeError` with V8's
+  text: "Array buffer allocation failed", "Invalid string length" (from 1 MB),
+  "Invalid array length" (other requests from 64 MB).
+- Anything else is `out of memory`. After `JS_EndOnOutOfMemory(rt)` no `catch`
+  sees it, script stops, and `JS_TakeOutOfMemory(rt)` tells the embedder, who
+  ends the page, as V8 does.
+- The parser and `JS_NewContext()` cannot deal with it (`rt->no_fail`; upstream
+  aborts). They are left by a jump (`js_escape_begin()`); what they had made
+  is lost and unlinked from the collector's lists. Sources from 256 KB are
+  only parsed when 16 bytes for each of theirs could be allocated, so that the
+  jump is rare. Pinned by `crates/script/tests/engine_memory.rs`.
+
+`JS_NoteScarce()` (any thread) makes running script collect its garbage soon.
+The collector also runs before the heap reaches its limit: its threshold could
+lie above that.
+
 ## Shared memory
 
 `JS_SetAtomicsHooks()` hands `Atomics.wait` and `Atomics.notify` to the

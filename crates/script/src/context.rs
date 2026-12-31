@@ -379,6 +379,9 @@ impl JsContext {
             // page is to go.)
             let asked = Cell::new((None, Instant::now()));
             shared.over = Rc::new(move || {
+                if lumen_memory::straits() == lumen_memory::Straits::All {
+                    return true;
+                }
                 let Some(due) = deadline.get() else {
                     return false;
                 };
@@ -462,6 +465,9 @@ impl JsContext {
             },
             _ => Context::full(&runtime).expect("cannot allocate a QuickJS context"),
         };
+        if !has_shared_runtime {
+            crate::scarce::end_when_out(&context);
+        }
         shared
             .realms
             .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
@@ -589,6 +595,10 @@ impl JsContext {
             s.deadline.set(None);
             s.interrupted.set(false);
             patience::done();
+            if crate::scarce::ran_out(&self.context) {
+                // (The page ends, as in Chrome.)
+                lumen_memory::give_up();
+            }
         }
         out
     }

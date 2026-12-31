@@ -16,6 +16,7 @@ use lumen_common::Origin;
 use lumen_common::farewell::Hold;
 use lumen_common::msg::{EngineEvent, SleepingWindow};
 use lumen_common::script::ChildRealms;
+use lumen_memory::Straits;
 
 use crate::engine::{Content, End, Engine};
 
@@ -67,6 +68,15 @@ impl HostLink {
     /// Something was sent to an engine there.
     pub fn ring(&self) {
         self.desk().rung = true;
+        self.0.1.notify_one();
+    }
+
+    /// [`Self::ring`] of somebody who must not wait. (Whoever has the desk is
+    /// awake.)
+    fn nudge(&self) {
+        if let Ok(mut desk) = self.0.0.try_lock() {
+            desk.rung = true;
+        }
         self.0.1.notify_one();
     }
 
@@ -126,12 +136,10 @@ impl Reservation {
             self.0.ring();
         } else {
             let link = self.0.clone();
-            std::thread::Builder::new()
-                .name(name.to_owned())
-                .stack_size(crate::TAB_STACK_SIZE)
-                // The engines hold `Rc`s and script contexts: built and
-                // dropped on their own thread.
-                .spawn(move || Rc::new(Host::new(link)).run())
+            // The engines hold `Rc`s and script contexts: built and dropped
+            // on their own thread.
+            let run = move || Rc::new(Host::new(link)).run();
+            lumen_memory::spawn(name, Some(crate::TAB_STACK_SIZE), run)
                 .expect("failed to spawn engine thread");
         }
     }
@@ -277,12 +285,48 @@ impl Host {
         false
     }
 
+    /// Memory is short: the engines let go of what they can do without.
+    fn relieve(&self) {
+        let engines: Vec<_> = {
+            let engines = self.engines.borrow();
+            engines.values().filter_map(Weak::upgrade).collect()
+        };
+        for engine in engines {
+            engine.borrow_mut().relieve();
+        }
+    }
+
+    /// The browser itself finds no memory: pages end, those that can be seen
+    /// last.
+    fn end_pages(&self, straits: Straits) {
+        for (engine, _) in &*self.lodgers.borrow() {
+            let mut engine = engine.borrow_mut();
+            if straits == Straits::All || !engine.seen() {
+                engine.run_out();
+            }
+        }
+    }
+
     /// Run the engines until the last one ends.
     fn run(self: Rc<Self>) {
+        // (Its panics are caught: `Engine::visit`.)
+        let _expendable = lumen_memory::expendable();
+        let link = self.link.clone();
+        let _listening = lumen_memory::listen(move || link.nudge());
+        let mut relieved = lumen_memory::generation();
         // Whose turn is next of those that cannot be seen, and when one of
         // them had the last.
         let (mut unseen, mut unseen_at) = (0, Instant::now());
         loop {
+            let asked = lumen_memory::generation();
+            if asked != relieved {
+                relieved = asked;
+                self.relieve();
+            }
+            let straits = lumen_memory::straits();
+            if straits != Straits::None {
+                self.end_pages(straits);
+            }
             let arrivals = std::mem::take(&mut self.link.desk().arrivals);
             for build in arrivals {
                 let lodger = build(&self);

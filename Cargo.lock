@@ -1652,12 +1652,20 @@ dependencies = [
  "lumen-common",
  "lumen-damage",
  "lumen-gpu",
+ "lumen-memory",
  "lumen-net",
  "lumen-sandbox",
  "nanomp3-core",
  "vp8-decoder",
  "vp8-encoder",
  "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lumen-memory"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.61.2",
 ]
 
@@ -1670,6 +1678,7 @@ dependencies = [
  "flate2",
  "lumen-common",
  "lumen-damage",
+ "lumen-memory",
  "lumen-rtc",
  "ring",
  "rustls",
@@ -1688,6 +1697,7 @@ dependencies = [
  "icu_normalizer",
  "lumen-common",
  "lumen-damage",
+ "lumen-memory",
  "lumen-script",
  "unicode-segmentation",
 ]
@@ -1702,6 +1712,7 @@ dependencies = [
  "lumen-av1",
  "lumen-common",
  "lumen-damage",
+ "lumen-memory",
  "lumen-sandbox",
  "lumen-text",
  "png",
@@ -1745,6 +1756,7 @@ dependencies = [
  "lumen-damage",
  "lumen-gpu",
  "lumen-media",
+ "lumen-memory",
  "lumen-paint",
  "lumen-rtc",
  "lumen-sandbox",
@@ -1767,6 +1779,7 @@ dependencies = [
  "lumen-import",
  "lumen-layout",
  "lumen-media",
+ "lumen-memory",
  "lumen-net",
  "lumen-page",
  "lumen-paint",

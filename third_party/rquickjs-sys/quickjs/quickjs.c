@@ -397,6 +397,12 @@ struct JSRuntime {
        pass the limit, and js_over_limit() is asked at places that can. Only
        the system refusing memory remains, which ends the process. */
     int no_fail;
+    /* Lumen patch: where js_check_no_fail() goes, see js_escape_begin() */
+    void **escape;
+    bool lost; /* it left objects behind that are still listed */
+    /* Lumen patch: JS_EndOnOutOfMemory() */
+    bool out_of_memory_ends, out_of_memory;
+    uint32_t scarce_seen; /* see JS_NoteScarce() */
     JSArenaState arena_state;
     const char *rt_info;
 
@@ -436,6 +442,7 @@ struct JSRuntime {
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
     size_t malloc_gc_left; /* Lumen patch: what the last collection left */
+    size_t gc_count; /* Lumen patch: collections so far */
     size_t outside; /* Lumen patch: bytes of buffers the embedder allocated */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
@@ -1909,6 +1916,10 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
 #endif
         JS_RunGC(rt);
         rt->malloc_gc_threshold = js_heap_size(rt) + (js_heap_size(rt) >> 1);
+        /* Lumen patch: garbage goes before the heap is full */
+        size_t most = rt->malloc_state.malloc_limit - (rt->malloc_state.malloc_limit >> 3);
+        if (most && rt->malloc_gc_threshold > most && js_heap_size(rt) < most - (most >> 3))
+            rt->malloc_gc_threshold = most;
     }
 }
 
@@ -2369,12 +2380,74 @@ static void js_arena_free_all(JSRuntime *rt)
 #endif /* LUMEN_STRESS */
 
 /* see JSRuntime.no_fail */
+static JSValue js_throw_no_memory(JSContext *ctx, size_t size);
+
 static no_inline void js_check_no_fail(JSRuntime *rt)
 {
     if (rt->no_fail) {
+#if defined(__GNUC__)
+        if (rt->escape)
+            __builtin_longjmp(rt->escape, 1);
+#endif
         fprintf(stderr, "out of memory\n");
         abort();
     }
+}
+
+/* Lumen patch: whether `size` bytes could be allocated now */
+static bool js_has_room(JSRuntime *rt, size_t size)
+{
+    void *opaque = rt->malloc_state.opaque;
+    void *ptr = rt->mf.js_malloc(opaque, size);
+    if (!ptr)
+        return false;
+    rt->mf.js_free(opaque, ptr);
+    return true;
+}
+
+/* Lumen patch: code that cannot deal with a failed allocation (`no_fail`) is
+   left by a jump. What it had made is lost with it: no more than that. */
+typedef struct JSEscape {
+    void *buf[5];
+    void **outer;
+    int no_fail;
+    int ctx_refs;
+    size_t gc_count;
+    struct list_head *last_object, *last_code;
+} JSEscape;
+
+static void js_escape_begin(JSRuntime *rt, JSContext *ctx, JSEscape *e)
+{
+    e->outer = rt->escape;
+    e->no_fail = rt->no_fail;
+    e->ctx_refs = ctx ? JS_REF_COUNT(ctx) : 0;
+    e->last_object = rt->gc_obj_list.prev;
+    e->last_code = rt->code_list.prev;
+    e->gc_count = rt->gc_count;
+    rt->escape = e->buf;
+}
+
+static void js_escape_end(JSRuntime *rt, JSEscape *e)
+{
+    rt->escape = e->outer;
+}
+
+/* After the jump. The collector must not see the lost objects: their
+   references are counted no more. */
+static void js_escape_landed(JSRuntime *rt, JSContext *ctx, JSEscape *e)
+{
+    js_escape_end(rt, e);
+    rt->no_fail = e->no_fail;
+    if (rt->gc_count != e->gc_count) {
+        rt->lost = true; /* (it has sorted the lists anew) */
+        return;
+    }
+    e->last_object->next = &rt->gc_obj_list;
+    rt->gc_obj_list.prev = e->last_object;
+    e->last_code->next = &rt->code_list;
+    rt->code_list.prev = e->last_code;
+    if (ctx)
+        JS_REF_COUNT(ctx) = e->ctx_refs;
 }
 
 static inline bool js_over_limit(JSRuntime *rt)
@@ -2512,7 +2585,7 @@ void *js_calloc(JSContext *ctx, size_t count, size_t size)
     void *ptr;
     ptr = js_calloc_rt(ctx->rt, count, size);
     if (unlikely(!ptr)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_no_memory(ctx, count * size);
         return NULL;
     }
     return ptr;
@@ -2524,7 +2597,7 @@ void *js_malloc(JSContext *ctx, size_t size)
     void *ptr;
     ptr = js_malloc_rt(ctx->rt, size);
     if (unlikely(!ptr)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_no_memory(ctx, size);
         return NULL;
     }
     return ptr;
@@ -2536,7 +2609,7 @@ void *js_mallocz(JSContext *ctx, size_t size)
     void *ptr;
     ptr = js_mallocz_rt(ctx->rt, size);
     if (unlikely(!ptr)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_no_memory(ctx, size);
         return NULL;
     }
     return ptr;
@@ -2553,7 +2626,7 @@ void *js_realloc(JSContext *ctx, void *ptr, size_t size)
     void *ret;
     ret = js_realloc_rt(ctx->rt, ptr, size);
     if (unlikely(!ret && size != 0)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_no_memory(ctx, size);
         return NULL;
     }
     return ret;
@@ -3081,7 +3154,10 @@ static JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
     JSString *p;
     p = js_alloc_string_rt(ctx->rt, max_len, is_wide_char);
     if (unlikely(!p)) {
-        JS_ThrowOutOfMemory(ctx);
+        if (max_len >= 1 << 20)
+            JS_ThrowRangeError(ctx, "Invalid string length");
+        else
+            JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
     return p;
@@ -3196,8 +3272,8 @@ void JS_FreeRuntime(JSRuntime *rt)
 #ifdef LUMEN_STRESS
     js_stress_objects(rt);
 #endif
-    assert(list_empty(&rt->gc_obj_list));
-    assert(list_empty(&rt->code_list));
+    assert(rt->lost || list_empty(&rt->gc_obj_list));
+    assert(rt->lost || list_empty(&rt->code_list));
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -3415,7 +3491,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     return ctx;
 }
 
-JSContext *JS_NewContext(JSRuntime *rt)
+static JSContext *js_new_context(JSRuntime *rt)
 {
     JSContext *ctx;
     rt->no_fail++;
@@ -3449,6 +3525,29 @@ JSContext *JS_NewContext(JSRuntime *rt)
 
     rt->no_fail--;
     return ctx;
+}
+
+/* Lumen patch: see js_escape_begin(). `escape` and `rt` are read after the
+   jump and not changed before it. */
+no_inline JSContext *JS_NewContext(JSRuntime *rt)
+{
+#if defined(__GNUC__)
+    JSEscape escape;
+    JSContext *volatile ctx = NULL;
+    struct list_head *contexts = rt->context_list.prev;
+    js_escape_begin(rt, NULL, &escape);
+    if (__builtin_setjmp(escape.buf) == 0) {
+        ctx = js_new_context(rt);
+        js_escape_end(rt, &escape);
+    } else {
+        js_escape_landed(rt, NULL, &escape);
+        contexts->next = &rt->context_list;
+        rt->context_list.prev = contexts;
+    }
+    return ctx;
+#else
+    return js_new_context(rt);
+#endif
 }
 
 void *JS_GetContextOpaque(JSContext *ctx)
@@ -8503,6 +8602,7 @@ static void gc_free_cycles(JSRuntime *rt)
 
 void JS_RunGC(JSRuntime *rt)
 {
+    rt->gc_count++;
     js_shape_transitions_free(rt);
 
     /* decrement the reference of the children of each object. mark =
@@ -11093,8 +11193,22 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
         rt->in_out_of_memory = true;
         JS_ThrowInternalError(ctx, "out of memory");
         rt->in_out_of_memory = false;
+        if (rt->out_of_memory_ends) {
+            rt->out_of_memory = true;
+            JS_SetUncatchableError(ctx, rt->current_exception);
+        }
     }
     return JS_EXCEPTION;
+}
+
+/* Lumen patch: `size` bytes at once were too much. Script lives on without
+   something that large. */
+#define JS_LARGE_REQUEST ((size_t)64 << 20)
+static JSValue js_throw_no_memory(JSContext *ctx, size_t size)
+{
+    if (size >= JS_LARGE_REQUEST)
+        return JS_ThrowRangeError(ctx, "Invalid array length");
+    return JS_ThrowOutOfMemory(ctx);
 }
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
@@ -11211,10 +11325,48 @@ static void JS_ThrowInterrupted(JSContext *ctx)
     JS_SetUncatchableError(ctx, ctx->rt->current_exception);
 }
 
+/* Lumen patch: how often memory became scarce (any thread) */
+static uint32_t js_scarce;
+
+/* Lumen patch: memory is scarce: every runtime whose script runs collects its
+   garbage at the next new object. */
+JS_EXTERN void JS_NoteScarce(void);
+void JS_NoteScarce(void)
+{
+    __atomic_add_fetch(&js_scarce, 1, __ATOMIC_RELAXED);
+}
+
+/* Lumen patch: script that runs out of memory ends, as in V8: no `catch` sees
+   the error, and JS_TakeOutOfMemory() tells the embedder. */
+JS_EXTERN void JS_EndOnOutOfMemory(JSRuntime *rt);
+void JS_EndOnOutOfMemory(JSRuntime *rt)
+{
+    rt->out_of_memory_ends = true;
+}
+
+JS_EXTERN bool JS_TakeOutOfMemory(JSRuntime *rt);
+bool JS_TakeOutOfMemory(JSRuntime *rt)
+{
+    bool was = rt->out_of_memory;
+    rt->out_of_memory = false;
+    return was;
+}
+
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    uint32_t scarce = __atomic_load_n(&js_scarce, __ATOMIC_RELAXED);
+    if (unlikely(scarce != rt->scarce_seen)) {
+        rt->scarce_seen = scarce;
+        if (rt->malloc_gc_threshold != (size_t)-1)
+            rt->malloc_gc_threshold = 0;
+    }
+    if (unlikely(rt->out_of_memory)) {
+        /* (There was no memory for an error that cannot be caught.) */
+        JS_ThrowInterrupted(ctx);
+        return -1;
+    }
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
@@ -43922,9 +44074,9 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
-static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
-                                 const char *input, size_t input_len,
-                                 const char *filename, int line, int flags, int scope_idx)
+static JSValue js_eval_source(JSContext *ctx, JSValueConst this_obj,
+                              const char *input, size_t input_len,
+                              const char *filename, int line, int flags, int scope_idx)
 {
     JSParseState s1, *s = &s1;
     int err, eval_type;
@@ -44047,6 +44199,37 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         js_free_module_def(ctx, m);
     }
     return JS_EXCEPTION;
+}
+
+/* Lumen patch: what the parser needs per byte of source, roughly */
+#define JS_PARSE_ROOM 16
+
+/* Lumen patch: the parser cannot deal with failed allocations. A long source
+   is only parsed when there is memory for it; when it goes nevertheless, see
+   js_escape_begin(). (What the source does when it runs is not concerned:
+   `no_fail` is 0 then.) */
+static no_inline JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+                                           const char *input, size_t input_len,
+                                           const char *filename, int line, int flags, int scope_idx)
+{
+    JSRuntime *rt = ctx->rt;
+    if (input_len >= 256 << 10 && !js_has_room(rt, input_len * JS_PARSE_ROOM))
+        return JS_ThrowOutOfMemory(ctx);
+#if defined(__GNUC__)
+    JSEscape escape;
+    volatile JSValue ret = JS_EXCEPTION;
+    js_escape_begin(rt, ctx, &escape);
+    if (__builtin_setjmp(escape.buf) == 0) {
+        ret = js_eval_source(ctx, this_obj, input, input_len, filename, line, flags, scope_idx);
+        js_escape_end(rt, &escape);
+    } else {
+        js_escape_landed(rt, ctx, &escape);
+        JS_ThrowOutOfMemory(ctx);
+    }
+    return ret;
+#else
+    return js_eval_source(ctx, this_obj, input, input_len, filename, line, flags, scope_idx);
+#endif
 }
 
 #endif // QJS_DISABLE_PARSER
@@ -65524,13 +65707,13 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
                                                  max_int(sab_alloc_len, 1));
             if (!abuf->data)
-                goto fail;
+                goto no_memory;
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
-            abuf->data = js_mallocz(ctx, max_int(len, 1));
+            abuf->data = js_mallocz_rt(rt, max_int(len, 1));
             if (!abuf->data)
-                goto fail;
+                goto no_memory;
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
@@ -65560,6 +65743,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
         memcpy(abuf->data, buf, len);
     JS_SetOpaqueInternal(obj, abuf);
     return obj;
+ no_memory:
+    JS_ThrowRangeError(ctx, "Array buffer allocation failed");
  fail:
     JS_FreeValue(ctx, obj);
     js_free(ctx, abuf);
@@ -66111,7 +66296,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
                                   max_int(len, 1));
         if (!data)
-            return JS_ThrowOutOfMemory(ctx);
+            goto bad_length;
         if (len > abuf->byte_length)
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
         abuf->byte_length = len;

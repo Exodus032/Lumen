@@ -19,6 +19,8 @@ Changes are marked `Lumen patch`.
 - `src/value/string.rs`: `String::to_string` (and with it every string a native
   takes) turns lone surrogates into U+FFFD instead of failing: `'😀'.slice(0, 1)`
   as a node's text threw a `TypeError`.
+- `src/allocator/rust.rs`: a request whose size overflows gets null; the panic
+  could not leave the C code and ended the process.
 - `src/value/module.rs`: `Module::declare_without_source`, which passes the
   engine's `JS_EVAL_FLAG_STRIP_SOURCE`.
 - `src/value/module.rs`: `Module::from_value` and `Module::as_raw`, for modules

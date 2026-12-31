@@ -1208,6 +1208,7 @@ impl Engine {
             | EngineEvent::FocusWindow
             | EngineEvent::WindowsCut
             | EngineEvent::PlaceWindow(_)
+            | EngineEvent::OutOfMemory
             | EngineEvent::Asleep(_) => {}
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),

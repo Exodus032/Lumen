@@ -176,7 +176,11 @@ fn spawn_worker(
     std::thread::Builder::new()
         .name(name)
         .stack_size(WORKER_STACK_SIZE)
-        .spawn(move || worker_main(options, services, sink, rx, flag, own_tx, own_heap))
+        .spawn(move || {
+            // (See `ClosedOnPanic`.)
+            let _expendable = lumen_memory::expendable();
+            worker_main(options, services, sink, rx, flag, own_tx, own_heap);
+        })
         .map_err(|e| format!("cannot start the worker: {e}"))?;
     Ok(PageWorker {
         tx,
@@ -1010,6 +1014,7 @@ pub(crate) fn worker_main_with(
         },
     );
     let context = Context::full(&runtime).expect("cannot allocate a QuickJS context");
+    crate::scarce::end_when_out(&context);
     let internals = context.with(|ctx| {
         let built = (|| {
             let n = install_worker(&ctx, &shared)?;
@@ -1476,6 +1481,10 @@ impl WorkerThread {
         self.report_violations();
         s.deadline.set(None);
         s.interrupted.set(false);
+        if crate::scarce::ran_out(&self.context) {
+            s.error(lumen_memory::MESSAGE.to_owned(), s.url.to_string());
+            s.terminate.store(true, Ordering::Relaxed);
+        }
         self.measure_heap();
         out
     }

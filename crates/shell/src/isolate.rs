@@ -115,10 +115,13 @@ pub fn start(program: PathBuf) -> &'static Decoders {
 /// The whole life of a helper process; `false` when this is the browser.
 #[cfg(windows)]
 pub fn run_helper(args: &[String]) -> bool {
-    broker::run_helper(args, |role, to| match role {
-        Role::Pictures => pictures(to),
-        Role::Webgl => lumen_gpu::serve(to),
-        Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
+    broker::run_helper(args, |role, to| {
+        lumen_memory::start_helper();
+        match role {
+            Role::Pictures => pictures(to),
+            Role::Webgl => lumen_gpu::serve(to),
+            Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
+        }
     })
 }
 

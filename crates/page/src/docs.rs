@@ -180,14 +180,15 @@ pub(crate) fn crash_list(text: &dyn TextSystem, viewport: Size, message: &str) -
     if message.is_empty() {
         message.push_str("unknown error");
     }
+    let title = if message == lumen_memory::MESSAGE {
+        message = "It needs more memory than there is. Closing other tabs or programs may help."
+            .to_owned();
+        "Aw, snap! This page ran out of memory."
+    } else {
+        "Aw, snap! This tab crashed."
+    };
     let lines = [
-        (
-            "Aw, snap! This tab crashed.",
-            24.0,
-            FontWeight::BOLD,
-            CRASH_TEXT,
-            112.0,
-        ),
+        (title, 24.0, FontWeight::BOLD, CRASH_TEXT, 112.0),
         (
             message.as_str(),
             14.0,
