@@ -334,6 +334,28 @@ pub fn last_indexed(mfra: &[u8]) -> Option<u64> {
     last.min()
 }
 
+/// Of a `sidx` box: when what it lists ends (seconds), and how many bytes
+/// behind the box that is.
+pub fn indexed_end(sidx: &[u8]) -> Option<(f64, u64)> {
+    let header = boxes::read_header(sidx, 0)?;
+    let mut r = boxes::Reader::new(sidx).at(header.header);
+    let version = r.u8()?;
+    r.skip(3 + 4)?;
+    let timescale = r.u32().filter(|&t| t > 0)?;
+    let (mut time, mut bytes) = match version {
+        0 => (u64::from(r.u32()?), u64::from(r.u32()?)),
+        _ => (r.u64()?, r.u64()?),
+    };
+    r.skip(2)?;
+    for _ in 0..r.u16()? {
+        // (The highest bit: another index is there.)
+        bytes = bytes.checked_add(u64::from(r.u32()? & 0x7fff_ffff))?;
+        time = time.checked_add(r.u32()?.into())?;
+        r.skip(4)?;
+    }
+    Some((time as f64 / f64::from(timescale), bytes))
+}
+
 /// The decode time of `sample` in ticks, moved by the edit list. (Files can
 /// state any 64-bit time.)
 fn decoded(sample: &PendingSample, edit: i64) -> i64 {

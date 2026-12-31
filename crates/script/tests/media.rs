@@ -303,6 +303,18 @@ fn seeking_seeked_ended_and_loop() {
         f.eval("v.ended + ' ' + log.join()"),
         "false seeking,waiting,timeupdate,seeked,canplay,playing,canplaythrough"
     );
+    // The same if the player has the new position's media before its picture.
+    f.run("log.length = 0; v.currentTime = 3");
+    f.ctx.run_pending(Instant::now());
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.readyState + ' ' + log.join()"), "1 seeking,waiting");
+    player.push(PlayerEvent::Seeked);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("ready + ' ' + log.join()"),
+        "4 seeking,waiting,timeupdate,seeked,canplay,playing,canplaythrough"
+    );
     assert!(
         player.calls().iter().any(|c| c == "seek 0"),
         "{:?}",
@@ -1251,6 +1263,67 @@ fn sources_start_a_detached_video() {
         f.eval("d.readyState + ' ' + d.currentSrc"),
         "4 https://example.com/d.mp4"
     );
+}
+
+/// Chromium's states and events: a `<source>` counts from its insertion, a
+/// new load silences the events of the one before.
+#[test]
+fn loads_empty_what_was_just_given() {
+    let media = FakeMedia::new();
+    let mut f = media_fixture(media.clone());
+    f.run(
+        "window.log = []; window.d = document.createElement('video');
+         for (const t of ['loadstart', 'emptied', 'abort']) d.addEventListener(t, () => log.push(t));
+         log.push(d.networkState); d.innerHTML = '<source src=\"https://example.com/d.mp4\">';
+         log.push(d.networkState); d.load(); d.load(); log.push(d.networkState); 0",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("log.join()"), "0,3,3,emptied,loadstart");
+    f.run(
+        "log = []; let first = true;
+         d.addEventListener('abort', () => { if (first) { first = false; log.push('again'); d.load(); } });
+         d.load(); 0",
+    );
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("log.join()"),
+        "abort,again,abort,emptied,loadstart"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// What `preload="none"` held back starts with `play()` or another `preload`,
+/// without the events of a new load.
+#[test]
+fn a_deferred_load_goes_on_quietly() {
+    for start in [
+        "d.play()",
+        "d.preload = 'metadata'",
+        "d.removeAttribute('preload')",
+    ] {
+        let media = FakeMedia::new();
+        loaded(&media);
+        let mut f = media_fixture(media.clone());
+        f.run(
+            "window.log = []; window.d = document.createElement('video'); d.muted = true;
+             d.preload = 'none'; d.src = 'https://example.com/d.mp4';
+             for (const t of ['loadstart', 'emptied', 'abort', 'suspend', 'loadedmetadata'])
+               d.addEventListener(t, () => log.push(t)); 0",
+        );
+        f.ctx.run_pending(Instant::now());
+        assert_eq!(f.eval("log.join() + d.networkState"), "loadstart,suspend1");
+        assert_eq!(media.count(), 0);
+        f.run(&format!("{start}; log.push(d.networkState); 0"));
+        f.ctx.run_pending(Instant::now());
+        f.ctx.run_pending(Instant::now());
+        assert_eq!(
+            f.eval("log.join()"),
+            "loadstart,suspend,2,loadedmetadata,suspend",
+            "{start}"
+        );
+        assert_eq!(media.count(), 1, "{start}");
+    }
 }
 
 /// Without a source yet, `play()` waits for one.

@@ -1533,8 +1533,10 @@ impl Engine {
                 let result = self
                     .with_script(|script| script.eval_to_string(&source))
                     .unwrap_or_else(|| {
-                        if matches!(self.content, Content::Page(_)) {
-                            Err("JavaScript is disabled".to_owned())
+                        if let Content::Page(page) = &self.content {
+                            // (Such as the page that says why a site did not load.)
+                            let title = page.state.borrow().doc.title().unwrap_or_default();
+                            Err(format!("no scripts in this document: {title}"))
                         } else {
                             Err("No document".to_owned())
                         }

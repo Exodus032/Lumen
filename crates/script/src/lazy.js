@@ -4597,7 +4597,8 @@ function fire(el, type) {
 function flush(el, s) {
   const outer = reporting;
   reporting = false;
-  for (const type of s.events.splice(0)) {
+  const list = s.firing = s.events.splice(0);
+  for (const type of list) {
     const e = typeof type === 'function' ? type() : new Event(type);
     e[I.EV].trusted = true;
     dispatch(el, e);
@@ -4648,8 +4649,10 @@ function stateOf(el) {
       networkState: NET_EMPTY, readyState: HAVE_NOTHING, duration: NaN,
       videoWidth: 0, videoHeight: 0, paused: true, ended: false,
       // (`muted: null`: script has not set it, the attribute counts.)
-      seeking: false, seekingTo: null, volume: 1, muted: null, rate: 1, defaultRate: 1,
-      preservesPitch: true, events: [], shown: false, playPromises: [], playing: false, select: null, startAt: 0,
+      // `held`: the state the player has reached for a seek that goes on.
+      seeking: false, seekingTo: null, held: 0, volume: 1, muted: null, rate: 1, defaultRate: 1,
+      // Events to come, and those of the task that runs.
+      preservesPitch: true, events: [], firing: [], shown: false, playPromises: [], playing: false, select: null, startAt: 0,
       tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
       stream: null, unwatch: null, captures: null, captured: null,
       // The `MediaKeys`; `setMediaKeys()` is under way.
@@ -4942,8 +4945,17 @@ function closeSource(ms) {
   k.duration = NaN;
   task(() => ms.dispatchEvent(new Event('sourceclose')));
 }
+// What to play may have come with the parser or as a `<source>` a moment ago:
+// it counts from then on, not from the task that tells (`mediaInserted`).
+function begun(el) {
+  const s = stateOf(el);
+  if (s.networkState === NET_EMPTY && !s.select && (N.getAttr(s.node, 'src') !== null || sourcesOf(s).length) && el.ownerDocument.defaultView) startLoad(el);
+  return s;
+}
 function startLoad(el, force) {
   const s = stateOf(el);
+  // (Nobody hears any more of what was played before.)
+  s.events.length = s.firing.length = 0;
   const had = s.networkState !== NET_EMPTY, loading = s.networkState === NET_LOADING || s.networkState === NET_IDLE;
   releasePlayer(s);
   stopTick(s);
@@ -4953,12 +4965,14 @@ function startLoad(el, force) {
     s.paused = true;
   }
   s.waits = false;
+  s.deferred = false;
   s.playing = false;
   s.auto = false;
   s.decided = false;
   s.ended = false;
   s.seeking = false;
   s.seekingTo = null;
+  s.held = 0;
   s.error = null;
   s.shown = false;
   s.readyState = HAVE_NOTHING;
@@ -4969,7 +4983,7 @@ function startLoad(el, force) {
   s.videoHeight = 0;
   s.presented = 0;
   s.current = 0;
-  s.currentSrc = '';
+  if (s.stream) s.currentSrc = '';
   s.tried = null;
   s.cuesAt = 0;
   s.begun = false;
@@ -5037,6 +5051,12 @@ function openUrl(el, s, url) {
   s.deferred = false;
   openSource(el, s, url);
   if (!s.paused) run(s);
+}
+// What `preload="none"` held back is fetched after all: no new load.
+function openDeferred(el, s) {
+  s.deferred = false;
+  s.networkState = NET_LOADING;
+  openSource(el, s, s.currentSrc);
 }
 const waitsForSource = s => s.listed && s.networkState === NET_NO_SOURCE;
 function openSource(el, s, url) {
@@ -5147,7 +5167,11 @@ function onPlayerEvents(el, s, events) {
     // (`seeked` comes when what there is of the new position is known.)
     if (before !== 'seeked') flush(el, s);
     const tag = before = e[0];
-    if (tag === 'ready') setReady(el, s, e[1]);
+    if (tag === 'ready') {
+      // (What there is of a new position counts once it is reached.)
+      if (s.seeking && e[1] > s.readyState) s.held = e[1];
+      else { s.held = 0; setReady(el, s, e[1]); }
+    }
     else if (tag === 'duration') setDuration(el, s, e[1]);
     else if (tag === 'size') {
       s.videoWidth = e[1];
@@ -5167,7 +5191,9 @@ function onPlayerEvents(el, s, events) {
       runCues(el, s);
       fire(el, 'timeupdate');
       fire(el, 'seeked');
-      maybePlaying(el, s);
+      if (s.held) setReady(el, s, s.held);
+      else maybePlaying(el, s);
+      s.held = 0;
     } else if (tag === 'encrypted') {
       // (Script may not know another origin's media.)
       const own = M.readable(player);
@@ -5197,7 +5223,8 @@ function play(el) {
     return Promise.reject(domErr('NotAllowedError', "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD"));
   }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
-  if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
+  if (s.deferred) openDeferred(el, s);
+  else if (!s.player && !s.ms && s.networkState === NET_EMPTY) startLoad(el);
   // (What was just set is selected after the script, and `loadstart` comes
   // behind `play`.)
   const selecting = s.select && !s.stream && (N.getAttr(s.node, 'src') !== null || sourcesOf(s).length > 0);
@@ -5239,6 +5266,7 @@ function setCurrentTime(el, s, value) {
   if (isFinite(s.duration)) t = Math.min(t, s.duration);
   s.seeking = true;
   s.seekingTo = t;
+  s.held = 0;
   s.playing = false;
   s.ended = false;
   fire(el, 'seeking');
@@ -5893,7 +5921,7 @@ const mediaProto = p => {
     currentTime: [function () { return currentTimeOf(stateOf(this)); }, function (v) { setCurrentTime(this, stateOf(this), double(v, setting('currentTime'))); }],
     duration() { return stateOf(this).duration; },
     readyState() { return stateOf(this).readyState; },
-    networkState() { return stateOf(this).networkState; },
+    networkState() { return begun(this).networkState; },
     error() { return stateOf(this).error; },
     currentSrc() { return stateOf(this).currentSrc; },
     volume: [function () { return stateOf(this).volume; }, function (v) {
@@ -5959,7 +5987,7 @@ const mediaProto = p => {
     // An explicit `load()` ignores `preload="none"` (Chrome's
     // `ignore_preload_none_`): Apple's hero video loads, then plays on
     // `canplay`.
-    load() { startLoad(this, true); },
+    load() { begun(this); startLoad(this, true); },
     captureStream() { return captureStream(this); },
     async setSinkId(sinkId) {
       const id = String(sinkId), s = stateOf(this);
@@ -6212,6 +6240,11 @@ I.mediaAttr = (id, name) => {
       const s = states.get(media);
       if (!s) return;
       if (s.networkState === NET_NO_SOURCE || s.networkState === NET_EMPTY) startLoad(wrap(media));
+      return;
+    }
+    if (name === 'preload') {
+      const s = states.get(id);
+      if (s && s.deferred && (value === null || value.toLowerCase() !== 'none')) openDeferred(wrap(id), s);
       return;
     }
     // (Without `src` it goes on with what it has.)
@@ -7182,13 +7215,24 @@ I.nameAccessors(Storage.prototype);
 function makeStorage(area) {
   const t = Object.create(Storage.prototype);
   t[KEY] = area;
-  const own = k => typeof k === 'symbol' || k in Storage.prototype || k === KEY;
+  // Not items: symbols and what `Storage.prototype` itself has.
+  const own = k => typeof k === 'symbol' || Object.prototype.hasOwnProperty.call(Storage.prototype, k);
+  const put = (k, v) => { store(area, k, String(v), `Failed to set a named property '${k}' on 'Storage': `); return true; };
   return new Proxy(t, {
-    get(o, k, r) { if (own(k)) return Reflect.get(o, k, o); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : v; },
-    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v), `Failed to set a named property '${String(k)}' on 'Storage': `); return true; },
-    has(o, k) { return own(k) || N.storage(area, 0, String(k), '') !== null; },
-    deleteProperty(o, k) { if (!own(k)) N.storage(area, 2, String(k), ''); return true; },
-    ownKeys() { return N.storage(area, 6, '', ''); },
+    get(o, k, r) { const v = own(k) ? null : N.storage(area, 0, k, ''); return v === null ? Reflect.get(o, k, o) : v; },
+    set(o, k, v) { return own(k) ? Reflect.set(o, k, v) : put(k, v); },
+    has(o, k) { return k in o || !own(k) && N.storage(area, 0, k, '') !== null; },
+    defineProperty(o, k, d) {
+      if (own(k)) return Reflect.defineProperty(o, k, d);
+      if (d.get || d.set) throw new TypeError(`Failed to set a named property '${k}' on 'Storage': Accessor properties are not allowed.`);
+      return put(k, d.value);
+    },
+    deleteProperty(o, k) { if (own(k)) return Reflect.deleteProperty(o, k); N.storage(area, 2, k, ''); return true; },
+    preventExtensions() { return false; },
+    ownKeys(o) {
+      const items = N.storage(area, 6, '', '').filter(k => !own(k));
+      return items.concat(Reflect.ownKeys(o).filter(k => k !== KEY));
+    },
     getOwnPropertyDescriptor(o, k) { if (own(k)) return Reflect.getOwnPropertyDescriptor(o, k); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; },
   });
 }
@@ -14037,21 +14081,29 @@ const deser = t => { if (!I.deserialize) I.loadChunk('worker'); return I.deseria
 const isBinary = k => k instanceof ArrayBuffer || ArrayBuffer.isView(k);
 const bytes = k => new Uint8Array(k instanceof ArrayBuffer ? k : k.buffer, k instanceof ArrayBuffer ? 0 : k.byteOffset, k instanceof ArrayBuffer ? k.byteLength : k.byteLength);
 function keyRank(k) {
-  if (typeof k === 'number') { if (!isFinite(k)) throw err('DataError', 'The parameter is not a valid key.'); return 0; }
+  if (typeof k === 'number') { if (k !== k) throw err('DataError', 'The parameter is not a valid key.'); return 0; }
   if (k instanceof Date) { if (isNaN(k.getTime())) throw err('DataError', 'The parameter is not a valid key.'); return 1; }
   if (typeof k === 'string') return 2;
   if (isBinary(k)) return 3;
   if (Array.isArray(k)) return 4;
   throw err('DataError', 'The parameter is not a valid key.');
 }
-const copyKey = k => {
+// (`inside`: the arrays around `k`.)
+const copyKey = (k, inside = null) => {
   const r = keyRank(k);
   if (r === 0) return k === 0 ? 0 : k;
   if (r === 1) return new Date(k.getTime());
   if (r === 2) return k;
-  if (r === 3) return bytes(k).slice();
+  if (r === 3) {
+    if ((k instanceof ArrayBuffer ? k : k.buffer).detached) throw err('DataError', 'The ArrayBuffer is detached.');
+    return bytes(k).slice().buffer;
+  }
+  if (inside === null) inside = [];
+  else if (inside.includes(k)) throw err('DataError', 'The parameter is not a valid key.');
+  inside.push(k);
   const out = [];
-  for (const x of k) out.push(copyKey(x));
+  for (const x of k) out.push(copyKey(x, inside));
+  inside.pop();
   return out;
 };
 const cmp = (a, b) => {
@@ -14072,12 +14124,22 @@ const cmp = (a, b) => {
 
 class IDBKeyRange {
   constructor() { illegal(); }
-  static only(v) { return range(v, v, false, false); }
-  static lowerBound(v, open) { return range(v, undefined, !!open, true); }
-  static upperBound(v, open) { return range(undefined, v, true, !!open); }
-  static bound(l, u, lo, uo) { if (cmp(l, u) > 0) throw err('DataError', 'The lower bound is greater than the upper bound.'); return range(l, u, !!lo, !!uo); }
+  static only(v) { v = copyKey(v); return range(v, v, false, false); }
+  static lowerBound(v, open) { return range(copyKey(v), undefined, !!open, true); }
+  static upperBound(v, open) { return range(undefined, copyKey(v), true, !!open); }
+  static bound(l, u, lo, uo) {
+    l = copyKey(l);
+    u = copyKey(u);
+    lo = !!lo;
+    uo = !!uo;
+    const c = cmp(l, u);
+    if (c > 0) throw err('DataError', 'The lower key is greater than the upper key.');
+    if (c === 0 && (lo || uo)) throw err('DataError', 'The lower key and upper key are equal and one of the bounds is open.');
+    return range(l, u, lo, uo);
+  }
 }
-const range = (l, u, lo, uo) => { const o = Object.create(IDBKeyRange.prototype); o[KEY] = { lower: l === undefined ? undefined : copyKey(l), upper: u === undefined ? undefined : copyKey(u), lowerOpen: lo, upperOpen: uo, hasLower: l !== undefined, hasUpper: u !== undefined }; return o; };
+// (Of copies; `undefined`: no bound.)
+const range = (l, u, lo, uo) => { const o = Object.create(IDBKeyRange.prototype); o[KEY] = { lower: l, upper: u, lowerOpen: lo, upperOpen: uo, hasLower: l !== undefined, hasUpper: u !== undefined }; return o; };
 getters(IDBKeyRange.prototype, {
   lower() { return this[KEY].hasLower ? copyKey(this[KEY].lower) : undefined; },
   upper() { return this[KEY].hasUpper ? copyKey(this[KEY].upper) : undefined; },
@@ -14568,7 +14630,7 @@ function storeWrite(store, value, keyArg, overwrite) {
   const tx = txOf(store), sd = storeOf(store);
   txActive(tx, true);
   const req = mkRequest(store, tx);
-  let stored, key;
+  let stored, key, made = false;
   try {
     stored = cloneValue(value);
     if (sd.keyPath !== null) {
@@ -14578,11 +14640,13 @@ function storeWrite(store, value, keyArg, overwrite) {
         if (!sd.autoIncrement) throw err('DataError', 'The object store uses in-line keys and the result of evaluating the key path is undefined.');
         if (Array.isArray(sd.keyPath)) throw err('InvalidAccessError', 'A key generator cannot be used with an array key path.');
         key = sd.nextKey;
+        made = true;
         assignKeyPath(stored, sd.keyPath, key);
       } else key = ek;
     } else if (keyArg === undefined) {
       if (!sd.autoIncrement) throw err('DataError', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.');
       key = sd.nextKey;
+      made = true;
     } else key = copyKey(keyArg);
   } catch (e) {
     tx[KEY].pending--;
@@ -14591,7 +14655,8 @@ function storeWrite(store, value, keyArg, overwrite) {
   const pos = search(sd.records, key);
   const exists = pos < sd.records.length && cmp(sd.records[pos].key, key) === 0;
   let problem = null;
-  if (exists && !overwrite) problem = ['ConstraintError', 'A record with that key already exists.'];
+  if (made && key > 2 ** 53) problem = ['ConstraintError', 'Maximum key generator value reached.'];
+  else if (exists && !overwrite) problem = ['ConstraintError', 'A record with that key already exists.'];
   if (!problem) for (const idx of sd.indexes.values()) {
     if (!idx.unique) continue;
     const seen = [];
@@ -14619,7 +14684,7 @@ function storeWrite(store, value, keyArg, overwrite) {
     if (bad) { problem = ['ConstraintError', `A record with a unique index key already exists in index '${idx.name}'.`]; break; }
   }
   if (problem) { finishError(req, problem[0], problem[1]); return req; }
-  if (sd.autoIncrement && typeof key === 'number' && key >= sd.nextKey) sd.nextKey = Math.floor(key) + 1;
+  if (sd.autoIncrement && typeof key === 'number' && key >= sd.nextKey) sd.nextKey = key < 2 ** 53 ? Math.floor(key) + 1 : Infinity;
   if (exists) sd.records[pos] = { key, value: stored };
   else sd.records.splice(pos, 0, { key, value: stored });
   logOp(tx, ['p', sd.name, key, stored, sd.nextKey]);

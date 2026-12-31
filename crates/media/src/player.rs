@@ -3284,9 +3284,12 @@ fn sample_crypt(
     Ok(Some(Arc::new(crypt)))
 }
 
-/// A file of fragments that does not say how long it is, but has an index at
-/// its end or is no longer than this (bytes), is looked at for that.
+/// A file of fragments that does not say how long it is is looked at for
+/// that: in its index, or from fragment to fragment. That is all of a file no
+/// longer than this (bytes)…
 const LOOK_THROUGH: u64 = 8 << 20;
+/// …and this many boxes of a longer one, where each costs a request.
+const LOOK_AT: usize = 128;
 
 /// Where the fragments from `first` on end (seconds), as Chromium finds out
 /// before it plays.
@@ -3309,12 +3312,27 @@ fn fragments_end(
         let index = loader.read(total - u64::from(size), size as usize)?;
         place = mp4::fragment::last_indexed(&index).filter(|at| (first..total).contains(at));
     }
-    let Some(mut place) = place.or((total <= LOOK_THROUGH).then_some(first)) else {
+    let short = total <= LOOK_THROUGH;
+    if place.is_none() && !short && !loader.jumps() {
         return Ok(None);
-    };
+    }
+    let mut place = place.unwrap_or(first);
     let mut next = std::collections::HashMap::new();
     let mut end = None::<f64>;
+    let mut looked = 0;
     while let Some(header) = mp4::boxes::read_header(&loader.read(place, 16)?, 0) {
+        looked += 1;
+        if looked > LOOK_AT && !short {
+            return Ok(None);
+        }
+        if &header.kind == b"sidx" && header.size <= MAX_MOOV {
+            let index = loader.read(place, header.size as usize)?;
+            if let Some((end, rest)) = mp4::fragment::indexed_end(&index)
+                && place + header.size + rest == total
+            {
+                return Ok(Some(end));
+            }
+        }
         if &header.kind == b"moof" && header.size <= MAX_MOOV {
             let moof = loader.read(place, header.size as usize)?;
             let ends = mp4::fragment::end_time(&moof, &init, &mut next);

@@ -195,6 +195,11 @@ impl RangeLoader {
         Ok(self.total)
     }
 
+    /// Whether reading further on does not fetch what is in between.
+    pub fn jumps(&self) -> bool {
+        self.ranges == Some(true)
+    }
+
     /// Bytes actually transferred so far.
     pub fn fetched_bytes(&self) -> u64 {
         self.fetched

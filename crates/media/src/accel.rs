@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 const MOST: usize = 4;
 /// Pixels of the smallest one, also as it is shown.
 const LEAST: u64 = 640 * 360;
-/// Of the smallest one that starts the driver at once.
-const FIRST: u64 = 3840 * 2160;
+/// Of the smallest one that starts the driver at once: without it such a film
+/// takes two thirds of a processor core and more, with it a tenth.
+const FIRST: u64 = 2560 * 1440;
 /// The same if its decoder needs as much memory as the driver.
 const HEAVY: u64 = 1920 * 1080;
 /// Pixels of one on the screen that is worth the driver because it goes on.
@@ -224,6 +225,7 @@ mod tests {
     fn the_first_one_has_to_be_worth_the_driver() {
         let mut places = Places::default();
         assert!(places.claim(wish(1080)).is_none());
+        assert!(places.claim(wish(1440)).is_some());
         let late = |height| Wish {
             late: true,
             ..wish(height)
