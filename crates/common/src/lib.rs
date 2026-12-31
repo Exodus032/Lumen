@@ -81,6 +81,7 @@ pub mod hash;
 pub mod image;
 pub mod inspect;
 pub mod integrity;
+pub mod jitter;
 pub mod json;
 pub mod layout;
 pub mod lookup;

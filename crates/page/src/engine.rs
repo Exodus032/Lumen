@@ -226,7 +226,9 @@ impl Waker {
         if let Some(to) = self.abroad {
             return crate::abroad::say(crate::abroad::Word::Command { to, command });
         }
+        lumen_common::jitter::point();
         let _ = self.tx.send(command);
+        lumen_common::jitter::point();
         if let Some(parent) = &self.parent {
             parent.wake();
         }
@@ -1026,6 +1028,7 @@ impl Engine {
                         | InputEvent::MouseDown { .. }
                 ) | EngineCommand::Paste(_)
             );
+            lumen_common::jitter::point();
             self.guarded(|e| e.handle(cmd));
             if writes && let Some(state) = self.state() {
                 state.borrow_mut().check_spelling(false);
@@ -2029,6 +2032,7 @@ impl Engine {
     }
 
     fn turn_step(&mut self, step: &str) {
+        lumen_common::jitter::point();
         let now = Instant::now();
         match step {
             "frames" => {
