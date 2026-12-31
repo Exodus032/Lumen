@@ -4,9 +4,15 @@
 //! script entry.
 
 use std::collections::HashMap;
+use std::rc::Weak;
 use std::sync::Arc;
 
 use lumen_common::Url;
+use rquickjs::function::Opt;
+use rquickjs::module::Declared;
+use rquickjs::{Coerced, Ctx, Exception, Function, Module};
+
+use crate::shared::Shared;
 
 /// One specifier map, longest key first. `None` values are entries that
 /// failed to parse (resolving them throws, as specified).
@@ -353,6 +359,40 @@ impl ImportMap {
         }
         as_url
     }
+}
+
+/// Fill the `import.meta` of `module`, which came from `url`. Its `resolve`
+/// answers what an `import` in it would load, by the import map of `page`
+/// (workers have none).
+pub(crate) fn set_meta<'js>(
+    module: &Module<'js, Declared>,
+    url: &str,
+    page: Weak<Shared>,
+) -> rquickjs::Result<()> {
+    let meta = module.meta()?;
+    meta.set("url", url)?;
+    let base = url.to_owned();
+    let resolve = move |ctx: Ctx<'js>, specifier: Opt<Coerced<String>>| {
+        let specifier = specifier.0.map_or_else(|| "undefined".to_owned(), |s| s.0);
+        let found = Url::parse(&base)
+            .ok()
+            .and_then(|base| match page.upgrade() {
+                Some(page) => page.import_map.borrow().resolve(&specifier, &base),
+                None => url_like(&specifier, &base),
+            });
+        found.map(String::from).ok_or_else(|| {
+            Exception::throw_type(
+                &ctx,
+                &format!(
+                    "Failed to resolve module specifier {specifier}: Relative references must start with either \"/\", \"./\", or \"../\"."
+                ),
+            )
+        })
+    };
+    let resolve = Function::new(meta.ctx().clone(), resolve)?
+        .with_name("resolve")?
+        .with_length(1)?;
+    meta.set("resolve", resolve)
 }
 
 #[cfg(test)]

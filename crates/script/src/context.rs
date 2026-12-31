@@ -1892,18 +1892,7 @@ impl ScriptContext for JsContext {
                 } else {
                     Module::declare(ctx.clone(), name, source)?
                 };
-                let meta = m.meta()?;
-                meta.set("url", meta_url.clone())?;
-                let base = meta_url;
-                meta.set(
-                    "resolve",
-                    Function::new(ctx.clone(), move |spec: String| -> String {
-                        Url::parse(&base)
-                            .ok()
-                            .and_then(|b| b.join(&spec).ok())
-                            .map_or(spec.clone(), |u| u.as_str().to_owned())
-                    })?,
-                )?;
+                crate::importmap::set_meta(&m, &meta_url, Rc::downgrade(&s))?;
                 let (_, promise) = m.eval()?;
                 i.get::<_, Function>("watch")?.call::<_, ()>((promise,))
             };
@@ -2857,18 +2846,7 @@ impl Loader for ModuleLoader {
                 name.chars().take(100).collect::<String>()
             );
         }
-        let meta = m.meta()?;
-        meta.set("url", name)?;
-        let base = name.to_owned();
-        meta.set(
-            "resolve",
-            Function::new(ctx.clone(), move |spec: String| -> String {
-                Url::parse(&base)
-                    .ok()
-                    .and_then(|b| b.join(&spec).ok())
-                    .map_or(spec.clone(), |u| u.as_str().to_owned())
-            })?,
-        )?;
+        crate::importmap::set_meta(&m, name, Rc::downgrade(&shared))?;
         Ok(m)
     }
 }

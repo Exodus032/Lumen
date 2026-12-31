@@ -577,6 +577,40 @@ fn popstate_supplies_history_state() {
     );
 }
 
+/// Values from Chromium. (x.com maps the names of its scripts and style
+/// sheets and asks for them this way.)
+#[test]
+fn import_meta_resolves_as_imports_do() {
+    let mut f = fixture_with(&ScriptEngine::new(), doc(), MapFetcher::new());
+    let url = Url::parse(DOC_URL).unwrap();
+    f.ctx.register_import_map(
+        r#"{"imports":{"https://example.com/a.css":"https://example.com/b.css","bare":"./x.js","p/":"/q/"}}"#,
+        &url,
+    );
+    f.ctx.run_module(
+        "const { resolve } = import.meta;
+         for (const s of ['https://example.com/a.css', 'bare', 'p/z', './r', { toString: () => '/o' }, 'none'])
+           try { console.log(resolve(s)) } catch (e) { console.log(`${e}`) }
+         try { resolve() } catch (e) { console.log(e.name) }
+         console.log(resolve.name + resolve.length);",
+        &url,
+        None,
+    );
+    assert_eq!(
+        f.host.borrow().logs(),
+        [
+            "https://example.com/b.css",
+            "https://example.com/x.js",
+            "https://example.com/q/z",
+            "https://example.com/r",
+            "https://example.com/o",
+            "TypeError: Failed to resolve module specifier none: Relative references must start with either \"/\", \"./\", or \"../\".",
+            "TypeError",
+            "resolve1",
+        ]
+    );
+}
+
 #[test]
 fn module_with_static_import() {
     let fetcher = MapFetcher::new()
