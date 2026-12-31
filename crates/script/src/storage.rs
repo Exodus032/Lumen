@@ -591,6 +591,7 @@ impl SiteStorage {
         if self.dir.get().is_none() {
             return;
         }
+        lock(&self.idb).settle();
         let _writing = lock(&self.write_lock);
         let (mut deletes, mut writes) = self.local().take_writes();
         let (cache_deletes, cache_writes) = lock(&self.caches).take_writes();
@@ -714,7 +715,12 @@ pub(crate) fn install_natives<'js>(
             "idbAppend",
             Function::new(
                 ctx.clone(),
-                move |name: String, generation: f64, version: f64, text: String| -> Vec<f64> {
+                move |name: String,
+                      generation: f64,
+                      version: f64,
+                      text: String,
+                      slot: String|
+                      -> Vec<f64> {
                     let Some(origin) = origin() else {
                         return vec![generation, 0.0, 0.0];
                     };
@@ -723,7 +729,8 @@ pub(crate) fn install_natives<'js>(
                         &name,
                         generation as u64,
                         version as u64,
-                        &text,
+                        text,
+                        slot,
                     );
                     vec![
                         generation as f64,
@@ -747,7 +754,7 @@ pub(crate) fn install_natives<'js>(
                             &name,
                             generation as u64,
                             version as u64,
-                            &text,
+                            text,
                         );
                     }
                 },

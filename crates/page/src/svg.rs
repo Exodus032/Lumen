@@ -9,14 +9,16 @@
 //! computed `color` (so `currentColor` resolves), attributes with prefixes
 //! the document does not bind (`sketch:type`, `inkscape:…`) and prefixed
 //! elements are dropped, `<script>`/`<foreignObject>` content is skipped,
-//! and `<use href="#id">` targets outside the subtree (icon sprites
-//! elsewhere in the page) are copied into a trailing `<defs>`.
+//! and what it refers to outside the subtree (`<use>` targets, gradients;
+//! of the page or, for `<use href="icons.svg#id">`, of a file of the same
+//! origin) is copied into a trailing `<defs>`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use lumen_common::Url;
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
 use lumen_common::geom::{Affine, Rect};
 use lumen_common::image::{DecodedImage, ShapeHit};
@@ -29,7 +31,7 @@ use lumen_common::style::{
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
-/// Most `<use>` targets copied in from outside one `<svg>`.
+/// Most elements copied in from outside one `<svg>`.
 const MAX_EXTERNAL_REFS: usize = 64;
 
 /// `id` given to elements without one, `<prefix><n>` for the n-th element
@@ -147,7 +149,13 @@ pub(crate) struct Markup {
     /// The loaded images it shows, named in `text` by where they are in
     /// memory (which their key counts on while the holder keeps them).
     pub sources: Vec<Arc<DecodedImage>>,
+    /// The files its `<use>`s name that are not there (yet).
+    pub wanted: Vec<Url>,
 }
+
+/// The SVG files `<use>` elements name, by address: `None` while one is on
+/// its way or when it could not be had.
+pub(crate) type SvgFiles = HashMap<Url, Option<Arc<Document>>>;
 
 impl Markup {
     /// The markup with the images in it, for the decoder.
@@ -173,6 +181,7 @@ pub(crate) fn markup(
     size: Option<(f32, f32)>,
     styles: &StyleMap,
     images: &ImageMap,
+    files: &SvgFiles,
     vars: &dyn Fn(NodeId, &str) -> Option<String>,
 ) -> Markup {
     let mut out = String::new();
@@ -185,15 +194,19 @@ pub(crate) fn markup(
                 .filter_map(|a| a.name.strip_prefix("xmlns:")),
         );
     }
-    let mut refs: Vec<NodeId> = Vec::new();
+    let mut refs: Vec<Reference> = Vec::new();
     let numbers: HashMap<NodeId, usize> = numbered(doc, svg)
         .enumerate()
         .map(|(k, n)| (n, k))
         .collect();
     let missing = Cell::new(false);
     let sources = RefCell::new(Vec::new());
+    let elsewhere = RefCell::new(Vec::new());
     let w = Writer {
         doc,
+        file: "",
+        user: None,
+        elsewhere: &elsewhere,
         prefixes: &prefixes,
         styles,
         images,
@@ -207,19 +220,38 @@ pub(crate) fn markup(
         size,
     };
     write_subtree(&w, svg, &mut out, Some(&root_info), &mut refs);
-    // `<use>` targets elsewhere in the document, copied once each.
-    let mut copied: HashSet<NodeId> = HashSet::new();
+    // What it refers to elsewhere in the document, copied once each.
     let mut defs = String::new();
-    let mut i = 0;
-    while i < refs.len() && copied.len() < MAX_EXTERNAL_REFS {
-        let target = refs[i];
-        i += 1;
-        if copied.insert(target) {
-            write_subtree(&w, target, &mut defs, None, &mut refs);
-        }
+    let mut left = MAX_EXTERNAL_REFS;
+    write_targets(&w, &mut refs, &mut left, &mut defs);
+    // And in files.
+    let mut wanted = Vec::new();
+    let elsewhere: Vec<(Url, Vec<(String, NodeId)>)> = elsewhere.take();
+    let (no_styles, no_images) = (StyleMap::new(0), ImageMap::default());
+    for (k, (url, ids)) in elsewhere.into_iter().enumerate() {
+        let Some(file) = files.get(&url) else {
+            wanted.push(url);
+            missing.set(true);
+            continue;
+        };
+        let Some(file) = file else {
+            missing.set(true);
+            continue;
+        };
+        let w = Writer {
+            doc: file,
+            file: &file_prefix(k),
+            styles: &no_styles,
+            images: &no_images,
+            ..w
+        };
+        let mut targets = (ids.iter())
+            .filter_map(|(id, user)| Some((file.element_by_id(id)?, *user)))
+            .collect();
+        write_targets(&w, &mut targets, &mut left, &mut defs);
     }
     // (A sprite may come later: Discourse's does.)
-    let external_refs = !refs.is_empty() || missing.get();
+    let external_refs = !defs.is_empty() || missing.get();
     if !defs.is_empty() {
         // Before the root's end tag.
         let end = out.rfind("</svg>").unwrap_or(out.len());
@@ -232,13 +264,81 @@ pub(crate) fn markup(
         text: out,
         external_refs,
         sources: sources.into_inner(),
+        wanted,
     }
+}
+
+/// Write the elements `refs`, and what they in turn refer to, once each; no
+/// more than `left`.
+fn write_targets(w: &Writer<'_>, refs: &mut Vec<Reference>, left: &mut usize, defs: &mut String) {
+    let mut copied: HashSet<NodeId> = HashSet::new();
+    let mut i = 0;
+    while i < refs.len() && *left > 0 {
+        let (target, user) = refs[i];
+        i += 1;
+        if copied.insert(target) {
+            *left -= 1;
+            let w = Writer {
+                user: Some(user),
+                ..*w
+            };
+            write_subtree(&w, target, defs, None, refs);
+        }
+    }
+}
+
+/// An element, and the one in the `<svg>` that refers to it: whose custom
+/// properties the copy has (Tumblr's icons, `fill="var(--icon-color)"`).
+type Reference = (NodeId, NodeId);
+
+/// What goes in front of the ids of the `k`-th file, which may be the page's
+/// as well.
+fn file_prefix(k: usize) -> String {
+    format!("lumen-file-{k}-")
+}
+
+/// The ids in the `url(#id)`s of `text`.
+fn url_ids(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices("url(").filter_map(|(at, start)| {
+        let rest = text[at + start.len()..].trim_start_matches(['"', '\'', ' ']);
+        let id = rest.strip_prefix('#')?;
+        Some(&id[..id.find([')', '"', '\''])?])
+    })
+}
+
+/// `text` with `file` in front of the ids of its `url(#id)`s.
+fn urls_of_file<'a>(text: &'a str, file: &str) -> std::borrow::Cow<'a, str> {
+    if file.is_empty() || !text.contains("url(") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + file.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("url(") {
+        let from = at + 4;
+        let quotes = rest[from..].len() - rest[from..].trim_start_matches(['"', '\'', ' ']).len();
+        let (before, after) = rest.split_at(from + quotes);
+        out.push_str(before);
+        rest = after;
+        if let Some(id) = rest.strip_prefix('#') {
+            out.push('#');
+            out.push_str(file);
+            rest = id;
+        }
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 /// What [`write_subtree`] reads besides the subtree.
 #[derive(Clone, Copy)]
 struct Writer<'a> {
     doc: &'a Document,
+    /// In front of the ids of `doc`, a file ([`file_prefix`]); empty for the page.
+    file: &'a str,
+    /// Who refers to what is being copied ([`Reference`]).
+    user: Option<NodeId>,
+    /// The files that `<use>`s name, and which of their elements.
+    elsewhere: &'a RefCell<Vec<(Url, Vec<(String, NodeId)>)>>,
     prefixes: &'a HashSet<&'a str>,
     styles: &'a StyleMap,
     /// What its `<image>` elements loaded.
@@ -261,17 +361,20 @@ struct Root<'a> {
 
 /// Write the SVG subtree at `top` as XML. `root`: `top` is the document
 /// element (namespace declarations and `color` go on it, elements without
-/// an `id` get their [`HIT_ID_PREFIX`] number). Pushes the targets of
-/// `<use href="#id">` that lie outside `top` to `refs`.
+/// an `id` get their [`HIT_ID_PREFIX`] number). Pushes the elements it refers
+/// to that lie outside `top` to `refs`.
 fn write_subtree(
     w: &Writer<'_>,
     top: NodeId,
     out: &mut String,
     root: Option<&Root<'_>>,
-    refs: &mut Vec<NodeId>,
+    refs: &mut Vec<Reference>,
 ) {
     let Writer {
         doc,
+        file,
+        user,
+        elsewhere,
         prefixes,
         styles,
         images,
@@ -288,6 +391,23 @@ fn write_subtree(
         Close(NodeId),
     }
     let inside = |n: NodeId| n == top || doc.ancestors(n).any(|a| a == top);
+    // `id` is used: whether the document has it.
+    let mut refer = |by: NodeId, id: &str| {
+        let named = |n: &NodeId| doc.element(*n).is_some_and(|e| e.id() == Some(id));
+        if named(&top) || doc.descendants(top).any(|n| named(&n)) {
+            return true;
+        }
+        let target = doc.element_by_id(id);
+        if let Some(target) = target.filter(|t| !inside(*t) && !refs.iter().any(|(r, _)| r == t)) {
+            refs.push((target, user.unwrap_or(by)));
+        }
+        target.is_some()
+    };
+    // Custom properties come from where the content is used.
+    let vars = |id: NodeId, name: &str| match user {
+        Some(user) => vars(user, name),
+        None => vars(id, name),
+    };
     let mut stack = vec![Step::Open(top)];
     while let Some(step) = stack.pop() {
         let id = match step {
@@ -321,8 +441,8 @@ fn write_subtree(
                 let mut has_id = false;
                 let mut has_xmlns = false;
                 let mut has_xlink = false;
-                let mut has_color = false;
                 let mut own_style: Option<&str> = None;
+                let mut here = String::new();
                 // (An animated value stands in for the attribute's own.)
                 let animated = doc.animated(id);
                 let own = el.attrs.iter();
@@ -359,7 +479,11 @@ fn write_subtree(
                     }
                     has_xmlns |= name == "xmlns";
                     has_xlink |= name == "xmlns:xlink";
-                    has_color |= name == "color";
+                    if is_root && name == "color" && root_color.is_some() {
+                        // The cascade's follows: `currentColor` here is the
+                        // color around the SVG (DuckDuckGo's icons).
+                        continue;
+                    }
                     if is_root && root_size.is_some() && (name == "width" || name == "height") {
                         continue;
                     }
@@ -370,6 +494,7 @@ fn write_subtree(
                     if (name == "fill" || name == "stroke")
                         && attr.value.contains("var(")
                         && style.is_some()
+                        && user.is_none()
                     {
                         // usvg cannot resolve CSS variables: the computed
                         // paint follows in the style (also covers GitHub's
@@ -380,8 +505,12 @@ fn write_subtree(
                         // usvg cannot resolve CSS variables (`stop-color=
                         // "var(--brand-color-canvas-subtle)"` was black on
                         // github.com): substitute them, or drop the attribute.
-                        if let Some(v) = substitute_vars(&attr.value, id, vars, 0) {
+                        if let Some(v) = substitute_vars(&attr.value, id, &vars, 0) {
                             write_attr(out, name, &v);
+                            // (The computed ones are those of the place it is copied from.)
+                            if user.is_some() && matches!(name, "fill" | "stroke" | "stop-color") {
+                                here = format!("{here};{name}:{v}");
+                            }
                         }
                         continue;
                     }
@@ -414,30 +543,63 @@ fn write_subtree(
                         // (ProseMirror's menu icons use
                         // `https://prosemirror.net/#pm-icon-…`); usvg knows
                         // only `#id`.
-                        let fragment = match attr.value.strip_prefix('#') {
-                            Some(f) => Some(f.to_owned()),
-                            None => doc.resolve_url(&attr.value).and_then(|mut u| {
-                                let f = u.fragment()?.to_owned();
-                                u.set_fragment(None);
+                        let own = attr.value.trim().strip_prefix('#');
+                        let (outside, name_of) = match own {
+                            Some(id) => (None, id.to_owned()),
+                            None => {
+                                let Some(mut url) = doc.resolve_url(&attr.value) else {
+                                    continue;
+                                };
+                                let id = url.fragment().unwrap_or_default().to_owned();
+                                url.set_fragment(None);
                                 let mut here = doc.url.clone();
                                 here.set_fragment(None);
-                                (u == here).then_some(f)
-                            }),
-                        };
-                        if let Some(fragment) = fragment {
-                            match doc.element_by_id(&fragment) {
-                                Some(target) => {
-                                    if !inside(target) && !refs.contains(&target) {
-                                        refs.push(target);
-                                    }
-                                }
-                                None => missing.set(true),
+                                ((url != here).then_some(url), id)
                             }
-                            write_attr(out, name, &format!("#{fragment}"));
+                        };
+                        let Some(url) = outside else {
+                            if !refer(id, &name_of) {
+                                missing.set(true);
+                            }
+                            write_attr(out, name, &format!("#{file}{name_of}"));
+                            continue;
+                        };
+                        // (No file names another one.)
+                        if name_of.is_empty()
+                            || !file.is_empty()
+                            || !matches!(url.scheme(), "http" | "https")
+                            || url.origin() != doc.url.origin()
+                        {
                             continue;
                         }
+                        let mut files = elsewhere.borrow_mut();
+                        let k = files.iter().position(|(u, _)| *u == url);
+                        let k = k.unwrap_or_else(|| {
+                            files.push((url, Vec::new()));
+                            files.len() - 1
+                        });
+                        write_attr(out, name, &format!("#{}{name_of}", file_prefix(k)));
+                        files[k].1.push((name_of, id));
+                        continue;
                     }
-                    write_attr(out, name, &attr.value);
+                    if matches!(name, "href" | "xlink:href")
+                        && let Some(target) = attr.value.trim().strip_prefix('#')
+                    {
+                        // (Of a gradient or pattern, whose rest is there.)
+                        if el.name != "a" {
+                            refer(id, target);
+                        }
+                        write_attr(out, name, &format!("#{file}{target}"));
+                        continue;
+                    }
+                    if name == "id" {
+                        write_attr(out, name, &format!("{file}{}", attr.value));
+                        continue;
+                    }
+                    url_ids(&attr.value).for_each(|target| {
+                        refer(id, target);
+                    });
+                    write_attr(out, name, &urls_of_file(&attr.value, file));
                 }
                 let matrix = transform.map(|m| {
                     let [a, b, c, d, e, f] = m.0;
@@ -470,9 +632,7 @@ fn write_subtree(
                     write_attr(out, "width", &format!("{width}"));
                     write_attr(out, "height", &format!("{height}"));
                 }
-                if is_root
-                    && !has_color
-                    && let Some(color) = root_color
+                if is_root && let Some(color) = root_color
                 {
                     let alpha = f32::from(color.a) / 255.0;
                     let value = format!("rgba({},{},{},{alpha})", color.r, color.g, color.b);
@@ -518,6 +678,27 @@ fn write_subtree(
                 };
                 // (usvg reads no further than a declaration without a name.)
                 let own_style = own_style.filter(|own| !own.trim().is_empty());
+                if let Some(own) = &own_style {
+                    url_ids(own).for_each(|target| {
+                        refer(id, target);
+                    });
+                }
+                let own_style = own_style
+                    .as_deref()
+                    .map(|own| urls_of_file(own, file));
+                // Declarations with variables, as they are where it is used.
+                if user.is_some()
+                    && let Some(own) = own_style.as_deref().filter(|own| own.contains("var("))
+                {
+                    for (name, value) in own.split(';').filter_map(|d| d.split_once(':')) {
+                        if value.contains("var(")
+                            && let Some(v) = substitute_vars(value, id, &vars, 0)
+                        {
+                            here = format!("{here};{}:{v}", name.trim());
+                        }
+                    }
+                }
+                let computed = computed + &here;
                 match own_style.as_deref() {
                     Some(own) if !computed.is_empty() => {
                         let own = own.trim_end().trim_end_matches(';');
@@ -1184,9 +1365,91 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(m.external_refs);
+    }
+
+    /// What a `<use>` shows has the custom properties of the `<use>`, not of
+    /// the sprite.
+    #[test]
+    fn copied_content_has_the_variables_of_its_user() {
+        let mut doc = Document::new(Url::parse("https://a.test/").unwrap());
+        let root = doc.root();
+        let sprite = el(&mut doc, "svg", Namespace::Svg, vec![]);
+        let path = vec![
+            Attribute::new("id", "i"),
+            Attribute::new("fill", "var(--c, red)"),
+        ];
+        let path = el(&mut doc, "path", Namespace::Svg, path);
+        let svg = el(&mut doc, "svg", Namespace::Svg, vec![]);
+        let href = vec![Attribute::new("href", "#i")];
+        let icon = el(&mut doc, "use", Namespace::Svg, href);
+        doc.append_child(root, sprite);
+        doc.append_child(sprite, path);
+        doc.append_child(root, svg);
+        doc.append_child(svg, icon);
+        let mut styles = StyleMap::new(doc.len());
+        for node in [sprite, path, svg, icon] {
+            styles.set(node, std::sync::Arc::default());
+        }
+        let vars = |node: NodeId, _: &str| (node == icon).then(|| "blue".to_owned());
+        let (images, files) = (ImageMap::default(), SvgFiles::new());
+        let m = markup(&doc, svg, Color::BLACK, None, &styles, &images, &files, &vars);
+        assert!(m.text.contains("fill:blue\""), "{}", m.text);
+    }
+
+    /// `<use href="icons.svg#id">` (ChatGPT, GitLab): the file is asked for,
+    /// then its element is there with the gradient it uses, under names that
+    /// are not the page's. A file of another origin is not read.
+    #[test]
+    fn icons_come_from_files() {
+        let page = "https://a.test/page";
+        let mut doc = Document::new(Url::parse(page).unwrap());
+        let root = doc.root();
+        let svg = el(&mut doc, "svg", Namespace::Svg, Vec::new());
+        doc.append_child(root, svg);
+        for href in ["/icons.svg#star", "https://b.test/icons.svg#star"] {
+            let href = vec![Attribute::new("href", href)];
+            let icon = el(&mut doc, "use", Namespace::Svg, href);
+            doc.append_child(svg, icon);
+        }
+        let url = Url::parse("https://a.test/icons.svg").unwrap();
+        let mut file = Document::new(url.clone());
+        let top = file.root();
+        for (name, attrs) in [
+            ("linearGradient", vec![Attribute::new("id", "g")]),
+            (
+                "path",
+                vec![
+                    Attribute::new("id", "star"),
+                    Attribute::new("fill", "url(#g)"),
+                ],
+            ),
+            ("path", vec![Attribute::new("id", "unused")]),
+        ] {
+            let node = el(&mut file, name, Namespace::Svg, attrs);
+            file.append_child(top, node);
+        }
+        let styles = StyleMap::new(doc.len());
+        let write = |files: &SvgFiles| {
+            let images = ImageMap::default();
+            markup(&doc, svg, Color::BLACK, None, &styles, &images, files, &no_vars)
+        };
+        let m = write(&SvgFiles::new());
+        assert_eq!(m.wanted, [url.clone()]);
+        assert!(m.external_refs);
+        let m = write(&SvgFiles::from([(url, Some(Arc::new(file)))]));
+        assert!(m.wanted.is_empty() && m.external_refs);
+        for part in [
+            "href=\"#lumen-file-0-star\"",
+            "<path id=\"lumen-file-0-star\" fill=\"url(#lumen-file-0-g)\"",
+            "<linearGradient id=\"lumen-file-0-g\"",
+        ] {
+            assert!(m.text.contains(part), "{part}: {}", m.text);
+        }
+        assert!(!m.text.contains("unused") && !m.text.contains("b.test"));
     }
 
     #[test]
@@ -1203,6 +1466,7 @@ mod tests {
             None,
             &StyleMap::new(doc.len()),
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert_eq!(
@@ -1225,6 +1489,7 @@ mod tests {
                 None,
                 &StyleMap::new(doc.len()),
                 &ImageMap::default(),
+                &SvgFiles::new(),
                 &no_vars
             )
             .key,
@@ -1238,6 +1503,7 @@ mod tests {
                 None,
                 &StyleMap::new(doc.len()),
                 &ImageMap::default(),
+                &SvgFiles::new(),
                 &no_vars
             )
             .key,
@@ -1260,6 +1526,7 @@ mod tests {
             None,
             &StyleMap::new(doc.len()),
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(m.text.contains("<use xlink:href=\"#i\""), "{}", m.text);
@@ -1272,6 +1539,7 @@ mod tests {
             None,
             &StyleMap::new(doc.len()),
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(
@@ -1331,6 +1599,7 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(!m.text.contains("var("), "{}", m.text);
@@ -1374,6 +1643,7 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         let style = m
@@ -1400,6 +1670,7 @@ mod tests {
             Some((2158.0, 2368.5)),
             &StyleMap::new(doc.len()),
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         let root = &m.text[..m.text.find('>').unwrap()];
@@ -1445,6 +1716,7 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(
@@ -1478,6 +1750,7 @@ mod tests {
             None,
             &StyleMap::new(doc.len()),
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(m.text.contains("fill=\"currentColor\""), "{}", m.text);
@@ -1509,6 +1782,7 @@ mod tests {
             None,
             &StyleMap::new(doc.len()),
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         let cid = format!("lumen-clip-{}", g.index());
@@ -1525,9 +1799,16 @@ mod tests {
     }
 
     /// A `color: var(…)` own style gives way to the computed color, so the
-    /// `currentColor` fills below follow it (Reddit's wordmark).
+    /// `currentColor` fills below follow it (Reddit's wordmark). So does a
+    /// `color="currentColor"`, which is the color around the SVG.
     #[test]
-    fn var_color_style_gets_the_computed_color() {
+    fn own_color_gives_way_to_the_computed_color() {
+        for (name, value) in [("style", "color: var(--wordmark)"), ("color", "currentColor")] {
+            root_color(name, value);
+        }
+    }
+
+    fn root_color(name: &str, value: &str) {
         let mut doc = Document::new(lumen_common::Url::parse("https://a.test/").unwrap());
         let body = el(&mut doc, "body", Namespace::Html, vec![]);
         doc.append_child(NodeId::ROOT, body);
@@ -1535,7 +1816,7 @@ mod tests {
             &mut doc,
             "svg",
             Namespace::Svg,
-            vec![Attribute::new("style", "color: var(--wordmark)")],
+            vec![Attribute::new(name, value)],
         );
         doc.append_child(body, svg);
         let mut styles = StyleMap::new(doc.len());
@@ -1553,10 +1834,11 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(
-            m.text.contains("color=\"rgba(255,255,255,1)\"") && !m.text.contains("var("),
+            m.text.contains("color=\"rgba(255,255,255,1)\"") && !m.text.contains(value),
             "{}",
             m.text
         );
@@ -1591,6 +1873,7 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert!(m.text.contains("fill:rgb(4,5,6)"), "{}", m.text);
@@ -1630,6 +1913,7 @@ mod tests {
             None,
             &styles,
             &ImageMap::default(),
+            &SvgFiles::new(),
             &no_vars,
         );
         assert_eq!(m.text.matches("style=").count(), 1, "{}", m.text);

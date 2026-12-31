@@ -431,6 +431,7 @@ pub(crate) struct RuleIndex {
     pub pseudos: Index,
     /// Selectors whose subject is `:host`-like (with or without a
     /// pseudo-element): in a shadow tree's sheets they apply to its host.
+    /// (`:where(:root, :host)` is in the other lists, too.)
     pub hosts: Vec<Entry>,
     /// `::slotted()` selectors.
     pub slotted: Vec<Entry>,
@@ -481,8 +482,13 @@ impl RuleIndex {
                         Some(ShadowPseudo::Slotted(_)) => ix.slotted.push(e),
                         Some(ShadowPseudo::Part(..)) => ix.parts.push(e),
                         Some(ShadowPseudo::Generated { .. }) => ix.generated.push(e),
-                        None if sel.subject_has_host() => ix.hosts.push(e),
                         None => {
+                            if sel.subject_has_host() {
+                                ix.hosts.push(e);
+                                if sel.subject_is_host() {
+                                    continue;
+                                }
+                            }
                             for k in subject_classes(sel, quirks) {
                                 *classes.entry(k).or_default() += 1;
                             }

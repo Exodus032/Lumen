@@ -189,6 +189,49 @@ fn quirky_margins_and_cell_heights() {
     assert_eq!(standard.rect("h").height, 60.0);
 }
 
+/// In quirks mode percentages of a height pass by boxes that have none (the
+/// cookie window of Tumblr, written into an empty frame), and the body fills
+/// the window.
+#[test]
+fn quirky_percentage_heights() {
+    let body = "<body style='margin: 10px'><div><section>\
+         <div id=a style='height: 50%'></div></section></div>\
+         <div style='height: 200px; padding: 5px'><p style='margin: 0'><i id=b style='display: block; height: 50%'></i></p></div>\
+         <div style='display: flex'><b id=c style='height: 50%'></b></div>";
+    let room = VIEWPORT.height - 20.0;
+    let quirks = load(body);
+    assert_eq!(quirks.rect("a").height, room / 2.0);
+    assert_eq!(quirks.rect("b").height, 100.0);
+    assert_eq!(quirks.rect("c").height, 0.0);
+    assert_eq!(load("<body id=o style='margin: 10px'>").rect("o").height, room);
+    let standard = load(&format!("<!DOCTYPE html>{body}"));
+    assert_eq!(standard.rect("a").height, 0.0);
+    assert_eq!(standard.rect("b").height, 0.0);
+}
+
+/// `align-content` of a block does not push what is too tall out at the top
+/// (Bing's camera icon).
+#[test]
+fn block_content_too_tall_starts_at_the_start() {
+    for (value, y) in [("center", 0.0), ("end", 0.0)] {
+        let page = load(&format!(
+            "<!DOCTYPE html><div id=o style='height: 24px; align-content: {value}'>\
+             <p id=i style='margin: 0; height: 54px'></p></div>"
+        ));
+        assert_eq!(page.rect("i").y - page.rect("o").y, y, "{value}");
+    }
+}
+
+/// `calc-size(auto, size)` is `auto`, also where that stretches.
+#[test]
+fn automatic_calc_size_stretches() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: grid; width: 600px; grid-template-columns: 50px 1fr'>\
+         <p></p><div id=i style='width: calc-size(auto, size)'>x</div></div>",
+    );
+    assert_eq!(page.rect("i").width, 550.0);
+}
+
 /// `width` of a `border-box` cell has its padding in it.
 #[test]
 fn border_box_cells() {

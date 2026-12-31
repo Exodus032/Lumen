@@ -1246,9 +1246,11 @@ impl<'a> Builder<'a> {
         } else {
             (pad.max_x() - OVERLAY_WIDTH - 2.0, OVERLAY_WIDTH)
         };
-        let thumb_shown = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
-        if thumb_shown(f.style.overflow_y)
-            && scroll.height > client.height
+        // (Sizes count in whole pixels, as `scrollWidth` states them.)
+        let thumb_shown = |o: Overflow, scroll: f32, client: f32| {
+            matches!(o, Overflow::Auto | Overflow::Scroll) && scroll.round() > client.round()
+        };
+        if thumb_shown(f.style.overflow_y, scroll.height, client.height)
             && pad.height >= gutter_h
         {
             let track_len = (pad.height - gutter_h).max(0.0);
@@ -1278,7 +1280,7 @@ impl<'a> Builder<'a> {
         } else {
             (pad.max_y() - OVERLAY_WIDTH - 2.0, OVERLAY_WIDTH)
         };
-        if thumb_shown(f.style.overflow_x) && scroll.width > client.width && pad.width >= gutter_v {
+        if thumb_shown(f.style.overflow_x, scroll.width, client.width) && pad.width >= gutter_v {
             let track_len = (pad.width - gutter_v).max(0.0);
             let len = (track_len * client.width / scroll.width)
                 .max(20.0)

@@ -2594,6 +2594,11 @@ pub fn each_overflow_area(
         let clip_y = all || (is_box && !viewport && s.overflow_y == Overflow::Clip);
 
         let mut area = if is_box { f.padding_box() } else { f.rect };
+        if container {
+            let (right, below) = s.scrollbar_gutters();
+            area.width = (area.width - right).max(0.0);
+            area.height = (area.height - below).max(0.0);
+        }
         let inside = open.pop_if(|o| o.of == i);
         let (below, inflow) = inside.map_or((None, None), |o| (o.below, o.inflow));
         if let Some(inner) = below {
