@@ -757,6 +757,8 @@ pub struct Document {
     /// See [`Self::unseen`]: the last node the parser got to and the end of
     /// those it made.
     parser: Option<(NodeId, NodeId)>,
+    /// How many nodes [`Self::parser_moves`] has told of.
+    told: usize,
     /// See [`Self::open_body`].
     opened_body: Option<NodeId>,
 }
@@ -839,6 +841,7 @@ impl Document {
             dragged: QuickMap::default(),
             names: None,
             parser: None,
+            told: 0,
             opened_body: None,
         }
     }
@@ -861,9 +864,8 @@ impl Document {
     /// The whole source is parsed before the first script runs. A script that
     /// blocks the parser must not find what comes after it: the parser is at
     /// the script `at` (`None`: at the end) and made the first `made` nodes.
-    /// Returns the nodes that came into view.
+    /// Returns the nodes that came into view: each once.
     pub fn parser_moves(&mut self, at: Option<NodeId>, made: usize) -> std::ops::Range<usize> {
-        let from = self.parser.map_or(0, |(last, _)| last.index() + 1);
         // (A script's text is seen with it.)
         let to = at.map(|at| self.descendants(at).last().unwrap_or(at));
         let parser = to.map(|last| (last, NodeId::from_index(made)));
@@ -871,7 +873,9 @@ impl Document {
             self.parser = parser;
             self.tree_version += 1;
         }
-        from..to.map_or(made, |last| last.index() + 1)
+        let from = self.told;
+        self.told = from.max(to.map_or(made, |last| last.index() + 1));
+        from..self.told
     }
 
     /// Whether script cannot see `id` yet (see [`Self::parser_moves`]).
@@ -2277,8 +2281,15 @@ impl Document {
 
     /// The first connected element with `id` attribute `value`, in tree order.
     pub fn element_by_id(&self, value: &str) -> Option<NodeId> {
-        self.descendants(NodeId::ROOT)
-            .find(|&id| self.element(id).is_some_and(|e| e.id() == Some(value)))
+        let mut found = None;
+        let key = crate::lookup::ElementKey::Id(value);
+        self.find_elements(NodeId::ROOT, &[key], |id, e| {
+            if e.id() == Some(value) {
+                found = Some(id);
+            }
+            found.is_none()
+        });
+        found
     }
 
     /// The root element (`<html>`), i.e. the first element child of the document.
