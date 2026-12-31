@@ -21,6 +21,8 @@ Changes are marked `Lumen patch`.
   as a node's text threw a `TypeError`.
 - `src/allocator/rust.rs`: a request whose size overflows gets null; the panic
   could not leave the C code and ended the process.
+  as a node's text threw a `TypeError`. ASCII strings are copied from the
+  engine's own characters, without a C string between.
 - `src/value/module.rs`: `Module::declare_without_source`, which passes the
   engine's `JS_EVAL_FLAG_STRIP_SOURCE`.
 - `src/value/module.rs`: `Module::from_value` and `Module::as_raw`, for modules

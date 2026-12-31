@@ -22,7 +22,7 @@ use lumen_common::canvas::{
 };
 use lumen_common::style::{Color, FilterOp};
 use lumen_common::text::{
-    FontKey, GlyphFormat, GlyphImage, GlyphKey, OutlineVerb, ShapedGlyph, TextSystem,
+    FontKey, GlyphFormat, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, TextSystem,
 };
 use tiny_skia::{
     BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient,
@@ -107,6 +107,41 @@ fn parts_of(rect: Rect, ctm: Transform, width: u32, height: u32) -> Option<Parts
             .filter_map(|(l, t, r, b)| Rect::from_ltrb(l, t, r, b))
             .collect(),
     })
+}
+
+/// Adds a glyph whose origin is at `at` to a path.
+pub(crate) fn add_outline(
+    builder: &mut PathBuilder,
+    outline: &GlyphOutline,
+    at: (f32, f32),
+    scale: f32,
+) {
+    let mut points = outline.points.iter();
+    let mut next = || {
+        let p = points.next().copied().unwrap_or_default();
+        (at.0 + p.0 * scale, at.1 - p.1 * scale)
+    };
+    for verb in &outline.verbs {
+        match verb {
+            OutlineVerb::Move => {
+                let p = next();
+                builder.move_to(p.0, p.1);
+            }
+            OutlineVerb::Line => {
+                let p = next();
+                builder.line_to(p.0, p.1);
+            }
+            OutlineVerb::Quad => {
+                let (c, p) = (next(), next());
+                builder.quad_to(c.0, c.1, p.0, p.1);
+            }
+            OutlineVerb::Cubic => {
+                let (c1, c2, p) = (next(), next(), next());
+                builder.cubic_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1);
+            }
+            OutlineVerb::Close => builder.close(),
+        }
+    }
 }
 
 /// `path` if it is an upright rectangle.
@@ -2003,32 +2038,7 @@ impl<'a> OpCtx<'a> {
                 continue;
             };
             let scale = text.size / outline.units_per_em.max(1.0);
-            let mut points = outline.points.iter();
-            let mut next = || {
-                let p = points.next().copied().unwrap_or_default();
-                (at.0 + p.0 * scale, at.1 - p.1 * scale)
-            };
-            for verb in &outline.verbs {
-                match verb {
-                    OutlineVerb::Move => {
-                        let p = next();
-                        builder.move_to(p.0, p.1);
-                    }
-                    OutlineVerb::Line => {
-                        let p = next();
-                        builder.line_to(p.0, p.1);
-                    }
-                    OutlineVerb::Quad => {
-                        let (c, p) = (next(), next());
-                        builder.quad_to(c.0, c.1, p.0, p.1);
-                    }
-                    OutlineVerb::Cubic => {
-                        let (c1, c2, p) = (next(), next(), next());
-                        builder.cubic_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1);
-                    }
-                    OutlineVerb::Close => builder.close(),
-                }
-            }
+            add_outline(&mut builder, &outline, at, scale);
         }
         (builder.finish(), pictures)
     }

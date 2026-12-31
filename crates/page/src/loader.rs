@@ -14,7 +14,7 @@ use std::time::Instant;
 use encoding_rs::Encoding;
 use lumen_common::Url;
 use lumen_common::csp::Directive;
-use lumen_common::dom::{Document, NodeId};
+use lumen_common::dom::{Document, NodeId, xml_parse};
 use lumen_common::image::{DecodedImage, ImageDecoder, ImageRef};
 use lumen_common::integrity::Integrity;
 use lumen_common::media::MediaService;
@@ -250,6 +250,17 @@ impl FetchCx {
         self.get(url, Destination::Font).map(|r| r.body)
     }
 
+    /// The SVG document at `url`, of the document's own origin.
+    pub fn svg_file(&self, url: &Url) -> Option<Arc<Document>> {
+        let mut request = Request::from_client(url.clone(), Destination::Image, &self.client);
+        (request.mode, request.credentials) = (Mode::SameOrigin, Credentials::SameOrigin);
+        let response = self.send(request)?;
+        let text = String::from_utf8_lossy(&response.body);
+        let mut doc = Document::new(url.clone());
+        let parsed = xml_parse::parse_document(&mut doc, NodeId::ROOT, &text, &|_| None);
+        parsed.errors.is_empty().then(|| Arc::new(doc))
+    }
+
     /// The decoded image. A cross-origin one is origin-clean only when it was
     /// requested with CORS (which fails altogether if the server does not
     /// allow it). As in Chrome, neither is an SVG with a `<foreignObject>`,
@@ -295,6 +306,8 @@ pub(crate) enum Target {
         key: u64,
         inline: bool,
     },
+    /// A file of `<use>` targets (does not delay `load`).
+    SvgFile(Url),
     /// The document's icon (does not delay `load`).
     Icon(Url),
     /// Source `source` of an `@font-face` rule (raw bytes, registered by
@@ -305,6 +318,7 @@ pub(crate) enum Target {
 /// What a job does on its helper thread.
 pub(crate) enum Work {
     Image(ImageSource),
+    SvgFile(Url),
     Icon(Url),
     Font(Url),
     Script {
@@ -331,6 +345,7 @@ pub(crate) enum Work {
 
 pub(crate) enum Payload {
     Image(Option<ImageRef>),
+    SvgFile(Option<Arc<Document>>),
     Icon(Option<(u32, SiteIcon)>),
     /// [`Loader::decode`] is done.
     Picture(ImageRef),
@@ -343,6 +358,7 @@ impl Work {
     fn failed(&self) -> Payload {
         match self {
             Work::Image(_) => Payload::Image(None),
+            Work::SvgFile(_) => Payload::SvgFile(None),
             Work::Icon(_) => Payload::Icon(None),
             Work::Script { .. } => Payload::Script(None),
             Work::Tree { .. } | Work::Imports { .. } => Payload::Sheets(Vec::new()),
@@ -353,6 +369,7 @@ impl Work {
     fn run(self, cx: &FetchCx) -> Payload {
         match self {
             Work::Image(source) => Payload::Image(cx.image(&source)),
+            Work::SvgFile(url) => Payload::SvgFile(cx.svg_file(&url)),
             Work::Icon(url) => Payload::Icon(crate::icons::fetch(cx, &url)),
             Work::Font(url) => Payload::Font(cx.font(&url)),
             Work::Script {

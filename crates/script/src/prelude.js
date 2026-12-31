@@ -122,15 +122,15 @@ const str = v => (v === null ? 'null' : String(v));
 const nstr = v => (v == null ? '' : String(v));
 
 // ---------------------------------------------------------------------------
-// Wrapper table: one wrapper per NodeId. Connected → strong, detached → weak.
-// The wrappers of one detached tree live as long as any of them: they share
-// a set (`TREE`; none while only the root has a wrapper). What script put on a
-// child (listeners, expandos) is there when the tree comes (back) in.
+// Wrapper table: one wrapper per NodeId. Connected → held, detached → not: the
+// entry goes with the wrapper (the engine's, `node-table.h`).
+// The wrappers of one detached tree live as long as any of them: they are a
+// ring (`TREE`: the next one; none while only the root has a wrapper). What
+// script put on a child (listeners, expandos) is there when the tree comes
+// (back) in.
 // ---------------------------------------------------------------------------
 const TREE = Symbol('tree');
-const table = new Map();
-const weakIds = new Set();
-const listenerIds = new Set();
+const T = N.nodeTable(ID, OWNER);
 let sweepDirty = false, sweepAll = false;
 // Detached nodes whose wrappers something holds until the next sweep.
 let held = [];
@@ -138,60 +138,69 @@ let epoch = 0;
 // How many of them changed attributes or text only, and how often a class
 // changed.
 let labels = 0, classed = 0;
-const registry = new FinalizationRegistry(t => {
-  const e = table.get(t.id);
-  if (e && e.t === t) {
-    table.delete(t.id);
-    weakIds.delete(t.id);
-    listenerIds.delete(t.id);
-    N.unwrapped(t.id);
-    if (I.ceGone) I.ceGone(t.id);
-    if (I.mediaGone) I.mediaGone(t.id);
+// Nodes whose wrappers died.
+T.bury(gone => {
+  if (!gone.length) return;
+  N.unwrapped(gone);
+  for (let i = 0; i < gone.length; i++) {
+    if (I.ceGone) I.ceGone(gone[i]);
+    if (I.mediaGone) I.mediaGone(gone[i]);
   }
 });
-// Trees that lost nodes: `I.sweep` divides their sets.
+// One wrapper of each ring that lost nodes: `I.sweep` divides those.
 const splitTrees = new Set();
 function joinTrees(a, b) {
-  let to = a[TREE], from = b[TREE];
-  if (to && to === from) return;
-  if (!to) to = a[TREE] = new Set([a]);
-  if (!from) { to.add(b); b[TREE] = to; return; }
-  if (from.size > to.size) [to, from] = [from, to];
-  for (const w of from) { to.add(w); w[TREE] = to; }
-  if (splitTrees.delete(from)) splitTrees.add(to);
+  const from = b[TREE];
+  if (from === undefined) {
+    if (a !== b) { b[TREE] = a[TREE] ?? a; a[TREE] = b; }
+    return;
+  }
+  if (a[TREE] === undefined) { a[TREE] = from; b[TREE] = a; return; }
+  // (This makes one ring of two, but two of one: the shorter way around tells.)
+  for (let x = a, y = b; ;) {
+    if (x === b || y === a) return;
+    x = x[TREE]; y = y[TREE];
+    if (x === a || y === b) break;
+  }
+  b[TREE] = a[TREE];
+  a[TREE] = from;
 }
-function leaveTree(w) {
-  const t = w[TREE];
-  if (t) { t.delete(w); w[TREE] = undefined; }
+// The wrappers of the ring around `w`, which is none any more.
+function openRing(w) {
+  const list = [];
+  for (let n = w; n !== undefined;) { const next = n[TREE]; list.push(n); n[TREE] = undefined; n = next; }
+  return list;
 }
-// Put each of `list` in the set of its tree.
+// Put each of `list` in the ring of its tree.
 function plant(list) {
   if (!list.length) return;
   const roots = N.rootsOf(list.map(w => w[ID]));
   list.forEach((w, i) => { if (roots[i] !== w[ID]) joinTrees(wrap(roots[i]), w); });
 }
+// `w` leaves the document's detached trees.
+function leaveTree(w) {
+  if (w[TREE] === undefined) return;
+  splitTrees.delete(w);
+  const rest = openRing(w);
+  rest.shift();
+  for (let i = 1; i < rest.length; i++) joinTrees(rest[0], rest[i]);
+  if (rest.length > 1) splitTrees.add(rest[0]);
+}
 function splitTree(id) {
-  const e = weakIds.size && table.get(id), w = e && (e.s || e.r.deref());
-  if (w && w[TREE]) splitTrees.add(w[TREE]);
+  const w = T.loose() ? T.get(id) : undefined;
+  if (w !== undefined && w[TREE] !== undefined) splitTrees.add(w);
 }
 function adopt(id, w, connected, root = id) {
-  const t = { id };
-  registry.register(w, t);
-  table.set(id, { s: connected ? w : null, r: new WeakRef(w), t });
-  if (connected) weakIds.delete(id); else weakIds.add(id);
   w[ID] = id;
   w[OWNER] = DOCID;
+  T.put(id, w, connected);
   if (!connected && root !== id) joinTrees(wrap(root), w);
   return w;
 }
 function wrap(id) {
   if (id == null) return null;
-  const e = table.get(id);
-  if (e) {
-    const w = e.s || e.r.deref();
-    if (w && w[OWNER] === DOCID) return w;
-    table.delete(id);
-  }
+  const known = T.get(id);
+  if (known !== undefined) return known;
   const info = N.wrap(id); // [kind, connected, name, ns, root]; null: recycled slot
   if (!info) return null;
   const kind = info[0];
@@ -203,8 +212,10 @@ function wrap(id) {
   else if (kind === 10) proto = DocumentType.prototype;
   else if (kind === 9) return loadChunk('dom'), I.liteWrapper(id);
   else loadChunk('dom'), proto = (kind === 4 ? I.CDATASection : I.ProcessingInstruction).prototype;
-  const w = Object.create(proto);
-  return adopt(id, kind === 1 && info[2] === 'form' && info[3] === 0 ? new Proxy(w, formHandler) : w, info[1], info[4]);
+  if (kind === 1 && info[2] === 'form' && info[3] === 0) return adopt(id, new Proxy(Object.create(proto), formHandler), info[1], info[4]);
+  const w = T.make(proto, id, info[1]);
+  if (!info[1] && info[4] !== id) joinTrees(wrap(info[4]), w);
+  return w;
 }
 // Nodes of other same-origin realms: the `realms` chunk moves them here.
 const foreign = n => n != null && n[OWNER] != null && n[OWNER] !== DOCID && loadChunk('realms') === undefined;
@@ -239,23 +250,16 @@ function idOf(n, parameter = 1) {
   if (n === null || typeof n !== 'object' || !(ID in n)) throw new TypeError(`${N.failed()}parameter ${parameter} is not of type 'Node'.`);
   return n[ID];
 }
-// `ids` came into the document: keep their live wrappers strongly.
-function promote(ids) {
-  for (const id of N.keptAmong(ids)) {
-    const e = table.get(id);
-    const w = e && e.r.deref();
-    if (w) { e.s = w; leaveTree(w); }
-    weakIds.delete(id);
-  }
+// The ring around `w` came into the document, or some of it: hold those.
+function promote(w) {
+  const list = openRing(w), ids = list.map(n => n[ID]), kept = N.keptAmong(ids);
+  for (const id of kept) T.hold(id);
+  if (kept.length < ids.length) plant(list.filter(n => !kept.includes(n[ID])));
 }
 // Custom element wrappers keep their class and constructor fields across
 // detachment (V8 keeps them alive; a weakly held wrapper would be recreated
 // with a plain prototype).
-function pin(id) {
-  const e = table.get(id);
-  const w = e && (e.s || e.r.deref());
-  if (w) { e.s = w; weakIds.delete(id); held.push(id); }
-}
+function pin(id) { if (T.hold(id) !== undefined) held.push(id); }
 // Whether leaving the page asks it first, as Rust knows it (`N.guard`).
 let guarded = false;
 const guards = (type = 'beforeunload') => {
@@ -268,21 +272,18 @@ I.sweep = () => {
   if (!sweepDirty) return;
   sweepDirty = false;
   const loose = [];
-  for (const t of splitTrees) for (const w of t) { w[TREE] = undefined; loose.push(w); }
+  for (const w of splitTrees) if (w[TREE] !== undefined) loose.push(...openRing(w));
   splitTrees.clear();
-  const gone = N.unkept(held, sweepAll).filter(id => { const e = table.get(id); return !!(e && e.s); });
+  const gone = N.unkept(held, sweepAll).filter(id => T.held(id) !== undefined);
   held = [];
   sweepAll = false;
   for (const id of gone) {
     if (I.mediaRemoved) I.mediaRemoved(id);
-    const e = table.get(id);
-    if (e && e.s) { loose.push(e.s); if (I.holdWatched) I.holdWatched(e.s); }
+    const w = T.held(id);
+    if (w !== undefined) { loose.push(w); if (I.holdWatched) I.holdWatched(w); }
   }
   plant(loose);
-  for (const id of gone) {
-    const e = table.get(id);
-    if (e) { e.s = null; weakIds.add(id); }
-  }
+  for (const id of gone) T.loosen(id);
 };
 I.late = (chunk, name, arg) => { loadChunk(chunk); I[name](arg); };
 I.collect = () => { sweepDirty = sweepAll = true; I.sweep(); };
@@ -346,7 +347,7 @@ function childListRecord(parentId, added, removed, prev, next) {
   if (merged && merged.id === parentId) { merged.added.push(...added); merged.removed.push(...removed); return; }
   const regs = interested('childList', parentId);
   if (!regs) return;
-  I.notify(regs, { type: 'childList', target: wrap(parentId), addedNodes: staticList(added.map(wrap)), removedNodes: staticList(removed.map(wrap)), previousSibling: wrap(prev), nextSibling: wrap(next) });
+  I.notify(regs, { type: 'childList', target: wrap(parentId), added: added.map(wrap), removed: removed.map(wrap), previousSibling: wrap(prev), nextSibling: wrap(next) });
 }
 // The parser got further: nodes `from..to` came into view.
 I.parsed = (from, to) => {
@@ -354,8 +355,17 @@ I.parsed = (from, to) => {
   if (observers.length) {
     const runs = N.parsed(from, to);
     for (let i = 0; i < runs.length;) {
-      const parent = runs[i], end = i + 2 + runs[i + 1], added = runs.slice(i + 2, end);
-      childListRecord(parent, added, [], N.prev(added[0]), null);
+      const parent = runs[i], end = i + 2 + runs[i + 1], regs = interested('childList', parent);
+      if (regs) {
+        // (One for each node, at the end of its parent.)
+        const target = wrap(parent);
+        let previousSibling = wrap(N.prev(runs[i + 2]));
+        for (let k = i + 2; k < end; k++) {
+          const w = wrap(runs[k]);
+          I.notify(regs, { type: 'childList', target, added: [w], previousSibling });
+          previousSibling = w;
+        }
+      }
       i = end;
     }
   }
@@ -365,22 +375,32 @@ I.parsed = (from, to) => {
 // Tree mutation helpers (all mutation goes through these).
 // An `about:blank` frame the insertion started fires `load` (inside it).
 const frameLoaded = id => { I.dispatchTrusted(id, 'load', false, false, 'plain'); };
+// (Nobody hears of changes to the tree, and no lists follow it.)
+const quiet = () => observers.length === 0 && I.ceIns === undefined && !I.ranges;
 function insertNode(parent, node, ref) {
+  if (node !== null && typeof node === 'object' && node[OWNER] === DOCID && node[TREE] === undefined && quiet()) {
+    epoch++;
+    sweepDirty = true;
+    const id = node[ID], place = N.put(parent[ID], id, ref == null ? null : idOf(I.adoptForeign(ref), 2), report, frameLoaded);
+    // (Of a fragment only the children go, whose wrappers would be in its ring.)
+    if (place === 2) T.hold(id); else if (place === 1) joinTrees(parent, node);
+    return node;
+  }
   if (foreign(node) && node.nodeType === 11) return I.insertForeignFragment(parent, node, ref);
   node = I.adoptForeign(node);
   ref = I.adoptForeign(ref);
   const pid = idOf(parent), nid = idOf(node);
   const rid = ref == null ? null : idOf(ref, 2);
-  let observed = observers.length > 0, oldParent = null, prevSib = null, nextSib = null, moved = null;
+  const observed = observers.length > 0, fragment = N.kind(nid) === 11, oldParent = N.parent(nid);
+  let prevSib = null, nextSib = null, moved = null;
   if (observed) {
-    oldParent = N.parent(nid);
-    if (node.nodeType === 11) moved = N.childIds(nid);
+    if (fragment) moved = N.childIds(nid);
     else if (oldParent != null) { prevSib = N.prev(nid); nextSib = N.next(nid); }
   }
   const movedCE = I.ceMoveList ? I.ceMoveList(nid) : null;
   // (A fragment leaves its children's tree, another node the one it was in.)
-  const tree = node[TREE], fragment = node.nodeType === 11;
-  if (tree && (fragment || N.parent(nid) != null)) splitTrees.add(tree);
+  const tree = node[TREE] !== undefined;
+  if (tree && (fragment || oldParent != null)) splitTrees.add(node);
   // (Before the insertion: inline scripts it connects run inside it.)
   epoch++;
   sweepDirty = true;
@@ -395,8 +415,8 @@ function insertNode(parent, node, ref) {
     else if (oldParent != null) { I.keepWatching(oldParent, [nid]); childListRecord(oldParent, [], [nid], prevSib, nextSib); }
     childListRecord(pid, added, [], N.prev(added[0]), N.next(added[added.length - 1]));
   } : null);
-  if (weakIds.size) {
-    if (N.kept(pid)) promote(tree ? Array.from(tree, w => w[ID]) : [nid]);
+  if (T.loose()) {
+    if (N.kept(pid)) { if (tree) promote(node); else if (!fragment) T.hold(nid); }
     else if (tree || !fragment) joinTrees(parent, node);
   }
   if (I.ceIns && added.length) I.ceIns(pid, added, movedCE, from);
@@ -409,16 +429,21 @@ function together(id, prev, next, f) {
   try { f(); } finally { merged = null; }
   if (m.added.length || m.removed.length) childListRecord(id, m.added, m.removed, prev, next);
 }
-function removeNode(node) {
+function removeNode(node, p = N.parent(node[ID])) {
   const id = node[ID];
-  const p = N.parent(id);
   if (p == null) return;
+  if (quiet() && I.owners === undefined && N.take(id)) {
+    if (node[TREE] !== undefined) splitTrees.add(node);
+    epoch++;
+    sweepDirty = true;
+    return;
+  }
   let prev = null, next = null;
   if (observers.length) { prev = N.prev(id); next = N.next(id); }
   const post = I.ceRem ? I.ceRem(p, [id]) : null, doc = I.owners && node.ownerDocument;
   if (observers.length) I.keepWatching(p, [id]);
   if (I.ranges) I.ranges.left(id);
-  if (node[TREE]) splitTrees.add(node[TREE]);
+  if (node[TREE] !== undefined) splitTrees.add(node);
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, false); }
   N.remove(id);
   if (doc) I.own(doc, node);
@@ -448,13 +473,14 @@ function replaceChildrenWith(id, op) {
 // change with (their wrappers are only weak; the handlers live on them).
 const loadingImgs = new Map();
 function keepLoading(id) {
-  const e = table.get(id);
-  const w = e && (e.s || e.r.deref());
-  if (w) loadingImgs.set(id, w);
+  const w = T.get(id);
+  if (w !== undefined) loadingImgs.set(id, w);
 }
 function written(name) {
   epoch++; labels++;
-  if (String(name).toLowerCase() === 'class') classed++;
+  name = String(name).toLowerCase();
+  if (name === 'class') classed++;
+  else if (name[0] === 'o' && name[1] === 'n') heard++;
 }
 function setAttr(id, name, value, cssom = false, ns = '') {
   value = String(value);
@@ -561,14 +587,49 @@ function evs(e) {
   if (!s) throw new TypeError('Illegal invocation');
   return s;
 }
-const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs(this).trusted; } }, 'isTrusted');
-isTrusted.configurable = false;
+const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs(this).trusted; } }, 'isTrusted').get;
+// The private state of a new event of an interface, copied for each event, and
+// the members of its dictionary by the name of their field there.
+const eventKind = (base, fields) => {
+  const state = { ...base.state }, at = Object.assign({ __proto__: null }, base.at);
+  for (const k of Object.keys(fields)) { at[k] = '$' + k; state['$' + k] = fields[k]; }
+  return { state, at };
+};
+const EVENT_KIND = {
+  state: { type: '', bubbles: false, cancelable: false, composed: false, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: 0, dispatching: false, rawPath: null, attrs: false },
+  at: { __proto__: null, bubbles: 'bubbles', cancelable: 'cancelable', composed: 'composed' },
+};
+const PLAIN = Object.prototype;
+function readInit(s, at, init) {
+  // (Platform events pass `[KEY]`: their members are exact, so a message
+  // whose data is `undefined` keeps it.)
+  const exact = init[KEY] !== undefined, proto = protoOf(init);
+  // (What it has is less than what it could have. Another prototype may have
+  // members that are not listed.)
+  const plain = proto === PLAIN || proto === null;
+  for (const k in plain ? init : at) {
+    const to = at[k];
+    if (to === undefined) continue;
+    const v = init[k];
+    if (v !== undefined || (exact && k in init)) s[to] = v;
+  }
+  s.bubbles = !!s.bubbles; s.cancelable = !!s.cancelable; s.composed = !!s.composed;
+}
 class Event {
-  constructor(type, init) {
-    init = init || {};
-    this[EV] = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, path: null, rawPath: null };
-    // (An own property of every event, as WebIDL's `LegacyUnforgeable`.)
-    Object.defineProperty(this, 'isTrusted', isTrusted);
+  // (`kind`: from the interfaces below, which prove it with `KEY`.)
+  constructor(type, init, key, kind) {
+    let s;
+    if (key !== KEY) {
+      init = init || {};
+      s = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, rawPath: null, attrs: false };
+    } else {
+      s = { ...kind.state };
+      s.type = String(type);
+      s.time = N.now();
+      if (init !== null && (typeof init === 'object' || typeof init === 'function')) readInit(s, kind.at, init);
+    }
+    // (`isTrusted` is an own property of every event: `LegacyUnforgeable`.)
+    T.event(this, EV, s, 'isTrusted', isTrusted);
   }
   get type() { return evs(this).type; }
   get target() { return evs(this).target; }
@@ -611,6 +672,7 @@ class Event {
     s.type = String(type); s.uninitialized = false; s.bubbles = !!bubbles; s.cancelable = !!cancelable; s.canceled = false; s.stop = s.stopImm = false;
   }
 }
+Object.defineProperty(Event, 'length', { value: 1 });
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) { Event[n] = i; Event.prototype[n] = i; }
 // Event subclasses keep their fields in the event's private state, as `$name`,
 // behind getters on the prototype (`'key' in KeyboardEvent.prototype`).
@@ -621,21 +683,20 @@ let eventMembers = [];
 function installEvents() { const l = eventMembers; eventMembers = null; for (let i = 0; i < l.length; i += 2) eventGetters(l[i], l[i + 1]); }
 // (`checks`: `before(arguments.length, init)` and `after(event, init)` run in the
 // constructor.)
+const kindOf = new Map([[Event, () => EVENT_KIND]]);
 const evClass = (Base, name, fields, extra, checks) => {
-  const keys = Object.keys(fields);
+  const keys = Object.keys(fields), { before, after } = checks || {}, base = kindOf.get(Base);
+  let own = null;
+  const kindOfOwn = () => own ??= eventKind(base(), fields);
   const C = { [name]: class extends Base {
-    constructor(type, init) {
-      if (checks && checks.before) checks.before(arguments.length, init);
-      super(type, init);
-      init = init || {};
-      // (Platform events pass `[KEY]`: their members are exact, so a message
-      // whose data is `undefined` keeps it.)
+    constructor(type, init, key, kind) {
+      if (before) before(arguments.length, init);
+      super(type, init, KEY, key === KEY ? kind : kindOfOwn());
       if (eventMembers) installEvents();
-      const s = this[EV];
-      for (const k of keys) s['$' + k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
-      if (checks && checks.after) checks.after(this, init);
+      if (after) after(this, init || {});
     }
   } }[name];
+  kindOf.set(C, kindOfOwn);
   if (eventMembers) eventMembers.push(C.prototype, keys); else eventGetters(C.prototype, keys);
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   Object.defineProperty(C, 'length', { value: 1 });
@@ -671,42 +732,86 @@ for (const [i, k] of ['STANDARD', 'LEFT', 'RIGHT', 'NUMPAD'].entries()) for (con
 // The rarer event classes live in the `win` chunk (loaded before any use).
 
 function flatten(opts) { return typeof opts === 'boolean' ? { capture: opts } : opts || {}; }
+// What the kinds of events need: `on`, the handler attribute's name if there
+// is one; whether the window's is also the body's; the old name; what else a
+// listener starts.
+const eventTypes = new Map();
+function about(type) {
+  let h = eventTypes.get(type);
+  if (h === undefined) {
+    const named = type !== '' && !type.includes(' ') && (HANDLER_EVENTS.includes(` ${type} `) || ' begin end repeat '.includes(` ${type} `));
+    h = {
+      on: named ? 'on' + type : null, reflected: windowReflected(type), legacy: legacyEvent(type) || null,
+      starts: /^(storage|animationiteration|webkitAnimationIteration|devicechange|(before)?unload)$/.test(type),
+      blocks: /^(wheel|mousewheel|touchstart|touchmove)$/.test(type), captured: false,
+    };
+    if (eventTypes.size < 1000) eventTypes.set(type, h); else h.captured = true;
+  }
+  return h;
+}
+// A node with listeners came from another realm: any event may be captured.
+let capturedElsewhere = false;
+I.heardElsewhere = () => { capturedElsewhere = true; heard++; };
+// How often a node got its first listener; how many lists of listeners are
+// being gone through: such a list is replaced instead of changed.
+let heard = 0, running = 0;
+function startsListening(t, type) {
+  if (type === 'storage') { if (t === G) N.storage(0, 7, '', ''); }
+  else if (type === 'devicechange') { if (I.perm) I.perm.watchDevices(t); }
+  else if (type === 'unload') { if (t === G) N.wantsUnload(); }
+  else if (type === 'beforeunload') { if (t === G) N.guard(guarded = true); }
+  else I.iterationEvents = true;
+}
+function forget(map, type, l) {
+  let list = map.get(type);
+  const i = list === undefined ? -1 : list.indexOf(l);
+  l.removed = true;
+  if (i < 0) return;
+  if (running) map.set(type, list = list.slice());
+  list.splice(i, 1);
+}
 class EventTarget {
   addEventListener(type, cb, opts) {
     if (cb == null) return;
     const o = flatten(opts);
     const t = this == null ? G : this;
     let map = t[LS];
-    if (!map) {
+    if (map === undefined) {
       map = new Map();
       Object.defineProperty(t, LS, { value: map, configurable: true });
+      if (ID in t) { N.hears(t[ID]); heard++; }
     }
     type = String(type);
-    if (type === 'storage' && t === G) N.storage(0, 7, '', '');
-    if (type === 'animationiteration' || type === 'webkitAnimationIteration') I.iterationEvents = true;
-    if (type === 'devicechange' && I.perm) I.perm.watchDevices(t);
-    if (t === G && type.endsWith('unload')) { if (type === 'unload') N.wantsUnload(); else if (type === 'beforeunload') N.guard(guarded = true); }
+    const h = about(type), capture = !!o.capture;
+    if (h.starts) startsListening(t, type);
     let list = map.get(type);
-    if (!list) map.set(type, (list = []));
-    const capture = !!o.capture;
-    if (list.some(l => l.cb === cb && l.capture === capture && !l.removed)) return;
+    if (list === undefined) map.set(type, (list = []));
+    else {
+      for (let i = 0; i < list.length; i++) if (list[i].cb === cb && list[i].capture === capture) return;
+      if (running) map.set(type, list = list.slice());
+    }
+    if (capture) h.captured = true;
     // Scroll-blocking listeners on the window, document, <html> and <body>
     // default to passive (Chrome's intervention).
-    const l = { cb, capture, once: !!o.once, passive: o.passive === undefined ? rootScrollListener(t, type) : !!o.passive, removed: false };
+    const passive = o.passive, once = !!o.once, signal = o.signal;
+    const l = { cb, capture, once, passive: passive === undefined ? h.blocks && isRootScroller(t) : !!passive, removed: false };
     list.push(l);
-    if (ID in t) listenerIds.add(t[ID]);
-    if (o.signal) {
-      if (o.signal.aborted) { l.removed = true; list.splice(list.indexOf(l), 1); return; }
-      listen.call(o.signal, 'abort', () => unlisten.call(t, type, cb, { capture }));
+    if (signal) {
+      if (signal.aborted) { forget(map, type, l); return; }
+      listen.call(signal, 'abort', () => unlisten.call(t, type, cb, { capture }));
     }
   }
   removeEventListener(type, cb, opts) {
-    const t = this == null ? G : this;
-    const list = t[LS] && t[LS].get(String(type));
-    if (!list) return;
+    const t = this == null ? G : this, map = t[LS];
+    if (map === undefined) return;
+    type = String(type);
+    const list = map.get(type);
+    if (list === undefined) return;
     const capture = !!flatten(opts).capture;
-    const i = list.findIndex(l => l.cb === cb && l.capture === capture && !l.handler);
-    if (i >= 0) { list[i].removed = true; list.splice(i, 1); }
+    for (let i = 0; i < list.length; i++) {
+      const l = list[i];
+      if (l.cb === cb && l.capture === capture && !l.handler) { forget(map, type, l); return; }
+    }
   }
   when(type, options = {}) { loadChunk('observable'); return I.when(this == null ? G : this, type, options); }
   dispatchEvent(ev) {
@@ -775,13 +880,14 @@ function callHandler(target, h, ev) {
 // undeclared globals still throw ReferenceError).
 function syncAttrHandler(t, type) {
   let elId;
+  const on = about(type).on;
+  if (on === null) return;
   if (t === G) {
     // The window's own data property (`window.onmessage = f`). An accessor
     // a page copied onto the window from an element prototype calls
     // `getHandler(window)`, which lands here again (Fox News recursed
     // until the stack overflowed).
-    const d = Object.getOwnPropertyDescriptor(G, 'on' + type);
-    const prop = d && 'value' in d ? d.value : undefined;
+    const prop = T.own(G, on);
     if (typeof prop === 'function' || (prop !== null && typeof prop === 'object')) {
       const h = handlerEntry(G, type, true);
       h.fn = prop;
@@ -792,14 +898,14 @@ function syncAttrHandler(t, type) {
     }
     const h = handlerEntry(G, type, false);
     if (h && h.own) { h.fn = null; h.own = false; }
-    if (!windowReflected(type)) return;
+    if (!about(type).reflected) return;
     elId = N.body();
     if (elId == null) return;
   } else if (isElement(t)) {
-    if (t.localName === 'body' && windowReflected(type)) return;
+    if (about(type).reflected && t.localName === 'body') return;
     elId = t[ID];
   } else return;
-  const src = N.getAttr(elId, 'on' + type);
+  const src = N.getAttr(elId, on);
   let h = handlerEntry(t, type, false);
   if (src === null) {
     if (h && h.fromAttr) { h.fn = null; h.attr = null; }
@@ -856,34 +962,28 @@ const handlerProxy = N.markLink(new Proxy(EventTarget.prototype, {
   getOwnPropertyDescriptor(t, k) { const y = handlerType(k, t); return y ? (loadChunk('win'), I.onDesc(y)) : describe(t, k); },
 }), 1);
 
-// The propagation path of `target` (only nodes that can have listeners).
-function eventPath(target, type, ids) {
-  if (target === G || !(ID in target)) return [target];
-  const withAttr = new Set(N.withAttr(ids, 'on' + type));
-  const path = [target];
-  for (let i = 1; i < ids.length; i++) {
-    const id = ids[i];
-    if (listenerIds.has(id) || withAttr.has(id) || id === 0) path.push(wrap(id));
-  }
-  if (ids[ids.length - 1] === 0 && type !== 'load') path.push(G);
-  return path;
-}
-function invoke(t, ev, phase, wantCapture) {
-  const s = ev[EV];
-  syncAttrHandler(t, s.type);
-  if (!t[LS]) return;
+// Call the listeners of `t` for one phase (`h`: `about(type)`).
+function invoke(t, ev, s, h, phase, capture) {
   const type = s.type;
-  let list = t[LS].get(type);
-  if (!list || !list.length) {
-    const old = s.trusted && legacyEvent(type);
-    if (!old || !(list = t[LS].get(old)) || !list.length) return;
-    s.type = old;
+  // (On a node without the attribute, of which `N.path` tells, the handler
+  // is among the listeners if there is one.)
+  const sync = h.on !== null && (t === G || s.attrs);
+  if (sync) syncAttrHandler(t, type);
+  const map = t[LS];
+  if (map === undefined) return;
+  let list = map.get(type);
+  if (list === undefined || !list.length) {
+    if (h.legacy === null || !s.trusted || !(list = map.get(h.legacy)) || !list.length) return;
+    s.type = h.legacy;
   }
   s.current = t;
   s.phase = phase;
-  for (const l of list.slice()) {
-    if (l.removed || l.capture !== wantCapture) continue;
-    if (l.once) { l.removed = true; const i = list.indexOf(l); if (i >= 0) list.splice(i, 1); }
+  running++;
+  for (let i = 0; i < list.length; i++) {
+    const l = list[i];
+    if (l.removed || l.capture !== capture) continue;
+    if (l.once) forget(map, s.type, l);
+    else if (l.handler && !sync) syncAttrHandler(t, type);
     s.passive = l.passive;
     const cb = l.cb;
     try {
@@ -895,36 +995,75 @@ function invoke(t, ev, phase, wantCapture) {
     s.passive = false;
     if (s.stopImm) break;
   }
+  running--;
   s.type = type;
 }
 I.installEvents = () => { if (eventMembers) installEvents(); };
 I.listens = (t, type) => { syncAttrHandler(t, type); const list = t[LS] && t[LS].get(type); return !!list && list.length > 0; };
+const NOWHERE = [];
 // (`shown`: `event.target` of the window's `load` & co. is its document.)
 function dispatch(target, ev, shown) {
-  const s = ev[EV];
+  const s = ev[EV], type = s.type, h = about(type);
   s.dispatching = true;
   s.target = shown || target;
   s.stop = s.stopImm = false;
-  const ids = target === G || !(ID in target) ? null : N.path(target[ID], s.composed);
-  let path = eventPath(target, s.type, ids);
+  const node = target !== G && ID in target;
+  // The nodes above the target that have listeners or the attribute, by their
+  // place in the path (`ids`).
+  // `N.path` appends them, and then their number, doubled, and one if there
+  // are attributes.
+  let ids = null, at = NOWHERE, had = heard;
+  const take = found => {
+    const last = found.pop(), n = last >> 1;
+    if (last & 1) s.attrs = true;
+    at = n ? found.splice(found.length - n) : NOWHERE;
+    return found;
+  };
+  s.attrs = false;
+  if (node) ids = take(N.path(target[ID], s.composed, h.on));
+  s.rawPath = ids;
+  const top = ids !== null && ids[ids.length - 1] === 0 && type !== 'load';
   // Shadow trees (`wc` chunk): each listener sees the target retargeted
   // against its current node; nodes where target and relatedTarget
   // retarget to the same node are skipped (focus moving inside a shadow
   // tree is invisible outside it).
-  const rt = I.WC && target !== G ? I.WC.retargeter(target, path) : null;
-  if (rt && ev.relatedTarget) path = I.WC.trimRelated(target, path, ev.relatedTarget);
-  s.path = path;
-  s.rawPath = ids;
-  const at = (t, phase, capture) => { if (rt) s.target = rt(t); invoke(t, ev, phase, capture); };
+  const rt = I.WC && target !== G ? I.WC.retargeter(target) : null;
   // `window.event` is the event being dispatched on a node of this window.
-  const tracks = target === G || ID in target;
+  const tracks = target === G || node;
   const outer = winEvent;
   if (tracks) winEvent = ev;
   try {
-    for (let i = path.length - 1; i > 0 && !s.stop; i--) at(path[i], 1, true);
-    if (!s.stop && path[0] === target) at(target, 2, true);
-    if (!s.stop && path[0] === target) at(target, 2, false);
-    if (s.bubbles) for (let i = 1; i < path.length && !s.stop; i++) at(path[i], 3, false);
+    if (rt) dispatchShown(target, ev, s, h, rt, ids, at, top);
+    else {
+      // (Listeners on the way may have made others or written an attribute;
+      // the path stays.)
+      const changed = () => { if (had !== heard && node) { had = heard; take(N.hearers(ids, h.on)); } };
+      if (h.captured || capturedElsewhere || h.legacy !== null) {
+        if (top) invoke(G, ev, s, h, 1, true);
+        for (let i = Infinity; !s.stop;) {
+          if (had !== heard) changed();
+          let k = at.length - 1;
+          while (k >= 0 && at[k] >= i) k--;
+          if (k < 0) break;
+          i = at[k];
+          invoke(wrap(ids[i]), ev, s, h, 1, true);
+        }
+        if (!s.stop) invoke(target, ev, s, h, 2, true);
+        if (had !== heard) changed();
+      }
+      if (!s.stop) invoke(target, ev, s, h, 2, false);
+      if (s.bubbles) {
+        for (let i = 0; !s.stop;) {
+          if (had !== heard) changed();
+          let k = 0;
+          while (k < at.length && at[k] <= i) k++;
+          if (k === at.length) break;
+          i = at[k];
+          invoke(wrap(ids[i]), ev, s, h, 3, false);
+        }
+        if (top && !s.stop) invoke(G, ev, s, h, 3, false);
+      }
+    }
   } finally {
     if (rt) s.target = rt(document);
     if (tracks) winEvent = outer;
@@ -934,12 +1073,20 @@ function dispatch(target, ev, shown) {
   }
   return !s.canceled;
 }
-
-// Scroll-blocking listeners on the window, document, <html> and <body>
-// default to passive (Chrome's intervention).
-function rootScrollListener(t, type) {
-  return /^(wheel|mousewheel|touchstart|touchmove)$/.test(type) && (t === G || (ID in t && (t[ID] === 0 || N.parent(t[ID]) === 0 || N.name(t[ID]) === 'body')));
+function dispatchShown(target, ev, s, h, rt, ids, at, top) {
+  let path = [target];
+  for (const i of at) path.push(wrap(ids[i]));
+  if (top) path.push(G);
+  if (ev.relatedTarget) path = I.WC.trimRelated(target, path, ev.relatedTarget);
+  s.attrs = true;
+  const to = (t, phase, capture) => { s.target = rt(t); invoke(t, ev, s, h, phase, capture); };
+  for (let i = path.length - 1; i > 0 && !s.stop; i--) to(path[i], 1, true);
+  if (!s.stop && path[0] === target) to(target, 2, true);
+  if (!s.stop && path[0] === target) to(target, 2, false);
+  if (s.bubbles) for (let i = 1; i < path.length && !s.stop; i++) to(path[i], 3, false);
 }
+
+const isRootScroller = t => t === G || (ID in t && (t[ID] === 0 || N.parent(t[ID]) === 0 || N.name(t[ID]) === 'body'));
 // Trusted events from the page. `d` carries the payload built by Rust.
 // The page runs the default actions of trusted clicks (links, form
 // controls, labels, <summary>), `I.dispatchClick` those of script's.
@@ -967,6 +1114,8 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   return sendTrusted(targetId, type, bubbles, cancelable, kind, d);
 };
 const sendTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+  // (Most frames have nobody who hears of it: no need for its interface.)
+  if ((type === 'pageshow' || type === 'pagehide') && targetId < 0 && !I.listens(G, type)) return false;
   const target = targetId < 0 ? G : wrap(targetId);
   if (!target) return false;
   let C = Event, init = {};
@@ -1020,7 +1169,7 @@ function errorInfo(e) {
   let text = i[0], file = i[1], shown = text;
   if (text === undefined) {
     try { text = `${e}`; } catch (_) { text = 'exception'; }
-    try { shown = (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
+    try { shown = (loadChunk('console'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
   }
   if (i[2] && /<anonymous>$/.test(file)) file = N.docUrl(); // code without a name
   return { text, shown, file, line: i[2], col: i[3], stack: stackTail(i[4]) };
@@ -1143,9 +1292,9 @@ defineProps(Node.prototype, {
   appendChild(node) { nid(this); return insertNode(this, node, null); },
   insertBefore(node, ref) { nid(this); return insertNode(this, node, ref == null ? null : ref); },
   removeChild(child) {
-    const cid = idOf(child);
-    if (N.parent(cid) !== nid(this)) throw domErr('NotFoundError', "The node to be removed is not a child of this node.");
-    removeNode(child);
+    const p = N.parent(idOf(child));
+    if (p !== nid(this)) throw domErr('NotFoundError', "The node to be removed is not a child of this node.");
+    removeNode(child, p);
     return child;
   },
   replaceChild(node, child) {
@@ -1426,6 +1575,8 @@ class Document extends Node {
   constructor() { loadChunk('dom'); return I.newDocument(); }
 }
 const docScope = d => nid(d);
+// The prototypes of the elements made so far, by tag.
+const tagProtos = new Map();
 const findIn = (scope, tag) => { const r = N.byTag(scope, tag); return r.length ? wrap(r[0]) : null; };
 getters(Document.prototype, Object.assign({
   documentElement() { const c = N.elementChildIds(docScope(this)); return c.length ? wrap(c[0]) : null; },
@@ -1455,14 +1606,22 @@ getters(Document.prototype, Object.assign({
   defaultView() { return this === document && !frameGone() ? G : null; },
 }, parentNodeGetters));
 defineProps(Document.prototype, Object.assign({
-  createElement(name) { return wrap(N.createElement(String(name), 0)); },
+  createElement(name) {
+    name = String(name);
+    const proto = tagProtos.get(name);
+    if (proto !== undefined) return N.element(T, proto, name);
+    const w = wrap(N.createElement(name, 0));
+    // (The wrapper of a form is a proxy.)
+    if (name !== 'form' && name === name.toLowerCase() && tagProtos.size < 200) tagProtos.set(name, elementProto(name, 0));
+    return w;
+  },
   createElementNS(ns, qname) {
     const k = NS.indexOf(ns);
     qname = String(qname);
     if (k < 0 || qname.includes(':') || (!k && qname !== qname.toLowerCase())) { loadChunk('xml'); return I.createNS(ns, qname); }
     return wrap(N.createElement(qname, k));
   },
-  createTextNode(s) { return wrap(N.createText(String(s))); },
+  createTextNode(s) { return N.textNode(T, Text.prototype, String(s)); },
   createComment(s) { return wrap(N.createComment(String(s))); },
   createDocumentFragment() { return wrap(N.createFragment()); },
   getElementById(v) { return wrap(N.byIdIn(docScope(this), String(v))); },
@@ -1559,7 +1718,7 @@ Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {
   has(t, k) { return hasMember(t, k) || (namedLookup(k) && !!docNamed(k)); },
 }), 2));
 
-// console, navigator and performance are built by the `win` chunk on first
+// console, navigator and performance are built by chunks on first
 // use (their implementations are large and an empty context never touches
 // them); these Proxies forward to the real objects.
 const lazyWin = () => { loadChunk('win'); return I; };
@@ -1578,7 +1737,7 @@ const lazyObject = make => {
   });
   return p;
 };
-const console = lazyObject(() => lazyWin().console);
+const console = lazyObject(() => { loadChunk('console'); return I.console; });
 // timers
 const timerCbs = new Map();
 function addTimer(cb, ms, args, repeat) {
@@ -1693,7 +1852,7 @@ getters(G, {
   event: [function () { return winEvent; }, function (v) { winEvent = v; }],
 });
 const navigator = lazyObject(() => lazyWin().navigator);
-const performance = lazyObject(() => lazyWin().performance);
+const performance = lazyObject(() => { loadChunk('perf'); return I.performance; });
 I.navigatorProxy = navigator;
 
 const argsErr = n => new TypeError(`Failed to execute '${n}' on 'Window': 1 argument required, but only 0 present.`);
@@ -1809,8 +1968,19 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // Names by chunk. (`natives::lazy_globals` cuts this statement out of the
 // script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
+  + 'drag DataTransfer;'
+  + 'css CSS;'
+  + 'crypto crypto Crypto CryptoKey SubtleCrypto;'
+  + 'perf Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceServerTiming PerformanceElementTiming PerformanceTiming PerformanceNavigation;'
+  + 'device DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SpeechSynthesisEvent SpeechSynthesisErrorEvent SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling CookieStore CookieChangeEvent cookieStore;'
+  + 'geometry DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix;'
+  + 'fonts FontFace FontFaceSet FontFaceSetLoadEvent;'
+  + 'walker TreeWalker NodeIterator NodeFilter;'
+  + 'xhr XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload;'
+  + 'sched TaskSignal TaskController Scheduler scheduler;'
+  + 'cache Cache CacheStorage caches;'
   + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext AudioSinkInfo OfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
-  + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
+  + 'net fetch Headers Request Response FormData Blob File FileReader AbortController AbortSignal;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
   + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline ScrollTimeline ViewTimeline;'
@@ -1819,9 +1989,10 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'urlpattern URLPattern;'
   + 'transition FragmentDirective ViewTransition ViewTransitionTypeSet PageSwapEvent PageRevealEvent;'
   + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher FeaturePolicy QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
-  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
-  + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
-  + 'named Image Audio Option;'
+  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent IdleDeadline DOMStringList webkitRequestAnimationFrame webkitCancelAnimationFrame;'
+  + 'dom DOMRectList;'
+  + 'named Image Option;'
+  + 'namedaudio Audio;'
   + 'net FileList;'
   + 'url webkitURL;'
   + 'extra ResizeObserverSize WebKitMutationObserver;'
@@ -1835,12 +2006,12 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
-  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
+  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly ToggleEvent DOMImplementation CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
   + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Storage MediaQueryList matchMedia localStorage sessionStorage screen structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent AnimationEvent TransitionEvent ScreenOrientation StorageManager;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
@@ -1849,7 +2020,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'typed CSSStyleValue CSSNumericValue CSSUnitValue CSSNumericArray CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSKeywordValue CSSVariableReferenceValue CSSUnparsedValue CSSImageValue CSSTransformComponent CSSTranslate CSSScale CSSRotate CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent CSSTransformValue StylePropertyMapReadOnly StylePropertyMap;'
   + 'observable Observable Subscriber;'
   + 'reporting ReportingObserver ReportBody CSPViolationReportBody;'
-  + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
+  + 'win EventCounts InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
@@ -2092,7 +2263,7 @@ Object.assign(I, {
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
   DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
-  adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
+  adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, nodes: T,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,

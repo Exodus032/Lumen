@@ -45,7 +45,8 @@ LIMIT = 45
 # Muted before anything plays; what plays is kept, also outside the document
 # and in frames of the same origin.
 HOOK = """(()=>{const P=HTMLMediaElement.prototype,play=P.play;window.__m=new Set;P.play=function(){this.muted=true;__m.add(this);return play.call(this)};})()"""
-PLAYED = """Math.max(0,...[...(window.__m||[]),...document.querySelectorAll('video,audio')].map(m=>m.muted=true&&m.currentTime||0))"""
+# (Not the second-long clips in data: addresses that players try whether films may start by themselves: CNN's.)
+PLAYED = """Math.max(0,...[...(window.__m||[]),...document.querySelectorAll('video,audio')].filter(m=>!m.currentSrc.startsWith('data:')).map(m=>m.muted=true&&m.currentTime||0))"""
 # name, address, what to click (the first that is there; words: a button's), seconds of play wanted
 SITES = [
     ("vimeo", "https://player.vimeo.com/video/22439234", ["[aria-label='Play']", "[class*=PlayButton]"]),

@@ -5,10 +5,12 @@
 //! only keeps their files and a generation number per database. A
 //! committed read-write or version-change transaction appends one record
 //! (the transaction's operations as a structured-clone string) before its
-//! `complete` event fires, so `complete` means "written" (the bytes are in
-//! the OS cache: a killed process keeps them). When the appended log
-//! outgrows the last snapshot, the realm writes a fresh snapshot, which
-//! replaces the file atomically.
+//! `complete` event fires. A thread of its own writes them ([`Writer`]):
+//! sites save a record of megabytes with every change, and of those still
+//! waiting only the last one is written. Everything that reads the files
+//! waits for that thread first. When the appended log outgrows the last
+//! snapshot, the realm writes a fresh snapshot, which replaces the file
+//! atomically.
 //!
 //! File: `LUMENIDB`, format `u32`, name and origin (each `u32` length +
 //! UTF-8), then frames: payload length `u32`, kind `u8` (0 snapshot, 1
@@ -26,9 +28,11 @@
 //! and delete takes a new one; a realm whose copy has an older generation
 //! reloads it before its next transaction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use lumen_common::disk::disk;
 
@@ -67,9 +71,152 @@ pub(crate) struct Loaded {
     pub records: Vec<String>,
 }
 
+/// One frame on its way to its file.
+#[derive(Debug)]
+struct Job {
+    path: PathBuf,
+    /// The file's header, should the file be new.
+    header: Vec<u8>,
+    kind: u8,
+    version: u64,
+    text: String,
+    /// The record that is all this transaction puts, empty for any other.
+    slot: String,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    bytes: usize,
+    /// The thread runs; it writes what it took out of `jobs`.
+    running: bool,
+    busy: bool,
+}
+
+/// The thread that writes the files, in order. It ends when nothing came
+/// for a while.
+#[derive(Debug, Default)]
+struct Writer {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+/// More waiting bytes than this hold the script up.
+const MAX_WAITING: usize = 48 << 20;
+const REST: Duration = Duration::from_secs(2);
+
+impl Writer {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_while(&self, mut unfit: impl FnMut(&Queue) -> bool) -> MutexGuard<'_, Queue> {
+        self.changed
+            .wait_while(self.lock(), |q| unfit(q))
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Everything queued so far is in the files.
+    fn settle(&self) {
+        drop(self.wait_while(|q| q.busy || !q.jobs.is_empty()));
+    }
+
+    /// Queue `job`; the frame bytes that need not be written any more.
+    fn push(self: &Arc<Self>, job: Job) -> u64 {
+        let mut dropped = 0;
+        let mut q = self.wait_while(|q| q.bytes > MAX_WAITING);
+        if job.kind == KIND_SNAPSHOT {
+            q.jobs.retain(|j| j.path != job.path);
+        } else if !job.slot.is_empty() {
+            // The same record again, with nothing but such puts between.
+            let old = (0..q.jobs.len())
+                .rev()
+                .filter(|&i| q.jobs[i].path == job.path)
+                .take_while(|&i| !q.jobs[i].slot.is_empty())
+                .find(|&i| q.jobs[i].slot == job.slot);
+            if let Some(old) = old.and_then(|i| q.jobs.remove(i)) {
+                dropped = (FRAME_HEADER + old.text.len()) as u64;
+            }
+        }
+        q.jobs.push_back(job);
+        q.bytes = q.jobs.iter().map(|j| j.text.len()).sum();
+        if !q.running {
+            let me = self.clone();
+            match std::thread::Builder::new()
+                .name("indexeddb".to_owned())
+                .spawn(move || me.run())
+            {
+                Ok(_) => q.running = true,
+                // (no thread to be had: write here)
+                Err(_) => {
+                    q.bytes = 0;
+                    write_jobs(std::mem::take(&mut q.jobs));
+                }
+            }
+        }
+        self.changed.notify_all();
+        dropped
+    }
+
+    fn run(&self) {
+        let mut q = self.lock();
+        loop {
+            if q.jobs.is_empty() {
+                let (next, rest) = self
+                    .changed
+                    .wait_timeout_while(q, REST, |q| q.jobs.is_empty())
+                    .unwrap_or_else(|e| e.into_inner());
+                q = next;
+                if rest.timed_out() {
+                    q.running = false;
+                    return;
+                }
+            }
+            let jobs = std::mem::take(&mut q.jobs);
+            q.bytes = 0;
+            q.busy = true;
+            drop(q);
+            self.changed.notify_all();
+            write_jobs(jobs);
+            q = self.lock();
+            q.busy = false;
+            self.changed.notify_all();
+        }
+    }
+}
+
+fn write_jobs(mut jobs: VecDeque<Job>) {
+    while let Some(first) = jobs.pop_front() {
+        let frame = |job: &Job| frame_header(job.kind, job.version, job.text.as_bytes());
+        let written = if first.kind == KIND_SNAPSHOT {
+            write_atomic(
+                &first.path,
+                &[&first.header, &*frame(&first), first.text.as_bytes()].concat(),
+            )
+        } else {
+            // (What follows for the same database goes along.)
+            let same = |job: &Job| job.path == first.path && job.kind == KIND_OPS;
+            let more = jobs.iter().take_while(|job| same(job)).count();
+            let rest: Vec<Job> = jobs.drain(..more).collect();
+            let heads: Vec<Vec<u8>> = [&first].into_iter().chain(&rest).map(frame).collect();
+            let parts: Vec<&[u8]> = ([&first].into_iter().chain(&rest).zip(&heads))
+                .flat_map(|(job, head)| [&**head, job.text.as_bytes()])
+                .collect();
+            disk().append(&first.path, &first.header, &parts)
+        };
+        if let Err(e) = written {
+            eprintln!(
+                "lumen: indexedDB: cannot write {}: {e}",
+                first.path.display()
+            );
+        }
+    }
+}
+
 /// The IndexedDB files of the profile.
 #[derive(Debug, Default)]
 pub(crate) struct IdbFiles {
+    writer: Arc<Writer>,
     dir: Option<PathBuf>,
     dbs: HashMap<(String, String), DbMeta>,
     next_gen: u64,
@@ -215,6 +362,11 @@ impl IdbFiles {
         self.dir = Some(dir);
     }
 
+    /// Everything appended so far is in the files.
+    pub(crate) fn settle(&self) {
+        self.writer.settle();
+    }
+
     fn origin_dir(&self, origin: &str) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
         persistent(origin).then(|| dir.join(origin_key(origin)))
@@ -274,6 +426,7 @@ impl IdbFiles {
                 ..Loaded::default()
             };
         };
+        self.settle();
         let Ok(bytes) = disk().read(&path) else {
             return Loaded {
                 generation,
@@ -316,28 +469,34 @@ impl IdbFiles {
         }
     }
 
-    /// Append a committed transaction. Returns the new generation, whether
-    /// the caller's copy was stale (`generation` was not current) and whether it
-    /// should write a snapshot (compaction).
+    /// Append a committed transaction; `slot` names the record if one put is
+    /// all it does. Returns the new generation, whether the caller's copy was
+    /// stale (`generation` was not current) and whether it should write a
+    /// snapshot (compaction).
     pub(crate) fn append(
         &mut self,
         origin: &str,
         name: &str,
         generation: u64,
         version: u64,
-        text: &str,
+        text: String,
+        slot: String,
     ) -> (u64, bool, bool) {
         let Some(path) = self.path(origin, name) else {
             return (generation, false, false);
         };
         let stale = self.generation(origin, name) != generation;
-        let head = frame_header(KIND_OPS, version, text.as_bytes());
-        let written = disk().append(&path, &header(origin, name), &[&head, text.as_bytes()]);
-        if let Err(e) = written {
-            eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
-        }
+        let size = (FRAME_HEADER + text.len()) as u64;
+        let dropped = self.writer.push(Job {
+            path,
+            header: header(origin, name),
+            kind: KIND_OPS,
+            version,
+            text,
+            slot,
+        });
         let meta = self.bump(origin, name);
-        meta.log += (head.len() + text.len()) as u64;
+        meta.log = (meta.log + size).saturating_sub(dropped);
         let compact = !stale && meta.log > LOG_RATIO * meta.snapshot.max(MIN_COMPACT);
         (meta.generation, stale, compact)
     }
@@ -350,7 +509,7 @@ impl IdbFiles {
         name: &str,
         generation: u64,
         version: u64,
-        text: &str,
+        text: String,
     ) {
         let Some(path) = self.path(origin, name) else {
             return;
@@ -358,22 +517,23 @@ impl IdbFiles {
         if self.generation(origin, name) != generation {
             return;
         }
-        let snap = frame_header(KIND_SNAPSHOT, version, text.as_bytes());
-        let mut bytes = header(origin, name);
-        bytes.reserve_exact(snap.len() + text.len());
-        bytes.extend_from_slice(&snap);
-        bytes.extend_from_slice(text.as_bytes());
-        if let Err(e) = write_atomic(&path, &bytes) {
-            eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
-            return;
-        }
+        let size = (FRAME_HEADER + text.len()) as u64;
+        self.writer.push(Job {
+            path,
+            header: header(origin, name),
+            kind: KIND_SNAPSHOT,
+            version,
+            text,
+            slot: String::new(),
+        });
         let meta = self.meta(origin, name);
-        meta.snapshot = (snap.len() + text.len()) as u64;
+        meta.snapshot = size;
         meta.log = 0;
     }
 
     /// `deleteDatabase`: remove the file.
     pub(crate) fn delete(&mut self, origin: &str, name: &str) {
+        self.settle();
         if let Some(path) = self.path(origin, name) {
             remove_file(&path);
         }
@@ -388,6 +548,7 @@ impl IdbFiles {
         let Some(dir) = self.origin_dir(origin) else {
             return Vec::new();
         };
+        self.settle();
         let mut out: Vec<(String, u64)> = (disk().list(&dir).into_iter().flatten())
             .filter(|f| f.name.ends_with(".idb"))
             .filter_map(|f| list_one(&dir.join(f.name), f.len, origin))
@@ -401,6 +562,7 @@ impl IdbFiles {
         let Some(dir) = self.origin_dir(origin) else {
             return 0;
         };
+        self.settle();
         (disk().list(&dir).into_iter().flatten())
             .filter(|f| {
                 let file = disk().open(&dir.join(&f.name));
@@ -413,6 +575,7 @@ impl IdbFiles {
     /// Clear browsing data (the caller removes the directory): every known
     /// database takes a new generation, so live realms reload it empty.
     pub(crate) fn clear_all(&mut self) {
+        self.settle();
         let keys: Vec<(String, String)> = self.dbs.keys().cloned().collect();
         for (origin, name) in keys {
             let meta = self.bump(&origin, &name);
@@ -466,28 +629,30 @@ mod tests {
             (first.generation, first.version, first.records.len()),
             (0, 0, 0)
         );
-        let (g1, stale, compact) = a.append(O, "db", 0, 1, "one");
+        let (g1, stale, compact) = a.append(O, "db", 0, 1, "one".into(), String::new());
         assert!(!stale && !compact && g1 > 0);
-        let (g2, ..) = a.append(O, "db", g1, 1, "two");
+        let (g2, ..) = a.append(O, "db", g1, 1, "two".into(), String::new());
         // A realm with an old copy is told it was stale.
-        assert!(a.append(O, "db", g1, 1, "three").1);
+        assert!(a.append(O, "db", g1, 1, "three".into(), String::new()).1);
         let g3 = a.generation(O, "db");
         assert!(g3 > g2);
+        a.settle();
         let mut b = files(&dir);
         let back = b.load(O, "db");
         assert_eq!(back.version, 1);
         assert_eq!(back.records, ["one", "two", "three"]);
         assert_eq!(b.list(O), vec![("db".to_owned(), 1)]);
         // A snapshot replaces the log.
-        a.snapshot(O, "db", g3, 2, "snap");
-        a.append(O, "db", g3, 2, "four");
+        a.snapshot(O, "db", g3, 2, "snap".into());
+        a.append(O, "db", g3, 2, "four".into(), String::new());
+        a.settle();
         let back = files(&dir).load(O, "db");
         assert_eq!(
             (back.version, back.records),
             (2, vec!["snap".into(), "four".into()])
         );
         // A stale snapshot is refused.
-        a.snapshot(O, "db", g1, 3, "old");
+        a.snapshot(O, "db", g1, 3, "old".into());
         assert_eq!(files(&dir).load(O, "db").version, 2);
         a.delete(O, "db");
         assert!(files(&dir).load(O, "db").records.is_empty());
@@ -503,31 +668,60 @@ mod tests {
         let record = "x".repeat(200 << 10);
         let (mut generation, mut snapshots, mut largest) = (0, 0, 0);
         for _ in 0..40 {
-            let (now, _, compact) = a.append(O, "db", generation, 1, &record);
+            let (now, _, compact) = a.append(O, "db", generation, 1, record.clone(), String::new());
             generation = now;
+            a.settle();
             let path = a.path(O, "db").unwrap();
             largest = largest.max(std::fs::metadata(path).unwrap().len());
             if compact {
                 snapshots += 1;
-                a.snapshot(O, "db", generation, 1, &record);
+                a.snapshot(O, "db", generation, 1, record.clone());
             }
         }
         assert!((4..=9).contains(&snapshots), "{snapshots} snapshots");
         assert!(largest < 7 * record.len() as u64, "{largest} bytes");
     }
 
+    /// Of a record put again and again only the last value waits, but not
+    /// across a transaction that does more: that one may move the record.
+    #[test]
+    fn waiting_puts_of_one_record_are_written_once() {
+        let writer = Arc::new(Writer::default());
+        // (the thread would take them)
+        writer.lock().running = true;
+        let push = |slot: &str, text: &str| {
+            writer.push(Job {
+                path: PathBuf::from("db"),
+                header: Vec::new(),
+                kind: KIND_OPS,
+                version: 1,
+                text: text.into(),
+                slot: slot.into(),
+            })
+        };
+        assert_eq!(push("a", "a1"), 0);
+        assert_eq!(push("b", "b1"), 0);
+        assert_eq!(push("a", "a2"), FRAME_HEADER as u64 + 2);
+        assert_eq!(push("", "rename"), 0);
+        assert_eq!(push("a", "a3"), 0);
+        let waiting: Vec<String> = writer.lock().jobs.iter().map(|j| j.text.clone()).collect();
+        assert_eq!(waiting, ["b1", "a2", "rename", "a3"]);
+    }
+
     #[test]
     fn torn_tail_is_cut_and_appends_continue() {
         let dir = TempDir::new("idbtorn");
         let mut a = files(&dir);
-        let (g, ..) = a.append(O, "db", 0, 1, "good");
+        let (g, ..) = a.append(O, "db", 0, 1, "good".into(), String::new());
+        a.settle();
         let path = a.path(O, "db").unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(&frame(KIND_OPS, 1, b"torn")[..10]);
         std::fs::write(&path, &bytes).unwrap();
         let mut b = files(&dir);
         assert_eq!(b.load(O, "db").records, ["good"]);
-        b.append(O, "db", g, 1, "next");
+        b.append(O, "db", g, 1, "next".into(), String::new());
+        b.settle();
         assert_eq!(files(&dir).load(O, "db").records, ["good", "next"]);
         // A corrupted payload ends the log at the frame before it.
         let mut bytes = std::fs::read(&path).unwrap();
@@ -559,8 +753,9 @@ mod tests {
         assert!(a.load(O, "db").records.is_empty());
         assert!(a.list(O).is_empty());
         assert_eq!(a.usage(O), 0);
-        let (g, ..) = a.append(O, "db", 0, 3, "mine");
-        a.snapshot(O, "db", g, 3, "mine too");
+        let (g, ..) = a.append(O, "db", 0, 3, "mine".into(), String::new());
+        a.snapshot(O, "db", g, 3, "mine too".into());
+        a.settle();
         let mut b = files(&dir);
         assert_eq!(b.load(O, "db").records, ["mine too"]);
         assert_eq!(b.list(O), vec![("db".to_owned(), 3)]);
@@ -592,22 +787,24 @@ mod tests {
         let new = std::fs::read(&path).unwrap();
         assert!(new.starts_with(&header(O, "db")));
         assert_eq!(new.len(), whole + 4 + O.len());
-        a.append(O, "db", 0, 4, "more");
+        a.append(O, "db", 0, 4, "more".into(), String::new());
+        a.settle();
         assert_eq!(files(&dir).load(O, "db").records, ["kept", "more"]);
 
         // Appending without loading first leaves the old header usable.
         std::fs::write(&path, &old[..whole]).unwrap();
-        files(&dir).append(O, "db", 0, 4, "more");
+        a.append(O, "db", 0, 4, "more".into(), String::new());
+        a.settle();
         assert_eq!(files(&dir).load(O, "db").records, ["kept", "more"]);
     }
 
     #[test]
     fn opaque_origins_and_memory_mode_write_nothing() {
         let mut mem = IdbFiles::default();
-        assert_eq!(mem.append(O, "db", 0, 1, "x"), (0, false, false));
+        assert_eq!(mem.append(O, "db", 0, 1, "x".into(), String::new()), (0, false, false));
         let dir = TempDir::new("idbnull");
         let mut a = files(&dir);
-        a.append("null", "db", 0, 1, "x");
+        a.append("null", "db", 0, 1, "x".into(), String::new());
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
     }
 }

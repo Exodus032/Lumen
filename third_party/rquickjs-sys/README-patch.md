@@ -10,6 +10,8 @@ passes `-mno-red-zone` on Windows (see "Interpreter speed"). Added in
 
 Do not add atoms to `quickjs-atom.h` or change opcodes: the bytecode in
 `builtin-*.h` and Lumen's code cache number them.
+The three `builtin-*.h` are made by `qjsc -C -ss` built from this directory; they
+have to be made again when `BC_VERSION` changes.
 
 ## Async module evaluation: hanging `import()` of an async cycle
 
@@ -504,6 +506,31 @@ same: 8 bytes less for a function, 8 more for a closure. New calls:
 
 `crates/script/src/code.rs` uses them. Pinned by
 `crates/shell/tests/shared_code.rs`.
+
+## Functions are read when they are called
+
+`JS_ReadObjectLazy()` reads bytecode like `JS_ReadObject()`, but of a function
+inside another only what a closure needs: its flags, name, arguments and
+captured variables. Constants, variables, code and positions stay in the
+buffer until the first call (`js_load_code()`), which most functions of a
+library never see. The buffer is the embedder's, does not change and is given
+back when no function waits for it any more. For that the format (`BC_VERSION`
+30) has the position of each atom, and the body of a function comes last, after
+its length. Functions with a tagged template are read at once: the collector
+and `JS_IsShareableCode()` have to know the template's object.
+
+## The wrappers of a document's nodes
+
+`node-table.h` has a class of its own for the objects script sees for nodes, by
+the node's number: an entry holds its object (a node of the document) or goes
+with it. `JS_NewNodeTable()` makes one; its functions are for the prelude only.
+`free_object()` tells the table (`JSObject.is_node`), which queues one job for
+all that die until it runs. This replaces a `Map`, `WeakRef`s and a
+`FinalizationRegistry` made by script: a quarter of the time per element.
+
+A computed member whose name is a symbol has a cached place like a named one
+(`find_own_symbol_at()`): the browser's scripts keep their state there.
+`JS_GetString8()` lends the characters of a flat 8-bit string.
 
 ## When to collect
 
