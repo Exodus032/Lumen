@@ -53,13 +53,13 @@
 //! [`Document::has_shadow_roots`] is false on pages without shadow DOM, and
 //! every flat-tree helper then equals its light-tree counterpart.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Url;
 use crate::csp::{Csp, Directive, FetchCheck, Inline, is_handler_attribute};
 use crate::forms::ControlState;
+use crate::hash::{QuickMap, QuickSet};
 
 pub mod xml;
 pub mod xml_parse;
@@ -705,32 +705,32 @@ pub struct Document {
     top_layer: Vec<TopLayerEntry>,
     /// Sparse form-control state (phase 3); empty (no allocation) on pages
     /// whose controls were never touched.
-    controls: HashMap<NodeId, ControlState>,
+    controls: QuickMap<NodeId, ControlState>,
     /// Host → its shadow root; empty (no allocation) without shadow DOM.
-    shadow_roots: HashMap<NodeId, NodeId>,
+    shadow_roots: QuickMap<NodeId, NodeId>,
     /// The types of the running view transition
     /// (`:active-view-transition-type()`).
     pub view_transition_types: Vec<Box<str>>,
     /// See [`Self::generate`]; empty (no allocation) on most pages.
-    generated: HashMap<NodeId, Vec<NodeId>>,
+    generated: QuickMap<NodeId, Vec<NodeId>>,
     /// What `slot.assign()` gave the slots of trees with manual assignment;
     /// a node is in one list at most.
-    manual_slots: HashMap<NodeId, Vec<NodeId>>,
+    manual_slots: QuickMap<NodeId, Vec<NodeId>>,
     /// `<template>` → its content fragment, and back. The content is a tree
     /// of its own, not connected to the document.
-    template_contents: HashMap<NodeId, NodeId>,
-    template_hosts: HashMap<NodeId, NodeId>,
+    template_contents: QuickMap<NodeId, NodeId>,
+    template_hosts: QuickMap<NodeId, NodeId>,
     /// `nonce` where it differs from the attribute (set by script, or
     /// hidden: see [`Self::hide_nonce`]).
-    nonces: HashMap<NodeId, String>,
+    nonces: QuickMap<NodeId, String>,
     /// See [`Self::image_density`]; absent: 1.
-    image_densities: HashMap<NodeId, f32>,
+    image_densities: QuickMap<NodeId, f32>,
     /// See [`Self::size_source`].
-    size_sources: HashMap<NodeId, NodeId>,
+    size_sources: QuickMap<NodeId, NodeId>,
     /// See [`Self::image_failed`].
-    failed_images: std::collections::HashSet<NodeId>,
+    failed_images: QuickSet<NodeId>,
     /// See [`Self::script_in_order`].
-    ordered_scripts: std::collections::HashSet<NodeId>,
+    ordered_scripts: QuickSet<NodeId>,
     /// See [`Self::set_writing`].
     writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
@@ -749,14 +749,16 @@ pub struct Document {
     /// The same for [`ElementData::is_smil`] elements.
     has_smil: bool,
     /// Values SVG animations give attributes (see [`Self::set_animated`]).
-    animated: HashMap<NodeId, Vec<Attribute>>,
+    animated: QuickMap<NodeId, Vec<Attribute>>,
     /// See [`Self::frames_dragged`].
-    dragged: HashMap<NodeId, crate::frameset::Dragged>,
+    dragged: QuickMap<NodeId, crate::frameset::Dragged>,
     /// See [`Self::may_have_name`]; absent: nothing has a name.
     names: Option<Box<NameFilter>>,
     /// See [`Self::unseen`]: the last node the parser got to and the end of
     /// those it made.
     parser: Option<(NodeId, NodeId)>,
+    /// How many nodes [`Self::parser_moves`] has told of.
+    told: usize,
     /// See [`Self::open_body`].
     opened_body: Option<NodeId>,
 }
@@ -814,16 +816,16 @@ impl Document {
             focused: None,
             target: None,
             top_layer: Vec::new(),
-            controls: HashMap::new(),
-            shadow_roots: HashMap::new(),
-            generated: HashMap::new(),
+            controls: QuickMap::default(),
+            shadow_roots: QuickMap::default(),
+            generated: QuickMap::default(),
             view_transition_types: Vec::new(),
-            manual_slots: HashMap::new(),
-            template_contents: HashMap::new(),
-            template_hosts: HashMap::new(),
-            nonces: HashMap::new(),
-            image_densities: HashMap::new(),
-            size_sources: HashMap::new(),
+            manual_slots: QuickMap::default(),
+            template_contents: QuickMap::default(),
+            template_hosts: QuickMap::default(),
+            nonces: QuickMap::default(),
+            image_densities: QuickMap::default(),
+            size_sources: QuickMap::default(),
             failed_images: Default::default(),
             ordered_scripts: Default::default(),
             writing: false,
@@ -835,10 +837,11 @@ impl Document {
             has_base: false,
             has_marquee: false,
             has_smil: false,
-            animated: HashMap::new(),
-            dragged: HashMap::new(),
+            animated: QuickMap::default(),
+            dragged: QuickMap::default(),
             names: None,
             parser: None,
+            told: 0,
             opened_body: None,
         }
     }
@@ -861,9 +864,8 @@ impl Document {
     /// The whole source is parsed before the first script runs. A script that
     /// blocks the parser must not find what comes after it: the parser is at
     /// the script `at` (`None`: at the end) and made the first `made` nodes.
-    /// Returns the nodes that came into view.
+    /// Returns the nodes that came into view: each once.
     pub fn parser_moves(&mut self, at: Option<NodeId>, made: usize) -> std::ops::Range<usize> {
-        let from = self.parser.map_or(0, |(last, _)| last.index() + 1);
         // (A script's text is seen with it.)
         let to = at.map(|at| self.descendants(at).last().unwrap_or(at));
         let parser = to.map(|last| (last, NodeId::from_index(made)));
@@ -871,7 +873,9 @@ impl Document {
             self.parser = parser;
             self.tree_version += 1;
         }
-        from..to.map_or(made, |last| last.index() + 1)
+        let from = self.told;
+        self.told = from.max(to.map_or(made, |last| last.index() + 1));
+        from..self.told
     }
 
     /// Whether script cannot see `id` yet (see [`Self::parser_moves`]).
@@ -2277,8 +2281,15 @@ impl Document {
 
     /// The first connected element with `id` attribute `value`, in tree order.
     pub fn element_by_id(&self, value: &str) -> Option<NodeId> {
-        self.descendants(NodeId::ROOT)
-            .find(|&id| self.element(id).is_some_and(|e| e.id() == Some(value)))
+        let mut found = None;
+        let key = crate::lookup::ElementKey::Id(value);
+        self.find_elements(NodeId::ROOT, &[key], |id, e| {
+            if e.id() == Some(value) {
+                found = Some(id);
+            }
+            found.is_none()
+        });
+        found
     }
 
     /// The root element (`<html>`), i.e. the first element child of the document.

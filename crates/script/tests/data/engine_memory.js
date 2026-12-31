@@ -241,3 +241,17 @@ const p=new Proxy(function(){},{get(t,k,r){return Reflect.get(t,k,r)},has:()=>tr
 //---
 //bytecode
 var big=12345678901234567890n,re=/a(b)/gi,tpl=x=>x`a${1}b`;class Z{#p=1;static q=2;m(){return this.#p}};tpl((a,b)=>a.raw[0]+b);async function*g(a=1,{b}={}){yield a}new Z().m()+'é\u{1f600}'
+//---
+const w=new WeakMap,a=[];for(let i=0;i<9;i++){const o={};a.push(o);w.set(o,i)}for(const o of a)w.get(o);w.delete(a[0]);a.length=2;w.has(a[1])
+//---
+const s=new WeakSet,o={},f=()=>1;s.add(o);s.add(f);s.add([1]);const y=Symbol('x');s.add(y);s.delete(y);const r=new WeakRef(o);r.deref();new WeakRef(y)
+//---
+const F=new FinalizationRegistry(()=>{});let o={};F.register(o,1,o);F.register([1],{});F.unregister(o);F.register(Symbol('q'),2);o=null
+//---
+const v=JSON.parse('[[1.5,2.5],[1,2,3,4,5],{"a":1,"b":[],"c":{}},[]]');v[0].x=1;v[0].y=2;v[0].z=3;delete v[0].x;v[1].length=2;Object.freeze(v[1]);v[3].q=1
+//---
+class S extends Array{constructor(...a){super(...a);this.k=1}}const s=new S(1,2,3);s.push(4);s.map(x=>x);Object.setPrototypeOf([1],null);const p=Object.create([1]);p.a=1
+//---
+const t=new Float32Array(3);t.e=1;t.f=2;t.g=3;const b=t.buffer;b.z=1;new DataView(b).w=2;new Uint8Array([1,2]).slice(1);globalThis.z=JSON.parse(JSON.stringify({t:[...t]}))
+//---
+const a=[1,2];Object.defineProperty(a,'5',{get(){return 1}});a.sort();const c=[...a,...a];c.concat(a);Object.assign({},a);({...a});a.p0=1;for(let i=0;i<12;i++)a['p'+i]=i;for(let i=0;i<12;i++)delete a['p'+i]

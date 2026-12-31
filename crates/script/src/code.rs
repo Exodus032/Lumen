@@ -374,7 +374,7 @@ impl OwnFile<'_> {
             Some(code) => code,
             None => {
                 let read = own_bytecode(key).and_then(|bytes| {
-                    let read = read_bytecode(ctx, &bytes);
+                    let read = read_bytecode(ctx, bytes);
                     if read.is_err() {
                         // (Compiling reports what there is to say.)
                         let _ = ctx.catch();

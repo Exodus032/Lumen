@@ -1056,18 +1056,44 @@ fn dropping_references_frees_heap() {
     assert!(after < before + (1 << 20), "{before} → {grown} → {after}");
 }
 
+/// Pages keep millions of small parsed values (Duolingo's animations: 2.5
+/// million pairs of coordinates): an object has no room for what plain objects
+/// never have, and an array none for a table with nothing but its length.
+#[test]
+fn small_parsed_values_are_small() {
+    let mut f = fixture();
+    let mut each = |value: &str| {
+        f.run("globalThis.kept = null;");
+        f.ctx.collect_garbage();
+        let before = f.ctx.heap_bytes();
+        f.run(&format!(
+            "globalThis.kept = JSON.parse('[' + Array(50000).fill('{value}') + ']');"
+        ));
+        f.ctx.collect_garbage();
+        (f.ctx.heap_bytes() - before) / 50_000
+    };
+    // Measured 136, 104 and 96; before, with 16 bytes of the outer array as
+    // here, 160, 136 and 120.
+    let sizes = ["[1.5,2.5]", "{\"x\":1,\"y\":2}", "[]"].map(&mut each);
+    assert!(
+        sizes[0] <= 145 && sizes[1] <= 115 && sizes[2] <= 105,
+        "{sizes:?}"
+    );
+}
+
 /// Empty context: measured 529,464 B of JS heap (`heap_bytes`, release and
 /// debug alike) since the lazy globals resolve through one proxy instead of
 /// a getter each (589,560 B before); budget lowered from 576 to 544 KiB
 /// (PLAN.md §8.1), and raised by 16 for the members and handler attributes
 /// that show when script inspects an object (567,720 B), and by 8 for the
-/// attributes Web IDL gives members (575,680 B).
+/// attributes Web IDL gives members (575,680 B). 426,576 B since functions are
+/// read from bytecode when they are first called.
 #[test]
 fn empty_context_heap() {
     let f = fixture();
     let bytes = f.ctx.heap_bytes();
     eprintln!("empty context heap: {bytes} bytes");
-    assert!(bytes <= 568 * 1024, "{bytes}");
+    assert!(bytes <= 424 * 1024, "{bytes}");
 }
 
 #[test]
@@ -3596,4 +3622,35 @@ fn browser_exceptions_have_a_stack() {
         "InvalidCharacterError: Failed to execute 'createElement' on 'Document': \
          The tag name provided is not a valid name.,at g|0|InvalidCharacterError|none"
     );
+}
+
+/// A handler that a listener before sets on the way is found.
+#[test]
+fn events_find_handlers_set_on_the_way() {
+    let mut f = fixture();
+    f.run(
+        "document.body.innerHTML = '<div id=o onfoo=\"\"><p id=m><b id=t></b></p></div>'; const seen = [];
+         const $ = i => document.getElementById(i), t = $('t'), m = $('m'), o = $('o');
+         addEventListener('click', () => m.setAttribute('onclick', 'seen.push(\"attribute\")'), true);
+         o.onclick = () => seen.push('property'); m.addEventListener('click', e => seen.push(e.composedPath().length));
+         t.click(); o.removeAttribute('onclick'); m.removeAttribute('onclick'); m.onclick = null;
+         t.dispatchEvent(new Event('click')); t.dispatchEvent(new Event('other', { bubbles: true }));",
+    );
+    assert_eq!(f.eval("seen.join()"), "7,attribute,property");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Text without markup is set without the parser, and is what the parser makes.
+#[test]
+fn plain_inner_html_is_what_the_parser_makes() {
+    let mut f = fixture();
+    f.run("const on = (tag, html) => { const e = document.createElement(tag); e.innerHTML = '<i>x</i>'; e.innerHTML = html; return tag + ':' + e.childNodes.length + ':' + e.textContent + ':' + e.innerHTML; };");
+    for (js, want) in [
+        ("on('div', 'a - b')", "div:1:a - b:a - b"),
+        ("on('p', '')", "p:0::"),
+        ("on('span', ' \\n ')", "span:1: \n : \n "),
+        ("on('div', 'a<b>c')", "div:2:ac:a<b>c</b>"),
+    ] {
+        assert_eq!(f.eval(js), want, "{js}");
+    }
 }
