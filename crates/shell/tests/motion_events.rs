@@ -40,7 +40,9 @@ on('b', 'transitionrun', e => e.propertyName);
 on('b', 'transitionend', e => e.propertyName);
 on('c', 'animationstart', e => e.animationName);
 document.body.addEventListener('transitionstart', e => note('bubbled:' + e.target.id));
-setTimeout(() => document.getElementById('b').className = 'on', 20);
+// (Read first: without a style before the change nothing is in transition.)
+getComputedStyle(document.getElementById('b')).opacity;
+document.getElementById('b').className = 'on';
 </script>"#;
 
 #[test]
