@@ -313,12 +313,24 @@ impl RemoteFetcher {
         let id = next_id();
         let (to, answers) = channel();
         lock(&self.waiting).insert(id, Waiting::Fetch(to));
+        // (The browser's end adds headers and follows redirects: what the
+        // developer tools hear here is what the page's own engine knows.)
+        let watch = request.watch.as_ref().map(|w| &w.0);
+        if let Some(watch) = watch {
+            watch.sent(&request.url, request.method, &request.headers);
+        }
+        let mut head = |h: ResponseHead| {
+            if let Some(watch) = watch {
+                watch.answered(h.status, &h.headers, "");
+            }
+            head(h)
+        };
         let ask = Ask::Fetch {
             id,
             request: Box::new(request.clone()),
         };
         let result = if (self.send)(ask) {
-            self.gather(id, request, &answers, head, part)
+            self.gather(id, request, &answers, &mut head, part)
         } else {
             Err(gone())
         };

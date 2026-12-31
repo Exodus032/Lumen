@@ -11,7 +11,7 @@ use lumen_common::script::{DragOperation, PostedMessage};
 use lumen_common::security::Sandbox;
 use lumen_common::sight::FrameSight;
 use lumen_common::style::Cursor;
-use lumen_common::{Url, a11y, display_capture};
+use lumen_common::{Url, a11y, display_capture, inspect};
 use lumen_page::abroad::{FrameStart, Journey, Window, Word};
 
 use lumen_common::permissions::SiteEvent;
@@ -493,6 +493,33 @@ record!(ContextMenuRequest {
     sandbox
 });
 
+choice!(inspect::InspectCommand {
+    0 => Attach,
+    1 => Detach,
+    2 => Message { to, json },
+});
+record!(inspect::InspectEvent { from, json });
+plain!(inspect::ToolsPlace { Right, Bottom });
+plain!(inspect::ToolsCommand {
+    Pick,
+    Console,
+    Elements,
+    Reset
+});
+choice!(inspect::ToolsMessage {
+    0 => Grant,
+    1 => Message { from, json },
+    2 => Place(a),
+    3 => Command(a),
+});
+choice!(inspect::ToolsRequest {
+    0 => Ready,
+    1 => Send { to, json },
+    2 => Place(a),
+    3 => Close,
+    4 => Copy(a),
+});
+
 choice!(EngineCommand {
     0 => GiveUp,
     1 => Respell(a),
@@ -543,6 +570,8 @@ choice!(EngineCommand {
     46 => Fullscreen(a),
     47 => PictureInPicture(a),
     48 => Ping,
+    49 => Inspect(a),
+    50 => Tools(a),
 });
 
 choice!(EngineEvent {
@@ -613,6 +642,8 @@ choice!(EngineEvent {
     64 => PageLost,
     65 => FrameFocused,
     66 => WheelPassed { dx, dy },
+    67 => Inspect(a),
+    68 => Tools(a),
 });
 
 // --- accessibility -----------------------------------------------------------

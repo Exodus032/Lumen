@@ -731,9 +731,15 @@ pub(crate) struct Engine {
     /// The frame's next document went to its parent, for another engine, and
     /// what came for that one since.
     pub(crate) handed_on: Option<Vec<EngineCommand>>,
+    /// This tab is the developer tools, and what is for their page once it
+    /// is there.
+    pub(crate) is_tools: bool,
+    pub(crate) for_tools: Vec<lumen_common::inspect::ToolsMessage>,
     /// The next turn without a command ([`Engine::wanted`]).
     turn_at: Option<Instant>,
     patience: Option<Rc<dyn Patience>>,
+    /// The developer tools look at the tab.
+    pub(crate) inspector: Option<Rc<RefCell<crate::inspect::Inspector>>>,
 }
 
 /// Lets the user decide how long a page's script may run.
@@ -830,9 +836,13 @@ impl Engine {
         place: impl FnOnce(&Outbox, &Waker, &Host) -> Place,
     ) -> Engine {
         let out = Outbox { sink, tab };
+        let place = place(&out, &port.wake, &host);
+        let mut services = services;
+        services.fetcher =
+            crate::inspect::Watched::over(services.fetcher, place.line(), place.id());
         Engine {
             services,
-            place: place(&out, &port.wake, &host),
+            place,
             host,
             moved: false,
             empty: None,
@@ -931,8 +941,11 @@ impl Engine {
             guarded: false,
             asking_frame: None,
             handed_on: None,
+            is_tools: false,
+            for_tools: Vec::new(),
             turn_at: None,
             patience: None,
+            inspector: None,
         }
     }
 
@@ -1302,6 +1315,7 @@ impl Engine {
             marks,
         }));
         self.push_viewport();
+        self.inspect_document(true);
     }
 
     /// Run `f` under `catch_unwind`; a panic becomes the crash page.
@@ -1541,6 +1555,8 @@ impl Engine {
                     });
                 self.emit(EngineEvent::EvalResult(result));
             }
+            EngineCommand::Inspect(cmd) => self.inspect(cmd),
+            EngineCommand::Tools(message) => self.tools(message),
             EngineCommand::SetSandbox(sandbox) => self.sandbox = sandbox,
             EngineCommand::ContextMessage {
                 message,
@@ -1786,6 +1802,12 @@ impl Engine {
         }
         if self.muted {
             ctx.set_muted(true);
+        }
+        if self.inspector.is_some() {
+            ctx.inspect_start();
+        }
+        if self.is_tools {
+            ctx.be_tools();
         }
         page.script = Some(Rc::new(RefCell::new(ctx)));
         self.deliver_resource_timings();
@@ -2051,6 +2073,12 @@ impl Engine {
                 }
                 self.maybe_finish_load();
                 self.report_guard();
+                if self.place.inspected() {
+                    self.inspect_step();
+                }
+                if !self.for_tools.is_empty() {
+                    self.tell_tools();
+                }
                 self.a11y_step(now);
                 self.local_due = self.frames_due();
             }
@@ -2566,7 +2594,8 @@ impl Engine {
         let counted = lumen_common::tally::start();
         // The PDF viewer's lists have its highlights added, those of a drag
         // its picture: built afresh.
-        let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();
+        let overlay = self.has_overlay();
+        let plain = st.pdf.is_none() && self.pointer.drag_image.is_none() && !overlay;
         let roots = st.patch_roots.replace(Vec::new()).filter(|_| plain);
         let repainted = std::mem::take(&mut st.repainted);
         Laps::lap(&mut laps, "before painting");
@@ -2593,6 +2622,9 @@ impl Engine {
             pdf.paint_over(&mut list, st.doc.focused());
         }
         self.paint_drag_image(&mut list);
+        if overlay {
+            self.paint_overlay(&mut st, &mut list);
+        }
         // (A glance is no paint: nobody sees the tab.)
         let first_paint = !self.painted && self.visible;
         let first_contentful = !self.painted_contentful && self.visible && has_paint_content(&list);

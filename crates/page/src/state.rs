@@ -2,6 +2,7 @@
 //! style half of the rendering update: change log → side effects (scripts,
 //! sheets, images, title, `:visited`) → `restyle` → damage.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -251,6 +252,10 @@ pub(crate) struct DocState {
     /// computed with (the last layout that changed them); empty without
     /// `@container` rules. See [`Self::flush_layout`].
     pub(crate) used_container_sizes: HashMap<NodeId, ContainerSize>,
+    /// Counts changes of the lists of sheets.
+    pub(crate) sheets_epoch: u64,
+    /// The developer tools look at the document.
+    pub(crate) inspector: Option<Rc<RefCell<crate::inspect::Inspector>>>,
     /// CSSOM-modified `<style>` sheets: element → (its text when the
     /// override was set, the sheet's CSS). Used while the text is unchanged.
     sheet_overrides: HashMap<NodeId, (String, String)>,
@@ -791,6 +796,8 @@ impl DocState {
             sheets: Vec::new(),
             scoped_sheets: Vec::new(),
             used_container_sizes: HashMap::new(),
+            sheets_epoch: 0,
+            inspector: None,
             sheet_overrides: HashMap::new(),
             disabled_sheets: HashSet::new(),
             constructed: HashMap::new(),
@@ -2808,12 +2815,17 @@ impl DocState {
                 let registered = (scope == NodeId::ROOT)
                     .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
                     .flatten();
+                let tools = self.inspector.as_ref().and_then(|_| {
+                    let id = crate::inspect::TOOLS_SHEET - scope.index() as u32;
+                    self.constructed.get(&id).cloned()
+                });
                 self.adopted
                     .get(&scope)
                     .into_iter()
                     .flatten()
                     .filter_map(|id| self.constructed.get(id).cloned())
                     .chain(registered)
+                    .chain(tools)
                     .collect()
             });
         let mut sheets = sheets;
@@ -2831,7 +2843,45 @@ impl DocState {
             self.sheets = sheets;
             self.scoped_sheets = scoped;
             self.sheets_changed = true;
+            self.sheets_epoch += 1;
         }
+    }
+
+    /// The author sheets the styles are computed from.
+    pub(crate) fn author_sheets(&self) -> (&[Arc<dyn Stylesheet>], &[ScopedSheets]) {
+        (&self.sheets, &self.scoped_sheets)
+    }
+
+    /// The adopted sheets, and those of the developer tools: scope, number and
+    /// sheet.
+    pub(crate) fn constructed_sheets(&self) -> Vec<(NodeId, u32, Arc<dyn Stylesheet>)> {
+        let mut out = Vec::new();
+        for (&scope, ids) in &self.adopted {
+            out.extend(
+                ids.iter()
+                    .filter_map(|id| Some((scope, *id, self.constructed.get(id)?.clone()))),
+            );
+        }
+        for (&id, sheet) in &self.constructed {
+            let scope = (crate::inspect::TOOLS_SHEET.saturating_sub(id)) as usize;
+            if scope < self.doc.len() {
+                out.push((NodeId::from_index(scope), id, sheet.clone()));
+            }
+        }
+        out.sort_by_key(|(scope, id, _)| (*scope, *id));
+        out
+    }
+
+    /// The CSS of the `<style>` element `owner`.
+    pub(crate) fn style_text(&self, owner: NodeId) -> String {
+        match self.sheet_overrides.get(&owner) {
+            Some((_, css)) => css.clone(),
+            None => self.doc.text_content(owner),
+        }
+    }
+
+    pub(crate) fn sheet_disabled(&self, owner: Option<NodeId>) -> bool {
+        owner.is_some_and(|o| self.disabled_sheets.contains(&o))
     }
 
     // --- background fetches --------------------------------------------------
@@ -5659,6 +5709,11 @@ impl ScriptHost for DocState {
     }
 
     fn set_constructed_sheet(&mut self, sheet: u32, css: &str) {
+        if let Some(tools) = &self.inspector
+            && let Ok(mut tools) = tools.try_borrow_mut()
+        {
+            tools.styles.constructed.insert(sheet, css.into());
+        }
         let base = self.doc.base_url();
         let parsed = self.services.style.parse_stylesheet_quirks(
             css,

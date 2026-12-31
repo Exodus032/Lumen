@@ -275,6 +275,7 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<Fetched
         referrer_policy: None,
         referrer: None,
         keepalive: false,
+        by: None,
     };
     let mut plan = net::plan(&cx.client, &cx.base, req)?;
     plan.amend_checks(|check| nonce.clone_into(&mut check.nonce));

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::disk::Stores;
 use lumen_common::geom::{Point, Rect};
+use lumen_common::inspect::{InspectCommand, ToolsMessage};
 use lumen_common::msg::*;
 use lumen_common::net::*;
 use lumen_common::permissions::{PermissionName, SiteEvent};
@@ -1314,6 +1315,8 @@ pub(crate) fn stands(command: &EngineCommand) -> bool {
             | EngineCommand::Mute(_)
             | EngineCommand::SetSandbox(_)
             | EngineCommand::Accessibility(_)
+            | EngineCommand::Inspect(InspectCommand::Attach | InspectCommand::Detach)
+            | EngineCommand::Tools(ToolsMessage::Grant)
     )
 }
 
