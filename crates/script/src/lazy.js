@@ -11510,7 +11510,8 @@ function docFinish() {
 // Script may keep it and use it later: it becomes the real one then.
 function legacyWindow(frame) {
   const none = { postMessage() {}, parent: G, top: G, opener: null, closed: false, length: 0, location: { replace() {}, assign() {}, set href(_) {} }, focus() {}, blur() {}, close() {}, document: undefined };
-  const w = {}, slot = windowSlot(frame);
+  // (A proxy: `N.becomeWindow` takes no plain object.)
+  const w = new Proxy({}, { __proto__: null }), slot = windowSlot(frame);
   const now = k => { if (slot.win) frameWindow(frame); return slot.win ? none[k] : w[k]; };
   for (const k in none) Object.defineProperty(w, k, { get() { return now(k); }, set(v) { now(k); if (!slot.win) w[k] = v; }, enumerable: true });
   w.frames = w; w.window = w; w.self = w;

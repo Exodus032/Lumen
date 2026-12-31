@@ -88,11 +88,12 @@ const ELEMENTS: &str = include_str!("elements.js");
 
 /// The built-in script `file`, whose text is `built_in`. A debug build reads it
 /// from the folder `LUMEN_SCRIPT_SRC` if that is set: changes to the scripts
-/// can be tried without a build.
+/// can be tried without a build. (So does one built with `LUMEN_SCRIPT_TRY`,
+/// to measure them.)
 pub(crate) fn own_script(file: &'static str, built_in: &'static str) -> &'static str {
     use std::sync::{LazyLock, Mutex};
     static FOLDER: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
-        cfg!(debug_assertions)
+        (cfg!(debug_assertions) || option_env!("LUMEN_SCRIPT_TRY").is_some())
             .then(|| std::env::var_os("LUMEN_SCRIPT_SRC").map(Into::into))
             .flatten()
     });
@@ -6226,7 +6227,8 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         let _ = &sh;
         is_proxy(&value)
     });
-    // `window` stands for what `next` stood for from now on.
+    // `window` stands for what `next` stood for from now on. (Each a global
+    // object or a proxy: plain objects have no room for these.)
     def!("becomeWindow", |_sh,
                           ctx: Ctx<'js>,
                           window: Value<'js>,
