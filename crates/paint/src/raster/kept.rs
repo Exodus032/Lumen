@@ -757,6 +757,10 @@ impl<'a> Ctx<'a> {
                         done = close + 1;
                         continue;
                     }
+                    if self.moved_layer(&items[*item..]) {
+                        done = close + 1;
+                        continue;
+                    }
                     match &items[*item] {
                         DisplayItem::PushFixed => self.push_fixed(),
                         open => self.draw_from(std::slice::from_ref(open), 0),

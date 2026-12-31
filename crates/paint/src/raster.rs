@@ -56,6 +56,7 @@ use tiny_skia::{
 
 mod glass;
 mod kept;
+mod moved;
 mod shadows;
 
 pub(crate) use kept::rasterize_moving;
@@ -108,6 +109,7 @@ pub(crate) struct VectorCache {
     /// Those of gradient masks, while something moves: they are drawn again
     /// with every frame.
     gradients: Vec<GradientEntry>,
+    moved: Vec<moved::Moved>,
     moving: bool,
 }
 
@@ -296,6 +298,7 @@ impl VectorCache {
             e.age += 1;
         }
         self.gradients.retain(|e| moving && e.age <= 2);
+        moved::start(&mut self.moved, moving);
         self.release_unused();
     }
 
@@ -1089,6 +1092,7 @@ impl Scratch {
     pub(crate) fn rest(&mut self) {
         self.kept.clear();
         self.vectors.gradients = Vec::new();
+        self.vectors.moved = Vec::new();
         self.vectors.moving = false;
         self.vectors.release_unused();
     }
@@ -1654,6 +1658,10 @@ impl Ctx<'_> {
                 let end = scope_end(items, i);
                 self.mapped_layer(&items[i + 1..end], ops, bounds, map);
                 done = end + 1;
+                continue;
+            }
+            if self.moved_layer(&items[i..]) {
+                done = scope_end(items, i) + 1;
                 continue;
             }
             let clip = self.clip();
