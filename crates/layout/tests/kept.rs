@@ -356,7 +356,7 @@ fn moved_boxes_are_measured_as_with_all() {
                 "scale(3)",
                 "translateX(0)",
             ][r.below(4)];
-            doc.set_attribute(el, "style", &format!("{kept}; transform: {to}"));
+            doc.set_attribute(el, "style", format!("{kept}; transform: {to}"));
             let styles = styled(&doc, &[]);
             for f in &mut tree.fragments {
                 if f.node == Some(el) {
