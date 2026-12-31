@@ -590,6 +590,8 @@ mod tests {
                 },
             );
             spared += usize::from(more.is_empty());
+            let drawn = |r: &Rect| regions.iter().any(|all| all.union(r) == *all);
+            assert!(!more.iter().any(drawn), "frame {frame}: drawn twice");
             let mut plain = vec![0u32; window.len()];
             let mut target = FrameBufferMut {
                 width: w,

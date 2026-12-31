@@ -20,7 +20,7 @@
 //! entangled hub port pair.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -173,7 +173,7 @@ pub(crate) fn command<'js>(
             };
             let evaluated = (|| {
                 let module = Module::declare(ctx.clone(), url.as_str().to_owned(), source)?;
-                module.meta()?.set("url", url.as_str())?;
+                crate::importmap::set_meta(&module, url.as_str(), Weak::new())?;
                 let (_, promise) = module.eval()?;
                 Ok::<_, rquickjs::Error>(promise)
             })();

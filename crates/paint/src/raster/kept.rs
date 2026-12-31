@@ -546,7 +546,12 @@ pub(crate) fn rasterize_moving(
             window,
         };
         let areas: Vec<IRect> = areas.collect();
-        more = glass::look_through(&mut kept, scratch, whole, &areas, moving);
+        for r in glass::look_through(&mut kept, scratch, whole, &areas, moving) {
+            // (A pane shows the change in what is drawn anyway.)
+            if !areas.iter().chain(&more).any(|a| a.contains(r)) {
+                more.push(r);
+            }
+        }
     }
     let more: Vec<Rect> = more
         .iter()
@@ -555,7 +560,12 @@ pub(crate) fn rasterize_moving(
             Rect::new(r.x0 as f32, r.y0 as f32, w as f32, h as f32)
         })
         .collect();
-    for &dest in regions.iter().chain(&more) {
+    let within_more = |r: &Rect| {
+        let whole = |m: &Rect| m.union(r) == *m;
+        more.iter().any(whole)
+    };
+    let regions = regions.iter().filter(|r| !within_more(r));
+    for &dest in regions.chain(&more) {
         let params = RasterParams { dest, ..*page };
         draw(scratch, list, text, target, &params, page, Some(&kept));
     }

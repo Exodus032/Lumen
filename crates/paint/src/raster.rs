@@ -55,8 +55,8 @@ use tiny_skia::{
 };
 
 mod glass;
-mod shadows;
 mod kept;
+mod shadows;
 
 pub(crate) use kept::rasterize_moving;
 
@@ -5581,17 +5581,33 @@ pub(crate) fn apply_filters(
             }
             ref op => {
                 let m = color_matrix(op);
-                for p in buf.chunks_exact_mut(4) {
-                    // (Of premultiplied values only the constant part of the
-                    // matrix has to be multiplied.)
-                    let [r, g, b, a] = [p[0], p[1], p[2], p[3]].map(f32::from);
-                    let out = |row: [f32; 4]| {
-                        let v = row[0] * r + row[1] * g + row[2] * b + row[3] * a;
-                        (v.clamp(0.0, a) + 0.5) as u8
-                    };
-                    (p[0], p[1], p[2]) = (out(m[0]), out(m[1]), out(m[2]));
+                let (many, few) = buf.as_chunks_mut::<4>().0.as_chunks_mut::<8>();
+                for pixels in many {
+                    recolor(pixels, &m);
+                }
+                for pixel in few {
+                    recolor(std::array::from_mut(pixel), &m);
                 }
             }
+        }
+    }
+}
+
+/// The premultiplied `pixels` with the colors that `matrix` makes of theirs.
+/// (Channel by channel, which goes for all of them at once.)
+#[inline(always)]
+fn recolor<const N: usize>(pixels: &mut [[u8; 4]; N], matrix: &[[f32; 4]; 3]) {
+    let of = |k: usize| pixels.map(|p| f32::from(p[k]));
+    let (r, g, b, a) = (of(0), of(1), of(2), of(3));
+    for (k, row) in matrix.iter().enumerate() {
+        // (Of premultiplied values only the constant part of the matrix has
+        // to be multiplied.)
+        let v: [i32; N] = std::array::from_fn(|i| {
+            let v = row[0] * r[i] + row[1] * g[i] + row[2] * b[i] + row[3] * a[i];
+            (v.max(0.0).min(a[i]) + 0.5) as i32
+        });
+        for (p, v) in pixels.iter_mut().zip(v) {
+            p[k] = v as u8;
         }
     }
 }
@@ -6064,77 +6080,153 @@ fn blur_rgba(buf: &mut [u8], w: usize, h: usize, sigma: f32) {
     if let Some(blur) = Reduced::new(w, h, sigma) {
         return blur.apply(buf);
     }
-    let mut channel = vec![0u8; w * h];
-    for k in 0..4 {
-        for (c, p) in channel.iter_mut().zip(buf.chunks_exact(4)) {
-            *c = p[k];
-        }
-        blur_coverage(&mut channel, w, h, sigma);
-        for (c, p) in channel.iter().zip(buf.chunks_exact_mut(4)) {
-            p[k] = *c;
-        }
-    }
+    three_boxes::<4>(buf, w, h, sigma);
     // Rounding in separate channels can leave color above alpha.
-    for p in buf.chunks_exact_mut(4) {
-        let a = p[3];
-        p[0] = p[0].min(a);
-        p[1] = p[1].min(a);
-        p[2] = p[2].min(a);
+    for p in buf.as_chunks_mut::<4>().0 {
+        *p = p.map(|v| v.min(p[3]));
     }
 }
 
 pub(crate) fn blur_coverage(data: &mut [u8], w: usize, h: usize, sigma: f32) {
+    three_boxes::<1>(data, w, h, sigma);
+}
+
+/// Three box blurs, about a gaussian one, of pixels of `N` bytes.
+fn three_boxes<const N: usize>(data: &mut [u8], w: usize, h: usize, sigma: f32) {
+    let r = (((4.0 * f64::from(sigma) * f64::from(sigma) + 1.0).sqrt() - 1.0) / 2.0).round();
+    let r = r.clamp(1.0, 4096.0) as usize;
+    for _ in 0..3 {
+        // (Sums in 16 bits are twice as fast.)
+        match r {
+            ..64 => box_blur::<u16, N>(data, w, h, r),
+            _ => box_blur::<u32, N>(data, w, h, r),
+        }
+    }
+}
+
+/// What a box adds up, of up to 255 each.
+trait Sum: Copy + Default + From<u8> + std::ops::AddAssign + std::ops::SubAssign {
+    /// Such that [`Self::mean`] with it divides by the odd `win` ≥ 3.
+    fn divisor(win: usize) -> (Self, u32);
+    /// Exact for sums up to `255 * win`.
+    fn mean(self, by: (Self, u32)) -> u8;
+}
+
+/// `win` below 128.
+impl Sum for u16 {
+    fn divisor(win: usize) -> (u16, u32) {
+        let shift = win.ilog2();
+        ((1usize << (16 + shift)).div_ceil(win) as u16, shift)
+    }
+
+    #[inline(always)]
+    fn mean(self, (factor, shift): (u16, u32)) -> u8 {
+        (((u32::from(self) * u32::from(factor)) >> 16) as u16 >> shift) as u8
+    }
+}
+
+/// `win` below 2¹⁴.
+impl Sum for u32 {
+    fn divisor(win: usize) -> (u32, u32) {
+        let shift = win.ilog2();
+        ((1u64 << (32 + shift)).div_ceil(win as u64) as u32, shift)
+    }
+
+    #[inline(always)]
+    fn mean(self, (factor, shift): (u32, u32)) -> u8 {
+        (((u64::from(self) * u64::from(factor)) >> 32) as u32 >> shift) as u8
+    }
+}
+
+/// Each byte becomes the mean of those `r` pixels around it in its row,
+/// rounded down, and that the mean of the `r` rows around; the ends repeat.
+/// Only the rows of one box are held besides.
+fn box_blur<S: Sum, const N: usize>(data: &mut [u8], w: usize, h: usize, r: usize) {
     if w == 0 || h == 0 {
         return;
     }
-    let r = (((4.0 * f64::from(sigma) * f64::from(sigma) + 1.0).sqrt() - 1.0) / 2.0).round();
-    let r = r.clamp(1.0, 4096.0) as usize;
-    let mut tmp = vec![0u8; data.len()];
-    for _ in 0..3 {
-        box_blur_h(data, &mut tmp, w, h, r);
-        box_blur_v(&tmp, data, w, h, r);
-    }
-}
-
-/// Division by the odd `win` ≥ 3 of what [`box_blur_h`] adds up: exact for
-/// sums up to `255 * win` (`win` < 2^14) with `(sum * factor) >> shift`.
-fn mean_of(win: u32) -> (u64, u32) {
-    let shift = 32 + win.ilog2();
-    ((1u64 << shift).div_ceil(u64::from(win)), shift)
-}
-
-fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let (factor, shift) = mean_of((2 * r + 1) as u32);
-    // The row with its ends repeated.
-    let mut wide = vec![0u8; w + 2 * r + 1];
-    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)).take(h) {
-        wide[..r].fill(row[0]);
-        wide[r..r + w].copy_from_slice(row);
-        wide[r + w..].fill(row[w - 1]);
-        let mut sum: u32 = wide[..2 * r + 1].iter().map(|&v| u32::from(v)).sum();
-        let ends = wide[2 * r + 1..].iter().zip(&wide);
-        for (out, (&add, &sub)) in out.iter_mut().zip(ends) {
-            *out = ((u64::from(sum) * factor) >> shift) as u8;
-            sum = sum + u32::from(add) - u32::from(sub);
+    let (line, held) = (w * N, (2 * r + 2).min(h));
+    let by = S::divisor(2 * r + 1);
+    // Row `y` once blurred along itself is at `y % held`.
+    let mut rows = vec![0u8; line * held];
+    let mut wide = vec![0u8; line + (2 * r + 1) * N];
+    let mut sums = vec![S::default(); line];
+    let mut next = 0;
+    for y in 0..h {
+        while next < h.min(y + r + 2) {
+            let from = &data[next * line..][..line];
+            box_blur_row::<S, N>(
+                from,
+                &mut rows[next % held * line..][..line],
+                &mut wide,
+                r,
+                by,
+            );
+            next += 1;
         }
-    }
-}
-
-fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let (factor, shift) = mean_of((2 * r + 1) as u32);
-    let row = |y: usize| &src[y.min(h - 1) * w..][..w];
-    // All columns at once, row by row.
-    let mut sums = vec![0u32; w];
-    for y in 0..=2 * r {
-        for (sum, &v) in sums.iter_mut().zip(row(y.saturating_sub(r))) {
-            *sum += u32::from(v);
+        let row = |y: usize| &rows[y.min(h - 1) % held * line..][..line];
+        if y == 0 {
+            for y in 0..=2 * r {
+                for (sum, &v) in sums.iter_mut().zip(row(y.saturating_sub(r))) {
+                    *sum += v.into();
+                }
+            }
         }
-    }
-    for (y, out) in dst.chunks_exact_mut(w).take(h).enumerate() {
         let ends = row(y + r + 1).iter().zip(row(y.saturating_sub(r)));
-        for ((out, sum), (&add, &sub)) in out.iter_mut().zip(&mut sums).zip(ends) {
-            *out = ((u64::from(*sum) * factor) >> shift) as u8;
-            *sum = *sum + u32::from(add) - u32::from(sub);
+        let out = data[y * line..][..line].iter_mut().zip(&mut sums);
+        for ((out, sum), (&add, &sub)) in out.zip(ends) {
+            *out = sum.mean(by);
+            *sum += add.into();
+            *sum -= sub.into();
+        }
+    }
+}
+
+/// The row `from` of [`box_blur`]; `wide` is space for it with its ends
+/// repeated.
+fn box_blur_row<S: Sum, const N: usize>(
+    from: &[u8],
+    out: &mut [u8],
+    wide: &mut [u8],
+    r: usize,
+    by: (S, u32),
+) {
+    let (from, _) = from.as_chunks::<N>();
+    let (all, _) = wide.as_chunks_mut::<N>();
+    let (Some(&first), Some(&last)) = (from.first(), from.last()) else {
+        return;
+    };
+    all[..r].fill(first);
+    all[r..r + from.len()].copy_from_slice(from);
+    all[r + from.len()..].fill(last);
+    // Few are added up anew, many bytes at a time.
+    if r <= 4 {
+        for (i, out) in out.chunks_mut(64).enumerate() {
+            let mut sums = [S::default(); 64];
+            for d in 0..=2 * r {
+                for (sum, &v) in sums.iter_mut().zip(&wide[i * 64 + d * N..][..out.len()]) {
+                    *sum += v.into();
+                }
+            }
+            for (out, sum) in out.iter_mut().zip(sums) {
+                *out = sum.mean(by);
+            }
+        }
+        return;
+    }
+    let all = &*all;
+    let mut sums = [S::default(); N];
+    for p in &all[..2 * r + 1] {
+        for (sum, &v) in sums.iter_mut().zip(p) {
+            *sum += v.into();
+        }
+    }
+    let ends = all[2 * r + 1..].iter().zip(all);
+    for (out, (add, sub)) in out.as_chunks_mut::<N>().0.iter_mut().zip(ends) {
+        for k in 0..N {
+            out[k] = sums[k].mean(by);
+            sums[k] += add[k].into();
+            sums[k] -= sub[k].into();
         }
     }
 }
@@ -6525,23 +6617,51 @@ mod tests {
             out
         };
         let mut seed = 7u32;
-        for (w, h, r) in [(1, 1, 1), (5, 3, 4), (40, 33, 1), (33, 40, 9), (64, 7, 31)] {
-            let src: Vec<u8> = (0..w * h)
+        for (w, h, r) in [
+            (1, 1, 1),
+            (5, 3, 4),
+            (40, 33, 1),
+            (33, 40, 9),
+            (64, 7, 31),
+            (90, 5, 63),
+        ] {
+            let mut src: Vec<u8> = (0..w * h * 4)
                 .map(|_| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     // (Often full.)
                     (seed >> 23).min(255) as u8
                 })
                 .collect();
-            let mut out = vec![0; w * h];
-            box_blur_h(&src, &mut out, w, h, r);
-            assert_eq!(out, naive(&src, w, h, r as isize, (1, 0)), "{w}x{h} {r}");
-            box_blur_v(&src, &mut out, w, h, r);
-            assert_eq!(out, naive(&src, w, h, r as isize, (0, 1)), "{w}x{h} {r}");
+            let along = |src: &[u8]| {
+                naive(
+                    &naive(src, w, h, r as isize, (1, 0)),
+                    w,
+                    h,
+                    r as isize,
+                    (0, 1),
+                )
+            };
+            for wide in [false, true] {
+                let mut out = src[..w * h].to_vec();
+                let expected = along(&out);
+                match wide {
+                    true => box_blur::<u32, 1>(&mut out, w, h, r),
+                    false => box_blur::<u16, 1>(&mut out, w, h, r),
+                }
+                assert_eq!(out, expected, "{w}x{h} {r}");
+            }
+            // Four channels are blurred each by itself.
+            let channel = |src: &[u8], k: usize| -> Vec<u8> {
+                src.iter().skip(k).step_by(4).copied().collect()
+            };
+            let expected: Vec<_> = (0..4).map(|k| along(&channel(&src, k))).collect();
+            box_blur::<u16, 4>(&mut src, w, h, r);
+            for (k, expected) in expected.iter().enumerate() {
+                assert_eq!(channel(&src, k), *expected, "{w}x{h} {r}");
+            }
         }
-        for win in (3..16384u32).step_by(2) {
-            let (factor, shift) = mean_of(win);
-            for sum in [
+        let sums = |win: usize| {
+            [
                 0,
                 1,
                 win - 1,
@@ -6550,8 +6670,18 @@ mod tests {
                 128 * win,
                 255 * win - 1,
                 255 * win,
-            ] {
-                assert_eq!((u64::from(sum) * factor) >> shift, u64::from(sum / win));
+            ]
+        };
+        for win in (3..16384).step_by(2) {
+            for sum in sums(win) {
+                let by = <u32 as Sum>::divisor(win);
+                assert_eq!((sum as u32).mean(by), (sum / win) as u8);
+            }
+        }
+        for win in (3..128).step_by(2) {
+            let by = <u16 as Sum>::divisor(win);
+            for sum in 0..=255 * win {
+                assert_eq!((sum as u16).mean(by), (sum / win) as u8);
             }
         }
     }
