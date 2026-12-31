@@ -7,7 +7,7 @@
 const { I, N } = this;
 const G = globalThis;
 const { ID } = I;
-I.loadChunk('win');
+I.loadChunk('console');
 const MOST_KEPT = 4000, MOST_MEMBERS = 500, MOST_PER_SECOND = 200, MOST_TEXT = 20000;
 const gopd = Object.getOwnPropertyDescriptor, gpo = Object.getPrototypeOf;
 const kept = new Map();

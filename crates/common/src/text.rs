@@ -521,13 +521,13 @@ pub trait TextSystem: Send + Sync {
         None
     }
 
-    /// What the glyphs of face `font` stand for, and their widths.
     /// The family a face belongs to, and whether a page brought it.
     fn face_name(&self, font: FontKey) -> Option<(String, bool)> {
         let _ = font;
         None
     }
 
+    /// What the glyphs of face `font` stand for, and their widths.
     fn face_glyphs(&self, font: FontKey) -> Option<FaceGlyphs> {
         let _ = font;
         None

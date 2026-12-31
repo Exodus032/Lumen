@@ -1043,7 +1043,7 @@ const network = views.network = (() => {
   const byId = new Map(), changed = new Set();
 
   const size = n => n == null ? '' : n < 1000 ? `${n} B` : n < 999500 ? `${(n / 1000).toFixed(n < 9950 ? 1 : 0)} kB` : `${(n / 1e6).toFixed(1)} MB`;
-  const time = s => s == null ? '' : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(2)} s`;
+  const time = s => s == null ? '' : s < 0.01 ? `${+(s * 1000).toFixed(1)} ms` : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(2)} s`;
   const nameOf = url => { try { const u = new URL(url); if (u.protocol === 'data:') return url.slice(0, 60); return (u.pathname.split('/').pop() || u.hostname) + u.search; } catch (_) { return url; } };
   const TYPES = { Stylesheet: 'css', Script: 'js', Image: 'image', Document: 'document', Font: 'font', Fetch: 'fetch', XHR: 'xhr', TextTrack: 'track', WebSocket: 'socket', Other: 'other' };
   const status = r => r.failed ? r.canceled ? 'cancelled' : 'failed' : r.status ? String(r.status) : 'waiting';
