@@ -188,6 +188,15 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             let workers = script.map(|script| script.service_workers());
             let (serving, waiting, with) = (workers.clone(), workers, services.clone());
             Crew {
+                clean: {
+                    let text = Arc::clone(&text);
+                    Arc::new(move |nobody| {
+                        if nobody {
+                            text.trim_caches();
+                        }
+                        crate::sys::compact_heaps();
+                    })
+                },
                 clear: Box::new(move |origins| match (&clearing, origins) {
                     (Some(script), Some(origins)) => script.clear_site_data_of(&origins),
                     (Some(script), None) => script.clear_site_data(),

@@ -36,6 +36,7 @@ pub mod process;
 mod pulse;
 #[cfg(windows)]
 pub mod sites;
+pub mod tidy;
 pub mod types;
 pub mod wire;
 pub mod workers;

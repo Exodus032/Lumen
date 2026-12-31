@@ -135,27 +135,54 @@ fn shared_bytes() -> u64 {
     }
 }
 
+#[cfg(windows)]
+fn private_bytes_of(id: u32) -> u64 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a plain call; the handle is closed after its only use.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return 0;
+        }
+        let bytes = private_bytes(process).unwrap_or(0);
+        CloseHandle(process);
+        bytes
+    }
+}
+
+/// Private bytes of this process and of those its pages run in (as of a
+/// moment ago: looking for them takes milliseconds).
+#[cfg(windows)]
+pub fn pages_private_bytes() -> Option<u64> {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+    static OTHERS: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let own = process_private_bytes()?;
+    if !crate::site_processes::wanted() {
+        return Some(own);
+    }
+    let mut others = OTHERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = others.filter(|(at, _)| at.elapsed() < Duration::from_secs(2));
+    let (_, bytes) = known.unwrap_or_else(|| {
+        let sum = children().into_iter().map(private_bytes_of).sum();
+        *others.insert((Instant::now(), sum))
+    });
+    Some(own + bytes)
+}
+
+#[cfg(not(windows))]
+pub fn pages_private_bytes() -> Option<u64> {
+    None
+}
+
 /// What Lumen takes with its helpers. (Some milliseconds: for people and
 /// tests.)
 #[cfg(windows)]
 pub fn memory_use() -> MemoryUse {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    let of = |id: u32| {
-        // SAFETY: a plain call; the handle is closed after its only use.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-            if process.is_null() {
-                return 0;
-            }
-            let bytes = private_bytes(process).unwrap_or(0);
-            CloseHandle(process);
-            bytes
-        }
-    };
     MemoryUse {
         browser: process_private_bytes().unwrap_or(0),
-        helpers: children().into_iter().map(of).sum(),
+        helpers: children().into_iter().map(private_bytes_of).sum(),
         shared: shared_bytes(),
     }
 }

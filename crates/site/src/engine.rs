@@ -25,6 +25,7 @@ use crate::keep::{self, Remote};
 use crate::live::{Hold, Taps};
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
 use crate::paint::Painter;
+use crate::tidy::{self, Clean, Tidy};
 use crate::wire::{Origins, decode, encode};
 use crate::workers::{Served, Wish};
 
@@ -55,6 +56,8 @@ pub struct Crew {
     pub serve: Serve,
     /// The window a worker wished for ([`Wish::Open`]).
     pub window_opened: WindowOpened,
+    /// Gives memory back to Windows ([`crate::tidy`]).
+    pub clean: Clean,
     /// Write a job as a PDF file, with its notes in the margins.
     pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
 }
@@ -89,6 +92,7 @@ struct Sink {
     send: Send<FromSite>,
     painter: Painter,
     engines: Engines,
+    tidy: Tidy,
     own: Arc<Own>,
 }
 
@@ -151,6 +155,7 @@ impl EventSink for Sink {
                     send: Arc::clone(&self.send),
                     painter: self.painter.clone(),
                     engines: Arc::clone(&self.engines),
+                    tidy: self.tidy.clone(),
                     own: Arc::clone(&self.own),
                 });
                 let commands = window.attach(sink);
@@ -171,8 +176,13 @@ impl EventSink for Sink {
                 send(FromSite::Asleep { tab: tab.0, token });
             }
             event if crosses(&event) => {
-                if matches!(event, EngineEvent::Exited) {
-                    lock(&self.engines).remove(&tab.0);
+                match event {
+                    EngineEvent::LoadFinished => self.tidy.after(tidy::LOADED),
+                    EngineEvent::Exited => {
+                        lock(&self.engines).remove(&tab.0);
+                        self.tidy.gone(tab.0);
+                    }
+                    _ => {}
                 }
                 if matches!(
                     event,
@@ -332,10 +342,12 @@ pub fn run(
         shown.moved();
     }));
     let engines = Engines::default();
+    let tidy = Tidy::new(crew.clean);
     let sink = Arc::new(Sink {
         send,
         painter: painter.clone(),
         engines: Arc::clone(&engines),
+        tidy: tidy.clone(),
         own: Arc::new(Own {
             taps,
             reels: Arc::clone(&reels),
@@ -362,6 +374,7 @@ pub fn run(
                     EngineCommand::ScrollPosition(to) => painter.scrolled(TabId(tab), *to),
                     EngineCommand::SetVisible(visible) => {
                         painter.set_visible(TabId(tab), *visible);
+                        tidy.visible(tab, *visible);
                     }
                     EngineCommand::SetSessionStorage(storage) => sink.follow(tab, storage),
                     _ => {}
