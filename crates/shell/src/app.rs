@@ -2274,11 +2274,12 @@ impl App {
                 let used = crate::sys::memory_use();
                 let mb = |bytes: u64| bytes >> 20;
                 eprintln!(
-                    "lumen-memory: browser {} helpers {} shared {} sum {}",
+                    "lumen-memory: browser {} helpers {} shared {} sum {} tabs {}",
                     mb(used.browser),
                     mb(used.helpers),
                     mb(used.shared),
-                    mb(used.sum())
+                    mb(used.sum()),
+                    self.tabs.live_count()
                 );
             }
             Command::OmniboxList => {

@@ -15,6 +15,7 @@ path = "src/main.rs"
 lumen-common.workspace = true
 lumen-gpu.workspace = true
 lumen-net.workspace = true
+lumen-rtc.workspace = true
 lumen-html.workspace = true
 lumen-css.workspace = true
 lumen-text.workspace = true

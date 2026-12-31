@@ -21,6 +21,7 @@ mod hash;
 mod ice;
 mod mdns;
 mod media;
+mod net;
 #[cfg(test)]
 mod relay_tests;
 mod rtp;
@@ -54,18 +55,29 @@ pub struct Connection {
 pub type Tunnel = Arc<dyn Fn(&str, u16) -> io::Result<Connection> + Send + Sync>;
 
 /// The engine behind `RTCPeerConnection`; costs nothing until used.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Rtc {
-    tunnel: Option<Tunnel>,
+    net: Arc<dyn rtc::Net>,
+}
+
+impl Default for Rtc {
+    fn default() -> Rtc {
+        Rtc::over(Arc::new(net::Own::default()))
+    }
 }
 
 impl Rtc {
     /// Connections that send nothing past the proxy behind `tunnel`: only
     /// TURN over TCP and TLS works then, and there are no other candidates.
     pub fn through(tunnel: Tunnel) -> Rtc {
-        Rtc {
+        Rtc::over(Arc::new(net::Own {
             tunnel: Some(tunnel),
-        }
+        }))
+    }
+
+    /// Connections for a process without a network of its own.
+    pub fn over(net: Arc<dyn rtc::Net>) -> Rtc {
+        Rtc { net }
     }
 }
 
@@ -95,7 +107,7 @@ impl rtc::RtcService for Rtc {
             configuration,
             cert,
             waker,
-            self.tunnel.clone(),
+            Arc::clone(&self.net),
         ))
     }
 
@@ -109,5 +121,9 @@ impl rtc::RtcService for Rtc {
 
     fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn rtc::Certificate> {
         Arc::new(cert::Certificate::generate(lifetime))
+    }
+
+    fn net(&self) -> Option<Arc<dyn rtc::Net>> {
+        Some(Arc::clone(&self.net))
     }
 }

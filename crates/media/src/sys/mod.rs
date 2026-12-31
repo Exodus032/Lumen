@@ -29,4 +29,4 @@ pub use com::mf_startup;
 pub use h264::H264Decoder;
 pub use opus::OpusDecoder;
 pub use store::{StoreCodec, StoreDecoder};
-pub use wasapi::{AudioError, AudioOut, enable_sound};
+pub use wasapi::{AudioError, AudioOut, enable_sound, is_audible};
