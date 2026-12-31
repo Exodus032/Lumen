@@ -527,6 +527,10 @@ struct JSRuntime {
     uint8_t prop_places[4096]; /* Lumen patch: see find_own_property_at() */
     /* Lumen patch: see js_shape_transition_add(); NULL until needed */
     struct JSShapeTransition *shape_transitions;
+    /* Lumen patch: the weak references of objects with any (`has_weak_ref`):
+       a hash table with open addressing, NULL while there are none */
+    struct JSWeakSlot *weak_refs;
+    uint32_t weak_ref_bits, weak_ref_count;
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
@@ -766,6 +770,7 @@ typedef struct JSWeakRefRecord {
         struct JSMapRecord *map_record;
         struct JSWeakRefData *weak_ref_data;
         struct JSFinRecEntry *fin_rec_entry;
+        const void *data; /* any of them */
     } u;
 } JSWeakRefRecord;
 
@@ -1319,13 +1324,15 @@ struct JSObject {
     uint8_t is_link : 1; /* Lumen patch: JS_MarkLink() of a proxy */
     uint8_t has_fixed_proto : 1; /* Lumen patch: JS_MarkLink() of another object */
     uint8_t is_in_json : 1; /* Lumen patch: JSON.stringify() is writing it */
+    /* Lumen patch: JSRuntime.weak_refs has its weak references; few objects
+       have any, so they are not worth a field */
+    uint8_t has_weak_ref : 1;
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
     JSProperty *prop; /* array of properties */
-    /* byte offsets: 24/40 */
-    JSWeakRefRecord *first_weak_ref;
-    /* byte offsets: 28/48 */
+    /* byte offsets: 24/40. Lumen patch: plain objects end here, arrays after
+       `u.array.u` and one property: js_object_size() */
     union {
         void *opaque;
         struct JSBoundFunction *bound_function; /* JS_CLASS_BOUND_FUNCTION */
@@ -1333,7 +1340,6 @@ struct JSObject {
         struct JSCClosureRecord *c_closure_record; /* JS_CLASS_C_CLOSURE */
         struct JSForInIterator *for_in_iterator; /* JS_CLASS_FOR_IN_ITERATOR */
         struct JSArrayBuffer *array_buffer; /* JS_CLASS_ARRAY_BUFFER, JS_CLASS_SHARED_ARRAY_BUFFER */
-        struct JSTypedArray *typed_array; /* JS_CLASS_UINT8C_ARRAY..JS_CLASS_DATAVIEW */
         struct JSMapState *map_state;   /* JS_CLASS_MAP..JS_CLASS_WEAKSET */
         struct JSMapIteratorData *map_iterator_data; /* JS_CLASS_MAP_ITERATOR, JS_CLASS_SET_ITERATOR */
         struct JSArrayIteratorData *array_iterator_data; /* JS_CLASS_ARRAY_ITERATOR, JS_CLASS_STRING_ITERATOR */
@@ -1365,10 +1371,8 @@ struct JSObject {
         } cfunc;
         /* array part for fast arrays and typed arrays */
         struct { /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS, JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
-            union {
-                uint32_t size;          /* JS_CLASS_ARRAY */
-                struct JSTypedArray *typed_array; /* JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
-            } u1;
+            uint32_t count; /* <= 2^31-1. 0 for a detached typed array */
+            uint32_t size; /* JS_CLASS_ARRAY */
             union {
                 JSValue *values;        /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS */
                 JSVarRef **var_refs;    /* JS_CLASS_MAPPED_ARGUMENTS */
@@ -1385,13 +1389,48 @@ struct JSObject {
                 float *float_ptr;       /* JS_CLASS_FLOAT32_ARRAY */
                 double *double_ptr;     /* JS_CLASS_FLOAT64_ARRAY */
             } u;
-            uint32_t count; /* <= 2^31-1. 0 for a detached typed array */
-        } array;    /* 12/20 bytes */
+            /* (not there in a JS_CLASS_ARRAY) */
+            struct JSTypedArray *typed_array; /* JS_CLASS_UINT8C_ARRAY..JS_CLASS_DATAVIEW */
+        } array;    /* 16/24 bytes */
         JSRegExp regexp;    /* JS_CLASS_REGEXP: 8/16 bytes */
         JSValue object_data;    /* for JS_SetObjectData(): 8/16/16 bytes */
     } u;
-    /* byte sizes: 40/48/72 */
+    /* byte sizes: 36/64 */
 };
+
+/* Lumen patch: pages keep millions of plain objects and short arrays (the
+   coordinates of an animation), so these are only as large as they need to
+   be: a plain object has no `u`, and an array has the room for its `length`
+   in place of what it does not use of it. */
+#define JS_ARRAY_PROP_OFFSET (offsetof(JSObject, u) + offsetof(struct JSArrayPart, end))
+struct JSArrayPart {
+    uint32_t count, size;
+    void *values;
+    JSProperty end[];
+};
+
+static inline size_t js_object_size(JSClassID class_id)
+{
+    if (class_id == JS_CLASS_OBJECT)
+        return offsetof(JSObject, u);
+    if (class_id == JS_CLASS_ARRAY)
+        return JS_ARRAY_PROP_OFFSET + sizeof(JSProperty);
+    return sizeof(JSObject);
+}
+
+/* where an array has its only property */
+static inline JSProperty *js_array_prop(JSObject *p)
+{
+    return (JSProperty *)((uint8_t *)p + JS_ARRAY_PROP_OFFSET);
+}
+
+static inline bool js_has_own_prop(JSObject *p)
+{
+    return p->class_id == JS_CLASS_ARRAY && p->prop == js_array_prop(p);
+}
+
+static JSProperty *js_realloc_prop(JSContext *ctx, JSObject *p, size_t count);
+static void js_free_prop(JSRuntime *rt, JSObject *p);
 
 enum {
     __JS_ATOM_NULL = JS_ATOM_NULL,
@@ -1645,10 +1684,12 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
                              JSValueConst getter, JSValueConst setter,
                              int flags);
 static int js_string_memcmp(JSString *p1, JSString *p2, int len);
-static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref);
+static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref);
+static JSWeakRefRecord *js_weak_refs_of(JSRuntime *rt, JSObject *p);
+static JSWeakRefRecord *js_weak_refs_take(JSRuntime *rt, JSObject *p);
 static bool is_valid_weakref_target(JSValueConst val);
-static void insert_weakref_record(JSValueConst target,
-                                  struct JSWeakRefRecord *wr);
+static int insert_weakref_record(JSContext *ctx, JSValueConst target,
+                                 struct JSWeakRefRecord *wr);
 static JSValue js_array_buffer_constructor3(JSContext *ctx,
                                             JSValueConst new_target,
                                             uint64_t len, uint64_t *max_len,
@@ -4426,7 +4467,7 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
     rt->atom_array[i] = atom_set_free(rt->atom_free_index);
     rt->atom_free_index = i;
     if (unlikely(p->first_weak_ref)) {
-        reset_weak_ref(rt, &p->first_weak_ref);
+        reset_weak_ref(rt, p->first_weak_ref);
     }
     /* free the string structure */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -6619,6 +6660,27 @@ static void js_free_shape_null(JSRuntime *rt, JSShape *sh)
 }
 
 /* make space to hold at least 'count' properties */
+/* Lumen patch: js_realloc() of an object's properties */
+static JSProperty *js_realloc_prop(JSContext *ctx, JSObject *p, size_t count)
+{
+    JSProperty *prop;
+
+    if (!js_has_own_prop(p))
+        return js_realloc(ctx, p->prop, sizeof(*prop) * count);
+    if (count <= 1)
+        return p->prop;
+    prop = js_malloc(ctx, sizeof(*prop) * count);
+    if (prop)
+        prop[0] = p->prop[0];
+    return prop;
+}
+
+static void js_free_prop(JSRuntime *rt, JSObject *p)
+{
+    if (!js_has_own_prop(p))
+        js_free_rt(rt, p->prop);
+}
+
 static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
                                        JSObject *p, uint32_t count)
 {
@@ -6634,7 +6696,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
        in case of memory allocation failure */
     if (p) {
         JSProperty *new_prop;
-        new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
+        new_prop = js_realloc_prop(ctx, p, new_size);
         if (unlikely(!new_prop))
             return -1;
         p->prop = new_prop;
@@ -6762,7 +6824,7 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     js_free(ctx, get_alloc_from_shape(old_sh));
 
     /* reduce the size of the object properties */
-    new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
+    new_prop = js_realloc_prop(ctx, p, new_size);
     if (new_prop)
         p->prop = new_prop;
     return 0;
@@ -6978,15 +7040,25 @@ static __maybe_unused void JS_DumpShapes(JSRuntime *rt)
 
 /* 'props[]' is used to initialized the object properties. The number
    of elements depends on the shape. */
+static JSValue js_new_object_sized(JSContext *ctx, JSShape *sh, JSClassID class_id,
+                                   JSProperty *props, size_t size);
+
 static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID class_id,
                                      JSProperty *props)
+{
+    return js_new_object_sized(ctx, sh, class_id, props, js_object_size(class_id));
+}
+
+/* 'size': at least js_object_size() */
+static JSValue js_new_object_sized(JSContext *ctx, JSShape *sh, JSClassID class_id,
+                                   JSProperty *props, size_t size)
 {
     JSObject *p;
     bool failed = false;
     int i;
 
-    js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
-    p = js_malloc(ctx, sizeof(JSObject));
+    js_trigger_gc(ctx->rt, size + sizeof(JSProperty) * sh->prop_size);
+    p = js_malloc(ctx, size);
     if (unlikely(!p))
         goto fail;
     p->class_id = class_id;
@@ -7007,11 +7079,19 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->has_fixed_proto = 0;
     p->is_in_json = 0;
     p->is_prototype = 0;
-    p->first_weak_ref = NULL;
-    p->u.opaque = NULL;
+    p->has_weak_ref = 0;
+    if (size == sizeof(JSObject)) {
+        p->u.opaque = NULL;
+        p->u.array.typed_array = NULL; /* (its constructor may fail) */
+    }
     p->shape = sh;
-    p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
-    if (unlikely(!p->prop)) {
+    if (class_id == JS_CLASS_ARRAY && sh->prop_size <= 1)
+        p->prop = js_array_prop(p);
+    else if (sh->prop_size == 0)
+        p->prop = NULL;
+    else
+        p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
+    if (unlikely(!p->prop && sh->prop_size > 0)) {
         js_free(ctx, p);
     fail:
         if (props) {
@@ -7035,7 +7115,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
             p->fast_array = 1;
             p->u.array.u.values = NULL;
             p->u.array.count = 0;
-            p->u.array.u1.size = 0;
+            p->u.array.size = 0;
             if (!props) {
                 /* XXX: remove */
                 /* the length property is always the first one */
@@ -7124,7 +7204,11 @@ JSValue JS_NewObjectProtoClass(JSContext *ctx, JSValueConst proto_val,
     if (likely(sh)) {
         sh = js_dup_shape(sh);
     } else {
-        sh = js_new_shape(ctx, proto);
+        /* (Lumen patch: few buffers and typed arrays have properties of their
+           own) */
+        bool bare = class_id == JS_CLASS_ARRAY_BUFFER || class_id == JS_CLASS_SHARED_ARRAY_BUFFER ||
+            class_id == JS_CLASS_DATAVIEW || is_typed_array(class_id);
+        sh = js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE, bare ? 0 : JS_PROP_INITIAL_SIZE);
         if (!sh)
             return JS_EXCEPTION;
     }
@@ -7151,7 +7235,8 @@ static JSValue JS_NewObjectProtoClassAlloc(JSContext *ctx, JSValueConst proto_va
     sh = js_new_shape_nohash(ctx, proto, hash_size, n_alloc_props);
     if (!sh)
         return JS_EXCEPTION;
-    return JS_NewObjectFromShape(ctx, sh, class_id, NULL);
+    /* (Lumen patch: as large as any, for JS_SwapObjects() of a global object) */
+    return js_new_object_sized(ctx, sh, class_id, NULL, sizeof(JSObject));
 }
 
 static int JS_SetObjectData(JSContext *ctx, JSValueConst obj, JSValue val)
@@ -7983,7 +8068,7 @@ static void free_object(JSRuntime *rt, JSObject *p)
         free_property(rt, &p->prop[i], pr->flags);
         pr++;
     }
-    js_free_rt(rt, p->prop);
+    js_free_prop(rt, p);
     /* as an optimization we destroy the shape immediately without
        putting it in gc_zero_ref_count_list */
     js_free_shape(rt, sh);
@@ -7992,8 +8077,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
     p->shape = NULL;
     p->prop = NULL;
 
-    if (unlikely(p->first_weak_ref)) {
-        reset_weak_ref(rt, &p->first_weak_ref);
+    if (unlikely(p->has_weak_ref)) {
+        reset_weak_ref(rt, js_weak_refs_take(rt, p));
     }
 
     finalizer = rt->class_array[p->class_id].finalizer;
@@ -8001,10 +8086,12 @@ static void free_object(JSRuntime *rt, JSObject *p)
         (*finalizer)(rt, JS_MKPTR(JS_TAG_OBJECT, p));
 
     /* fail safe */
+    if (js_object_size(p->class_id) == sizeof(JSObject)) {
+        p->u.opaque = NULL;
+        p->u.func.var_refs = NULL;
+        p->u.func.home_object = NULL;
+    }
     p->class_id = 0;
-    p->u.opaque = NULL;
-    p->u.func.var_refs = NULL;
-    p->u.func.home_object = NULL;
 
     remove_gc_object(&p->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(p) != 0) {
@@ -8259,8 +8346,8 @@ static force_inline void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                 prs++;
             }
 
-            if (unlikely(p->first_weak_ref)) {
-                mark_weak_map_value(rt, p->first_weak_ref, mark_func);
+            if (unlikely(p->has_weak_ref)) {
+                mark_weak_map_value(rt, js_weak_refs_of(rt, p), mark_func);
             }
 
             if (p->class_id == JS_CLASS_ARRAY) {
@@ -8725,9 +8812,12 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         p = (JSObject *)gp;
         sh = p->shape;
         s->obj_count++;
+        s->obj_size += js_object_size(p->class_id);
         if (p->prop) {
-            s->memory_used_count++;
-            s->prop_size += sh->prop_size * sizeof(*p->prop);
+            if (!js_has_own_prop(p)) {
+                s->memory_used_count++;
+                s->prop_size += sh->prop_size * sizeof(*p->prop);
+            }
             s->prop_count += sh->prop_count;
             prs = get_shape_prop(sh);
             for(i = 0; i < sh->prop_count; i++) {
@@ -8746,6 +8836,8 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         }
 
         switch(p->class_id) {
+        case JS_CLASS_OBJECT:            /* nothing */
+            break;
         case JS_CLASS_ARRAY:             /* u.array | length */
         case JS_CLASS_ARGUMENTS:         /* u.array | length */
             s->array_count++;
@@ -8897,7 +8989,6 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
             break;
         }
     }
-    s->obj_size += s->obj_count * sizeof(JSObject);
 
     /* hashed shapes */
     s->memory_used_count++; /* rt->shape_hash */
@@ -12602,7 +12693,7 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
     if (unlikely(p->class_id == JS_CLASS_PROXY))
         return js_proxy_preventExtensions(ctx, obj);
     if (is_typed_array(p->class_id)) {
-        JSTypedArray *ta = p->u.typed_array;
+        JSTypedArray *ta = p->u.array.typed_array;
         JSArrayBuffer *abuf = ta->buffer->u.array_buffer;
         if (ta->track_rab ||
             (array_buffer_is_resizable(abuf) && !abuf->shared))
@@ -12910,8 +13001,7 @@ static JSProperty *add_property(JSContext *ctx,
             /*  the property array may need to be resized */
             if (new_sh->prop_size != sh->prop_size) {
                 JSProperty *new_prop;
-                new_prop = js_realloc(ctx, p->prop, sizeof(p->prop[0]) *
-                                      new_sh->prop_size);
+                new_prop = js_realloc_prop(ctx, p, new_sh->prop_size);
                 if (!new_prop)
                     return NULL;
                 p->prop = new_prop;
@@ -12982,7 +13072,7 @@ static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
     js_free(ctx, p->u.array.u.values);
     p->u.array.count = 0;
     p->u.array.u.values = NULL; /* fail safe */
-    p->u.array.u1.size = 0;
+    p->u.array.size = 0;
     p->fast_array = 0;
     return 0;
 }
@@ -13196,7 +13286,7 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
         return -1;
     }
 
-    old_size = p->u.array.u1.size;
+    old_size = p->u.array.size;
     new_size = old_size + old_size/2;
     if (new_size < old_size) {
         JS_ThrowOutOfMemory(ctx);
@@ -13207,7 +13297,7 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
     if (!new_array_prop)
         return -1;
     p->u.array.u.values = new_array_prop;
-    p->u.array.u1.size = new_size;
+    p->u.array.size = new_size;
     return 0;
 }
 
@@ -13232,7 +13322,7 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
             p->prop[0].u.value = js_int32(new_len);
         }
     }
-    if (unlikely(new_len > p->u.array.u1.size)) {
+    if (unlikely(new_len > p->u.array.size)) {
         if (expand_fast_array(ctx, p, new_len)) {
             JS_FreeValue(ctx, val);
             return -1;
@@ -14960,6 +15050,8 @@ void *JS_GetAnyOpaque(JSValueConst obj, JSClassID *class_id)
     }
     p = JS_VALUE_GET_OBJ(obj);
     *class_id = p->class_id;
+    if (js_object_size(p->class_id) != sizeof(JSObject))
+        return NULL;
     return p->u.opaque;
 }
 
@@ -20361,7 +20453,7 @@ static int js_dense_array_append(JSContext *ctx, JSObject *p, const JSValue *tab
         JS_ThrowOutOfMemory(ctx);
         return -1;
     }
-    if (count + n > p->u.array.u1.size && expand_fast_array(ctx, p, count + n))
+    if (count + n > p->u.array.size && expand_fast_array(ctx, p, count + n))
         return -1;
     dst = p->u.array.u.values + count;
     for(i = 0; i < n; i++)
@@ -20578,7 +20670,7 @@ static int js_copy_plain_properties(JSContext *ctx, JSObject *p, JSObject *ps,
                 return -1;
             for(i = 0; i < sh->prop_count; i++)
                 prop[i].u.value = js_dup(ps->prop[i].u.value);
-            js_free(ctx, p->prop);
+            js_free_prop(ctx->rt, p);
             p->prop = prop;
             js_free_shape(ctx->rt, p->shape);
             p->shape = js_dup_shape(sh);
@@ -21503,6 +21595,10 @@ void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
     q = JS_VALUE_GET_OBJ(b);
     if (p == q)
         return;
+    /* (windows are global objects and proxies: neither is a small one) */
+    if (js_malloc_usable_size_rt(ctx->rt, p) < sizeof(t) || js_has_own_prop(p) ||
+        js_malloc_usable_size_rt(ctx->rt, q) < sizeof(t) || js_has_own_prop(q))
+        abort();
     ctx->rt->implements_epoch++;
     t = *p;
     *p = *q;
@@ -21511,8 +21607,8 @@ void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
        and whether the object is somebody's prototype */
     q->header = p->header;
     p->header = t.header;
-    q->first_weak_ref = p->first_weak_ref;
-    p->first_weak_ref = t.first_weak_ref;
+    q->has_weak_ref = p->has_weak_ref;
+    p->has_weak_ref = t.has_weak_ref;
     p->is_prototype = q->is_prototype = p->is_prototype | q->is_prototype;
     list_for_each(el, &ctx->rt->context_list) {
         c = list_entry(el, JSContext, link);
@@ -24738,7 +24834,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                             if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
                                 uint32_t new_len = idx + 1;
                                 array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
-                                if (likely(new_len <= p->u.array.u1.size)) {
+                                if (likely(new_len <= p->u.array.size)) {
                                     p->u.array.u.values[idx] = js_regs(val);
                                     p->u.array.count = new_len;
                                     if (new_len > array_len)
@@ -45091,7 +45187,7 @@ static int JS_WriteObjectTag(BCWriterState *s, JSValueConst obj)
 static int JS_WriteTypedArray(BCWriterState *s, JSValueConst obj)
 {
     JSObject *p = JS_VALUE_GET_OBJ(obj);
-    JSTypedArray *ta = p->u.typed_array;
+    JSTypedArray *ta = p->u.array.typed_array;
 
     bc_put_u8(s, BC_TAG_TYPED_ARRAY);
     bc_put_u8(s, p->class_id - JS_CLASS_UINT8C_ARRAY);
@@ -48308,7 +48404,7 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
     if (is_typed_array(p->class_id) && p->u.array.count > 0)
         return JS_ThrowTypeError(ctx, "Cannot %s array buffer views with elements", freeze_flag ? "freeze" : "seal");
     if (freeze_flag && is_typed_array(p->class_id)) {
-        ta = p->u.typed_array;
+        ta = p->u.array.typed_array;
         abuf = ta->buffer->u.array_buffer;
         if (array_buffer_is_resizable(abuf) || typed_array_is_oob(p))
             return JS_ThrowTypeError(ctx, "cannot freeze resizable typed array");
@@ -49970,7 +50066,7 @@ static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
             goto exception;
         /* (room for all, if it is not a sparse giant) */
         if (len > 0 && len <= 65536 && js_is_fast_array(ctx, ret) &&
-            JS_VALUE_GET_OBJ(ret)->u.array.u1.size < len &&
+            JS_VALUE_GET_OBJ(ret)->u.array.size < len &&
             expand_fast_array(ctx, JS_VALUE_GET_OBJ(ret), len))
             goto exception;
         break;
@@ -50602,7 +50698,7 @@ static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
                 new_len = array_len + argc;
                 if (likely(array_len == p->u.array.count &&
                            new_len >= array_len && new_len <= (uint32_t)INT32_MAX)) { /* no overflow and within fast-array bounds */
-                    if (unlikely(new_len > p->u.array.u1.size)) {
+                    if (unlikely(new_len > p->u.array.size)) {
                         if (expand_fast_array(ctx, p, new_len))
                             return JS_EXCEPTION;
                     }
@@ -50818,7 +50914,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
             if (splice) {
                 JSValue *tab;
                 new_len = len + item_count - del_count;
-                if (new_len > p->u.array.u1.size && expand_fast_array(ctx, p, new_len))
+                if (new_len > p->u.array.size && expand_fast_array(ctx, p, new_len))
                     goto exception;
                 tab = p->u.array.u.values + start;
                 /* ('arr' has them too: none is the last reference) */
@@ -60311,25 +60407,111 @@ static void map_unlink_record(JSMapState *s, JSMapRecord *mr)
     *pmr = mr->hash_next;
 }
 
-static JSWeakRefRecord **get_first_weak_ref(JSValueConst key)
+/* Lumen patch: JSRuntime.weak_refs */
+typedef struct JSWeakSlot {
+    JSObject *object; /* NULL: free */
+    JSWeakRefRecord *first;
+} JSWeakSlot;
+
+#define JS_WEAK_SLOTS_MIN_BITS 3
+
+static inline uint32_t js_weak_slot_hash(JSObject *p, uint32_t bits)
 {
-        switch (JS_VALUE_GET_TAG(key)) {
-        case JS_TAG_OBJECT:
-            {
-                JSObject *p = JS_VALUE_GET_OBJ(key);
-                return &p->first_weak_ref;
-            }
+    return (uint32_t)(((uint64_t)(uintptr_t)p >> 3) * 0x9e3779b97f4a7c15 >> (64 - bits));
+}
+
+/* The slot of 'p', or the free one where it belongs. (There always is one.) */
+static JSWeakSlot *js_weak_slot(JSWeakSlot *slots, uint32_t bits, JSObject *p)
+{
+    uint32_t mask = (1u << bits) - 1, i = js_weak_slot_hash(p, bits);
+
+    while (slots[i].object && slots[i].object != p)
+        i = (i + 1) & mask;
+    return &slots[i];
+}
+
+/* 'bits' has to leave room; 0, or -1 without memory for it */
+static int js_weak_slots_resize(JSRuntime *rt, uint32_t bits)
+{
+    JSWeakSlot *slots = js_mallocz_rt(rt, sizeof(*slots) << bits);
+    uint32_t i;
+
+    if (!slots)
+        return -1;
+    for (i = 0; rt->weak_refs && i < 1u << rt->weak_ref_bits; i++) {
+        if (rt->weak_refs[i].object)
+            *js_weak_slot(slots, bits, rt->weak_refs[i].object) = rt->weak_refs[i];
+    }
+    js_free_rt(rt, rt->weak_refs);
+    rt->weak_refs = slots;
+    rt->weak_ref_bits = bits;
+    return 0;
+}
+
+static JSWeakRefRecord *js_weak_refs_of(JSRuntime *rt, JSObject *p)
+{
+    return js_weak_slot(rt->weak_refs, rt->weak_ref_bits, p)->first;
+}
+
+/* 'p' has no weak references any more; those it had */
+static JSWeakRefRecord *js_weak_refs_take(JSRuntime *rt, JSObject *p)
+{
+    JSWeakSlot *slots = rt->weak_refs, *slot = js_weak_slot(slots, rt->weak_ref_bits, p);
+    JSWeakRefRecord *first = slot->first;
+    uint32_t mask = (1u << rt->weak_ref_bits) - 1, i = slot - slots, j = i, home;
+
+    p->has_weak_ref = 0;
+    /* those behind move up, unless they are in front of where they belong */
+    for (;;) {
+        j = (j + 1) & mask;
+        if (!slots[j].object)
             break;
-        case JS_TAG_SYMBOL:
-            {
-                JSAtomStruct *p = JS_VALUE_GET_PTR(key);
-                return &p->first_weak_ref;
-            }
-            break;
-        default:
-            abort();
+        home = js_weak_slot_hash(slots[j].object, rt->weak_ref_bits);
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            slots[i] = slots[j];
+            i = j;
         }
-        return NULL; // pacify compiler
+    }
+    slots[i].object = NULL;
+    slots[i].first = NULL;
+    if (--rt->weak_ref_count == 0) {
+        js_free_rt(rt, slots);
+        rt->weak_refs = NULL;
+        rt->weak_ref_bits = 0;
+    } else if (rt->weak_ref_bits > JS_WEAK_SLOTS_MIN_BITS &&
+               rt->weak_ref_count < 1u << (rt->weak_ref_bits - 3)) {
+        /* (without memory it stays as it is) */
+        js_weak_slots_resize(rt, rt->weak_ref_bits - 1);
+    }
+    return first;
+}
+
+/* Remove a weak reference of 'target' from its list, and free it. We don't use
+   a doubly linked list to save space, assuming a given object has few weak
+   references to it. 'data': what its kind of record has in 'u'. */
+static void delete_weakref_record(JSRuntime *rt, JSValueConst target,
+                                  JSWeakRefKindEnum kind, const void *data)
+{
+    JSWeakRefRecord **pwr, *wr;
+    JSWeakSlot *slot = NULL;
+
+    if (JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT) {
+        slot = js_weak_slot(rt->weak_refs, rt->weak_ref_bits, JS_VALUE_GET_OBJ(target));
+        pwr = &slot->first;
+    } else {
+        pwr = &((JSAtomStruct *)JS_VALUE_GET_PTR(target))->first_weak_ref;
+    }
+    for(;;) {
+        wr = *pwr;
+        assert(wr != NULL);
+        if (wr->kind == kind && wr->u.data == data)
+            break;
+        pwr = &wr->next_weak_ref;
+    }
+    *pwr = wr->next_weak_ref;
+    if (slot && !slot->first)
+        js_weak_refs_take(rt, slot->object);
+    js_free_rt(rt, wr);
 }
 
 // |h| is the hash of |key|
@@ -60353,7 +60535,11 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
         }
         wr->kind = JS_WEAK_REF_KIND_MAP;
         wr->u.map_record = mr;
-        insert_weakref_record(key, wr);
+        if (insert_weakref_record(ctx, key, wr)) {
+            js_free(ctx, wr);
+            js_free(ctx, mr);
+            return NULL;
+        }
         mr->key = unsafe_unconst(key);
     } else {
         mr->key = js_dup(key);
@@ -60369,33 +60555,13 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
     return mr;
 }
 
-/* Remove the weak reference from the object weak
-   reference list. we don't use a doubly linked list to
-   save space, assuming a given object has few weak
-       references to it */
-static void delete_map_weak_ref(JSRuntime *rt, JSMapRecord *mr)
-{
-    JSWeakRefRecord **pwr, *wr;
-
-    pwr = get_first_weak_ref(mr->key);
-    for(;;) {
-        wr = *pwr;
-        assert(wr != NULL);
-        if (wr->kind == JS_WEAK_REF_KIND_MAP && wr->u.map_record == mr)
-            break;
-        pwr = &wr->next_weak_ref;
-    }
-    *pwr = wr->next_weak_ref;
-    js_free_rt(rt, wr);
-}
-
 static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
 {
     if (mr->empty)
         return;
     map_unlink_record(s, mr);
     if (s->is_weak) {
-        delete_map_weak_ref(rt, mr);
+        delete_weakref_record(rt, mr->key, JS_WEAK_REF_KIND_MAP, mr);
     } else {
         JS_FreeValueRT(rt, mr->key);
     }
@@ -60727,7 +60893,7 @@ static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
             list_for_each(el, &s->records) {
                 mr = list_entry(el, JSMapRecord, link);
                 if (!mr->empty)
-                    delete_map_weak_ref(rt, mr);
+                    delete_weakref_record(rt, mr->key, JS_WEAK_REF_KIND_MAP, mr);
             }
         }
         list_for_each_safe(el, el1, &s->records) {
@@ -66456,7 +66622,7 @@ static bool typed_array_is_immutable(JSObject *p)
     JSTypedArray *ta;
 
     assert(is_typed_array(p->class_id));
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     abuf = ta->buffer->u.array_buffer;
     return abuf->immutable;
 }
@@ -66472,7 +66638,7 @@ static bool typed_array_is_oob(JSObject *p)
 
     assert(is_typed_array(p->class_id));
 
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     abuf = ta->buffer->u.array_buffer;
     if (abuf->detached)
         return true;
@@ -66492,7 +66658,7 @@ static bool typed_array_is_oob(JSObject *p)
    is detached */
 static uint32_t typed_array_length(JSObject *p)
 {
-    JSTypedArray *ta = p->u.typed_array;
+    JSTypedArray *ta = p->u.array.typed_array;
     int size_log2 = typed_array_size_log2(p->class_id);
     return ta->length >> size_log2;
 }
@@ -66526,7 +66692,7 @@ static JSValue js_typed_array_get_buffer(JSContext *ctx, JSValueConst this_val)
     p = get_typed_array(ctx, this_val);
     if (!p)
         return JS_EXCEPTION;
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     return js_dup(JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
 }
 
@@ -66541,7 +66707,7 @@ static JSValue js_typed_array_get_byteLength(JSContext *ctx, JSValueConst this_v
         return JS_EXCEPTION;
     if (typed_array_is_oob(p))
         return js_int32(0);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     if (!ta->track_rab)
         return js_uint32(ta->length);
     size_log2 = typed_array_size_log2(p->class_id);
@@ -66557,7 +66723,7 @@ static JSValue js_typed_array_get_byteOffset(JSContext *ctx, JSValueConst this_v
         return JS_EXCEPTION;
     if (typed_array_is_oob(p))
         return js_int32(0);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     return js_uint32(ta->offset);
 }
 
@@ -66598,7 +66764,7 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
         return JS_EXCEPTION;
     if (typed_array_is_oob(p))
         return JS_ThrowTypeErrorArrayBufferOOB(ctx);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     if (pbyte_offset)
         *pbyte_offset = ta->offset;
     if (pbyte_length)
@@ -66627,7 +66793,7 @@ uint8_t *JS_GetUint8Array(JSContext *ctx, size_t *psize, JSValueConst obj)
         JS_ThrowTypeError(ctx, "not a Uint8Array");
         goto fail;
     }
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     abuf = ta->buffer->u.array_buffer;
 
     *psize = p->u.array.count;
@@ -66682,9 +66848,9 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         goto fail;
     src_p = JS_VALUE_GET_OBJ(src_obj);
     if (is_typed_array(src_p->class_id)) {
-        JSTypedArray *dest_ta = p->u.typed_array;
+        JSTypedArray *dest_ta = p->u.array.typed_array;
         JSArrayBuffer *dest_abuf = dest_ta->buffer->u.array_buffer;
-        JSTypedArray *src_ta = src_p->u.typed_array;
+        JSTypedArray *src_ta = src_p->u.array.typed_array;
         JSArrayBuffer *src_abuf = src_ta->buffer->u.array_buffer;
         int shift = typed_array_size_log2(p->class_id);
 
@@ -66869,7 +67035,7 @@ static JSValue js_typed_array_with(JSContext *ctx, JSValueConst this_val,
 
     /* copy min(len, newlen) elements from source; rest stays zero */
     if (copy_len > 0) {
-        ta = p->u.typed_array;
+        ta = p->u.array.typed_array;
         src_abuf = ta->buffer->u.array_buffer;
         memcpy(abuf->data, src_abuf->data + ta->offset,
                (size_t)copy_len << size_log2);
@@ -67861,7 +68027,7 @@ static JSValue js_typed_array_subarray(JSContext *ctx, JSValueConst this_val,
             goto exception;
     }
     count = max_int(final - start, 0);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     shift = typed_array_size_log2(p->class_id);
     /* per spec, read the [[ByteOffset]] slot directly: it keeps its value
        even when the buffer was detached or resized by the argument
@@ -68309,7 +68475,7 @@ static int typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
     ta->length = len << size_log2;
     ta->track_rab = track_rab;
     list_add_tail(&ta->link, &abuf->array_list);
-    p->u.typed_array = ta;
+    p->u.array.typed_array = ta;
     p->u.array.count = len;
     p->u.array.u.ptr = abuf->data + offset;
     return 0;
@@ -68441,7 +68607,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
         JS_ThrowRangeError(ctx, "length out of bounds");
         goto fail;
     }
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     src_buffer = ta->buffer;
     src_abuf = src_buffer->u.array_buffer;
     size_log2 = typed_array_size_log2(classid);
@@ -68578,7 +68744,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
 static void js_typed_array_finalizer(JSRuntime *rt, JSValueConst val)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
-    JSTypedArray *ta = p->u.typed_array;
+    JSTypedArray *ta = p->u.array.typed_array;
     if (ta) {
         /* during the GC the finalizers are called in an arbitrary
            order so the ArrayBuffer finalizer may have been called */
@@ -68594,7 +68760,7 @@ static void js_typed_array_mark(JSRuntime *rt, JSValueConst val,
                                 JS_MarkFunc *mark_func)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
-    JSTypedArray *ta = p->u.typed_array;
+    JSTypedArray *ta = p->u.array.typed_array;
     if (ta) {
         JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, ta->buffer), mark_func);
     }
@@ -68674,7 +68840,7 @@ static JSValue js_dataview_constructor(JSContext *ctx,
     ta->length = len;
     ta->track_rab = track_rab;
     list_add_tail(&ta->link, &abuf->array_list);
-    p->u.typed_array = ta;
+    p->u.array.typed_array = ta;
     return obj;
 }
 
@@ -68685,7 +68851,7 @@ static bool dataview_is_oob(JSObject *p)
     JSTypedArray *ta;
 
     assert(p->class_id == JS_CLASS_DATAVIEW);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     abuf = ta->buffer->u.array_buffer;
     if (abuf->detached)
         return true;
@@ -68717,7 +68883,7 @@ static JSValue js_dataview_get_buffer(JSContext *ctx, JSValueConst this_val)
     p = get_dataview(ctx, this_val);
     if (!p)
         return JS_EXCEPTION;
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     return js_dup(JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
 }
 
@@ -68732,7 +68898,7 @@ static JSValue js_dataview_get_byteLength(JSContext *ctx, JSValueConst this_val)
         return JS_EXCEPTION;
     if (dataview_is_oob(p))
         return JS_ThrowTypeErrorArrayBufferOOB(ctx);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     if (ta->track_rab) {
         abuf = ta->buffer->u.array_buffer;
         return js_uint32(abuf->byte_length - ta->offset);
@@ -68750,7 +68916,7 @@ static JSValue js_dataview_get_byteOffset(JSContext *ctx, JSValueConst this_val)
         return JS_EXCEPTION;
     if (dataview_is_oob(p))
         return JS_ThrowTypeErrorArrayBufferOOB(ctx);
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     return js_uint32(ta->offset);
 }
 
@@ -69082,7 +69248,7 @@ static JSObject *js_atomics_get_buf(JSContext *ctx,
         js_throw_msg(ctx, JS_TYPE_ERROR, "%V is not an %s typed array.", obj, is_waitable ? "int32 or BigInt64" : "integer");
         return NULL;
     }
-    ta = p->u.typed_array;
+    ta = p->u.array.typed_array;
     abuf = ta->buffer->u.array_buffer;
     if (!abuf->shared) {
         if (is_waitable == 2) {
@@ -69750,20 +69916,8 @@ static void js_weakref_finalizer(JSRuntime *rt, JSValueConst val)
     if (!wrd || wrd == &js_weakref_sentinel)
         return;
 
-    /* Delete weak ref */
-    JSWeakRefRecord **pwr, *wr;
-
-    pwr = get_first_weak_ref(wrd->target);
-    for(;;) {
-        wr = *pwr;
-        assert(wr != NULL);
-        if (wr->kind == JS_WEAK_REF_KIND_WEAK_REF && wr->u.weak_ref_data == wrd)
-            break;
-        pwr = &wr->next_weak_ref;
-    }
-    *pwr = wr->next_weak_ref;
+    delete_weakref_record(rt, wrd->target, JS_WEAK_REF_KIND_WEAK_REF, wrd);
     js_free_rt(rt, wrd);
-    js_free_rt(rt, wr);
 }
 
 static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
@@ -69793,7 +69947,12 @@ static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
     wrd->obj = obj;
     wr->kind = JS_WEAK_REF_KIND_WEAK_REF;
     wr->u.weak_ref_data = wrd;
-    insert_weakref_record(arg, wr);
+    if (insert_weakref_record(ctx, arg, wr)) {
+        JS_FreeValue(ctx, obj);
+        js_free(ctx, wrd);
+        js_free(ctx, wr);
+        return JS_EXCEPTION;
+    }
 
     JS_SetOpaqueInternal(obj, wrd);
     /* (any other epoch but this one) */
@@ -69874,18 +70033,7 @@ typedef struct JSFinalizationRegistryData {
 
 static void delete_finrec_weakref(JSRuntime *rt, JSFinRecEntry *fre)
 {
-    JSWeakRefRecord **pwr, *wr;
-
-    pwr = get_first_weak_ref(fre->target);
-    for(;;) {
-        wr = *pwr;
-        assert(wr != NULL);
-        if (wr->kind == JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY && wr->u.fin_rec_entry == fre)
-            break;
-        pwr = &wr->next_weak_ref;
-    }
-    *pwr = wr->next_weak_ref;
-    js_free_rt(rt, wr);
+    delete_weakref_record(rt, fre->target, JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY, fre);
 }
 
 static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
@@ -69990,15 +70138,19 @@ static JSValue js_finrec_register(JSContext *ctx, JSValueConst this_val,
         js_free(ctx, fre);
         return JS_EXCEPTION;
     }
+    wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY;
+    wr->u.fin_rec_entry = fre;
+    if (insert_weakref_record(ctx, target, wr)) {
+        js_free(ctx, fre);
+        js_free(ctx, wr);
+        return JS_EXCEPTION;
+    }
     fre->cb = js_dup(frd->cb);
     fre->ctx = JS_DupContext(frd->ctx);
     fre->target = target;
     fre->held_val = js_dup(held_val);
     fre->token = js_dup(token);
     list_add_tail(&fre->link, &frd->entries);
-    wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY;
-    wr->u.fin_rec_entry = fre;
-    insert_weakref_record(target, wr);
 
     return JS_UNDEFINED;
 }
@@ -70095,7 +70247,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
     return 0;
 }
 
-static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
 {
     JSWeakRefRecord *wr, *wr_next;
     JSWeakRefData *wrd;
@@ -70105,7 +70257,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
 
     /* first pass to remove the records from the WeakMap/WeakSet
        lists */
-    for(wr = *first_weak_ref; wr != NULL; wr = wr->next_weak_ref) {
+    for(wr = first_weak_ref; wr != NULL; wr = wr->next_weak_ref) {
         switch(wr->kind) {
         case JS_WEAK_REF_KIND_MAP:
             mr = wr->u.map_record;
@@ -70131,7 +70283,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
 
     /* second pass to free the values to avoid modifying the weak
        reference list while traversing it. */
-    for(wr = *first_weak_ref; wr != NULL; wr = wr_next) {
+    for(wr = first_weak_ref; wr != NULL; wr = wr_next) {
         wr_next = wr->next_weak_ref;
         switch(wr->kind) {
         case JS_WEAK_REF_KIND_MAP:
@@ -70178,8 +70330,6 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
         }
         js_free_rt(rt, wr);
     }
-
-    *first_weak_ref = NULL; /* fail safe */
 }
 
 static bool is_valid_weakref_target(JSValueConst val)
@@ -70201,13 +70351,38 @@ static bool is_valid_weakref_target(JSValueConst val)
     return true;
 }
 
-static void insert_weakref_record(JSValueConst target,
-                                  struct JSWeakRefRecord *wr)
+/* 0, or -1 with an exception: then 'wr' is still the caller's */
+static int insert_weakref_record(JSContext *ctx, JSValueConst target,
+                                 struct JSWeakRefRecord *wr)
 {
-    JSWeakRefRecord **pwr = get_first_weak_ref(target);
+    JSRuntime *rt = ctx->rt;
+    JSWeakRefRecord **pwr;
+
+    if (JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(target);
+        JSWeakSlot *slot;
+        if (!p->has_weak_ref) {
+            /* (at most three quarters full) */
+            if (!rt->weak_refs || (rt->weak_ref_count + 1) * 4 > 3u << rt->weak_ref_bits) {
+                if (js_weak_slots_resize(rt, rt->weak_refs ? rt->weak_ref_bits + 1 :
+                                         JS_WEAK_SLOTS_MIN_BITS)) {
+                    JS_ThrowOutOfMemory(ctx);
+                    return -1;
+                }
+            }
+            rt->weak_ref_count++;
+            p->has_weak_ref = 1;
+        }
+        slot = js_weak_slot(rt->weak_refs, rt->weak_ref_bits, p);
+        slot->object = p;
+        pwr = &slot->first;
+    } else {
+        pwr = &((JSAtomStruct *)JS_VALUE_GET_PTR(target))->first_weak_ref;
+    }
     /* Add the weak reference */
     wr->next_weak_ref = *pwr;
     *pwr = wr;
+    return 0;
 }
 
 /* CallSite: a frame handed to `Error.prepareStackTrace` */

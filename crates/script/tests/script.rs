@@ -1056,6 +1056,31 @@ fn dropping_references_frees_heap() {
     assert!(after < before + (1 << 20), "{before} → {grown} → {after}");
 }
 
+/// Pages keep millions of small parsed values (Duolingo's animations: 2.5
+/// million pairs of coordinates): an object has no room for what plain objects
+/// never have, and an array none for a table with nothing but its length.
+#[test]
+fn small_parsed_values_are_small() {
+    let mut f = fixture();
+    let mut each = |value: &str| {
+        f.run("globalThis.kept = null;");
+        f.ctx.collect_garbage();
+        let before = f.ctx.heap_bytes();
+        f.run(&format!(
+            "globalThis.kept = JSON.parse('[' + Array(50000).fill('{value}') + ']');"
+        ));
+        f.ctx.collect_garbage();
+        (f.ctx.heap_bytes() - before) / 50_000
+    };
+    // Measured 136, 104 and 96; before, with 16 bytes of the outer array as
+    // here, 160, 136 and 120.
+    let sizes = ["[1.5,2.5]", "{\"x\":1,\"y\":2}", "[]"].map(&mut each);
+    assert!(
+        sizes[0] <= 145 && sizes[1] <= 115 && sizes[2] <= 105,
+        "{sizes:?}"
+    );
+}
+
 /// Empty context: measured 529,464 B of JS heap (`heap_bytes`, release and
 /// debug alike) since the lazy globals resolve through one proxy instead of
 /// a getter each (589,560 B before); budget lowered from 576 to 544 KiB
