@@ -330,6 +330,12 @@ impl ElementData {
         }
     }
 
+    /// An HTML element that shows another document, or may.
+    fn may_be_frame(&self) -> bool {
+        self.namespace == Namespace::Html
+            && matches!(self.name.as_str(), "iframe" | "frame" | "object" | "embed")
+    }
+
     /// `<iframe>` or `<frame>`.
     pub fn is_frame(&self) -> bool {
         self.is("iframe") || self.is("frame")
@@ -748,6 +754,9 @@ pub struct Document {
     has_marquee: bool,
     /// The same for [`ElementData::is_smil`] elements.
     has_smil: bool,
+    /// Every element made that may be a frame ([`Self::frame_elements`]),
+    /// wherever it is now.
+    frame_like: Vec<NodeId>,
     /// Values SVG animations give attributes (see [`Self::set_animated`]).
     animated: QuickMap<NodeId, Vec<Attribute>>,
     /// See [`Self::frames_dragged`].
@@ -837,6 +846,7 @@ impl Document {
             has_base: false,
             has_marquee: false,
             has_smil: false,
+            frame_like: Vec::new(),
             animated: QuickMap::default(),
             dragged: QuickMap::default(),
             names: None,
@@ -1565,6 +1575,15 @@ impl Document {
 
     /// Create an unattached node (reusing a recycled slot when available).
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
+        let frame = matches!(&data, NodeData::Element(e) if e.may_be_frame());
+        let id = self.place_node(data);
+        if frame && !self.frame_like.contains(&id) {
+            self.frame_like.push(id);
+        }
+        id
+    }
+
+    fn place_node(&mut self, data: NodeData) -> NodeId {
         if let NodeData::Element(e) = &data {
             self.has_base |= e.is("base");
             self.has_marquee |= e.is("marquee");
@@ -1586,6 +1605,49 @@ impl Document {
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node::new(data));
         id
+    }
+
+    /// The `<iframe>`, `<frame>`, `<object>` and `<embed>` elements of the
+    /// document and of its shadow trees, in tree order. (They are asked for
+    /// after every change of the tree: the way there is not through all of
+    /// it.)
+    pub fn frame_elements(&self) -> Vec<NodeId> {
+        /// From here on the walk is the shorter way to their order.
+        const MANY: usize = 24;
+        let frame = |id: NodeId| self.element(id).is_some_and(ElementData::may_be_frame);
+        let mut found: Vec<Vec<NodeId>> = Vec::new();
+        for &id in self.frame_like.iter().filter(|&&id| frame(id)) {
+            let mut path: Vec<NodeId> =
+                std::iter::once(id).chain(self.ancestors(id)).collect();
+            if path.last() == Some(&NodeId::ROOT) {
+                path.reverse();
+                found.push(path);
+            }
+        }
+        if found.len() > MANY {
+            let all = self.shadow_including_descendants(NodeId::ROOT);
+            return all.filter(|&id| frame(id)).collect();
+        }
+        found.sort_by(|a, b| self.path_order(a, b));
+        found.iter().filter_map(|p| p.last().copied()).collect()
+    }
+
+    /// Which of two nodes comes first, by the ways to them from the document.
+    fn path_order(&self, a: &[NodeId], b: &[NodeId]) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match a.iter().zip(b).find(|(x, y)| x != y) {
+            None => a.len().cmp(&b.len()),
+            // (A shadow tree comes before the children of its host.)
+            Some((&x, _)) if self.is_shadow_root(x) => Ordering::Less,
+            Some((_, &y)) if self.is_shadow_root(y) => Ordering::Greater,
+            Some((&x, &y)) => {
+                let mut after = std::iter::successors(Some(x), |&n| self.node(n).next_sibling());
+                match after.any(|n| n == y) {
+                    true => Ordering::Less,
+                    false => Ordering::Greater,
+                }
+            }
+        }
     }
 
     /// How far the user dragged the borders of a `<frameset>`.
@@ -3210,6 +3272,44 @@ mod tests {
         let t = d.append_text(b, "text");
         d.append_child(body, c);
         (d, [body, a, b, c, t])
+    }
+
+    #[test]
+    fn frame_elements_come_in_tree_order() {
+        let mut doc = Document::new(Url::parse("https://a.test/").unwrap());
+        let mut made = Vec::new();
+        let mut add = |doc: &mut Document, parent: NodeId, name: &str| {
+            let id = doc.create_element(name, Vec::new());
+            doc.append_child(parent, id);
+            made.push(id);
+            id
+        };
+        let html = add(&mut doc, NodeId::ROOT, "html");
+        let last = add(&mut doc, html, "iframe");
+        let host = add(&mut doc, html, "div");
+        add(&mut doc, host, "embed");
+        let shadow = doc.attach_shadow(host, ShadowRootData::default()).unwrap();
+        let inner = add(&mut doc, shadow, "p");
+        add(&mut doc, inner, "iframe");
+        let object = add(&mut doc, html, "object");
+        add(&mut doc, object, "iframe");
+        let walked = |doc: &Document| -> Vec<NodeId> {
+            let all = doc.shadow_including_descendants(NodeId::ROOT);
+            all.filter(|&n| doc.element(n).is_some_and(ElementData::may_be_frame))
+                .collect()
+        };
+        assert_eq!(doc.frame_elements(), walked(&doc));
+        assert_eq!(doc.frame_elements().len(), 5);
+        // Elsewhere, away, and many.
+        doc.append_child(html, last);
+        assert_eq!(doc.frame_elements(), walked(&doc));
+        doc.detach(host);
+        assert_eq!(doc.frame_elements(), walked(&doc));
+        assert_eq!(doc.frame_elements().len(), 3);
+        for _ in 0..40 {
+            add(&mut doc, html, "iframe");
+        }
+        assert_eq!(doc.frame_elements(), walked(&doc));
     }
 
     #[test]
