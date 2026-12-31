@@ -556,10 +556,19 @@ fn files_of_fragments_have_a_duration() {
     let at = |kind: &[u8; 4]| whole.windows(4).position(|w| w == kind).unwrap() - 4;
     let (first, last) = (
         at(b"moof"),
-        whole[..index].windows(4).rposition(|w| w == b"moof").unwrap() - 4,
+        whole[..index]
+            .windows(4)
+            .rposition(|w| w == b"moof")
+            .unwrap()
+            - 4,
     );
     assert!(first < last);
-    let gap = [&(9u32 << 20).to_be_bytes()[..], b"free", &vec![0; (9 << 20) - 8]].concat();
+    let gap = [
+        &(9u32 << 20).to_be_bytes()[..],
+        b"free",
+        &vec![0; (9 << 20) - 8],
+    ]
+    .concat();
     let far = [&whole[..last], &gap, &whole[last..index]].concat();
     let rest = (gap.len() + index - first) as u32;
     let words = [1, 1000, 0, 0, 1, rest, 2000, 0x9000_0000u32];

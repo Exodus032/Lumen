@@ -47,7 +47,9 @@ pub(crate) const MAX_PARALLEL: usize = 32;
 fn has_paint_content(list: &DisplayList) -> bool {
     list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
-        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => !run.glyphs.is_empty(),
+        DisplayItem::TextShadow { run, .. } | DisplayItem::TextStroke { run, .. } => {
+            !run.glyphs.is_empty()
+        }
         DisplayItem::Image { .. }
         | DisplayItem::Video { .. }
         | DisplayItem::TiledImage { .. }

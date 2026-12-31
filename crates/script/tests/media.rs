@@ -308,7 +308,10 @@ fn seeking_seeked_ended_and_loop() {
     f.ctx.run_pending(Instant::now());
     player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("v.readyState + ' ' + log.join()"), "1 seeking,waiting");
+    assert_eq!(
+        f.eval("v.readyState + ' ' + log.join()"),
+        "1 seeking,waiting"
+    );
     player.push(PlayerEvent::Seeked);
     f.ctx.run_pending(Instant::now());
     assert_eq!(
@@ -1314,10 +1317,7 @@ fn loads_empty_what_was_just_given() {
     );
     f.ctx.run_pending(Instant::now());
     f.ctx.run_pending(Instant::now());
-    assert_eq!(
-        f.eval("log.join()"),
-        "abort,again,abort,emptied,loadstart"
-    );
+    assert_eq!(f.eval("log.join()"), "abort,again,abort,emptied,loadstart");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
