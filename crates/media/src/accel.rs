@@ -26,6 +26,8 @@ const WATCHED: u64 = 426 * 240;
 /// 30 pictures a second takes a quarter of a processor core, 1080p a half; on
 /// the card it is 7 and 12 percent.
 const BUSY: u64 = 1280 * 720 * 20;
+/// So many times as many are worth it however small the film is shown.
+const ANYWHERE: u64 = 4;
 /// So many times as many are worth it from the first seconds on.
 const AT_ONCE: u64 = 2;
 /// `0`: never, `1`: always, whatever the settings say.
@@ -89,7 +91,8 @@ impl Wish {
         }
         let shown = self.shown.map_or(all, pixels);
         let busy = if self.lasting { BUSY } else { BUSY * AT_ONCE };
-        let lasting = all * u64::from(self.rate) >= busy && shown >= WATCHED;
+        let work = all * u64::from(self.rate);
+        let lasting = work >= busy && (shown >= WATCHED || work >= BUSY * ANYWHERE);
         let least = if self.late || lasting || others && !self.brief {
             LEAST
         } else if self.heavy {
@@ -269,6 +272,12 @@ mod tests {
             ..fast(1080, 30)
         };
         assert!(places.claim(small).is_none());
+        // (Unless it is a lot of work.)
+        let huge = Wish {
+            shown: small.shown,
+            ..fast(2160, 30)
+        };
+        assert!(places.claim(huge).is_some());
         let brief = Wish {
             brief: true,
             ..fast(1080, 0)

@@ -1309,7 +1309,9 @@ impl Workshop {
             let mut changed = std::mem::take(&mut page.changed);
             // (Those have to be found where they are, each time.)
             changed.items.extend(&page.gaps);
-            let moving = self.movers.step(changed, Instant::now());
+            // (The parts reach over all panes that show a change.)
+            let areas: Vec<(u32, Rect)> = parts.iter().map(|&part| (0, part)).collect();
+            let moving = self.movers.step(changed, &areas, Instant::now());
             (self.rasterizer).rasterize_moving(
                 list,
                 &*self.text,
