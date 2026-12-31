@@ -2299,6 +2299,22 @@ impl<'a> Builder<'a> {
                 k += run;
             }
         }
+        if let Some((width, color)) = style.text_stroke()
+            && !text.glyphs.is_empty()
+            && !color.with_opacity(op).is_transparent()
+        {
+            self.emit(
+                clip,
+                DisplayItem::TextStroke {
+                    run: Arc::new(GlyphRun {
+                        font_size: text.font_size,
+                        glyphs: text.glyphs.clone(),
+                    }),
+                    color: color.with_opacity(op),
+                    width,
+                },
+            );
+        }
         for deco in decorations.iter().filter(|d| d.line.line_through) {
             self.emit_decoration(clip, f, text, deco, DecorationLine::LineThrough, op);
         }
@@ -2844,6 +2860,10 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
             *run = Arc::new(map_runs(xf, std::slice::from_ref(&**run))[0].clone());
             *offset = Point::new(offset.x * xf.scale_x, offset.y * xf.scale_y);
             *blur *= (xf.scale_x + xf.scale_y) * 0.5;
+        }
+        DisplayItem::TextStroke { run, width, .. } => {
+            *run = Arc::new(map_runs(xf, std::slice::from_ref(&**run))[0].clone());
+            *width *= (xf.scale_x + xf.scale_y) * 0.5;
         }
         DisplayItem::Decoration(run) => {
             let r = Arc::make_mut(run);

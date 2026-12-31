@@ -1669,6 +1669,9 @@ impl Ctx<'_> {
                     offset,
                     blur,
                 } => self.text_shadow(clip, run, *color, *offset, *blur),
+                DisplayItem::TextStroke { run, color, width } => {
+                    self.text_stroke(clip, run, *color, *width)
+                }
                 DisplayItem::PopClip => self.pop_clip(),
                 DisplayItem::PushFixed => self.push_fixed(),
                 DisplayItem::PopFixed => self.pop_fixed(),
@@ -3476,6 +3479,25 @@ impl Ctx<'_> {
         }
         if let Some(path) = pb.finish() {
             self.fill_path(clip, &path, FillRule::Winding, color);
+        }
+    }
+
+    /// The outlines of the glyphs (`-webkit-text-stroke`).
+    fn text_stroke(&mut self, clip: Clip, run: &GlyphRun, color: Color, width: f32) {
+        let mut builder = PathBuilder::new();
+        for g in &run.glyphs {
+            if let Some(outline) = self.text.glyph_outline(g.font, g.glyph_id) {
+                let at = (g.x * self.scale + self.ox, g.y * self.scale + self.oy);
+                let scale = run.font_size * self.scale / outline.units_per_em.max(1.0);
+                crate::canvas::add_outline(&mut builder, &outline, at, scale);
+            }
+        }
+        let pen = Stroke {
+            width: width * self.scale,
+            ..Stroke::default()
+        };
+        if let Some(line) = builder.finish().and_then(|path| path.stroke(&pen, 1.0)) {
+            self.fill_path(clip, &line, FillRule::Winding, color);
         }
     }
 

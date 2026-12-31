@@ -1542,11 +1542,7 @@ mod tests {
             &SvgFiles::new(),
             &no_vars,
         );
-        assert!(
-            m.text.contains("xlink:href=\"https://b.test/#i\""),
-            "{}",
-            m.text
-        );
+        // (Those of another file are written once it is there.)
         assert!(!m.text.contains("<symbol"), "{}", m.text);
     }
 

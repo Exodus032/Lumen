@@ -166,6 +166,8 @@ fn lp(v: LengthPercentage) -> String {
             }
             let percent = format!("{}%", num(c.percent * 100.0));
             let clamped = c.min_px.is_finite() || c.max_px.is_finite();
+            // (What the range of the property does to it is not told.)
+            let not_negative = c.min_px == 0.0 && c.max_px == f32::INFINITY && c.px != 0.0;
             let sum = if c.px == 0.0 && clamped {
                 percent
             } else {
@@ -174,10 +176,14 @@ fn lp(v: LengthPercentage) -> String {
                 } else {
                     format!("{percent} + {}", px(c.px))
                 };
-                if clamped { sum } else { format!("calc({sum})") }
+                match not_negative || !clamped {
+                    true => format!("calc({sum})"),
+                    false => sum,
+                }
             };
             match (c.min_px.is_finite(), c.max_px.is_finite()) {
                 (true, true) => format!("clamp({}, {sum}, {})", px(c.min_px), px(c.max_px)),
+                _ if not_negative => sum,
                 (true, false) => format!("max({}, {sum})", px(c.min_px)),
                 (false, true) => format!("min({}, {sum})", px(c.max_px)),
                 (false, false) => sum,
@@ -257,22 +263,6 @@ fn radius(r: CornerRadius) -> String {
         lp(r.x)
     } else {
         format!("{} {}", lp(r.x), lp(r.y))
-    }
-}
-
-fn distribution(d: ContentDistribution) -> String {
-    match d {
-        ContentDistribution::FlexStart => "flow-start".into(),
-        ContentDistribution::FlexEnd => "flow-end".into(),
-        d => kebab(d),
-    }
-}
-
-fn alignment(a: ItemAlignment) -> String {
-    match a {
-        ItemAlignment::FlexStart => "flow-start".into(),
-        ItemAlignment::FlexEnd => "flow-end".into(),
-        a => kebab(a),
     }
 }
 
@@ -1401,12 +1391,12 @@ pub(crate) fn value_of(
             value(s, "flex-wrap", rect)?
         ),
         "order" => s.order.to_string(),
-        "justify-content" => distribution(s.justify_content),
-        "align-content" => distribution(s.align_content),
-        "align-items" => alignment(s.align_items),
-        "align-self" => s.align_self.map_or("auto".into(), alignment),
-        "justify-items" => alignment(s.justify_items),
-        "justify-self" => s.justify_self.map_or("auto".into(), alignment),
+        "justify-content" => kebab(s.justify_content),
+        "align-content" => kebab(s.align_content),
+        "align-items" => kebab(s.align_items),
+        "align-self" => s.align_self.map_or("auto".into(), kebab),
+        "justify-items" => kebab(s.justify_items),
+        "justify-self" => s.justify_self.map_or("auto".into(), kebab),
         "row-gap" if s.row_gap == LengthPercentage::Px(0.0) => "normal".into(),
         "row-gap" => lp(s.row_gap),
         "column-gap" => {

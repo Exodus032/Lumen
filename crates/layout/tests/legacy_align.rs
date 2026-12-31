@@ -232,6 +232,47 @@ fn automatic_calc_size_stretches() {
     assert_eq!(page.rect("i").width, 550.0);
 }
 
+/// Six columns of `16.6667%` are no wider than what they are in
+/// (Rightmove's footer).
+#[test]
+fn columns_of_a_rounded_share_fit_in_a_row() {
+    let page = load(&format!(
+        "<!DOCTYPE html><style>p {{ float: left; margin: 0; width: 16.6667% }}</style>\
+         <div style='width: 1256px'><p id=a>x</p>{}<p id=b>x</p></div>",
+        "<p>x</p>".repeat(4)
+    ));
+    assert_eq!(page.rect("a").y, page.rect("b").y);
+}
+
+/// `fit-content` of a flex box is no wider than there is room (Netflix's
+/// footer).
+#[test]
+fn fit_content_of_flex_boxes_stays_in() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: flex; flex-direction: column; width: 300px'>\
+         <div id=a style='display: flex; flex-wrap: wrap; width: fit-content'>\
+         <p style='flex: 0 0 200px'>x</p><p style='flex: 0 0 200px'>x</p></div></div>\
+         <div style='width: 300px'><div id=b style='display: flex; flex-wrap: wrap; width: fit-content'>\
+         <p style='flex: 0 0 200px'>x</p><p style='flex: 0 0 200px'>x</p></div></div>",
+    );
+    assert_eq!(page.rect("a").width, 300.0);
+    assert_eq!(page.rect("b").width, 300.0);
+}
+
+/// A picture with a ratio but no size, as wide as a column that is as wide
+/// as it: 300px at most.
+#[test]
+fn pictures_with_only_a_ratio_size_their_column() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: grid; justify-content: center; width: 250px'>\
+         <svg id=a viewBox='0 0 300 100' style='width: 100%'></svg></div>\
+         <div style='display: grid; justify-content: start; width: 900px'>\
+         <svg id=b viewBox='0 0 300 100' style='width: 100%'></svg></div>",
+    );
+    assert_eq!(page.rect("a").width, 250.0);
+    assert_eq!(page.rect("b").width, 300.0);
+}
+
 /// Boxes that hold their margins in, too, make what they are in smaller with
 /// a negative one (GitLab's side bar).
 #[test]
