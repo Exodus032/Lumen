@@ -1,7 +1,6 @@
 //! What the engines of one tab share while the developer tools look at it:
 //! whether they do, their settings, and the way to them.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -27,9 +26,6 @@ pub(crate) struct Line {
 /// What the tools set for every document of the tab, those to come too.
 #[derive(Default)]
 pub(crate) struct Settings {
-    /// Messages for script (breakpoints and the like), by what they are
-    /// about: the last of each counts.
-    pub script: Vec<(String, Json)>,
     pub network: bool,
     pub no_cache: bool,
     pub offline: bool,
@@ -37,14 +33,6 @@ pub(crate) struct Settings {
     pub latency: Duration,
     pub download: f64,
     pub upload: f64,
-    pub blocked: Vec<String>,
-    pub user_agent: Option<String>,
-    pub color_scheme: Option<lumen_common::style::ColorScheme>,
-    pub print: bool,
-    pub touch: bool,
-    /// Scripts to run before any of a new document.
-    pub first_scripts: Vec<(u32, String)>,
-    pub sessions: HashSet<u32>,
 }
 
 impl Line {

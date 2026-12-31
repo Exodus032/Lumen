@@ -1212,7 +1212,9 @@ impl Engine {
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
             // (See `FrameSink`.)
-            EngineEvent::Console(_) => {}
+            EngineEvent::Console(_) | EngineEvent::Inspect(_) => {}
+            // (No frame is the tools' page.)
+            EngineEvent::Tools(_) => {}
             EngineEvent::AudioPlaying(on) => self.emit(EngineEvent::AudioPlaying(on)),
             EngineEvent::PointerLock(wanted) => {
                 if wanted.is_some() {

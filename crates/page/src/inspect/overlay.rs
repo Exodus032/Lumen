@@ -32,16 +32,9 @@ const QUIET: Color = Color::rgb(95, 99, 104);
 
 #[derive(Default)]
 pub(crate) struct Overlay {
-    shown: Option<Shown>,
+    shown: Option<NodeId>,
     /// The next release of the button belongs to the press that picked.
     pub(crate) swallow: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct Shown {
-    node: NodeId,
-    /// Boxes, and the tooltip.
-    parts: (bool, bool),
 }
 
 impl Overlay {
@@ -54,11 +47,7 @@ impl Overlay {
     }
 
     pub fn show(&mut self, node: Option<NodeId>) -> bool {
-        let now = node.map(|node| Shown {
-            node,
-            parts: (true, true),
-        });
-        std::mem::replace(&mut self.shown, now) != now
+        std::mem::replace(&mut self.shown, node) != node
     }
 }
 
@@ -71,7 +60,6 @@ impl DocState {
         params: &Json,
     ) -> Result<(Json, bool), String> {
         let changed = match what {
-            "enable" | "disable" => false,
             "highlightNode" => {
                 let node = match params.str("selector") {
                     Some(selector) => {
@@ -97,33 +85,29 @@ impl DocState {
     /// Draw what is highlighted onto `list`, which shows the part `view` of
     /// the document.
     pub(super) fn paint_overlay(&mut self, tools: &Inspector, list: &mut DisplayList, view: Rect) {
-        let Some(shown) = tools.overlay.shown else {
+        let Some(node) = tools.overlay.shown else {
             return;
         };
-        if self.doc.is_recycled(shown.node) || !self.doc.is_connected(shown.node) {
+        if self.doc.is_recycled(node) || !self.doc.is_connected(node) {
             return;
         }
-        let Some([margin, border, padding, content]) = self.boxes_of(shown.node) else {
+        let Some([margin, border, padding, content]) = self.boxes_of(node) else {
             return;
         };
-        if shown.parts.0 {
-            ring(list, margin, border, MARGIN);
-            ring(list, border, padding, BORDER);
-            ring(list, padding, content, PADDING);
-            fill(list, content, CONTENT);
-            // Where its edges are on the page.
-            for x in [border.x, border.max_x() - 1.0] {
-                let line = Rect::new(x, view.y, 1.0, view.height);
-                dashes(list, line, false);
-            }
-            for y in [border.y, border.max_y() - 1.0] {
-                let line = Rect::new(view.x, y, view.width, 1.0);
-                dashes(list, line, true);
-            }
+        ring(list, margin, border, MARGIN);
+        ring(list, border, padding, BORDER);
+        ring(list, padding, content, PADDING);
+        fill(list, content, CONTENT);
+        // Where its edges are on the page.
+        for x in [border.x, border.max_x() - 1.0] {
+            let line = Rect::new(x, view.y, 1.0, view.height);
+            dashes(list, line, false);
         }
-        if shown.parts.1 {
-            self.paint_tip(shown.node, border, list, view);
+        for y in [border.y, border.max_y() - 1.0] {
+            let line = Rect::new(view.x, y, view.width, 1.0);
+            dashes(list, line, true);
         }
+        self.paint_tip(node, border, list, view);
     }
 
     fn paint_tip(&self, node: NodeId, border: Rect, list: &mut DisplayList, view: Rect) {
@@ -147,7 +131,7 @@ impl DocState {
                 a => format!("#{:02X}{:02X}{:02X}{a:02X}", c.r, c.g, c.b),
             };
             rows.push(("Color", hex(style.color), Some(style.color)));
-            let family = match style.font.families.first() {
+            let family = match style.font_family.first() {
                 Some(FontFamily::Named(name)) => name.to_string(),
                 Some(other) => format!("{other:?}").to_lowercase(),
                 None => String::new(),

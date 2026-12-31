@@ -730,21 +730,6 @@ pub struct Request {
     pub watch: Option<Watch>,
 }
 
-/// A cookie as the developer tools show it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CookieInfo {
-    pub name: String,
-    pub value: String,
-    /// With a leading dot when subdomains get it, too.
-    pub domain: String,
-    pub path: String,
-    /// Unix seconds; `None`: until the browser closes.
-    pub expires: Option<u64>,
-    pub secure: bool,
-    pub http_only: bool,
-    pub same_site: SameSite,
-}
-
 /// Hears of every hop of a request, from the thread that fetches.
 pub trait RequestWatch: Send + Sync {
     /// It goes out with these headers, all there are.
@@ -753,8 +738,7 @@ pub trait RequestWatch: Send + Sync {
     fn answered(&self, status: u16, headers: &[(String, String)], protocol: &'static str);
     /// Nothing goes out: the cache has the answer.
     fn cached(&self);
-    /// What asked for it (`Fetch`, `XHR`) and where script did, as JSON
-    /// frames.
+    /// What asked for it (`Fetch`, `XHR`) and where script did (`address:line`).
     fn origin(&self) -> Option<(&'static str, &str)> {
         None
     }
@@ -764,7 +748,7 @@ pub trait RequestWatch: Send + Sync {
 /// put their own watch in its place.
 pub struct AskedBy {
     pub kind: &'static str,
-    pub stack: String,
+    pub place: String,
 }
 
 impl RequestWatch for AskedBy {
@@ -772,7 +756,7 @@ impl RequestWatch for AskedBy {
     fn answered(&self, _: u16, _: &[(String, String)], _: &'static str) {}
     fn cached(&self) {}
     fn origin(&self) -> Option<(&'static str, &str)> {
-        Some((self.kind, &self.stack))
+        Some((self.kind, &self.place))
     }
 }
 
@@ -1267,18 +1251,6 @@ pub trait Fetcher: Send + Sync {
     /// `client`; `HttpOnly` is refused. The default ignores it.
     fn set_document_cookie(&self, client: &Client, cookie: &str) {
         let _ = (client, cookie);
-    }
-
-    /// The cookies a request to `url` could carry, for the developer tools.
-    fn cookies(&self, url: &Url) -> Vec<CookieInfo> {
-        let _ = url;
-        Vec::new()
-    }
-
-    /// Store what a `Set-Cookie: set_cookie` from `url` itself would, for
-    /// them.
-    fn put_cookie(&self, url: &Url, set_cookie: &str) {
-        let _ = (url, set_cookie);
     }
 
     /// Open a WebSocket: the handshake and all IO run on their own thread,

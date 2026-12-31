@@ -600,6 +600,10 @@ impl Fetcher for Pages {
                     let body = crate::certificate::body(&host, shown);
                     return Ok(self.page(&request.url, "Certificate", &body));
                 }
+                "devtools" => {
+                    let theme = lock(&self.theme).clone();
+                    return Ok(html_response(&request.url, crate::tools::html(&theme)));
+                }
                 "credits" => {
                     let (title, body) = crate::credits::page(request.url.query());
                     return Ok(self.page(&request.url, &esc(&title), &body));
@@ -672,14 +676,6 @@ impl Fetcher for Pages {
 
     fn document_cookies(&self, client: &Client) -> String {
         self.inner.document_cookies(client)
-    }
-
-    fn cookies(&self, url: &Url) -> Vec<lumen_common::net::CookieInfo> {
-        self.inner.cookies(url)
-    }
-
-    fn put_cookie(&self, url: &Url, set_cookie: &str) {
-        self.inner.put_cookie(url, set_cookie);
     }
 
     fn set_document_cookie(&self, client: &Client, cookie: &str) {

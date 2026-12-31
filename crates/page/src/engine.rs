@@ -465,43 +465,6 @@ impl Commands {
         }
     }
 
-    /// Script is stopped in the debugger: the next command of the developer
-    /// tools. `None` when the page has to go on: the document is left, or
-    /// nobody looks any more.
-    pub fn wait_inspect(
-        &self,
-        line: &crate::inspect::Line,
-    ) -> Option<lumen_common::inspect::InspectCommand> {
-        if let Some(i) = (self.backlog.borrow().iter())
-            .position(|cmd| matches!(cmd, EngineCommand::Inspect(_)))
-            && let Some(EngineCommand::Inspect(cmd)) = self.backlog.borrow_mut().remove(i)
-        {
-            return Some(cmd);
-        }
-        if self.cancel_pending() {
-            return None;
-        }
-        while line.on() {
-            match self.rx.recv().map(|cmd| self.accept(cmd)) {
-                Ok(Some(EngineCommand::Inspect(cmd))) => return Some(cmd),
-                // (Many while nobody listens.)
-                Ok(Some(EngineCommand::Wake)) => {}
-                Ok(Some(cmd)) => {
-                    let cancel = Self::is_cancel(&cmd);
-                    self.push(cmd);
-                    if cancel {
-                        return None;
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    self.disconnected.set(true);
-                    return None;
-                }
-            }
-        }
-        None
-    }
-
     /// `window.print()` asked the shell (`PrintRequest`): its settings, or
     /// `None` when it refused (`PrintDone`) or the document goes away.
     pub fn wait_print_settings(&self) -> Option<PrintSettings> {
@@ -1197,20 +1160,13 @@ impl Engine {
 
     /// The engine's media facts; `scripting` is `false` here — a built
     /// document keeps its own (`DocState::set_media`), set by the pipeline.
-    /// What the document is told the user prefers.
-    fn shown_scheme(&self) -> ColorScheme {
-        let set = (self.inspector.as_ref())
-            .and_then(|_| self.place.line().settings().color_scheme);
-        set.unwrap_or(self.color_scheme)
-    }
-
     pub fn media(&self) -> MediaContext {
         MediaContext {
             viewport: self.viewport,
             device_pixel_ratio: self.scale,
-            color_scheme: self.shown_scheme(),
+            color_scheme: self.color_scheme,
             scripting: false,
-            print: self.inspector.is_some() && self.place.line().settings().print,
+            print: false,
         }
     }
 
@@ -1221,7 +1177,7 @@ impl Engine {
             device_pixel_ratio: self.scale,
             visible: self.visible,
             focused: self.focused,
-            preferred_color_scheme: self.shown_scheme(),
+            preferred_color_scheme: self.color_scheme,
             print: false,
         }
     }
@@ -1813,20 +1769,7 @@ impl Engine {
             ctx.set_muted(true);
         }
         if self.inspector.is_some() {
-            let line = self.place.line();
-            let (kept, first) = {
-                let settings = line.settings();
-                let kept: Vec<String> =
-                    settings.script.iter().map(|(_, m)| m.to_string()).collect();
-                let first: Vec<String> =
-                    settings.first_scripts.iter().map(|(_, s)| s.clone()).collect();
-                (kept, first)
-            };
-            ctx.inspect_start(&kept);
-            let url = page.state.borrow().doc.url.clone();
-            for source in first {
-                ctx.run_classic(&source, &url, None);
-            }
+            ctx.inspect_start();
         }
         if self.is_tools {
             ctx.be_tools();
@@ -2095,7 +2038,7 @@ impl Engine {
                 }
                 self.maybe_finish_load();
                 self.report_guard();
-                if self.place.line().on() {
+                if self.place.inspected() {
                     self.inspect_step();
                 }
                 if !self.for_tools.is_empty() {

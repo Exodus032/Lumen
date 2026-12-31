@@ -13,12 +13,11 @@ pub(crate) fn is_tools_page(url: &Url) -> bool {
 
 impl Engine {
     pub(crate) fn tools(&mut self, message: ToolsMessage) {
-        if matches!(message, ToolsMessage::Grant { .. }) {
+        if message == ToolsMessage::Grant {
             self.is_tools = true;
-        }
-        if self.is_tools {
+        } else if self.is_tools {
+            // (All of a turn go together: [`Self::tell_tools`].)
             self.for_tools.push(message);
-            self.tell_tools();
         }
     }
 
@@ -29,8 +28,7 @@ impl Engine {
         if !here {
             return;
         }
-        for message in std::mem::take(&mut self.for_tools) {
-            self.with_script(|script| script.tools_message(&message));
-        }
+        let messages = std::mem::take(&mut self.for_tools);
+        self.with_script(|script| script.tools_messages(&messages));
     }
 }

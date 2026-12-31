@@ -77,6 +77,21 @@ pub enum Action {
     BookmarkManager,
     /// Alt+F / Alt+E: the toolbar's menu.
     AppMenu,
+    /// The developer tools.
+    Tools(ToolsKey),
+}
+
+/// What to do with the developer tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolsKey {
+    /// F12 / Ctrl+Shift+I: open or close them.
+    Toggle,
+    /// Ctrl+Shift+J: open them at the console.
+    Console,
+    /// Ctrl+Shift+C: pick an element of the page.
+    Pick,
+    /// "Inspect" in the page's menu: the element clicked last.
+    Clicked,
 }
 
 /// A find-in-page shortcut.
@@ -90,8 +105,7 @@ pub enum FindKey {
 
 /// The shell shortcut bound to DOM `key` with `m`: every binding a DOM key
 /// can express (the automation channel's keys are DOM keys, so `key …`
-/// lines reach the same actions as real presses). Developer tools
-/// (F12, Ctrl+Shift+I/J/C) do not exist, so those keys reach the page.
+/// lines reach the same actions as real presses).
 pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
     let (ctrl, alt, shift) = (m.ctrl, m.alt, m.shift);
     match *key {
@@ -113,8 +127,10 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
             'b' if shift => Some(Action::ToggleBookmarksBar),
             'o' if shift => Some(Action::BookmarkManager),
             'h' => Some(Action::History),
-            // Ctrl+Shift+J is Chrome's devtools console: unbound here.
-            'j' if !shift => Some(Action::Downloads),
+            'i' if shift => Some(Action::Tools(ToolsKey::Toggle)),
+            'c' if shift => Some(Action::Tools(ToolsKey::Pick)),
+            'j' if shift => Some(Action::Tools(ToolsKey::Console)),
+            'j' => Some(Action::Downloads),
             'd' => Some(Action::Bookmark),
             'u' => Some(Action::ViewSource),
             'p' if !shift => Some(Action::Print),
@@ -145,6 +161,9 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
         msg::Key::Named(DomKey::F(5)) => Some(Action::Reload),
         msg::Key::Named(DomKey::F(6)) => Some(Action::FocusOmnibox),
         msg::Key::Named(DomKey::F(11)) => Some(Action::Fullscreen),
+        msg::Key::Named(DomKey::F(12)) if !(ctrl || alt || shift) => {
+            Some(Action::Tools(ToolsKey::Toggle))
+        }
         msg::Key::Named(DomKey::ArrowLeft) if alt && !ctrl => Some(Action::Back),
         msg::Key::Named(DomKey::ArrowRight) if alt && !ctrl => Some(Action::Forward),
         msg::Key::Named(DomKey::Home) if alt && !ctrl => Some(Action::Home),
@@ -799,20 +818,22 @@ mod tests {
             ),
             (ch("B"), ctrl_shift, Action::ToggleBookmarksBar),
             (ch("O"), ctrl_shift, Action::BookmarkManager),
+            (Key::Named(NamedKey::F12), NONE, Action::Tools(ToolsKey::Toggle)),
+            (ch("I"), ctrl_shift, Action::Tools(ToolsKey::Toggle)),
+            (ch("J"), ctrl_shift, Action::Tools(ToolsKey::Console)),
+            (ch("C"), ctrl_shift, Action::Tools(ToolsKey::Pick)),
         ] {
             assert_eq!(route(&key, m, ctx), Route::Shell(want), "{key:?} {m:?}");
         }
         // Editing keys keep reaching the focused field or page: Ctrl+B
         // (bold), Ctrl+Delete (word delete), Alt+F4 (the OS closes the
-        // window); no developer tools: F12, Ctrl+Shift+I/J/C stay unbound.
+        // window), Ctrl+I and Ctrl+C.
         for (key, m) in [
             (ch("b"), ctrl),
             (Key::Named(NamedKey::Delete), ctrl),
             (Key::Named(NamedKey::F4), mods(false, true, false)),
-            (Key::Named(NamedKey::F12), NONE),
-            (ch("I"), ctrl_shift),
-            (ch("J"), ctrl_shift),
-            (ch("C"), ctrl_shift),
+            (ch("i"), ctrl),
+            (ch("c"), ctrl),
         ] {
             assert_eq!(shortcut(&key, m), None, "{key:?} {m:?}");
         }
@@ -834,17 +855,13 @@ mod tests {
             ("key Ctrl+Shift+PageUp", Action::MoveTab { right: false }),
             ("key Ctrl+Shift+b", Action::ToggleBookmarksBar),
             ("key Ctrl+Shift+o", Action::BookmarkManager),
+            ("key F12", Action::Tools(ToolsKey::Toggle)),
+            ("key Ctrl+Shift+j", Action::Tools(ToolsKey::Console)),
         ] {
             let Ok(Command::Key(key, m)) = parse(line) else {
                 panic!("{line}: not a key command");
             };
             assert_eq!(dom_shortcut(&key, m), Some(want), "{line}");
-        }
-        for line in ["key F12", "key Ctrl+Shift+j", "key Ctrl+Shift+i"] {
-            let Ok(Command::Key(key, m)) = parse(line) else {
-                panic!("{line}: not a key command");
-            };
-            assert_eq!(dom_shortcut(&key, m), None, "{line}");
         }
     }
 

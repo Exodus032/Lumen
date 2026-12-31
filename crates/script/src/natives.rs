@@ -85,6 +85,9 @@ const MOTION: &str = include_str!("motion.js");
 const EME: &str = include_str!("eme.js");
 /// The rarer members of element interfaces.
 const ELEMENTS: &str = include_str!("elements.js");
+/// For the developer tools: what they ask of a document, and what their own
+/// page has.
+const INSPECT: &str = include_str!("inspect.js");
 
 /// The built-in script `file`, whose text is `built_in`. A debug build reads it
 /// from the folder `LUMEN_SCRIPT_SRC` if that is set: changes to the scripts
@@ -133,6 +136,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         }
         "marquee" | "smil" => ("motion.js", MOTION),
         "eme" => ("eme.js", EME),
+        "inspect" | "toolspage" => ("inspect.js", INSPECT),
         _ => ("lazy.js", LAZY),
     };
     let src = own_script(file, text);
@@ -226,7 +230,7 @@ pub(crate) fn run_private<'js>(
 pub(crate) fn chunk_names() -> Vec<&'static str> {
     let files = [
         LAZY, STREAMS, CANVAS, WASM, MSTREAM, CODECS, WS, RTC, WEBGL, SW, MESSAGING, INTERFACES,
-        WEBAPIS, MOTION, EME, ELEMENTS,
+        WEBAPIS, MOTION, EME, ELEMENTS, INSPECT,
     ];
     let lines = files.into_iter().flat_map(str::lines);
     lines
@@ -1474,6 +1478,7 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             .get::<_, Option<String>>("referrerPolicy")?
             .and_then(|p| ReferrerPolicy::parse(&p)),
         referrer: desc.get("referrer")?,
+        by: desc.get("by")?,
     })
 }
 
@@ -4435,6 +4440,17 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         &text,
         None
     ));
+    // To the developer tools, and what their own page wants.
+    def!("toolsSend", |sh, json: String| {
+        let from = sh.context;
+        let event = lumen_common::inspect::InspectEvent { from, json };
+        sh.host.borrow_mut().emit(EngineEvent::Inspect(event));
+    });
+    def!("toolsDo", |sh, json: String| {
+        if let Some(wanted) = lumen_common::inspect::ToolsRequest::parse(&json) {
+            sh.host.borrow_mut().emit(EngineEvent::Tools(wanted));
+        }
+    });
     def!("consoleWarn", |sh, text: String| sh.console(
         ConsoleLevel::Warn,
         &text,

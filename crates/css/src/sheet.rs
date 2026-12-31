@@ -1024,9 +1024,9 @@ struct SheetParser<'a> {
 pub(crate) struct ScopeSpec {
     /// The root list as one `:where(…)` selector (scoping adds no
     /// specificity).
-    roots: Vec<Selector>,
+    pub roots: Vec<Selector>,
     /// Scoping limits (empty: none), relative to the roots.
-    limits: Vec<Selector>,
+    pub limits: Vec<Selector>,
 }
 
 enum AtPrelude {

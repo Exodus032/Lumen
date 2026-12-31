@@ -560,6 +560,11 @@ impl Place {
         }
     }
 
+    /// Whether the developer tools look at the tab.
+    pub fn inspected(&self) -> bool {
+        self.tab.line.on()
+    }
+
     pub fn line(&self) -> Arc<Line> {
         Arc::clone(&self.tab.line)
     }

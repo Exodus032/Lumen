@@ -1,13 +1,14 @@
 //! The developer tools' messages and what the engine crates offer them.
 //!
-//! The tools speak the Chrome DevTools Protocol: JSON objects with `id`,
-//! `method` and `params`, answered by `id` and `result` or `error`; events have
-//! no `id`. Every document (a frame's too) is a session of its own, numbered by
-//! its browsing context ([`crate::script::ScriptHost::context`]); the tab's is
-//! [`TAB`] for who does not know the number. No port is opened: the messages
-//! travel as [`crate::msg::EngineCommand::Inspect`] and
+//! The tools speak the Chrome DevTools Protocol, as far as their page uses
+//! it: JSON objects with `id`, `method` and `params`, answered by `id` and
+//! `result` or `error`; events have no `id`. Every document (a frame's too) is
+//! a session of its own, numbered by its browsing context
+//! ([`crate::script::ScriptHost::context`]); the tab's is [`TAB`] for who does
+//! not know the number. No port is opened: the messages travel as
+//! [`crate::msg::EngineCommand::Inspect`] and
 //! [`crate::msg::EngineEvent::Inspect`] between the tab that is looked at and
-//! the shell, which hands them to the tools' own tab.
+//! the shell, which hands them to the tools' own page.
 //!
 //! A tab without tools has no inspector: nothing here is built for it.
 
@@ -16,6 +17,7 @@ use std::sync::Arc;
 
 use crate::dom::NodeId;
 use crate::json::Json;
+use crate::obj;
 use crate::style::{StyleInput, StyleMap};
 
 /// The session of a tab's own document.
@@ -26,7 +28,7 @@ pub const TAB: u32 = 0;
 pub enum InspectCommand {
     /// The tools open: this document and those in it answer from now on.
     Attach,
-    /// They are gone: everything they changed or held goes.
+    /// They are gone: everything they held goes.
     Detach,
     /// One message for the session `to`.
     Message { to: u32, json: Arc<str> },
@@ -45,19 +47,21 @@ pub enum ToolsPlace {
     #[default]
     Right,
     Bottom,
-    Left,
-    /// In a window of their own.
-    Window,
 }
 
-/// The size a page is shown at in the tools' device mode.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DeviceView {
-    /// CSS px.
-    pub width: f32,
-    pub height: f32,
-    /// How large it is drawn (1: a CSS px is one of the window's).
-    pub zoom: f32,
+impl ToolsPlace {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolsPlace::Right => "right",
+            ToolsPlace::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<ToolsPlace> {
+        [ToolsPlace::Right, ToolsPlace::Bottom]
+            .into_iter()
+            .find(|p| p.as_str() == text)
+    }
 }
 
 /// The page of the tools → shell.
@@ -71,29 +75,54 @@ pub enum ToolsRequest {
     Close,
     /// Put this on the clipboard.
     Copy(String),
-    /// Offer to save this as a file called `name`.
-    Save { name: String, text: String },
-    /// Open an address in a new tab.
-    Open(String),
-    /// Show the page as on a device (`None`: as wide as there is room).
-    Device(Option<DeviceView>),
-    /// Remember the tools' own settings (JSON).
-    Keep(String),
+}
+
+impl ToolsRequest {
+    /// `{"do": "ready" | "close"}`, `{"do": "send", "to": …, "message": {…}}`,
+    /// `{"do": "place", "place": …}`, `{"do": "copy", "text": …}`.
+    pub fn parse(text: &str) -> Option<ToolsRequest> {
+        let json = Json::parse(text)?;
+        Some(match json.str("do")? {
+            "ready" => ToolsRequest::Ready,
+            "close" => ToolsRequest::Close,
+            "send" => ToolsRequest::Send {
+                to: json.num("to")? as u32,
+                json: json.get("message")?.to_string(),
+            },
+            "place" => ToolsRequest::Place(ToolsPlace::parse(json.str("place")?)?),
+            "copy" => ToolsRequest::Copy(json.str("text")?.to_owned()),
+            _ => return None,
+        })
+    }
 }
 
 /// Shell → the page of the tools ([`crate::msg::EngineCommand::Tools`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolsMessage {
-    /// The next document at `about:devtools` may be the tools (sent once,
-    /// before it loads); with what it kept and where it is.
-    Grant { kept: String, place: ToolsPlace },
+    /// The documents at `about:devtools` in this tab are the tools (sent
+    /// before the first one loads).
+    Grant,
     /// From the session `from`.
     Message { from: u32, json: String },
     /// Where the tools are now.
     Place(ToolsPlace),
-    /// The user pressed a key for the tools in the page (`inspect`,
-    /// `console`), or chose Inspect there (`node`).
-    Command(String),
+    /// The user pressed a key for the tools in the page (`pick`, `console`,
+    /// `elements`), or the tab has another engine now (`reset`).
+    Command(&'static str),
+}
+
+impl ToolsMessage {
+    /// As the page gets it.
+    pub fn to_json(&self) -> Option<String> {
+        Some(match self {
+            ToolsMessage::Grant => return None,
+            ToolsMessage::Message { from, json } => {
+                format!("{{\"from\":{from},\"message\":{json}}}")
+            }
+            ToolsMessage::Place(place) => obj! { "place": place.as_str() }.to_string(),
+            ToolsMessage::Command(name) => obj! { "command": *name }.to_string(),
+        })
+    }
 }
 
 /// The answer to a message, or an event.
@@ -101,13 +130,13 @@ pub fn answer(id: Option<f64>, result: Result<Json, String>) -> String {
     let mut out = Json::Obj(vec![("id".to_owned(), id.into())]);
     match result {
         Ok(result) => out.set("result", result),
-        Err(message) => out.set("error", crate::obj! { "code": -32000, "message": message }),
+        Err(message) => out.set("error", obj! { "code": -32000, "message": message }),
     }
     out.to_string()
 }
 
 pub fn event(method: &str, params: Json) -> String {
-    crate::obj! { "method": method, "params": params }.to_string()
+    obj! { "method": method, "params": params }.to_string()
 }
 
 /// A declaration as written in a sheet.
@@ -187,4 +216,28 @@ pub trait SheetSource {
         scope: NodeId,
         element: NodeId,
     ) -> Vec<SourceMatch>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_and_messages_travel_as_json() {
+        let of = ToolsRequest::parse;
+        assert_eq!(of(r#"{"do":"ready"}"#), Some(ToolsRequest::Ready));
+        let send = of(r#"{"do":"send","to":3,"message":{"id":1,"method":"DOM.enable"}}"#);
+        let json = r#"{"id":1,"method":"DOM.enable"}"#.to_owned();
+        assert_eq!(send, Some(ToolsRequest::Send { to: 3, json }));
+        assert_eq!(
+            of(r#"{"do":"place","place":"bottom"}"#),
+            Some(ToolsRequest::Place(ToolsPlace::Bottom))
+        );
+        for bad in ["", "{}", r#"{"do":"place","place":"up"}"#, r#"{"do":"send"}"#] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+        let json = r#"{"method":"a"}"#.to_owned();
+        let told = ToolsMessage::Message { from: 7, json }.to_json();
+        assert_eq!(told.as_deref(), Some(r#"{"from":7,"message":{"method":"a"}}"#));
+    }
 }

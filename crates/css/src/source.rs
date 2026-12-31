@@ -17,9 +17,11 @@ use lumen_common::style::{ContainerSize, ContainerType, StyleInput, StyleMap};
 use crate::media::{MediaList, parse_media_str, supports_str};
 use crate::selectors::{
     MatchCtx, Selector, ShadowPseudo, exclude_scope_limits, parse_nested_selector_list,
-    parse_scoped_selector_list, parse_selector_list,
+    parse_selector_list,
 };
-use crate::sheet::{ContainerQuery, QueryContext, parse_container_prelude, parse_scope_prelude};
+use crate::sheet::{
+    ContainerQuery, QueryContext, ScopeSpec, parse_container_prelude, parse_scope_prelude,
+};
 
 /// Rules nested deeper are left out.
 const MAX_DEPTH: usize = 32;
@@ -29,11 +31,6 @@ enum Condition {
     Container(ContainerQuery),
     /// Known from the text alone.
     Fixed(bool),
-}
-
-struct Scope {
-    roots: Vec<Selector>,
-    limits: Vec<Selector>,
 }
 
 pub(crate) struct Source {
@@ -51,7 +48,7 @@ struct Around {
     shown: Vec<SourceCondition>,
     held: Vec<usize>,
     parent: Option<usize>,
-    scope: Option<Arc<Scope>>,
+    scope: Option<Arc<ScopeSpec>>,
     layer: Option<String>,
 }
 
@@ -227,12 +224,7 @@ impl Source {
             "starting-style" => Condition::Fixed(false),
             "scope" => {
                 match parse_scope_prelude(&mut Parser::new(&text)) {
-                    Ok(spec) => {
-                        inside.scope = Some(Arc::new(Scope {
-                            roots: spec.roots,
-                            limits: spec.limits,
-                        }));
-                    }
+                    Ok(spec) => inside.scope = Some(Arc::new(spec)),
                     Err(_) => return Vec::new(),
                 }
                 Condition::Fixed(true)

@@ -3,6 +3,7 @@
 //! sheets, images, title, `:visited`) → `restyle` → damage.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -5670,19 +5671,6 @@ impl ScriptHost for DocState {
         if changed {
             self.flatten_sheets();
         }
-    }
-
-    fn inspect_stopped(&mut self, json: &str) {
-        DocState::inspect_stopped(self, json);
-    }
-
-    fn inspect_wait(&mut self) -> Option<Arc<str>> {
-        DocState::inspect_wait(self)
-    }
-
-    fn user_agent(&self) -> Option<String> {
-        self.inspector.as_ref()?;
-        self.place.line().settings().user_agent.clone()
     }
 
     fn set_constructed_sheet(&mut self, sheet: u32, css: &str) {

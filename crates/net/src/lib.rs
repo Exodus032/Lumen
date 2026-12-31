@@ -1677,14 +1677,6 @@ impl Fetcher for NetFetcher {
         self.jar().header(&client.url, context, false)
     }
 
-    fn cookies(&self, url: &Url) -> Vec<lumen_common::net::CookieInfo> {
-        self.jar().shown(url)
-    }
-
-    fn put_cookie(&self, url: &Url, set_cookie: &str) {
-        self.jar().set(set_cookie, url, SiteContext::Strict);
-    }
-
     /// Store one script-written cookie (`document.cookie = "a=b; Path=/"`)
     /// as if it came in a `Set-Cookie` from the document's URL
     /// (`Max-Age`/`Expires` honoured; an expired one deletes). Refused when

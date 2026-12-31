@@ -65,8 +65,7 @@ impl Watched {
     }
 
     fn watches(&self) -> bool {
-        self.line.on()
-            && self.line.settings().network
+        self.line.on() && self.line.settings().network
     }
 
     /// `request` as the tools want it made, and who follows it.
@@ -76,27 +75,15 @@ impl Watched {
         let origin = asked
             .as_ref()
             .and_then(|w| w.0.origin())
-            .map(|(kind, stack)| (kind, stack.to_owned()));
+            .map(|(kind, place)| (kind, place.to_owned()));
         let (latency, download, refusal) = {
             let s = self.line.settings();
             if s.no_cache && request.cache == CacheMode::Default {
                 request.cache = CacheMode::Reload;
             }
-            if let Some(agent) = &s.user_agent {
-                request
-                    .headers
-                    .retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
-                request.headers.push(("user-agent".into(), agent.clone()));
-            }
             let web = matches!(request.url.scheme(), "http" | "https");
-            let blocked = s.blocked.iter().any(|p| matches(p, request.url.as_str()));
-            let refusal = if s.offline && web {
-                Some(Error::Network("net::ERR_INTERNET_DISCONNECTED".to_owned()))
-            } else if blocked {
-                Some(Error::Network("net::ERR_BLOCKED_BY_CLIENT".to_owned()))
-            } else {
-                None
-            };
+            let refusal = (s.offline && web)
+                .then(|| Error::Network("net::ERR_INTERNET_DISCONNECTED".to_owned()));
             let upload = match (&request.body, s.upload) {
                 (Some(body), rate) if rate > 0.0 => {
                     Duration::from_secs_f64(body.len() as f64 / rate)
@@ -114,7 +101,7 @@ impl Watched {
             state: Mutex::default(),
             wire: AtomicU64::new(0),
         });
-        following.asked(&request, origin.map(|(_, stack)| stack));
+        following.asked(&request, origin.map(|(_, place)| place));
         if let Some(refusal) = refusal {
             following.failed(&refusal);
             return Err(refusal);
@@ -125,36 +112,6 @@ impl Watched {
         request.watch = Some(Watch(Arc::clone(&following) as _));
         Ok((request, following))
     }
-}
-
-/// `*` in `pattern` is anything; without one it may be anywhere in the
-/// address.
-fn matches(pattern: &str, address: &str) -> bool {
-    if pattern.is_empty() {
-        return false;
-    }
-    if !pattern.contains('*') {
-        return address.contains(pattern);
-    }
-    let mut rest = address;
-    let mut parts = pattern.split('*');
-    if let Some(first) = parts.next() {
-        let Some(after) = rest.strip_prefix(first) else {
-            return false;
-        };
-        rest = after;
-    }
-    let parts: Vec<&str> = parts.collect();
-    for (i, part) in parts.iter().enumerate() {
-        if i + 1 == parts.len() {
-            return rest.ends_with(part);
-        }
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    true
 }
 
 fn kind(request: &Request) -> &'static str {
@@ -248,18 +205,15 @@ impl Following {
         self.line.event(self.from, method, params);
     }
 
-    fn asked(&self, request: &Request, stack: Option<String>) {
+    fn asked(&self, request: &Request, place: Option<String>) {
         let body = request.body.as_deref().map(|b| &b[..]);
         let post = body.map(|b| String::from_utf8_lossy(&b[..b.len().min(1 << 20)]).into_owned());
         let document = request
             .referrer
             .as_ref()
             .map_or(request.url.as_str(), Url::as_str);
-        let initiator = match (&request.initiator, stack) {
-            (_, Some(frames)) => obj! {
-                "type": "script",
-                "stack": obj! { "callFrames": Json::Raw(frames) },
-            },
+        let initiator = match (&request.initiator, place) {
+            (_, Some(place)) => obj! { "type": "script", "url": place },
             (Initiator::Browser, _) => obj! { "type": "other" },
             _ if request.destination.is_navigation() => obj! { "type": "other", "url": document },
             _ => obj! { "type": "parser", "url": document },
@@ -273,8 +227,6 @@ impl Following {
         self.event(
             "Network.requestWillBeSent",
             obj! {
-                "loaderId": self.from.to_string(),
-                "frameId": self.from.to_string(),
                 "documentURL": document,
                 "type": self.kind,
                 "wallTime": wall(),
@@ -335,8 +287,6 @@ impl Following {
         self.event(
             "Network.responseReceived",
             obj! {
-                "loaderId": self.from.to_string(),
-                "frameId": self.from.to_string(),
                 "type": self.kind,
                 "response": response,
             },
@@ -449,8 +399,6 @@ impl RequestWatch for Following {
             self.event(
                 "Network.requestWillBeSent",
                 obj! {
-                    "loaderId": self.from.to_string(),
-                    "frameId": self.from.to_string(),
                     "type": self.kind,
                     "wallTime": wall(),
                     "initiator": obj! { "type": "redirect" },
@@ -576,14 +524,6 @@ impl Fetcher for Watched {
 
     fn set_document_cookie(&self, client: &Client, cookie: &str) {
         self.inner.set_document_cookie(client, cookie);
-    }
-
-    fn cookies(&self, url: &Url) -> Vec<lumen_common::net::CookieInfo> {
-        self.inner.cookies(url)
-    }
-
-    fn put_cookie(&self, url: &Url, set_cookie: &str) {
-        self.inner.put_cookie(url, set_cookie);
     }
 
     fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
@@ -801,20 +741,5 @@ fn reason(status: u16) -> &'static str {
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn patterns_of_blocked_addresses() {
-        assert!(matches("ads", "https://a.b/ads.js"));
-        assert!(matches("*.png", "https://a.b/x.png"));
-        assert!(!matches("*.png", "https://a.b/x.png?1"));
-        assert!(matches("https://*/x*", "https://a.b/x.png"));
-        assert!(!matches("http://*", "https://a.b/"));
-        assert!(!matches("", "https://a.b/"));
     }
 }

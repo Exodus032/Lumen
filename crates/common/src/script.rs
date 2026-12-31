@@ -1478,23 +1478,6 @@ pub trait ScriptHost {
         let _ = (sheet, css);
     }
 
-    /// Script is stopped in the debugger: a command of the developer tools
-    /// about the document ([`crate::inspect`]), to be answered now.
-    fn inspect_stopped(&mut self, json: &str) {
-        let _ = json;
-    }
-
-    /// Wait for the next command of theirs for this document; `None`: script
-    /// has to go on.
-    fn inspect_wait(&mut self) -> Option<Arc<str>> {
-        None
-    }
-
-    /// The user agent the developer tools have the page see.
-    fn user_agent(&self) -> Option<String> {
-        None
-    }
-
     /// Constructed sheet `sheet` was garbage-collected; it is no longer
     /// adopted anywhere.
     fn drop_constructed_sheet(&mut self, sheet: u32) {
@@ -1833,11 +1816,9 @@ pub trait ScriptContext {
         let _ = violation;
     }
 
-    /// The developer tools look at the document: report to them, after
-    /// `kept`, the commands every realm gets.
-    fn inspect_start(&mut self, kept: &[String]) {
-        let _ = kept;
-    }
+    /// The developer tools look at the document: tell them of what script
+    /// does ([`crate::msg::EngineEvent::Inspect`]).
+    fn inspect_start(&mut self) {}
 
     /// One of their commands about script.
     fn inspect(&mut self, json: &str) {
@@ -1847,18 +1828,13 @@ pub trait ScriptContext {
     /// They are gone.
     fn inspect_stop(&mut self) {}
 
-    /// How many event listeners there are.
-    fn inspect_numbers(&mut self) -> u32 {
-        0
-    }
-
     /// The document is the page of the developer tools: it gets the way to
-    /// the tab they look at.
+    /// the tab they look at ([`crate::msg::EngineEvent::Tools`]).
     fn be_tools(&mut self) {}
 
-    /// Something for that page.
-    fn tools_message(&mut self, message: &crate::inspect::ToolsMessage) {
-        let _ = message;
+    /// For that page.
+    fn tools_messages(&mut self, messages: &[crate::inspect::ToolsMessage]) {
+        let _ = messages;
     }
 
     /// Run a classic script. `url` is the script URL (inline: the document

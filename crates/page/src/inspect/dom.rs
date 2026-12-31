@@ -96,7 +96,7 @@ fn hash_node(doc: &Document, node: NodeId) -> u64 {
 impl Inspector {
     /// `node` as the protocol describes it, with `depth` levels below it (-1:
     /// all). Text that is an element's only child always comes along.
-    fn describe(&mut self, st: &DocState, node: NodeId, depth: i32, pierce: bool) -> Json {
+    fn describe(&mut self, st: &DocState, node: NodeId, depth: i32) -> Json {
         let doc = &st.doc;
         let id = id_of(node);
         let mut out = obj! { "nodeId": id, "backendNodeId": id };
@@ -140,7 +140,7 @@ impl Inspector {
                     out.set("badge", badge);
                 }
                 if let Some(frame) = self.frames.iter().find(|(n, _)| *n == node) {
-                    out.set("frameId", frame.1.to_string());
+                    out.set("frameId", frame.1);
                 }
                 let pseudos: Vec<Json> = pseudo_elements(st, node)
                     .into_iter()
@@ -181,7 +181,7 @@ impl Inspector {
             let next = if depth > 0 { depth - 1 } else { depth };
             let list: Vec<Json> = below
                 .iter()
-                .map(|&n| self.describe(st, n, next, pierce))
+                .map(|&n| self.describe(st, n, next))
                 .collect();
             out.set("children", list);
             Ok(below)
@@ -224,7 +224,7 @@ impl Inspector {
         let next = if depth > 0 { depth - 1 } else { depth };
         let nodes: Vec<Json> = below
             .iter()
-            .map(|&n| self.describe(st, n, next, false))
+            .map(|&n| self.describe(st, n, next))
             .collect();
         let known = self.dom.known.entry(node).or_insert(Known {
             attributes: hash_node(&st.doc, node),
@@ -334,7 +334,7 @@ impl Inspector {
                                     obj! { "parentNodeId": id_of(node), "nodeId": id_of(child) },
                                 );
                             }
-                            let described = self.describe(st, child, 0, false);
+                            let described = self.describe(st, child, 0);
                             fresh.push(child);
                             self.event(
                                 "DOM.childNodeInserted",
@@ -425,18 +425,13 @@ impl DocState {
     pub(super) fn inspect_dom(&mut self, tools: &mut Inspector, what: &str, params: &Json) -> Done {
         let depth = || params.num("depth").map_or(1, |d| d as i32);
         match what {
-            "enable" => Ok(obj! {}),
-            "disable" => {
-                tools.dom = Dom::default();
-                Ok(obj! {})
-            }
             "getDocument" => {
                 self.update_style();
                 tools.dom.known.clear();
                 tools.dom.asked = true;
                 tools.dom.version = self.doc.tree_version();
                 let depth = params.num("depth").map_or(2, |d| d as i32);
-                let root = tools.describe(self, NodeId::ROOT, depth, false);
+                let root = tools.describe(self, NodeId::ROOT, depth);
                 Ok(obj! { "root": root })
             }
             "requestChildNodes" => {
@@ -447,43 +442,10 @@ impl DocState {
                 tools.tell_children(self, node, depth());
                 Ok(obj! {})
             }
-            "describeNode" => {
-                let node = node_param(self, params)?;
-                let known = std::mem::take(&mut tools.dom.known);
-                let node = tools.describe(self, node, params.num("depth").map_or(0, |d| d as i32), false);
-                tools.dom.known = known;
-                Ok(obj! { "node": node })
-            }
             "pushNode" => {
                 let node = node_param(self, params)?;
                 tools.push_path(self, node);
                 Ok(obj! { "nodeId": id_of(node) })
-            }
-            "getAttributes" => {
-                let node = node_param(self, params)?;
-                let el = self.doc.element(node).ok_or("Node is not an Element")?;
-                let all: Json = el
-                    .attrs
-                    .iter()
-                    .flat_map(|a| [a.name.to_string(), a.value.to_string()])
-                    .collect();
-                Ok(obj! { "attributes": all })
-            }
-            "setAttributeValue" => {
-                let node = self.element_param(params)?;
-                let name = params.str("name").unwrap_or_default();
-                let value = params.str("value").unwrap_or_default().to_owned();
-                if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "\"'>/=".contains(c)) {
-                    return Err("Invalid attribute name".to_owned());
-                }
-                self.doc.set_attribute(node, name, value);
-                Ok(obj! {})
-            }
-            "removeAttribute" => {
-                let node = self.element_param(params)?;
-                self.doc
-                    .remove_attribute(node, params.str("name").unwrap_or_default());
-                Ok(obj! {})
             }
             "setAttributesAsText" => {
                 let node = self.element_param(params)?;
@@ -517,27 +479,6 @@ impl DocState {
                     _ => return Err("Can only set value of text nodes".to_owned()),
                 }
                 Ok(obj! {})
-            }
-            "setNodeName" => {
-                let node = self.element_param(params)?;
-                let name = params.str("name").unwrap_or_default().to_ascii_lowercase();
-                let named = name.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c));
-                let up = self.doc.node(node).parent().ok_or("Node has no parent")?;
-                if !named {
-                    return Err("Invalid element name".to_owned());
-                }
-                let attrs = self.doc.element(node).map(|e| e.attrs.clone());
-                let new = self.doc.create_element(name, attrs.unwrap_or_default());
-                let below: Vec<NodeId> = self.doc.children(node).collect();
-                self.doc.insert_before(up, new, node);
-                for child in below {
-                    self.doc.detach(child);
-                    self.doc.append_child(new, child);
-                }
-                self.doc.detach(node);
-                self.told_after(tools, new);
-                Ok(obj! { "nodeId": id_of(new) })
             }
             "getOuterHTML" => {
                 let node = node_param(self, params)?;
@@ -578,33 +519,6 @@ impl DocState {
                 self.doc.detach(node);
                 Ok(obj! {})
             }
-            "moveTo" | "copyTo" => {
-                let mut node = node_param(self, params)?;
-                let to = node_at(self, params.num("targetNodeId").unwrap_or(0.0))?;
-                if what == "moveTo" && (to == node || self.doc.ancestors(to).any(|a| a == node)) {
-                    return Err("Unable to move node into self or descendant".to_owned());
-                }
-                let before = params
-                    .num("insertBeforeNodeId")
-                    .and_then(|id| node_at(self, id).ok())
-                    .filter(|&n| self.doc.node(n).parent() == Some(to));
-                if what == "copyTo" {
-                    node = self.doc.clone_node(node, true);
-                } else {
-                    self.doc.detach(node);
-                }
-                match before.filter(|&b| b != node) {
-                    Some(before) => self.doc.insert_before(to, node, before),
-                    None => self.doc.append_child(to, node),
-                }
-                self.told_after(tools, node);
-                Ok(obj! { "nodeId": id_of(node) })
-            }
-            "focus" => {
-                let node = self.element_param(params)?;
-                self.doc.set_focus(Some(node));
-                Ok(obj! {})
-            }
             "scrollIntoViewIfNeeded" => {
                 let node = node_param(self, params)?;
                 self.scroll_to_inspected(node);
@@ -613,31 +527,6 @@ impl DocState {
             "getBoxModel" => {
                 let node = node_param(self, params)?;
                 self.box_model(node)
-            }
-            "getNodeForLocation" => {
-                let at = lumen_common::geom::Point::new(
-                    params.num("x").unwrap_or(0.0) as f32 + self.viewport.scroll.x,
-                    params.num("y").unwrap_or(0.0) as f32 + self.viewport.scroll.y,
-                );
-                let node = self.hit_test(at).ok_or("No node found at given location")?;
-                tools.push_path(self, node);
-                Ok(obj! { "backendNodeId": id_of(node), "nodeId": id_of(node) })
-            }
-            "querySelector" | "querySelectorAll" => {
-                let scope = node_param(self, params)?;
-                let selector = params.str("selector").unwrap_or_default();
-                let found = self
-                    .services
-                    .style
-                    .select(&self.doc, scope, selector, what == "querySelector")
-                    .map_err(|_| "DOM Error while querying".to_owned())?;
-                for &n in &found {
-                    tools.push_path(self, n);
-                }
-                Ok(match what {
-                    "querySelector" => obj! { "nodeId": found.first().map_or(0, |&n| id_of(n)) },
-                    _ => obj! { "nodeIds": found.into_iter().map(id_of).collect::<Json>() },
-                })
             }
             "performSearch" => {
                 let query = params.str("query").unwrap_or_default().trim().to_owned();

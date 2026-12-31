@@ -26,7 +26,6 @@ type Done = Result<Json, String>;
 
 #[derive(Default)]
 pub(crate) struct Styles {
-    enabled: bool,
     sheets: Vec<Sheet>,
     own: Option<Arc<dyn SheetSource>>,
     /// Texts of constructed sheets.
@@ -128,24 +127,6 @@ fn style_json(id: &str, body: &Range<usize>, decls: &[SourceDecl], text: &str, l
         "range": lines.range(text, body),
         "cssText": &text[body.clone()],
         "cssProperties": declarations(decls, text, lines),
-        "shorthandEntries": Json::Arr(Vec::new()),
-    }
-}
-
-impl Sheet {
-    fn header(&self) -> Json {
-        obj! {
-            "styleSheetId": self.id.as_str(),
-            "frameId": "",
-            "sourceURL": self.url.as_str(),
-            "origin": if self.id.starts_with('t') { "inspector" } else { "regular" },
-            "title": "",
-            "ownerNode": self.owner.map(id_of),
-            "disabled": false,
-            "isInline": self.owner.is_some() && self.id.contains('s'),
-            "isConstructed": self.id.starts_with('c'),
-            "media": self.media.iter().collect::<Json>(),
-        }
     }
 }
 
@@ -572,15 +553,6 @@ impl DocState {
     /// A command of the protocol's `CSS` domain.
     pub(super) fn inspect_css(&mut self, tools: &mut Inspector, what: &str, params: &Json) -> Done {
         match what {
-            "enable" => {
-                tools.styles.enabled = true;
-                self.inspect_sheets(tools);
-                Ok(obj! {})
-            }
-            "disable" => {
-                tools.styles.enabled = false;
-                Ok(obj! {})
-            }
             "getMatchedStylesForNode" => {
                 let node = node_param(self, params)?;
                 if !self.doc.node(node).is_element() {
@@ -616,27 +588,6 @@ impl DocState {
                     "cssKeyframesRules": keyframes,
                 })
             }
-            "getStyleSheetText" => {
-                tools.styles.refresh(self);
-                let i = self.sheet_param(tools, params)?;
-                let text = tools
-                    .styles
-                    .text(self, i)
-                    .ok_or("The text of this style sheet is not available")?;
-                Ok(obj! { "text": &*text.css })
-            }
-            "getStyleSheets" => {
-                tools.styles.refresh(self);
-                let all = tools.styles.sheets.iter().map(Sheet::header);
-                Ok(obj! { "headers": all.collect::<Json>() })
-            }
-            "setStyleSheetText" => {
-                tools.styles.refresh(self);
-                let i = self.sheet_param(tools, params)?;
-                let text = params.str("text").unwrap_or_default();
-                self.set_sheet_text(tools, i, text);
-                Ok(obj! {})
-            }
             "setStyleTexts" => {
                 tools.styles.refresh(self);
                 let edits = params.array("edits");
@@ -647,10 +598,10 @@ impl DocState {
                 }
                 Ok(obj! {})
             }
-            "setRuleSelector" | "setMediaText" | "setKeyframeKey" => {
+            "setRuleSelector" => {
                 tools.styles.refresh(self);
-                let new = params.str("selector").or(params.str("text"));
-                self.edit_sheet(tools, params, params.get("range"), new.unwrap_or_default())?;
+                let new = params.str("selector").unwrap_or_default();
+                self.edit_sheet(tools, params, params.get("range"), new)?;
                 Ok(obj! {})
             }
             "createStyleSheet" => {
@@ -713,7 +664,6 @@ impl DocState {
                 self.flush_layout();
                 Ok(obj! { "fonts": self.used_fonts(node) })
             }
-            "getMediaQueries" => Ok(obj! { "medias": Json::Arr(Vec::new()) }),
             _ => Err(super::unknown("CSS", what)),
         }
     }
@@ -764,9 +714,9 @@ impl DocState {
 
     fn set_sheet_text(&mut self, tools: &mut Inspector, i: usize, css: &str) {
         let sheet = &mut tools.styles.sheets[i];
-        let id = sheet.id.clone();
         let text: Arc<str> = css.into();
-        if let Some(number) = id
+        if let Some(number) = sheet
+            .id
             .strip_prefix(['c', 't'])
             .and_then(|n| n.parse::<u32>().ok())
         {
@@ -791,40 +741,6 @@ impl DocState {
             sheet.parsed = parsed;
             sheet.text = Some(taken(self, &text));
             self.flatten_sheets();
-        }
-        tools.event("CSS.styleSheetChanged", obj! { "styleSheetId": id });
-    }
-
-    /// Tell of sheets that came and went.
-    pub(super) fn inspect_sheets(&mut self, tools: &mut Inspector) {
-        if !tools.styles.enabled {
-            return;
-        }
-        let before: Vec<(String, *const u8)> = (tools.styles.sheets.iter())
-            .map(|s| (s.id.clone(), Arc::as_ptr(&s.parsed).cast()))
-            .collect();
-        tools.styles.refresh(self);
-        let sheets = &tools.styles.sheets;
-        let here = |id: &str| sheets.iter().any(|s| s.id == *id);
-        let gone: Vec<String> = (before.iter())
-            .filter(|(id, _)| !here(id))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let news: Vec<(&str, Json)> = (sheets.iter())
-            .filter_map(|s| match before.iter().find(|(id, _)| *id == s.id) {
-                None => Some(("CSS.styleSheetAdded", obj! { "header": s.header() })),
-                Some((_, p)) if *p != Arc::as_ptr(&s.parsed).cast() => {
-                    let id = obj! { "styleSheetId": s.id.as_str() };
-                    Some(("CSS.styleSheetChanged", id))
-                }
-                Some(_) => None,
-            })
-            .collect();
-        for (method, params) in news {
-            tools.event(method, params);
-        }
-        for id in gone {
-            tools.event("CSS.styleSheetRemoved", obj! { "styleSheetId": id });
         }
     }
 
