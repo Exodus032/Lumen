@@ -1770,6 +1770,7 @@ dependencies = [
  "lumen-net",
  "lumen-page",
  "lumen-paint",
+ "lumen-rtc",
  "lumen-sandbox",
  "lumen-script",
  "lumen-site",

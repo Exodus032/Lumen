@@ -72,6 +72,15 @@ pub fn sites(
         scripts,
         incognito,
         stores,
+        audible: lumen_media::is_audible,
+        helpers: |role| {
+            let helpers = crate::isolate::running()?;
+            match role {
+                lumen_sandbox::Role::Video => Some(Arc::clone(&helpers.video)),
+                lumen_sandbox::Role::Webgl => Some(Arc::clone(&helpers.webgl)),
+                _ => None,
+            }
+        },
         on_wish: Box::new(move |wish| {
             let Some(host) = workers.as_ref().and_then(|workers| workers.host()) else {
                 return;
@@ -89,6 +98,8 @@ pub fn sites(
 #[cfg(windows)]
 pub fn serve(to: lumen_sandbox::channel::Answerer) {
     use lumen_common::prefs::EnginePrefs;
+    use lumen_sandbox::Role;
+    use lumen_sandbox::broker::Broker;
     use lumen_site::engine::{Crew, run};
     use lumen_site::workers::{Served, Wish};
 
@@ -119,99 +130,114 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
         return;
     };
     let local = Arc::new(lumen_net::NetFetcher::new());
-    run(outbox, inbox, local, |settings, fetcher, stores, wish| {
-        let painter = Arc::new(lumen_paint::Painter::new());
-        let text = Arc::new(lumen_text::LumenTextSystem::new());
-        let media = Arc::new(lumen_media::MediaEngine::new());
-        let prefs = Arc::new(EnginePrefs::new(settings.prefs));
-        let script = settings.scripts.then(|| {
-            let engine = lumen_script::ScriptEngine::new()
-                .with_build(stores.build)
-                .with_service_worker_file(stores.workers)
-                .with_code_cache_dir(stores.code)
-                .with_storage_dir(stores.storage)
-                .with_permissions(stores.permissions)
-                .with_devices(stores.devices);
-            Arc::new(engine)
-        });
-        let fetcher = match &script {
-            Some(engine) => {
-                let workers = engine.service_workers();
-                workers.set_host(Arc::new(Wishes(wish)));
-                // (The browser asks the workers about documents.)
-                Arc::new(lumen_script::ServiceWorkerFetcher::for_parts(
-                    fetcher, workers,
-                ))
+    run(
+        outbox,
+        inbox,
+        local,
+        |settings, fetcher, stores, wish, lender| {
+            if settings.audible {
+                lumen_media::enable_sound();
             }
-            None => fetcher,
-        };
-        let services = EngineServices {
-            fetcher,
-            html: Arc::new(lumen_html::Html5everParser::new()),
-            style: Arc::new(lumen_css::CssEngine::new()),
-            text: text.clone(),
-            layout: Arc::new(lumen_layout::TaffyLayout::new()),
-            display: painter.clone(),
-            // (This process has as few rights as the decoders' own.)
-            images: Arc::new(lumen_paint::ImageCodec::new()),
-            script: script.clone().map(|e| e as _),
-            media: media.clone(),
-            canvas: Arc::new(lumen_paint::PaintCanvas::new()),
-            visited: Arc::new(Unknown),
-            prefs: Arc::clone(&prefs),
-        };
-        let (clearing, finishing) = (script.clone(), script.clone());
-        let workers = script.map(|script| script.service_workers());
-        let (serving, waiting, with) = (workers.clone(), workers, services.clone());
-        Crew {
-            clear: Box::new(move |origins| match (&clearing, origins) {
-                (Some(script), Some(origins)) => script.clear_site_data_of(&origins),
-                (Some(script), None) => script.clear_site_data(),
-                (None, _) => {}
-            }),
-            pdf: {
-                let (painter, text) = (Arc::clone(&painter), Arc::clone(&text));
-                Box::new(move |mut job| {
-                    let font = crate::chrome::Fonts::default().small;
-                    job.marks = crate::preview::marks(&job, &*text, &font);
-                    let file = crate::pdf_out::write(&job, Vec::new(), &*painter, &*text, |_| {});
-                    file.unwrap_or_default()
-                })
-            },
-            finish: Box::new(move || {
-                if let Some(script) = &finishing {
-                    script.flush_storage();
+            // (The card needs a driver, and that more rights than there are here.)
+            let helper = |role| Broker::lent(role, Arc::clone(&lender));
+            lumen_media::remote::isolate_card(helper(Role::Video));
+            lumen_gpu::isolate(helper(Role::Webgl));
+            fetcher.set_rtc(|net| Box::new(lumen_rtc::Rtc::over(net)));
+            let fetcher: Arc<dyn Fetcher> = fetcher;
+            let painter = Arc::new(lumen_paint::Painter::new());
+            let text = Arc::new(lumen_text::LumenTextSystem::new());
+            let media = Arc::new(lumen_media::MediaEngine::new());
+            let prefs = Arc::new(EnginePrefs::new(settings.prefs));
+            let script = settings.scripts.then(|| {
+                let engine = lumen_script::ScriptEngine::new()
+                    .with_build(stores.build)
+                    .with_service_worker_file(stores.workers)
+                    .with_code_cache_dir(stores.code)
+                    .with_storage_dir(stores.storage)
+                    .with_permissions(stores.permissions)
+                    .with_devices(stores.devices);
+                Arc::new(engine)
+            });
+            let fetcher = match &script {
+                Some(engine) => {
+                    let workers = engine.service_workers();
+                    workers.set_host(Arc::new(Wishes(wish)));
+                    // (The browser asks the workers about documents.)
+                    Arc::new(lumen_script::ServiceWorkerFetcher::for_parts(
+                        fetcher, workers,
+                    ))
                 }
-            }),
-            serve: Arc::new(move |request| {
-                let Some(workers) = &serving else {
-                    return Served::Passes;
-                };
-                match workers.document(request, &with) {
-                    Ok(None) => Served::Passes,
-                    Err(error) => Served::Fails(error),
-                    Ok(Some(answer)) => {
-                        let head = lumen_common::net::ResponseHead {
-                            url: answer.url,
-                            status: answer.status,
-                            headers: answer.headers,
-                            tainting: answer.tainting,
-                        };
-                        Served::Answer(head, lumen_site::fetch::Bytes(answer.body))
+                None => fetcher,
+            };
+            let services = EngineServices {
+                fetcher,
+                html: Arc::new(lumen_html::Html5everParser::new()),
+                style: Arc::new(lumen_css::CssEngine::new()),
+                text: text.clone(),
+                layout: Arc::new(lumen_layout::TaffyLayout::new()),
+                display: painter.clone(),
+                // (This process has as few rights as the decoders' own.)
+                images: Arc::new(lumen_paint::ImageCodec::new()),
+                script: script.clone().map(|e| e as _),
+                media: media.clone(),
+                canvas: Arc::new(lumen_paint::PaintCanvas::new()),
+                visited: Arc::new(Unknown),
+                prefs: Arc::clone(&prefs),
+            };
+            let (clearing, finishing) = (script.clone(), script.clone());
+            let workers = script.map(|script| script.service_workers());
+            let (serving, waiting, with) = (workers.clone(), workers, services.clone());
+            Crew {
+                clear: Box::new(move |origins| match (&clearing, origins) {
+                    (Some(script), Some(origins)) => script.clear_site_data_of(&origins),
+                    (Some(script), None) => script.clear_site_data(),
+                    (None, _) => {}
+                }),
+                pdf: {
+                    let (painter, text) = (Arc::clone(&painter), Arc::clone(&text));
+                    Box::new(move |mut job| {
+                        let font = crate::chrome::Fonts::default().small;
+                        job.marks = crate::preview::marks(&job, &*text, &font);
+                        let file =
+                            crate::pdf_out::write(&job, Vec::new(), &*painter, &*text, |_| {});
+                        file.unwrap_or_default()
+                    })
+                },
+                finish: Box::new(move || {
+                    if let Some(script) = &finishing {
+                        script.flush_storage();
                     }
-                }
-            }),
-            window_opened: Box::new(move |request, tab, url| {
-                if let Some(workers) = &waiting {
-                    workers.window_opened(request, tab, url);
-                }
-            }),
-            spawner: Arc::new(lumen_page::PageSpawner::new(services.clone())),
-            services,
-            rasterizer: painter,
-            text,
-            prefs,
-            on_video: Box::new(move |waker| media.set_frame_waker(waker)),
-        }
-    });
+                }),
+                serve: Arc::new(move |request| {
+                    let Some(workers) = &serving else {
+                        return Served::Passes;
+                    };
+                    match workers.document(request, &with) {
+                        Ok(None) => Served::Passes,
+                        Err(error) => Served::Fails(error),
+                        Ok(Some(answer)) => {
+                            let head = lumen_common::net::ResponseHead {
+                                url: answer.url,
+                                status: answer.status,
+                                headers: answer.headers,
+                                tainting: answer.tainting,
+                            };
+                            Served::Answer(head, lumen_site::fetch::Bytes(answer.body))
+                        }
+                    }
+                }),
+                window_opened: Box::new(move |request, tab, url| {
+                    if let Some(workers) = &waiting {
+                        workers.window_opened(request, tab, url);
+                    }
+                }),
+                spawner: Arc::new(lumen_page::PageSpawner::new(services.clone())),
+                services,
+                rasterizer: painter,
+                text,
+                prefs,
+                on_video: Box::new(move |waker| media.set_frame_waker(waker)),
+            }
+        },
+    );
 }

@@ -137,6 +137,10 @@ impl Partner {
         Ok((Partner { helper }, Outbox::new(tx)?, Inbox(rx)))
     }
 
+    pub(crate) fn process(&self) -> &std::os::windows::io::OwnedHandle {
+        &self.helper.process.process
+    }
+
     pub fn id(&self) -> u32 {
         self.helper.process.id()
     }

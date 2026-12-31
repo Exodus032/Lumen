@@ -7,13 +7,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use lumen_common::csp::{Csp, ViolationText};
 use lumen_common::net::*;
+use lumen_common::rtc::{Net, RtcService};
 use lumen_common::{Error, Result, Url};
 
+use crate::calls::{Call, Calls, Line, RemoteNet, Said};
 use crate::choice;
 use crate::guard::{self, Site};
 use crate::keep::{Got, Want};
@@ -99,6 +101,11 @@ pub enum Ask {
         id: u64,
         want: Want,
     },
+    /// See [`crate::calls`].
+    Call {
+        id: u64,
+        call: Call,
+    },
 }
 choice!(Ask {
     0 => Fetch { id, request },
@@ -110,6 +117,7 @@ choice!(Ask {
     6 => SocketSay { id, command },
     7 => Events { id, url, with_credentials, client },
     8 => Want { id, want },
+    9 => Call { id, call },
 });
 
 /// The browser → a site's process.
@@ -146,6 +154,10 @@ pub enum Tell {
         id: u64,
         got: Got,
     },
+    Call {
+        id: u64,
+        said: Said,
+    },
     /// The connection is over; nothing more comes.
     Closed {
         id: u64,
@@ -160,6 +172,7 @@ choice!(Tell {
     5 => ServerEvent { id, event },
     6 => Closed { id },
     7 => Got { id, got },
+    8 => Call { id, said },
 });
 
 /// Sends to the other process; `false` when it is gone.
@@ -188,9 +201,12 @@ pub struct RemoteFetcher {
     send: Send<Ask>,
     waiting: Mutex<HashMap<u64, Waiting>>,
     timings: Mutex<VecDeque<(Url, FetchTiming)>>,
+    /// For connections between browsers.
+    net: Arc<RemoteNet>,
+    rtc: OnceLock<Box<dyn RtcService>>,
 }
 
-fn next_id() -> u64 {
+pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -204,10 +220,18 @@ impl RemoteFetcher {
         Arc::new(RemoteFetcher {
             site,
             local,
+            net: RemoteNet::new(Arc::clone(&send)),
             send,
             waiting: Mutex::default(),
             timings: Mutex::default(),
+            rtc: OnceLock::new(),
         })
+    }
+
+    /// `make` builds what connects to other browsers over the browser's
+    /// network.
+    pub fn set_rtc(&self, make: impl FnOnce(Arc<dyn Net>) -> Box<dyn RtcService>) {
+        let _ = self.rtc.set(make(Arc::new(Line(Arc::clone(&self.net)))));
     }
 
     /// An answer of the browser.
@@ -220,6 +244,7 @@ impl RemoteFetcher {
             | Tell::SocketEvent { id, .. }
             | Tell::ServerEvent { id, .. }
             | Tell::Got { id, .. }
+            | Tell::Call { id, .. }
             | Tell::Closed { id } => *id,
         };
         let tell = match tell {
@@ -230,6 +255,7 @@ impl RemoteFetcher {
                 }
                 return;
             }
+            Tell::Call { said, .. } => return self.net.told(id, said),
             tell => tell,
         };
         let mut waiting = lock(&self.waiting);
@@ -300,6 +326,7 @@ impl RemoteFetcher {
     pub fn over(&self) {
         let waiting = std::mem::take(&mut *lock(&self.waiting));
         drop(waiting);
+        self.net.over();
     }
 
     /// Ask for `request` and hand the head and the parts to `head` and
@@ -447,6 +474,10 @@ impl Fetcher for RemoteFetcher {
         )
     }
 
+    fn rtc(&self) -> Option<&dyn RtcService> {
+        self.rtc.get().map(|rtc| &**rtc)
+    }
+
     fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
         self.local.register_blob(url, content_type, bytes);
     }
@@ -561,7 +592,7 @@ impl RemoteFetcher {
 
 /// How far a body may go.
 #[derive(Default)]
-struct Flow {
+pub(crate) struct Flow {
     state: Mutex<FlowState>,
     room: Condvar,
 }
@@ -575,7 +606,7 @@ struct FlowState {
 
 impl Flow {
     /// Wait for room for `bytes`; `false`: nobody wants them.
-    fn take(&self, bytes: usize) -> bool {
+    pub fn take(&self, bytes: usize) -> bool {
         let mut state = lock(&self.state);
         while state.bytes >= WINDOW && !state.stopped {
             state = (self.room.wait(state)).unwrap_or_else(PoisonError::into_inner);
@@ -584,13 +615,27 @@ impl Flow {
         !state.stopped
     }
 
-    fn taken(&self, bytes: usize) {
+    /// Whether there is room for `bytes` that may as well be lost.
+    pub fn try_take(&self, bytes: usize) -> bool {
+        let mut state = lock(&self.state);
+        let room = state.bytes < 4 * WINDOW && !state.stopped;
+        if room {
+            state.bytes += bytes;
+        }
+        room
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        lock(&self.state).stopped
+    }
+
+    pub fn taken(&self, bytes: usize) {
         let mut state = lock(&self.state);
         state.bytes = state.bytes.saturating_sub(bytes);
         self.room.notify_all();
     }
 
-    fn stop(&self) {
+    pub fn stop(&self) {
         lock(&self.state).stopped = true;
         self.room.notify_all();
     }
@@ -642,11 +687,14 @@ pub struct Network {
     fetcher: Arc<dyn Fetcher>,
     send: Send<Tell>,
     work: Arc<Mutex<Work>>,
+    calls: Calls,
 }
 
 impl Network {
     pub fn new(site: Site, tops: Tops, fetcher: Arc<dyn Fetcher>, send: Send<Tell>) -> Network {
+        let net = fetcher.rtc().and_then(|rtc| rtc.net());
         Network {
+            calls: Calls::new(net, Arc::clone(&send)),
             site,
             tops,
             fetcher,
@@ -682,6 +730,11 @@ impl Network {
         asked.redirect = Redirect::Manual;
         asked.divert = None;
         Some(Box::new(asked))
+    }
+
+    /// The process is gone: its connections to other browsers end.
+    pub fn hang_up(&self) {
+        self.calls.over();
     }
 
     pub fn fetcher(&self) -> Arc<dyn Fetcher> {
@@ -779,6 +832,7 @@ impl Network {
                 with_credentials,
                 client,
             } => self.events(id, url, with_credentials, client),
+            Ask::Call { id, call } => self.calls.called(id, call),
             // (For the keeper: `Process::asked`.)
             Ask::Want { .. } => {}
         }

@@ -16,6 +16,8 @@ use lumen_common::Url;
 use lumen_common::disk::{self, Disk, Entry, Own, Stores, fnv64};
 use lumen_common::permissions::*;
 use lumen_common::spelling::{self, Spelling};
+use lumen_sandbox::Role;
+use lumen_sandbox::broker::Lender;
 
 use crate::fetch::{Bytes, RemoteFetcher};
 use crate::guard::{Site, speaks_for};
@@ -56,6 +58,12 @@ pub enum Want {
     Formats(String),
     /// Open a camera or microphone.
     Capture(CaptureRequest),
+    /// A conversation with a helper process.
+    Converse(Role),
+    /// Memory of so many bytes for it, …
+    Memory(u64, usize),
+    /// … and its end.
+    HangUp(u64),
     Clipboard,
     /// Its files are named after this origin too.
     Know(String),
@@ -104,6 +112,9 @@ choice!(Want {
     16 => WatchDevices,
     17 => Formats(a),
     18 => Capture(a),
+    19 => Converse(a),
+    20 => Memory(a, b),
+    21 => HangUp(a),
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +125,10 @@ pub enum Got {
     Devices(Vec<MediaDevice>),
     Formats(Vec<CameraFormat>),
     Tap(Tap),
+    /// The conversation's number, and the names of its pipes.
+    Pipes(u64, u64, u64),
+    /// The name of the memory here, and in the helper.
+    Memory(u64, u64),
     Text(Option<String>),
     Bytes(Bytes),
     Files(Vec<FileEntry>),
@@ -139,6 +154,8 @@ choice!(Got {
     11 => Words(a),
     12 => Formats(a),
     13 => Tap(a),
+    14 => Pipes(a, b, c),
+    15 => Memory(a, b),
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +169,14 @@ record!(FileEntry {
     name,
     len,
     modified
+});
+plain!(Role {
+    Pictures,
+    Media,
+    Video,
+    Webgl,
+    Pdf,
+    Site
 });
 plain!(PermissionState {
     Granted,
@@ -337,6 +362,26 @@ impl DeviceServices for Remote {
             _ => done(None),
         };
         self.0.want(Want::Clipboard, Box::new(then));
+    }
+}
+
+impl Lender for Remote {
+    fn converse(&self, role: Role) -> Option<(u64, [u64; 2])> {
+        match self.0.get(Want::Converse(role)) {
+            Got::Pipes(number, rx, tx) => Some((number, [rx, tx])),
+            _ => None,
+        }
+    }
+
+    fn memory(&self, number: u64, len: usize) -> Option<(u64, u64)> {
+        match self.0.get(Want::Memory(number, len)) {
+            Got::Memory(here, there) => Some((here, there)),
+            _ => None,
+        }
+    }
+
+    fn close(&self, number: u64) {
+        self.0.want(Want::HangUp(number), Box::new(drop));
     }
 }
 
@@ -788,6 +833,9 @@ impl Shelves {
             | Want::WatchDevices
             | Want::Formats(_)
             | Want::Capture(_)
+            | Want::Converse(_)
+            | Want::Memory(..)
+            | Want::HangUp(_)
             | Want::Clipboard
             | Want::Misspelled(_)
             | Want::Meant(_)

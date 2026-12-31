@@ -15,9 +15,11 @@ use lumen_common::text::TextSystem;
 use lumen_common::web_storage::SessionStorage;
 use lumen_common::{EngineServices, Url};
 use lumen_page::abroad::{self, Abroad, Word};
+use lumen_sandbox::broker::Lender;
 use lumen_sandbox::partner::{Inbox, Outbox};
 
 use crate::fetch::{Bytes, RemoteFetcher, Send};
+use crate::film::Reels;
 use crate::frames::NUMBERS;
 use crate::keep::{self, Remote};
 use crate::live::{Hold, Taps};
@@ -96,6 +98,7 @@ pub const PRINTED: u64 = 1 << 62;
 /// What all sinks of a process share.
 struct Own {
     taps: Arc<Taps>,
+    reels: Arc<Reels>,
     /// The session storage of the window that opens next.
     copied: Mutex<Option<SessionStorage>>,
     /// Documents on their way to paper, by the numbers of their pages.
@@ -153,13 +156,10 @@ impl EventSink for Sink {
                 let commands = window.attach(sink);
                 lock(&self.engines).insert(opened.0, commands);
             }
-            // (No window of another process shows its video yet.)
-            EngineEvent::PictureInPicture(Some(_)) => {
-                let engine = lock(&self.engines).get(&tab.0).cloned();
-                if let Some(engine) = engine {
-                    let news = PictureInPictureNews::Refused;
-                    let _ = engine.send(EngineCommand::PictureInPicture(news));
-                }
+            EngineEvent::PictureInPicture(Some(video)) => {
+                let (tab, size) = (tab.0, video.size);
+                send(FromSite::Pictured { tab, size });
+                self.own.reels.show(tab, video.surface);
             }
             EngineEvent::CopiedSession(storage) => {
                 *lock(&self.own.copied) = Some(storage);
@@ -173,6 +173,12 @@ impl EventSink for Sink {
             event if crosses(&event) => {
                 if matches!(event, EngineEvent::Exited) {
                     lock(&self.engines).remove(&tab.0);
+                }
+                if matches!(
+                    event,
+                    EngineEvent::Exited | EngineEvent::PictureInPicture(None)
+                ) {
+                    self.own.reels.end(tab.0);
                 }
                 send(FromSite::Event { tab: tab.0, event });
             }
@@ -210,7 +216,7 @@ pub fn run(
     outbox: Outbox,
     inbox: Inbox,
     local: Arc<dyn Fetcher>,
-    make: impl FnOnce(&Settings, Arc<dyn Fetcher>, Stores, OnWish) -> Crew,
+    make: impl FnOnce(&Settings, Arc<RemoteFetcher>, Stores, OnWish, Arc<dyn Lender>) -> Crew,
 ) {
     let origins = Arc::new(Origins::new(false));
     let mut next = {
@@ -252,6 +258,13 @@ pub fn run(
             }));
         });
     }
+    {
+        let send = Arc::clone(&send);
+        lumen_common::rtc::listen(move |tab, on| {
+            let tab = tab.0;
+            send(FromSite::Hold(Hold::Connected { tab, on }));
+        });
+    }
     // Answers are read here, whatever the engines and the thread that serves
     // them wait for.
     let (to, messages) = channel();
@@ -291,6 +304,7 @@ pub fn run(
         }));
     }
     lumen_common::permissions::number_from(u64::from(settings.first >> NUMBERS) << 32);
+    let lender: Arc<dyn Lender> = Arc::clone(&remote) as _;
     let stores = keep::stores(remote, settings.incognito, settings.kept);
     let permissions = Arc::clone(&stores.permissions);
     let wish = {
@@ -299,7 +313,7 @@ pub fn run(
             send(FromSite::Wish(wish));
         })
     };
-    let crew = make(&settings, Arc::clone(&fetcher) as _, stores, wish);
+    let crew = make(&settings, Arc::clone(&fetcher), stores, wish, lender);
     let painter = {
         let send = Arc::clone(&send);
         let news = Arc::new(move |news| send(FromSite::Paint(news)));
@@ -308,8 +322,15 @@ pub fn run(
             Err(_) => return,
         }
     };
-    let moved = painter.clone();
-    (crew.on_video)(Arc::new(move || moved.moved()));
+    let reels = {
+        let send = Arc::clone(&send);
+        Reels::new(Arc::new(move |shot| send(FromSite::Shot(shot))))
+    };
+    let (moved, shown) = (painter.clone(), Arc::clone(&reels));
+    (crew.on_video)(Arc::new(move || {
+        moved.moved();
+        shown.moved();
+    }));
     let engines = Engines::default();
     let sink = Arc::new(Sink {
         send,
@@ -317,6 +338,7 @@ pub fn run(
         engines: Arc::clone(&engines),
         own: Arc::new(Own {
             taps,
+            reels: Arc::clone(&reels),
             copied: Mutex::default(),
             printed: Mutex::default(),
             asleep: Mutex::default(),
@@ -391,6 +413,7 @@ pub fn run(
                 lock(&engines).insert(tab, commands);
             }
             ToSite::Forsake(token) => drop(lock(&sink.own.asleep).remove(&token)),
+            ToSite::Reel { tab, reel } => reels.told(tab, reel),
             ToSite::Word(word) => abroad::hear(word),
             ToSite::Site(event) => permissions.tell(&event),
             ToSite::Clear(origins) => (crew.clear)(origins.map(|o| o.into_iter().collect())),

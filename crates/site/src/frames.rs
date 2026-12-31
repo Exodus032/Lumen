@@ -1400,6 +1400,7 @@ impl Tenant for Nest {
             | EngineEvent::DisplayCapture(_)
             | EngineEvent::HistoryTraverse(_)
             | EngineEvent::EvalResult(_) => route.emit(event),
+            EngineEvent::PictureInPicture(_) => route.pictures(Some(self.frame), event),
             EngineEvent::Exited => {
                 let seat = lock(&self.state).seat.take();
                 if let Some(seat) = seat {

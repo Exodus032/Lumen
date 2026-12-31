@@ -26,6 +26,8 @@ use lumen_common::web_storage::{SessionStorage, Step};
 use lumen_common::{Error, Origin, Result, Url};
 use lumen_page::abroad::Window;
 use lumen_page::elsewhere::{Arrived, DocumentRequest};
+use lumen_sandbox::Role;
+use lumen_sandbox::broker::Broker;
 
 use crate::fetch::{Violations, violations};
 use crate::frames::{self, Inlays, NUMBERS, Nest, Windows};
@@ -159,6 +161,10 @@ pub struct Parts {
     pub scripts: bool,
     pub incognito: bool,
     pub stores: Option<Stores>,
+    /// Whether pages may be heard.
+    pub audible: fn() -> bool,
+    /// The helpers that pages may use: those for the graphics card.
+    pub helpers: fn(Role) -> Option<Arc<Broker>>,
     /// Service workers have a wish ([`Wish::Focus`]: for the tab). What comes
     /// of [`Wish::Open`] is told to [`TabSpawner::worker_window`].
     pub on_wish: Box<dyn Fn(Wish) + Send + Sync>,
@@ -244,6 +250,10 @@ impl Sites {
         self.stores.as_ref()
     }
 
+    pub(crate) fn helper(&self, role: Role) -> Option<Arc<Broker>> {
+        matches!(role, Role::Video | Role::Webgl).then(|| (self.parts.helpers)(role))?
+    }
+
     pub(crate) fn wish(&self, from: &Arc<Process>, wish: Wish) {
         let wish = match wish {
             Wish::Open(request, url) => {
@@ -266,6 +276,7 @@ impl Sites {
         Settings {
             prefs: self.parts.prefs.get(),
             scripts: self.parts.scripts,
+            audible: (self.parts.audible)(),
             incognito: self.parts.incognito,
             kept: Kept::of(self.stores.as_ref()),
             site: site.clone(),
@@ -535,6 +546,8 @@ struct State {
     passes: u8,
     /// The frame of another process whose script the user is asked about.
     slow: Option<u32>,
+    /// The one whose video has a window of its own.
+    pictured: Option<u32>,
     /// How far the page is scrolled.
     scroll: Point,
     /// Automation has asked a frame in it so often.
@@ -685,6 +698,30 @@ impl Route {
         self.emit(EngineEvent::Unresponsive(slow));
     }
 
+    /// The page, or a frame of another process in it, has a window for a
+    /// video, or gives it back. Whoever had it before hears of it.
+    pub(crate) fn pictures(&self, frame: Option<u32>, event: EngineEvent) {
+        let shows = matches!(event, EngineEvent::PictureInPicture(Some(_)));
+        let mut state = lock(&self.state);
+        if !shows && state.pictured != frame {
+            return;
+        }
+        let before = std::mem::replace(&mut state.pictured, frame.filter(|_| shows));
+        let closed = EngineCommand::PictureInPicture(PictureInPictureNews::Closed { pause: false });
+        if shows && before != frame {
+            match before {
+                None => state.seat.command(closed),
+                Some(before) => {
+                    drop(state);
+                    if let Some(nest) = frames::nest(&self.sites, before) {
+                        nest.command(closed);
+                    }
+                }
+            }
+        }
+        self.emit(event);
+    }
+
     pub(crate) fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
     }
@@ -744,6 +781,23 @@ impl Route {
         if let Some(nest) = self.for_frame(&command) {
             nest.command(command);
             return true;
+        }
+        if let EngineCommand::PictureInPicture(news) = &command {
+            let frame = {
+                let mut state = lock(&self.state);
+                let over = matches!(
+                    news,
+                    PictureInPictureNews::Closed { .. } | PictureInPictureNews::Refused
+                );
+                match over {
+                    true => state.pictured.take(),
+                    false => state.pictured,
+                }
+            };
+            if let Some(nest) = frame.and_then(|frame| frames::nest(&self.sites, frame)) {
+                nest.command(command);
+                return true;
+            }
         }
         if command == EngineCommand::GiveUp {
             let frame = lock(&self.state).slow.take();
@@ -1384,7 +1438,10 @@ impl Tenant for Route {
             return;
         }
         if self.has(from, engine) {
-            return Route::event(self, event);
+            return match event {
+                EngineEvent::PictureInPicture(_) => self.pictures(None, event),
+                event => Route::event(self, event),
+            };
         }
         // Of one that leaves: its last words, and that it is gone.
         match event {

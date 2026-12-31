@@ -81,11 +81,19 @@ pub struct Decoders {
     pub pdf: Arc<Broker>,
 }
 
+#[cfg(windows)]
+static DECODERS: OnceLock<Decoders> = OnceLock::new();
+
+/// Those there are, if helpers are used.
+#[cfg(windows)]
+pub fn running() -> Option<&'static Decoders> {
+    DECODERS.get()
+}
+
 /// From now on `program` (Lumen itself) decodes, in helpers. No process
 /// starts before there is something to do.
 #[cfg(windows)]
 pub fn start(program: PathBuf) -> &'static Decoders {
-    static DECODERS: OnceLock<Decoders> = OnceLock::new();
     DECODERS.get_or_init(|| {
         let fallback = if forced() {
             Fallback::Never

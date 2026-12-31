@@ -8,7 +8,9 @@
 //!
 //! - [`guard`]: what a site may have.
 //! - [`fetch`]: the network.
+//! - [`film`]: videos in windows of their own.
 //! - [`paint`]: the pixels.
+//! - [`calls`]: the network of WebRTC.
 //! - [`engine`]: the life of a site's process; [`process`] is the browser's
 //!   end of it.
 //! - [`sites`]: which process a tab is in.
@@ -19,8 +21,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod calls;
 pub mod engine;
 pub mod fetch;
+pub mod film;
 pub mod frames;
 pub mod guard;
 pub mod keep;
