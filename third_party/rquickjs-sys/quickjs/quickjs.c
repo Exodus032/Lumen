@@ -6562,12 +6562,6 @@ static no_inline JSShape *js_new_shape2(JSContext *ctx, JSObject *proto,
     return sh;
 }
 
-static JSShape *js_new_shape(JSContext *ctx, JSObject *proto)
-{
-    return js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE,
-                         JS_PROP_INITIAL_SIZE);
-}
-
 static JSObject *object_or_null(JSValueConst val)
 {
     if (JS_TAG_OBJECT == JS_VALUE_GET_TAG(val))
