@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use crate::dom::NodeId;
 use crate::geom::{EdgeSizes, Edges, Point, Rect, Size};
 use crate::image::{DecodedImage, ImageRef};
-use crate::layout::{LayoutTree, PositionedGlyph};
+use crate::layout::{GeometryTables, LayoutTree, PositionedGlyph};
 use crate::media::VideoSurfaceRef;
 use crate::style::{
     AppliedDecoration, BorderStyle, Color, DecorationThickness, FilterOp, GradientLayer,
@@ -813,15 +813,16 @@ pub trait DisplayListBuilder: Send + Sync {
     /// less). Equals what [`Self::build`] would return for `tree`; `None`
     /// when it cannot — the caller builds fully. Phase 4 (PLAN.md §10.6):
     /// typing on Wikipedia rebuilt all ≈ 9,800 items per key (6–8 ms). The
-    /// default never patches.
+    /// default never patches. `geometry`: of `tree`.
     fn patch(
         &self,
         tree: &LayoutTree,
+        geometry: &GeometryTables,
         list: &DisplayList,
         roots: &[NodeId],
         repainted: &[Repaint],
     ) -> Option<DisplayList> {
-        let _ = (tree, list, roots, repainted);
+        let _ = (tree, geometry, list, roots, repainted);
         None
     }
 }
@@ -896,7 +897,9 @@ pub trait Rasterizer: Send + Sync {
     /// Draw the parts `regions` (device pixels) of the page that `page` puts
     /// into the window, one frame of many in which `moving` changes: what
     /// stands still between may be kept as pictures. The pixels are those of
-    /// [`Self::rasterize`], but for rounding.
+    /// [`Self::rasterize`], but for rounding. Returns what else was drawn:
+    /// where the page shows a change in `regions` through a
+    /// `backdrop-filter`.
     fn rasterize_moving(
         &self,
         list: &DisplayList,
@@ -905,11 +908,17 @@ pub trait Rasterizer: Send + Sync {
         page: &RasterParams,
         regions: &[Rect],
         moving: &Moving<'_>,
-    ) {
+    ) -> Vec<Rect> {
         let _ = moving;
+        let filters = |i: &DisplayItem| matches!(i, DisplayItem::BackdropFilter { .. });
+        if list.items.iter().any(filters) {
+            self.rasterize(list, text, target, page);
+            return vec![page.dest];
+        }
         for &dest in regions {
             self.rasterize(list, text, target, &page.part(dest));
         }
+        Vec::new()
     }
 
     /// No page moves any more: let the pictures kept for that go.
@@ -927,4 +936,7 @@ pub struct Moving<'a> {
     pub items: &'a [u32],
     /// Those of them that are others than at the last call.
     pub now: &'a [u32],
+    /// Where, in device pixels, with the number of the first item that draws
+    /// something else there.
+    pub areas: &'a [(u32, Rect)],
 }

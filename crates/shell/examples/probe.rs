@@ -216,12 +216,13 @@ impl DisplayListBuilder for TDisplay {
     fn patch(
         &self,
         tr: &LayoutTree,
+        geometry: &lumen_common::layout::GeometryTables,
         list: &DisplayList,
         roots: &[NodeId],
         repainted: &[lumen_common::display::Repaint],
     ) -> Option<DisplayList> {
         let t = Instant::now();
-        let r = self.0.patch(tr, list, roots, repainted);
+        let r = self.0.patch(tr, geometry, list, roots, repainted);
         self.1.add(
             if r.is_some() {
                 "display_patch"

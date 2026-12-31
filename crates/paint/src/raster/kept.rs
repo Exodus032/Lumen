@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::display::Moving;
 
+use super::glass::{self, Glass};
 use super::*;
 
 /// A run is drawn so often before its picture is made.
@@ -68,6 +69,12 @@ pub(crate) struct Kept {
     moving: Vec<u32>,
     steps: Vec<Step>,
     runs: Vec<Run>,
+    /// See [`glass::find`].
+    pub(super) backdrops: Vec<glass::Backdrop>,
+    pub(super) layers: Vec<(usize, bool)>,
+    pub(super) glass: Vec<Glass>,
+    /// To draw what lies below them.
+    pub(super) sheet: Vec<u8>,
 }
 
 /// A run of items and its picture.
@@ -324,7 +331,13 @@ impl Kept {
 
     fn bytes(&self) -> usize {
         let pictures = self.runs.iter().filter_map(|r| r.picture.as_ref());
-        pictures.map(|p| p.pixels.len()).sum()
+        pictures.map(|p| p.pixels.len()).sum::<usize>()
+            + self.glass.iter().map(Glass::bytes).sum::<usize>()
+    }
+
+    /// The last glass that all of `area` shows.
+    pub(super) fn covering(&self, area: IRect) -> Option<usize> {
+        self.glass.iter().filter_map(|g| g.covers(area)).max()
     }
 
     /// Every run of the steps, known or new.
@@ -514,21 +527,43 @@ pub(crate) fn rasterize_moving(
     page: &RasterParams,
     regions: &[Rect],
     moving: &Moving<'_>,
-) {
+) -> Vec<Rect> {
     scratch.vectors.start(true);
     let mut kept = std::mem::take(&mut scratch.kept);
     prepare(&mut kept, list, page, moving);
-    if let Some((within, _)) = destination(target, page) {
+    let mut more = Vec::new();
+    if let Some((within, window)) = destination(target, page) {
         make_pictures(&mut kept, scratch, list, text, page, within);
+        let areas = regions.iter().filter_map(|&dest| {
+            let params = RasterParams { dest, ..*page };
+            Some(destination(target, &params)?.0)
+        });
+        let whole = glass::Page {
+            list,
+            text,
+            params: page,
+            within,
+            window,
+        };
+        let areas: Vec<IRect> = areas.collect();
+        more = glass::look_through(&mut kept, scratch, whole, &areas, moving);
     }
-    for &dest in regions {
+    let more: Vec<Rect> = more
+        .iter()
+        .map(|r| {
+            let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+            Rect::new(r.x0 as f32, r.y0 as f32, w as f32, h as f32)
+        })
+        .collect();
+    for &dest in regions.iter().chain(&more) {
         let params = RasterParams { dest, ..*page };
         draw(scratch, list, text, target, &params, page, Some(&kept));
     }
     scratch.kept = kept;
+    more
 }
 
-const NOWHERE: IRect = IRect {
+pub(super) const NOWHERE: IRect = IRect {
     x0: 0,
     y0: 0,
     x1: 0,
@@ -558,6 +593,17 @@ fn prepare(kept: &mut Kept, list: &DisplayList, page: &RasterParams, moving: &Mo
             })
         });
         kept.add_runs();
+        (kept.backdrops, kept.layers) = glass::find(&list.items);
+    } else if moving.now.iter().any(|&n| {
+        let item = &list.items[n as usize];
+        matches!(
+            item,
+            DisplayItem::BackdropFilter { .. } | DisplayItem::PushFilter { .. }
+        ) || kept.backdrops.iter().any(|b| b.is(n))
+            || kept.layers.iter().any(|l| l.0 == n as usize)
+    }) {
+        // (An item may be of another kind now.)
+        (kept.backdrops, kept.layers) = glass::find(&list.items);
     }
     // What is inside a clip that moves is cut elsewhere.
     let items = &list.items;
@@ -676,16 +722,24 @@ fn run_pixels(
     Some(pixels)
 }
 
-impl Ctx<'_> {
-    /// Draw `items`, of which all before `hidden` do not show, with the
-    /// pictures there are.
-    pub(super) fn draw_steps(&mut self, items: &[DisplayItem], kept: &Kept, hidden: usize) {
+impl<'a> Ctx<'a> {
+    /// Draw `items` up to `end`, of which all before `hidden` do not show,
+    /// with the pictures there are.
+    pub(super) fn draw_steps(
+        &mut self,
+        items: &'a [DisplayItem],
+        end: usize,
+        kept: &'a Kept,
+        hidden: usize,
+    ) {
+        self.glass = (items, &kept.glass);
         let mut done = 0;
         for (at, step) in kept.steps.iter().enumerate() {
             if at < done {
                 continue;
             }
             let (range, base) = match step {
+                Step::Open { item, .. } if *item >= end => break,
                 Step::Open { item, close } => {
                     if let Some(Step::Close { .. }) = kept.steps.get(*close)
                         && self.passed(items, *item, hidden)
@@ -711,6 +765,9 @@ impl Ctx<'_> {
                 Step::Run { items, .. } => (items, false),
                 Step::Draw(r) => (r, false),
             };
+            if range.start >= end {
+                break;
+            }
             if range.end <= hidden {
                 continue;
             }
@@ -720,8 +777,10 @@ impl Ctx<'_> {
             }
             let run = match step {
                 Step::Draw(_) => None,
+                _ if range.end > end => None,
                 _ => kept.run(range, base),
             };
+            let counted = lumen_common::tally::start();
             match run.and_then(|r| r.picture.as_ref()) {
                 Some(p) if p.area.contains(clip.rect) => {
                     let width = self.pixmap.width() as usize;
@@ -735,9 +794,19 @@ impl Ctx<'_> {
                         run.wanted.set(run.wanted.get().union(clip.rect));
                     }
                     let hidden = hidden.saturating_sub(range.start);
-                    self.draw_from(&items[range.clone()], hidden);
+                    self.draw_from(&items[range.start..range.end.min(end)], hidden);
                 }
             }
+            lumen_common::tally::add(counted, 1, || {
+                let kind = match (step, run.and_then(|r| r.picture.as_ref())) {
+                    (_, Some(_)) => "picture",
+                    (Step::Draw(_), _) => "moving",
+                    _ => "still",
+                };
+                let first = format!("{:?}", items[range.start]);
+                let first: String = first.chars().take(90).collect();
+                format!("draw {kind} {range:?}: {first}")
+            });
         }
     }
 
@@ -1060,6 +1129,7 @@ mod tests {
                     page: 1,
                     items: &moving,
                     now: &moving,
+                    areas: &[],
                 };
                 // (In parts now and then, as damage comes.)
                 let cut = 20.0 + 10.0 * frame as f32;
