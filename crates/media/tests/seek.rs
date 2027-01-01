@@ -250,7 +250,7 @@ fn events_are_announced() {
     player.set_event_waker(Arc::new(move || {
         let _ = tell.send(());
     }));
-    let mut wait = |player: &mut Player, event: PlayerEvent| {
+    let wait = |player: &mut Player, event: PlayerEvent| {
         while !player.take_events().contains(&event) {
             told.recv_timeout(Duration::from_secs(20))
                 .expect("something happens");

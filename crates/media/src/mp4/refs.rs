@@ -7,29 +7,29 @@ use super::moov::Codec;
 /// Whether `data`, a sample of `codec`, can be left out without a trace in
 /// the others. (`false`: it cannot, or nobody knows.)
 pub fn is_disposable(codec: &Codec, data: &[u8]) -> bool {
-    let (nal_len, disposable): (u8, &dyn Fn(&[u8]) -> Option<bool>) = match codec {
-        // (Parameter sets count for what follows.)
-        Codec::Avc { nal_len, .. } => (*nal_len, &|unit| match unit[0] & 31 {
+    let (nal_len, top) = match codec {
+        Codec::Avc { nal_len, .. } => (*nal_len, None),
+        Codec::Hevc {
+            headers, nal_len, ..
+        } => match top_layer(headers) {
+            Some(top) => (*nal_len, Some(top)),
+            None => return false,
+        },
+        _ => return false,
+    };
+    // `None`: no picture. (Parameter sets count for what follows.)
+    let disposable = |unit: &[u8]| match top {
+        None => match unit[0] & 31 {
             1 => Some(unit[0] >> 5 & 3 == 0),
             2..=5 | 7 | 8 | 13 | 15 | 19 | 20 => Some(false),
             _ => None,
-        }),
-        Codec::Hevc {
-            headers, nal_len, ..
-        } => {
-            let Some(top) = top_layer(headers) else {
-                return false;
-            };
-            (*nal_len, &move |unit| match unit[0] >> 1 & 63 {
-                // (Pictures of higher layers may refer to it.)
-                kind @ 0..16 => {
-                    Some(kind % 2 == 0 && unit.get(1).is_some_and(|b| (b & 7) == top + 1))
-                }
-                16..40 => Some(false),
-                _ => None,
-            })
-        }
-        _ => return false,
+        },
+        // (Pictures of higher layers may refer to it.)
+        Some(top) => match unit[0] >> 1 & 63 {
+            kind @ 0..16 => Some(kind % 2 == 0 && unit.get(1).is_some_and(|b| b & 7 == top + 1)),
+            16..40 => Some(false),
+            _ => None,
+        },
     };
     let mut pictures = units(data, nal_len).filter_map(disposable).peekable();
     pictures.peek().is_some() && pictures.all(|disposable| disposable)
