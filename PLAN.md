@@ -1056,7 +1056,8 @@ readable only with a matching `Access-Control-Allow-Origin` (`*` only
 without credentials; `Access-Control-Allow-Credentials: true` with them),
 and non-simple requests are preflighted (`Method::Options`); failures are
 network errors to JS plus a console message. `mode: 'no-cors'` → opaque
-response. Mixed content (`http:` from `https:`) is blocked. Synchronous
+response. Mixed content (`http:` from `https:`) is blocked at every hop
+(`Walk::enter`); pictures and films are asked for over `https:`. Synchronous
 XHR blocks the tab thread (allowed, discouraged). `document.cookie` uses
 `Fetcher::document_cookies`/`set_document_cookie`.
 
