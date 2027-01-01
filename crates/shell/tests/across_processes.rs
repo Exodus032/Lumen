@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::fakes::MapFetcher;
+use lumen_common::forms::SelectedFile;
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, InputEvent, Modifiers, MouseButton, PictureInPictureNews,
+    EngineCommand, EngineEvent, FileDragPhase, InputEvent, Modifiers, MouseButton,
+    PictureInPictureNews, PrintSettings,
 };
 use lumen_common::{Point, rtc};
 use support::Page;
@@ -42,6 +44,176 @@ fn pages_talk_to_each_other_over_the_browsers_network() {
     used(true);
     page.eval("a.close(); b.close(); 0");
     used(false);
+    page.close();
+}
+
+/// reCAPTCHA, payment forms and players talk to their frames over a port.
+#[test]
+fn ports_reach_frames_of_other_sites() {
+    let frame = "<!doctype html><script>onmessage = e => {
+        const [port, extra] = e.ports;
+        port.onmessage = m => {
+            // (A port in a message of a port goes home again.)
+            if (m.ports[0]) m.ports[0].postMessage('back: ' + m.data);
+            else port.postMessage(m.data + '!');
+        };
+        port.postMessage(typeof extra + (e.data.port === port));
+    };</script>";
+    let web = MapFetcher::new()
+        .with(
+            "https://a.test/",
+            "text/html",
+            "<!doctype html><iframe id=f src=https://b.test/></iframe>",
+        )
+        .with("https://b.test/", "text/html", frame);
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let said = page.run(
+        "const c = new MessageChannel(), said = [];
+         const next = () => new Promise(r => c.port1.onmessage = e => r(e.data));
+         let got = next();
+         c.port1.postMessage('early');
+         f.contentWindow.postMessage({ port: c.port2 }, 'https://b.test', [c.port2]);
+         said.push(await got); got = next(); said.push(await got);
+         got = next(); c.port1.postMessage('late'); said.push(await got);
+         const d = new MessageChannel();
+         const home = new Promise(r => d.port1.onmessage = e => r(e.data));
+         c.port1.postMessage('x', [d.port2]);
+         said.push(await home);
+         return said.join();",
+    );
+    assert_eq!(said, "undefinedtrue,early!,late!,back: x");
+    page.close();
+}
+
+/// Dozens of frames in pages with adverts only count a visit.
+#[test]
+fn frames_with_nothing_in_them_get_no_process() {
+    const PIXEL: &[u8] = include_bytes!("fixtures/pixel.gif");
+    let html = "<!doctype html><script>let loads = 0</script>\
+        <iframe onload=loads++ src=https://empty.test/></iframe>\
+        <iframe onload=loads++ src=https://pixel.test/></iframe>\
+        <iframe id=f onload=loads++ src=https://page.test/></iframe>";
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", html)
+        .with("https://empty.test/", "text/html", "")
+        .with("https://pixel.test/", "image/gif", PIXEL)
+        .with("https://page.test/", "text/html", "<p>text");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let shut = "[...document.querySelectorAll('iframe')].every(f => !f.contentDocument)";
+    assert_eq!(page.eval(&format!("[loads, {shut}].join()")), "3,true");
+    let of = |sites: Vec<(u32, String)>| {
+        let mut sites: Vec<_> = sites.into_iter().map(|(_, pages)| pages).collect();
+        sites.sort();
+        sites
+    };
+    let sites = of(page.residents());
+    assert_eq!(
+        sites,
+        [
+            "Web(\"https://a.test\"): https://a.test/",
+            "Web(\"https://page.test\"): https://page.test/"
+        ]
+    );
+    // One of them goes on to a page that does.
+    page.run(
+        "const f = document.querySelector('iframe');
+         await new Promise(r => { f.onload = r; f.src = 'https://page.test/' }); return 1;",
+    );
+    assert_eq!(
+        of(page.residents())[1],
+        "Web(\"https://page.test\"): https://page.test/ https://page.test/"
+    );
+    page.close();
+}
+
+/// Without that a page moves half as often, and dates are American.
+#[test]
+fn time_is_as_fine_there() {
+    let web = MapFetcher::new().with("https://a.test/", "text/html", "<!doctype html>");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let waited = page.run(
+        "const all = []; for (let n = 0; n < 40; n++) {
+            const from = performance.now(); await new Promise(r => setTimeout(r, 5));
+            all.push(performance.now() - from);
+         }
+         return all.sort((a, b) => a - b)[10];",
+    );
+    let waited: f64 = waited.parse().unwrap();
+    assert!(waited < 10.0, "{waited} ms instead of 5");
+    page.close();
+}
+
+/// What is dragged into a frame of another site: text from the page, files.
+#[test]
+fn drags_go_into_frames_of_other_sites() {
+    let html = "<!doctype html><body style='margin:0'>\
+        <div id=from draggable=true style='width:100px;height:50px'>x</div>\
+        <iframe src=https://b.test/ style='width:200px;height:200px;border:0;display:block'></iframe>\
+        <script>const got = []; onmessage = e => got.push(e.data);\
+        from.ondragstart = e => e.dataTransfer.setData('text/plain', 'dragged')</script>";
+    let frame = "<!doctype html><body style='margin:0;height:900px'><div id=to style='height:60px'></div>\
+        <script>to.ondragover = e => e.preventDefault();\
+        to.ondrop = async e => { e.preventDefault(); const f = e.dataTransfer.files[0];\
+        parent.postMessage(f ? f.name + ':' + await f.text() : e.dataTransfer.getData('text/plain'), '*') }</script>";
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", html)
+        .with("https://b.test/", "text/html", frame);
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    let input = |event| page.send(EngineCommand::Input(event));
+    let wait = |what: &str| {
+        for _ in 0..1000 {
+            if page.eval("got.join()") == what {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{what} did not arrive: {}", page.eval("got.join()"));
+    };
+    let pos = Point::new(20.0, 20.0);
+    input(InputEvent::MouseMove { pos });
+    input(InputEvent::MouseDown {
+        pos,
+        button,
+        modifiers,
+    });
+    for y in [30.0, 60.0, 80.0, 81.0, 82.0] {
+        input(InputEvent::MouseMove {
+            pos: Point::new(30.0, y),
+        });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    input(InputEvent::MouseUp {
+        pos: Point::new(30.0, 82.0),
+        button,
+        modifiers,
+    });
+    wait("dragged");
+
+    let file = std::env::temp_dir().join(format!("lumen-drag-{}.txt", std::process::id()));
+    std::fs::write(&file, "inside").unwrap();
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    let files = vec![SelectedFile {
+        path: file.clone(),
+        data: None,
+        name: name.clone(),
+        mime: "text/plain".to_owned(),
+        size: 6,
+        last_modified: 0.0,
+        relative_path: String::new(),
+    }];
+    let pos = Point::new(30.0, 82.0);
+    for phase in [
+        FileDragPhase::Over,
+        FileDragPhase::Over,
+        FileDragPhase::Drop,
+    ] {
+        let files = files.clone();
+        page.send(EngineCommand::FileDrag { phase, pos, files });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wait(&format!("dragged,{name}:inside"));
+    let _ = std::fs::remove_file(&file);
     page.close();
 }
 
@@ -103,5 +275,30 @@ fn a_video_has_a_window_of_its_own() {
         "while (said.length < 3) await new Promise(r => setTimeout(r, 5)); return said.join();",
     );
     assert_eq!(said, "enter,300,leave");
+    page.close();
+}
+
+/// The page's process writes the file, and never sees what is in the frame.
+#[test]
+fn printed_pages_have_their_frames() {
+    let html = "<!doctype html><p>text</p>\
+        <iframe src=https://b.test/ style='width:200px;height:100px;border:0'></iframe>";
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", html)
+        .with(
+            "https://b.test/",
+            "text/html",
+            "<!doctype html><body style='background:rgb(200,10,20)'>",
+        );
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    page.send(EngineCommand::Print(PrintSettings::new(PrintSettings::A4)));
+    let EngineEvent::PrintJob(job) = page.until(|e| matches!(e, EngineEvent::PrintJob(_))) else {
+        unreachable!();
+    };
+    let remote = job.list.remote.clone().expect("a page of another process");
+    let file = remote.pdf(&job).expect("a file");
+    let row = [200, 10, 20].repeat(150);
+    assert!(file.starts_with(b"%PDF"));
+    assert!(file.windows(row.len()).any(|bytes| bytes == row));
     page.close();
 }

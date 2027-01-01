@@ -23,6 +23,9 @@ use crate::style::{StyleInput, StyleMap};
 /// The session of a tab's own document.
 pub const TAB: u32 = 0;
 
+/// Whoever gets the message is meant.
+pub const HERE: u32 = u32::MAX;
+
 /// Shell → the engine of a tab that is looked at.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InspectCommand {

@@ -46,10 +46,13 @@ line.got = m => {
 
 // The documents of the tab: { id, parent, url, owner: node, root: node }.
 const sessions = new Map();
+// The elements that frames are in, by session: a frame in another process may
+// be heard of before or after the page around it has named its element.
+const owners = new Map();
 let top = null;
 on['Target.attachedToTarget'] = (_, p) => {
   if (p.parentId == null && top !== null && top !== p.sessionId) command('reset'); // (It goes on in another process.)
-  if (!sessions.has(p.sessionId)) sessions.set(p.sessionId, { id: p.sessionId, parent: p.parentId, url: p.url, owner: null, root: null });
+  if (!sessions.has(p.sessionId)) sessions.set(p.sessionId, { id: p.sessionId, parent: p.parentId, url: p.url, owner: owners.get(p.sessionId) || null, root: null });
   if (p.parentId == null) {
     top = p.sessionId;
     network.settings();
@@ -57,7 +60,7 @@ on['Target.attachedToTarget'] = (_, p) => {
   }
   consoles.contexts();
 };
-on['Target.detachedFromTarget'] = (_, p) => { sessions.delete(p.sessionId); consoles.contexts(); };
+on['Target.detachedFromTarget'] = (_, p) => { sessions.delete(p.sessionId); owners.delete(p.sessionId); consoles.contexts(); };
 on['Page.frameNavigated'] = (from, p) => {
   const session = sessions.get(from);
   if (session) session.url = p.url;
@@ -111,7 +114,7 @@ function command(name) {
   if (name === 'pick') { show('elements'); pick(!picking); }
   if (name === 'elements') show('elements');
   if (name === 'console') { show('console'); $('code').focus(); }
-  if (name === 'reset') { sessions.clear(); waits.clear(); top = null; elements.forget(); consoles.contexts(); }
+  if (name === 'reset') { sessions.clear(); owners.clear(); waits.clear(); top = null; elements.forget(); consoles.contexts(); }
 }
 addEventListener('keydown', e => {
   if (e.key === 'Escape' && !$('menu').hidden) { closeMenu(); e.preventDefault(); return; }
@@ -428,11 +431,12 @@ const elements = views.elements = (() => {
     else { const session = sessions.get(s), owner = session && session.owner; if (owner) { owner.children = null; if (owner.open) { owner.open = false; toggle(owner, true); } } }
   };
   on['DOM.frameOwner'] = async (s, p) => {
-    const session = sessions.get(p.frameId);
     await tell(s, 'DOM.pushNode', { nodeId: p.nodeId });
     const node = known(s, p.nodeId);
     if (!node) return;
     node.frame = p.frameId;
+    owners.set(p.frameId, node);
+    const session = sessions.get(p.frameId);
     if (session) session.owner = node;
     redrawRow(node);
   };

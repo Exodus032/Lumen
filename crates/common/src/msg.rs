@@ -1574,6 +1574,12 @@ pub trait TabSpawner: Send + Sync {
     /// The user's settings ([`crate::prefs::EnginePrefs`]) have changed.
     fn prefs_changed(&self) {}
 
+    /// The processes of sites: their numbers, and the sites with the
+    /// addresses of the pages and frames there (for the automation).
+    fn residents(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
     /// The window that a service worker of another process wished for as
     /// `request`: its tab, if there is one.
     fn worker_window(&self, _request: u32, _tab: Option<TabId>, _url: &Url) {}

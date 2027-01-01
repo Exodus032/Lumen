@@ -350,7 +350,7 @@ impl Compiler {
         input.push(0);
         let mut flags = qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
         if job.strip {
-            flags |= crate::context::JS_EVAL_FLAG_STRIP_SOURCE;
+            flags |= crate::own_files::JS_EVAL_FLAG_STRIP_SOURCE;
         }
         // SAFETY: `self.rt`/`self.ctx` are live and owned by this thread
         // (created by it, freed only in `Drop`). `input` is NUL-terminated

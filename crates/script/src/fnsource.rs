@@ -20,10 +20,10 @@
 //! ran is never returned (`toString` then reports native code); a failed
 //! fetch is retried in a later entry, changed text never.
 
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hasher};
-
 use lumen_common::net::Credentials;
+use std::collections::HashMap;
+
+pub(crate) use crate::own_files::digest;
 
 /// The stripped scripts of one context.
 #[derive(Debug, Default)]
@@ -86,12 +86,6 @@ enum Text {
     Failed,
     /// The text fetched again differs from what ran.
     Changed,
-}
-
-pub(crate) fn digest(text: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    h.write(text.as_bytes());
-    h.finish()
 }
 
 impl StrippedSources {
