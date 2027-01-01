@@ -15,6 +15,9 @@ use lumen_common::prefs::EnginePrefs;
 use lumen_shell::history::GlobalHistory;
 use lumen_shell::settings::Settings;
 
+#[cfg(all(windows, target_env = "gnu", target_arch = "x86_64"))]
+mod late;
+
 /// The part of the program file that tells Windows' loader how to load it.
 /// (The linker takes whatever has this name.) Only one field is used: the
 /// libraries Lumen is linked with come from System32, so that a file of the

@@ -3744,6 +3744,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let mut host = sh.host.borrow_mut();
         host.match_font_faces(&names, weight, style, &text, load)
     });
+    def!("cssFontsVersion", |sh| -> f64 {
+        sh.host.borrow_mut().css_fonts_version() as f64
+    });
     // `[family, style, weight, unicodeRange, status]` of the `@font-face`
     // rules.
     def!("cssFontFaces", |sh| -> Vec<Vec<String>> {

@@ -710,6 +710,12 @@ pub trait ScriptHost {
         Vec::new()
     }
 
+    /// Another number whenever [`Self::css_font_faces`] says something else,
+    /// with the same loads started: pages ask for their fonts all the time.
+    fn css_fonts_version(&mut self) -> u64 {
+        0
+    }
+
     /// The faces of [`Self::css_font_faces`] (by index) that `text` in
     /// `families` (lowercase) at `weight` and `style` uses; starts loading
     /// them if `load`.

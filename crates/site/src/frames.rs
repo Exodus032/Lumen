@@ -1490,8 +1490,11 @@ impl Tenant for Nest {
             | EngineEvent::Download(_)
             | EngineEvent::Notification(_)
             | EngineEvent::DisplayCapture(_)
-            | EngineEvent::HistoryTraverse(_)
-            | EngineEvent::EvalResult(_) => route.emit(event),
+            | EngineEvent::HistoryTraverse(_) => route.emit(event),
+            EngineEvent::EvalResult(_) => {
+                route.answered();
+                route.emit(event);
+            }
             EngineEvent::PictureInPicture(_) => route.pictures(Some(self.frame), event),
             EngineEvent::Exited => {
                 let seat = lock(&self.state).seat.take();
