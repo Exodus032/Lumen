@@ -227,7 +227,8 @@ fn secure_pages_run_nothing_that_came_without() {
         ] {
             assert_eq!(says(what), 1, "{what}: {:#?}", told.0);
         }
-        assert!(says("insecure resource 'http://cdn.test/data'") >= 2);
+        // (By `fetch`, after a redirect, by XMLHttpRequest.)
+        assert_eq!(says("insecure resource 'http://cdn.test/data'"), 3);
         assert!(!told.1, "nothing came");
     });
 }
