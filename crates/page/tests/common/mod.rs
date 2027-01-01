@@ -873,6 +873,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::LoadFailed { .. } => "LoadFailed",
             EngineEvent::External { .. } => "External",
             EngineEvent::Stayed => "Stayed",
+            EngineEvent::InsecureContent => "InsecureContent",
             EngineEvent::CloseAnswer(_) => "CloseAnswer",
             EngineEvent::Guarded(_) => "Guarded",
             EngineEvent::Entered => "Entered",

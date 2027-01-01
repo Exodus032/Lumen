@@ -8,7 +8,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lumen_common::fetch::{MIXED_CONTENT, is_mixed, upgrade_note};
 use lumen_common::json::Json;
+use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
 use lumen_common::net::{
     CacheMode, Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, FetchTiming,
     Fetcher, Initiator, Method, Request, RequestWatch, Response, ResponseHead, Watch,
@@ -17,6 +19,7 @@ use lumen_common::net::{
 use lumen_common::{Error, Result, Url, obj};
 
 use super::line::{Line, seconds, wall};
+use crate::engine::Outbox;
 
 /// What is kept of bodies per tab, and of one.
 const KEPT: usize = 48 << 20;
@@ -55,13 +58,56 @@ pub(crate) struct Watched {
     line: Arc<Line>,
     /// The browsing context whose requests these are.
     from: u32,
+    out: Outbox,
 }
 
 impl Watched {
     /// `fetcher` for the context `from`, watched from now on by `line` alone.
-    pub fn over(fetcher: Arc<dyn Fetcher>, line: Arc<Line>, from: u32) -> Arc<dyn Fetcher> {
+    pub fn over(
+        fetcher: Arc<dyn Fetcher>,
+        line: Arc<Line>,
+        from: u32,
+        out: Outbox,
+    ) -> Arc<dyn Fetcher> {
         let inner = fetcher.plain().unwrap_or(fetcher);
-        Arc::new(Watched { inner, line, from })
+        Arc::new(Watched {
+            inner,
+            line,
+            from,
+            out,
+        })
+    }
+
+    fn tell(&self, level: ConsoleLevel, text: String) {
+        self.out.emit(EngineEvent::Console(ConsoleMessage {
+            level,
+            text,
+            source: None,
+        }));
+    }
+
+    /// The page's author hears of what goes out over `https` instead.
+    fn goes(&self, request: &Request) {
+        if let Some(note) = upgrade_note(request) {
+            self.tell(ConsoleLevel::Warn, note);
+        }
+    }
+
+    /// The page shows something that somebody on the way may have changed:
+    /// the address bar has to know.
+    fn came(&self, request: &Request, url: &Url) {
+        if is_mixed(request, url) {
+            self.out.emit(EngineEvent::InsecureContent);
+        }
+    }
+
+    /// … or did not get it, and its author.
+    fn refused<T>(&self, result: &Result<T>) {
+        if let Err(Error::Blocked(why)) = result
+            && why.starts_with(MIXED_CONTENT)
+        {
+            self.tell(ConsoleLevel::Error, why.clone());
+        }
     }
 
     fn watches(&self) -> bool {
@@ -462,6 +508,24 @@ impl RequestWatch for Following {
     }
 }
 
+/// Tells [`Watched::came`].
+struct Noted<'a> {
+    out: &'a mut dyn FetchStream,
+    by: &'a Watched,
+    request: &'a Request,
+}
+
+impl FetchStream for Noted<'_> {
+    fn head(&mut self, head: ResponseHead) -> bool {
+        self.by.came(self.request, &head.url);
+        self.out.head(head)
+    }
+
+    fn chunk(&mut self, chunk: &[u8]) -> bool {
+        self.out.chunk(chunk)
+    }
+}
+
 struct Tapped<'a> {
     out: &'a mut dyn FetchStream,
     follow: Arc<Following>,
@@ -490,11 +554,19 @@ impl Fetcher for Watched {
     }
 
     fn fetch(&self, request: &Request) -> Result<Response> {
-        if !self.watches() {
-            return self.inner.fetch(request);
+        self.goes(request);
+        let (result, follow) = match self.watches() {
+            false => (self.inner.fetch(request), None),
+            true => {
+                let (request, follow) = self.begin(request)?;
+                (self.inner.fetch(&request), Some(follow))
+            }
+        };
+        if let Ok(response) = &result {
+            self.came(request, &response.url);
         }
-        let (request, follow) = self.begin(request)?;
-        let result = self.inner.fetch(&request);
+        self.refused(&result);
+        let Some(follow) = follow else { return result };
         match &result {
             Ok(response) => {
                 follow.head(&response.url, response.status, &response.headers);
@@ -507,9 +579,18 @@ impl Fetcher for Watched {
     }
 
     fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
+        self.goes(request);
+        let mut out = Noted {
+            out,
+            by: self,
+            request,
+        };
         if !self.watches() {
-            return self.inner.fetch_stream(request, out);
+            let result = self.inner.fetch_stream(request, &mut out);
+            self.refused(&result);
+            return result;
         }
+        let out: &mut dyn FetchStream = &mut out;
         let (request, follow) = self.begin(request)?;
         let mut out = Tapped {
             out,
@@ -517,6 +598,7 @@ impl Fetcher for Watched {
             stopped: false,
         };
         let result = self.inner.fetch_stream(&request, &mut out);
+        self.refused(&result);
         match &result {
             Ok(()) if out.stopped => follow.failed(&Error::Cancelled),
             Ok(()) => follow.finished(),

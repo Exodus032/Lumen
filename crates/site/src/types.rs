@@ -906,6 +906,7 @@ impl Wire for Request {
             integrity: _,
             keepalive,
             unbounded,
+            passive,
             divert: _,
             watch: _,
         } = self;
@@ -931,6 +932,7 @@ impl Wire for Request {
         checks.put(to);
         keepalive.put(to);
         unbounded.put(to);
+        passive.put(to);
     }
     fn get(from: &mut Get<'_>) -> Result<Request> {
         let mut request = Request::get(Wire::get(from)?, Destination::Other);
@@ -955,6 +957,7 @@ impl Wire for Request {
         request.checks = Wire::get(from)?;
         request.keepalive = Wire::get(from)?;
         request.unbounded = Wire::get(from)?;
+        request.passive = Wire::get(from)?;
         Ok(request)
     }
 }

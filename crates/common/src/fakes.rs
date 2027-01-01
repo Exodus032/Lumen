@@ -200,10 +200,10 @@ impl Fetcher for MapFetcher {
         }
         let mut response = self
             .responses
-            .get(request.url.as_str())
+            .get(walk.url.as_str())
             .cloned()
-            .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))?;
-        if response.url != request.url && request.url.scheme().starts_with("http") {
+            .ok_or_else(|| Error::Network(format!("not found: {}", walk.url)))?;
+        if response.url != walk.url && request.url.scheme().starts_with("http") {
             walk.redirect(302, Some(response.url.as_str()))?;
         }
         walk.check_response(&response.headers)?;

@@ -27,7 +27,9 @@ pub(super) fn connection(fetcher: &lumen_net::NetFetcher, tab: &Tab) -> menus::C
     let shown = url.host_str().and_then(|h| fetcher.certificate(h));
     match menus::Connection::of(url) {
         _ if tab.failed() => menus::Connection::Failed,
-        menus::Connection::Secure if shown.is_some_and(|c| c.problem.is_some()) => {
+        menus::Connection::Secure
+            if tab.shows_insecure() || shown.is_some_and(|c| c.problem.is_some()) =>
+        {
             menus::Connection::NotSecure
         }
         connection => connection,

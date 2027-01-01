@@ -10,14 +10,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use lumen_common::Url;
 use lumen_common::farewell::Hold;
 use lumen_common::fetch::{method_name, safelisted_request_header, visible_headers};
 use lumen_common::integrity::Integrity;
 use lumen_common::net::{
-    AskedBy, CacheMode, Client, Credentials, Destination, Fetcher, Initiator, Method, Mode,
-    Redirect, Request, ResponseHead, Tainting, Watch,
+    AskedBy, CacheMode, Client, Credentials, Destination, Fetcher, Method, Mode, Redirect, Request,
+    ResponseHead, Tainting, Watch,
 };
-use lumen_common::{Origin, Url};
 
 /// A request as described by script.
 #[derive(Clone, Debug)]
@@ -126,13 +126,6 @@ pub(crate) fn type_name(tainting: Tainting) -> &'static str {
     }
 }
 
-fn potentially_trustworthy(url: &Url) -> bool {
-    match url.scheme() {
-        "https" | "wss" | "file" | "data" | "about" | "blob" => true,
-        _ => lumen_common::net::on_this_computer(url),
-    }
-}
-
 /// Check and translate a script request issued by `client` (relative URLs
 /// resolve against `base`). The fetcher enforces its mode, credentials and
 /// preflight on every hop.
@@ -147,16 +140,6 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
         .unwrap_or(url);
     if !matches!(url.scheme(), "http" | "https" | "data" | "file" | "about") {
         return Err(format!("URL scheme '{}' is not supported", url.scheme()));
-    }
-    // (A `blob:` worker has no scheme of its own to go by.)
-    let secure = client.url.scheme() == "https"
-        || matches!(&client.initiator, Initiator::Origin(source)
-            if matches!(&source.origin, Origin::Tuple(scheme, ..) if scheme == "https"));
-    if secure && !potentially_trustworthy(&url) {
-        return Err(format!(
-            "Mixed Content: the page at '{}' was loaded over HTTPS, but requested an insecure resource '{url}'; the request has been blocked",
-            client.url
-        ));
     }
     let forbidden = |m: &&str| m.eq_ignore_ascii_case(&req.method);
     let method = match ["CONNECT", "TRACE", "TRACK"].iter().find(|m| forbidden(m)) {
@@ -409,12 +392,10 @@ mod tests {
                 req(url, method, headers, mode, Credentials::SameOrigin),
             )
         };
-        assert!(
-            at("http://a.test/x", "GET", &[], Mode::Cors)
-                .unwrap_err()
-                .contains("Mixed Content")
-        );
-        assert!(at("http://localhost/x", "GET", &[], Mode::Cors).is_ok());
+        // (The fetcher looks at every hop.)
+        let mixed = at("http://a.test/x", "GET", &[], Mode::Cors).unwrap();
+        let refused = execute(&MapFetcher::new(), &mixed).err().unwrap();
+        assert!(refused.contains("Mixed Content"), "{refused}");
         let request = at("/x", "POST", &[("Cookie", "a=b"), ("X-A", "1")], Mode::Cors).unwrap();
         assert_eq!(request.url.as_str(), "https://a.test/x");
         assert_eq!(request.method, Method::Post);

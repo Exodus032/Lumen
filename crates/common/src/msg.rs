@@ -1222,6 +1222,9 @@ pub enum EngineEvent {
     /// Follows `NavigationCommitted` when the new document's origin is not
     /// its URL's: a sandboxed tab, or `about:blank` with its creator's.
     DocumentOrigin(Origin),
+    /// The page came by a secure connection, and shows something, a picture or
+    /// a film, that did not.
+    InsecureContent,
     /// `window.open(url, …)` with an opener (user gesture), or a link or form
     /// (`post`) whose target names no window yet: the shell shows `window` in
     /// a new foreground tab with the restrictions `sandbox` and navigates it

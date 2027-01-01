@@ -225,6 +225,9 @@ pub struct Tab {
     committed_url: Option<Url>,
     /// That is an error page.
     failed: bool,
+    /// It shows something that came over `http`, or might have
+    /// ([`EngineEvent::InsecureContent`]).
+    insecure: bool,
     /// A script of its page runs and runs: whether to ask the user about it.
     slow: Option<bool>,
     /// The last click or key for the page.
@@ -335,6 +338,7 @@ impl Tab {
             committed: false,
             committed_url: None,
             failed: false,
+            insecure: false,
             slow: None,
             last_input: None,
             origin: Origin::new_opaque(),
@@ -443,6 +447,11 @@ impl Tab {
         }
     }
 
+    /// The page shows something somebody on the way may have changed.
+    pub fn shows_insecure(&self) -> bool {
+        self.insecure
+    }
+
     /// It shows that its page did not load (but not for its certificate: then
     /// there is a site).
     pub fn failed(&self) -> bool {
@@ -477,6 +486,7 @@ impl Tab {
     fn forget_document(&mut self) {
         self.committed_url = None;
         self.failed = false;
+        self.insecure = false;
         self.slow = None;
         self.origin = Origin::new_opaque();
         self.pending = Pending::None;
@@ -2867,6 +2877,7 @@ impl TabManager {
                     t.title.clear();
                     t.origin = url.origin();
                     t.internal = is_internal_page(&url);
+                    t.insecure = false;
                     t.memory = None; // measured the previous document
                     t.audible = false; // the previous document's sound stopped
                     t.sent_scroll = None; // a new document starts unscrolled
@@ -2882,6 +2893,7 @@ impl TabManager {
                 t.pending_visit = Some(url);
                 true
             }
+            EngineEvent::InsecureContent => !std::mem::replace(&mut t.insecure, true),
             EngineEvent::DocumentOrigin(origin) => {
                 t.session.current_mut().nav.origin = Some(origin.clone());
                 t.origin = origin;
@@ -4000,6 +4012,20 @@ mod tests {
             },
         );
         assert!(!internal(&h, 1), "an error page");
+    }
+
+    #[test]
+    fn insecure_pictures_are_remembered_as_long_as_their_page() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        assert!(!h.mgr.tabs()[0].shows_insecure());
+        assert!(page_event(&mut h, 0, EngineEvent::InsecureContent));
+        assert!(!page_event(&mut h, 0, EngineEvent::InsecureContent));
+        assert!(h.mgr.tabs()[0].shows_insecure());
+        h.mgr.navigate(u("https://a.test/next"));
+        h.loaded();
+        assert!(!h.mgr.tabs()[0].shows_insecure());
     }
 
     /// A tab opened from a sandboxed frame keeps the frame's sandbox: so do

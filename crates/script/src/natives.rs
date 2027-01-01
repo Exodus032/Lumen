@@ -2732,7 +2732,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
             let replace = replace.0 == Some(true);
-            check_insert(&ctx, d, p, c, r.filter(|&r| replace || !stays(d, p, c, r)), replace)
+            check_insert(
+                &ctx,
+                d,
+                p,
+                c,
+                r.filter(|&r| replace || !stays(d, p, c, r)),
+                replace,
+            )
         })
     });
     // Inline classic `<script>`s the insertion connected run before it
@@ -2857,7 +2864,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let old = d.element(node(&ctx, d, raw)?).and_then(|e| e.attr(&name));
             let mut list: Vec<&str> = Vec::new();
             let new = tokens.0.iter().map(String::as_str);
-            for t in old.unwrap_or("").split(space).chain(new.clone().filter(|_| add)) {
+            for t in old
+                .unwrap_or("")
+                .split(space)
+                .chain(new.clone().filter(|_| add))
+            {
                 if !t.is_empty() && !list.contains(&t) && (add || !new.clone().any(|n| n == t)) {
                     list.push(t);
                 }
@@ -5070,7 +5081,7 @@ pub(crate) fn install_net<'js, R: NetRealm>(
             sh.paused(|| net::execute(&*fetcher, &plan))
         });
         if let Err(e) = &result
-            && e != lumen_common::net::POLICY_REFUSAL
+            && !lumen_common::net::is_told(e)
         {
             sh.console_error(e);
         }

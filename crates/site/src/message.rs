@@ -682,6 +682,7 @@ choice!(EngineEvent {
     67 => Inspect(a),
     68 => Tools(a),
     69 => OutOfMemory,
+    72 => InsecureContent,
 });
 
 // --- accessibility -----------------------------------------------------------

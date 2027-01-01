@@ -1444,6 +1444,7 @@ impl Engine {
             }
             // Answered through the profile's permission store, which
             // reaches the frame's realm directly.
+            EngineEvent::InsecureContent => self.emit(EngineEvent::InsecureContent),
             EngineEvent::DisplayCapture(request) => {
                 self.emit(EngineEvent::DisplayCapture(request));
             }
