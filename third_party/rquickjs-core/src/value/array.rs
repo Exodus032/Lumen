@@ -169,11 +169,19 @@ where
     {
         // Lumen patch: the array is made of all items at once. (`set` looks
         // the property up for each.)
-        let items = iter
-            .into_iter()
-            .map(|item| item.into_js(ctx))
-            .collect::<Result<alloc::vec::Vec<_>>>()?;
-        let items: alloc::vec::Vec<_> = items.into_iter().map(Value::into_js_value).collect();
+        let iter = iter.into_iter();
+        let mut items = alloc::vec::Vec::with_capacity(iter.size_hint().0);
+        for item in iter {
+            match item.into_js(ctx) {
+                Ok(item) => items.push(item.into_js_value()),
+                Err(e) => {
+                    for item in items {
+                        unsafe { qjs::JS_FreeValue(ctx.as_ptr(), item) };
+                    }
+                    return Err(e);
+                }
+            }
+        }
         unsafe {
             let array = qjs::JS_NewArrayFrom(ctx.as_ptr(), items.len() as _, items.as_ptr());
             let array = ctx.handle_exception(array)?;

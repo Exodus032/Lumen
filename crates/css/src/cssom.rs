@@ -586,7 +586,8 @@ pub fn serialize(decls: &[CssDecl]) -> String {
         None => decls.iter().rposition(|d| d.name == name),
     };
     let mut done = vec![false; decls.len()];
-    let mut out = String::with_capacity(decls.iter().map(|d| d.name.len() + d.value.len() + 4).sum());
+    let mut out =
+        String::with_capacity(decls.iter().map(|d| d.name.len() + d.value.len() + 4).sum());
     for (i, d) in decls.iter().enumerate() {
         if done[i] {
             continue;

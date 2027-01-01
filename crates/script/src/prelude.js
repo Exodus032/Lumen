@@ -753,7 +753,8 @@ const CustomEvent = evClass(Event, 'CustomEvent', { detail: null }, {
 for (const [i, k] of ['STANDARD', 'LEFT', 'RIGHT', 'NUMPAD'].entries()) for (const o of [KeyboardEvent, KeyboardEvent.prototype]) Object.defineProperty(o, 'DOM_KEY_LOCATION_' + k, { value: i, enumerable: true });
 // The rarer event classes live in the `win` chunk (loaded before any use).
 
-function flatten(opts) { return typeof opts === 'boolean' ? { capture: opts } : opts || {}; }
+const CAPTURE = { __proto__: null, capture: true }, NO_OPTIONS = { __proto__: null };
+const flatten = opts => (typeof opts === 'boolean' ? (opts ? CAPTURE : NO_OPTIONS) : opts || NO_OPTIONS);
 // What the kinds of events need: `on`, the handler attribute's name if there
 // is one; whether the window's is also the body's; the old name; what else a
 // listener starts.
@@ -790,7 +791,7 @@ function forget(map, type, l) {
   l.removed = true;
   if (i < 0) return;
   if (running) map.set(type, list = list.slice());
-  list.splice(i, 1);
+  if (i === list.length - 1) list.pop(); else list.splice(i, 1);
 }
 class EventTarget {
   addEventListener(type, cb, opts) {

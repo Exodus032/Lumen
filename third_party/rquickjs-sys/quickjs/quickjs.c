@@ -22796,14 +22796,55 @@ static no_inline JSValue lumen_adopted_twin(JSContext *realm, JSValueConst func_
     return JS_CallRealmHook(realm, JS_VALUE_GET_INT(pr->u.value), 2, args);
 }
 
+/* Lumen patch: the property 'atom' that 'p', which has none of its own, gets
+   from its prototypes. NULL with 'nowhere' set if they have none; NULL alone
+   if more than plain objects has to be asked. Goes through links as
+   lumen_through_link() does, but what it finds behind them it has found: a
+   DOM attribute of an element was looked up twice. */
+static JSShapeProperty *find_inherited_at(JSContext *ctx, const uint8_t *pc, JSProperty **ppr,
+                                          JSObject *p, JSAtom atom, bool *nowhere)
+{
+    JSShapeProperty *prs;
+    bool sure = true; /* what is not found is not there */
+
+    for(;;) {
+        if (unlikely(p->is_link)) {
+            JSProxyData *s = p->u.proxy_data;
+            if (s->link_kind == 0 || s->is_revoked)
+                return NULL;
+            if (s->link_kind == 1) {
+                if (!lumen_through_link(ctx, p, atom))
+                    return NULL;
+            } else {
+                sure = false;
+            }
+            p = JS_VALUE_GET_OBJ(s->target);
+        } else {
+            if (unlikely(p->is_exotic && !is_plain_array_miss(p, atom)))
+                return NULL;
+            p = p->shape->proto;
+            if (!p) {
+                *nowhere = sure;
+                return NULL;
+            }
+        }
+        /* (a link has no properties of its own) */
+        if (unlikely(p->is_link))
+            continue;
+        prs = find_own_property_at(ctx->rt, pc, ppr, p, atom);
+        if (prs)
+            return prs;
+    }
+}
+
 /* Lumen patch: the value of `obj[atom]` when it is not a plain property of the
    object itself: those of its prototypes, then everything else. `sf->cur_pc`
    is set. */
 static no_inline JS_CALL_ABI JSValue js_get_field_slow(JSContext *ctx, JSValueConst obj, JSAtom atom,
                                                        const uint8_t *pc)
 {
-    JSValueConst holder;
     JSShapeProperty *prs;
+    bool nowhere = false;
     JSProperty *pr;
     JSObject *p;
     int tag = JS_VALUE_GET_TAG(obj);
@@ -22817,28 +22858,46 @@ static no_inline JS_CALL_ABI JSValue js_get_field_slow(JSContext *ctx, JSValueCo
     } else {
         return JS_GetPropertyInternal(ctx, obj, atom, obj, false);
     }
-    for(;;) {
-        if (prs) {
-            if (likely(!(prs->flags & JS_PROP_TMASK)))
-                return js_dup(pr->u.value);
-            if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                if (!pr->u.getset.getter)
-                    return JS_UNDEFINED;
-                /* (the getter can remove itself) */
-                return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)),
-                                   obj, 0, NULL);
-            }
-            break;
-        }
-        if (unlikely(p->is_exotic && !is_plain_array_miss(p, atom)))
-            break;
-        p = p->shape->proto;
-        if (!p)
+    if (!prs) {
+        prs = find_inherited_at(ctx, pc, &pr, p, atom, &nowhere);
+        if (nowhere)
             return JS_UNDEFINED;
-        prs = find_own_property_at(ctx->rt, pc, &pr, p, atom);
     }
-    holder = JS_MKPTR(JS_TAG_OBJECT, p);
-    return JS_GetPropertyInternal(ctx, holder, atom, obj, false);
+    if (prs) {
+        if (likely(!(prs->flags & JS_PROP_TMASK)))
+            return js_dup(pr->u.value);
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+            if (!pr->u.getset.getter)
+                return JS_UNDEFINED;
+            /* (the getter can remove itself) */
+            return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)),
+                               obj, 0, NULL);
+        }
+    }
+    return JS_GetPropertyInternal(ctx, obj, atom, obj, false);
+}
+
+/* Lumen patch: `obj[atom] = val` where the object has no such property of its
+   own, or one that cannot simply be written: the setter of a prototype, then
+   everything else. Takes the reference to 'val'. */
+static no_inline JS_CALL_ABI int js_put_field_slow(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                                                   JSValue val, const uint8_t *pc)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+    bool nowhere = false;
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(obj);
+        if (!find_own_property_inline(&pr, p, atom)) {
+            prs = find_inherited_at(ctx, pc, &pr, p, atom, &nowhere);
+            if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+                return call_setter(ctx, pr->u.getset.setter, obj, atom, val,
+                                   JS_PROP_THROW_STRICT);
+        }
+    }
+    return JS_SetPropertyInternal2(ctx, obj, atom, val, obj, JS_PROP_THROW_STRICT);
 }
 
 /* Lumen patch: `obj[atom] = val` adds the property (constructors). Returns 0 if
@@ -24711,8 +24770,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 } else {
                 put_field_slow_path:
                     sf->cur_pc = pc;
-                    ret = JS_SetPropertyInternal2(ctx, obj, atom, sp[-1], obj,
-                                                  JS_PROP_THROW_STRICT);
+                    ret = js_put_field_slow(ctx, obj, atom, js_regs(sp[-1]), pc);
                     JS_FreeValue(ctx, obj);
                     sp -= 2;
                     if (unlikely(ret < 0))

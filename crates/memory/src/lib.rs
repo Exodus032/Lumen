@@ -19,6 +19,8 @@
 #![cfg_attr(alloc_error_hook, feature(alloc_error_hook))]
 
 mod alloc;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod pocket;
 #[cfg(windows)]
 mod sys;
 #[cfg(windows)]
@@ -80,6 +82,8 @@ pub fn straits() -> Straits {
 /// thread while memory is short, up to five times a second (it must not
 /// block). Call it once.
 pub fn start(low: impl Fn() + Send + 'static) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pocket::start();
     #[cfg(windows)]
     watch::start(Box::new(low));
     #[cfg(not(windows))]
@@ -89,6 +93,8 @@ pub fn start(low: impl Fn() + Send + 'static) {
 
 /// A process that can be replaced: allocations wait a moment.
 pub fn start_helper() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pocket::start();
     MODE.store(Mode::Helper as u8, Ordering::Relaxed);
     alloc::set_hook();
 }
