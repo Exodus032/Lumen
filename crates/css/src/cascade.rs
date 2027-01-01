@@ -880,8 +880,9 @@ pub(crate) fn run(
         offsets: &offsets,
         facts: &facts,
     };
-    let mctx = MatchCtx::new(doc, quirks);
+    let mut mctx = MatchCtx::new(doc, quirks);
     let mut vctx = MatchCtx::new(doc, quirks);
+    (mctx.reveals, vctx.reveals) = (probe.is_some(), probe.is_some());
     vctx.visited_mode = true;
     let has_link_deps = has_link_deps(sheets);
 
@@ -1615,14 +1616,18 @@ impl<'a> Traversal<'a> {
         let doc = self.ctx.doc;
         let mut chain = vec![target];
         let mut top = parent_element(doc, target);
+        // (The styles of what a closed `<details>` hides say just that.)
         while let Some(p) = top
-            && styles.get(p).is_none()
+            && (styles.get(p).is_none() || doc.in_closed_details(p))
         {
             chain.push(p);
             top = parent_element(doc, p);
         }
-        // (Below a displayed one: deeper than `MAX_DEPTH`.)
-        let top = top.filter(|&t| styles.get(t).is_some_and(|s| s.display == Display::None))?;
+        // (Below a displayed one: deeper than `MAX_DEPTH`, or what a closed
+        // `<details>` hides.)
+        let hidden = |t: NodeId| styles.get(t).is_some_and(|s| s.display == Display::None);
+        let concealed = chain.last().is_some_and(|&c| doc.in_closed_details(c));
+        let top = top.filter(|&t| hidden(t) || concealed)?;
         let mut visited = false;
         let mut a = Some(top);
         while let Some(x) = a {
@@ -1858,6 +1863,9 @@ impl<'a> Traversal<'a> {
                         // (opacity/transform/`top`/colors) is not visible to
                         // the children: they inherit nothing new.
                         changed = inherited_changed(&o, &new);
+                        // Container queries see its size before zooming.
+                        child_force |= o.zoom() != new.zoom()
+                            && new.container_type != ContainerType::Normal;
                         new
                     }
                     None => {
@@ -2278,12 +2286,20 @@ fn motion_starts(
 /// The transitions that start when `id`'s style goes from `old` to `new`.
 fn transition_starts(id: Subject, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) {
     // (That a link was visited starts none.)
+    let rescaled = old.zoom() != new.zoom();
     let (old, new) = (old.told().plain(), new.told().plain());
     let Some(items) = &new.transitions else {
         return;
     };
     for &(name, changed) in TRANSITIONABLE {
         if !changed(old, new) {
+            continue;
+        }
+        // (Other fractions of a pixel are cut off at another zoom.)
+        if rescaled
+            && (name.starts_with("outline-")
+                || name.starts_with("border-") && name.ends_with("-width"))
+        {
             continue;
         }
         let (Some(item), Some(prop)) = (transition_item(items, name), MotionProp::from_name(name))
@@ -3371,7 +3387,10 @@ impl<'a> Ctx<'a> {
                         w = Some(self.container_size(styles, a).map_or(vp.width, |s| s.width));
                     }
                     if h.is_none() {
-                        h = Some(self.container_size(styles, a).map_or(vp.height, |s| s.height));
+                        h = Some(
+                            self.container_size(styles, a)
+                                .map_or(vp.height, |s| s.height),
+                        );
                     }
                 }
                 // `inline-size` answers only the inline axis.

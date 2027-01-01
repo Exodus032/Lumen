@@ -73,7 +73,7 @@ ol { list-style-type: decimal; }
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* A closed <details> shows only its summary. */
-details:not([open]):not(:-internal-wrapped) > :not(summary:first-of-type) { display: none !important; }
+details:not([open]):not(:-internal-wrapped) > :-internal-concealed:not(summary:first-of-type) { display: none !important; }
 ::details-content { display: block; }
 details:not([open])::details-content { content-visibility: hidden; }
 /* Pseudo-elements that are boxes of their own (crates/page/src/boxes.rs). */

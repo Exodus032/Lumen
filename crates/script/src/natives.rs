@@ -3419,6 +3419,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
     });
+    // Whether only scripts see the boxes of a node.
+    def!("concealed", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        Ok(sh.host.borrow_mut().concealed(id))
+    });
     // `rects` of UTF-16 units `from..to` of a text node.
     def!("textRects", |sh,
                        ctx: Ctx<'js>,
@@ -4284,7 +4289,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let target = sh.host.borrow_mut().focus_target(id, kind);
         Ok(target.map(|t| t.index() as u32))
     });
-    def!("frameTakesFocus", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+    def!("frameTakesFocus", |sh,
+                             ctx: Ctx<'js>,
+                             raw: u32|
+     -> Result<bool> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         Ok(sh.host.borrow_mut().frame_takes_focus(id))
     });

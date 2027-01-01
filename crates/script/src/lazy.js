@@ -2758,7 +2758,7 @@ defineProps(Element.prototype, {
   checkVisibility(o = undefined) {
     o = o && typeof o === 'object' ? o : {};
     const id = nid(this);
-    if (!this.isConnected || !rectsOf(id).length) return false;
+    if (!this.isConnected || N.concealed(id) || !rectsOf(id).length) return false;
     if ((o.checkVisibilityCSS || o.visibilityProperty) && N.cs(id, null, 'visibility') !== 'visible') return false;
     if (o.checkOpacity || o.opacityProperty) {
       for (let p = id; p != null && N.kind(p) === 1; p = N.parent(p)) if (N.cs(p, null, 'opacity') === '0') return false;

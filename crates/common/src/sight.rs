@@ -16,8 +16,7 @@ use crate::layout::{
     ClipRoute, Fragment, FragmentKind, GeometryTables, LayoutTree, NO_PARENT, layout_unit,
 };
 use crate::style::{
-    BlendMode, ClipShape, ComputedStyle, Display, LengthPercentage, Position, StyleMap,
-    Visibility,
+    BlendMode, ClipShape, ComputedStyle, Display, LengthPercentage, Position, StyleMap, Visibility,
 };
 
 /// The sizes of an element's box, in CSS px before zooming and without
@@ -664,5 +663,8 @@ fn contents_clip(scene: &Scene<'_>, i: usize, scroll_margin: &[Margin; 4]) -> Op
     if tree.is_scroll_container(i) {
         return Some(grow(&exact_port(f), scroll_margin));
     }
-    Some(f.exact_rect().deflate(&s.contents_clip(&f.border, &f.padding)))
+    Some(
+        f.exact_rect()
+            .deflate(&s.contents_clip(&f.border, &f.padding)),
+    )
 }

@@ -14,8 +14,7 @@ use crate::style::{
     BorderImageSource, BoxShadow, CalcLength, ClipPath, ComputedStyle, CornerRadius,
     DecorationThickness, FilterOp, GapRule, Gradient, GradientKind, GradientLayer, ImageLayer,
     LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage,
-    MaskLayer, PropertyText, RadialSize, ShapeRadius, Space, TrackSize, TransformOp,
-    VerticalAlign,
+    MaskLayer, PropertyText, RadialSize, ShapeRadius, Space, TrackSize, TransformOp, VerticalAlign,
 };
 
 /// See the module.
@@ -91,7 +90,10 @@ impl By {
         }
     }
 
-    fn pair(self, (x, y): (LengthPercentage, LengthPercentage)) -> (LengthPercentage, LengthPercentage) {
+    fn pair(
+        self,
+        (x, y): (LengthPercentage, LengthPercentage),
+    ) -> (LengthPercentage, LengthPercentage) {
         (self.lp(x), self.lp(y))
     }
 
@@ -413,8 +415,7 @@ impl By {
         if let Some(b) = &mut s.border_image {
             self.border_image(Arc::make_mut(b));
         }
-        if let Some(BorderImageSource::Gradient(g)) =
-            s.list_style_image.as_mut().map(Arc::make_mut)
+        if let Some(BorderImageSource::Gradient(g)) = s.list_style_image.as_mut().map(Arc::make_mut)
         {
             self.gradient(g);
         } else if let Some(BorderImageSource::Url(_, density)) =
@@ -513,8 +514,8 @@ impl ComputedStyle {
         if factor == 1.0 {
             return self;
         }
-        let unvisited = (self.unvisited.take())
-            .map(|s| Arc::new(Arc::unwrap_or_clone(s).zoomed_by(factor)));
+        let unvisited =
+            (self.unvisited.take()).map(|s| Arc::new(Arc::unwrap_or_clone(s).zoomed_by(factor)));
         let mut plain = self.clone();
         plain.border_width = plain.border_width.map(|w| w / factor);
         plain.outline_width /= factor;

@@ -127,6 +127,7 @@ mod pipeline;
 mod policy;
 mod print;
 mod refresh;
+mod reveal;
 mod richtext;
 mod scripts;
 mod selection;

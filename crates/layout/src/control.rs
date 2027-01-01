@@ -1349,11 +1349,7 @@ impl ValuePusher<'_, '_, '_> {
 }
 
 /// Option rows of a list box, all as high as the highest.
-fn build_list(
-    cx: &mut Ctx<'_, '_>,
-    id: DomId,
-    style: &Arc<ComputedStyle>,
-) -> ListBox {
+fn build_list(cx: &mut Ctx<'_, '_>, id: DomId, style: &Arc<ComputedStyle>) -> ListBox {
     let doc = cx.doc;
     // Whatever their `line-height`; with the least height and the lower
     // padding of an option.

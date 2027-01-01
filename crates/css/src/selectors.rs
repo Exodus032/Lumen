@@ -127,6 +127,9 @@ pub(crate) enum Simple {
     /// `:defined`: not a custom element (no `-` in its name), or one that
     /// was upgraded ([`ElementState::DEFINED`]).
     Defined,
+    /// Every element, unless what is concealed is asked for
+    /// ([`MatchCtx::reveals`]).
+    Concealed,
     /// `:host` / `:host(<compound>)`: the shadow host, and only while
     /// matching a rule of its shadow tree (see [`MatchCtx::shadow`]).
     Host(Option<Box<[Selector]>>),
@@ -973,6 +976,7 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "enabled" => Simple::Enabled,
                 "target-current" => state(ElementState::TARGET_CURRENT),
                 "-internal-wrapped" => state(ElementState::WRAPPED),
+                "-internal-concealed" => Simple::Concealed,
                 "read-write" => Simple::ReadWrite,
                 "read-only" => Simple::ReadOnly,
                 "placeholder-shown" => state(ElementState::PLACEHOLDER_SHOWN),
@@ -1159,6 +1163,9 @@ pub(crate) struct MatchCtx<'a> {
     /// all non-color properties see, for privacy). `true`: real link state,
     /// used only to compute the colors of visited links.
     pub visited_mode: bool,
+    /// What a closed `<details>` hides is matched as if it were shown
+    /// (`:-internal-concealed`).
+    pub reveals: bool,
     /// The element the innermost `:has()` is evaluated on.
     anchor: Cell<Option<NodeId>>,
     /// `(shadow root, host)` while matching a rule of that shadow tree: the
@@ -1191,6 +1198,7 @@ impl<'a> MatchCtx<'a> {
             quirks,
             scope: None,
             visited_mode: false,
+            reveals: false,
             anchor: Cell::new(None),
             shadow: Cell::new(None),
             searches: Cell::new(0),
@@ -1441,6 +1449,7 @@ impl<'a> MatchCtx<'a> {
             Simple::Is(list) => self.matches_any(list, id),
             Simple::Has(list) => self.match_has(list, id),
             Simple::HasAnchor => self.anchor.get() == Some(id),
+            Simple::Concealed => !self.reveals,
             Simple::Defined => !el.name.contains('-') || el.state.contains(ElementState::DEFINED),
             Simple::Host(arg) => {
                 self.is_scope_host(id)

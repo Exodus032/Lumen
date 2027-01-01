@@ -104,6 +104,8 @@ pub(crate) struct Builder<'a> {
     hoisted: Vec<DomId>,
     /// The boxes of the layout before that can stay ([`crate::keep`]).
     keep: Option<&'a Keeper<'a>>,
+    /// The `<details>` whose contents are wanted though it is closed.
+    opened: Option<DomId>,
     /// The element whose box is wanted: built in any case.
     wanted: Option<DomId>,
     /// The last converted styles, by address.
@@ -409,6 +411,7 @@ impl<'a> Builder<'a> {
             viewport,
             hoisted: Vec::new(),
             keep: None,
+            opened: None,
             wanted: None,
             recent: Vec::new(),
             quotes_restart: false,
@@ -500,6 +503,7 @@ impl<'a> Builder<'a> {
         if !style.is_displayed() {
             return None;
         }
+        self.opened = Some(el);
         let around = Arc::new(ComputedStyle {
             display: Display::Block,
             position: Position::Relative,
@@ -2732,11 +2736,12 @@ impl<'a> Builder<'a> {
         match &doc.node(child).data {
             // (Its elements are hidden by the user agent sheet.)
             NodeData::Text(_)
-                if doc
-                    .node(child)
-                    .parent()
-                    .and_then(|p| doc.element(p))
-                    .is_some_and(|p| p.is("details") && !p.has_attr("open")) => {}
+                if doc.node(child).parent() != self.opened
+                    && doc
+                        .node(child)
+                        .parent()
+                        .and_then(|p| doc.element(p))
+                        .is_some_and(|p| p.is("details") && !p.has_attr("open")) => {}
             NodeData::Text(t) => {
                 if let Some(p) = self.first_letter.clone()
                     && flow.run.as_ref().is_none_or(RunBuilder::is_empty)

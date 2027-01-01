@@ -1617,8 +1617,7 @@ impl Document {
         let frame = |id: NodeId| self.element(id).is_some_and(ElementData::may_be_frame);
         let mut found: Vec<Vec<NodeId>> = Vec::new();
         for &id in self.frame_like.iter().filter(|&&id| frame(id)) {
-            let mut path: Vec<NodeId> =
-                std::iter::once(id).chain(self.ancestors(id)).collect();
+            let mut path: Vec<NodeId> = std::iter::once(id).chain(self.ancestors(id)).collect();
             if path.last() == Some(&NodeId::ROOT) {
                 path.reverse();
                 found.push(path);
@@ -2966,6 +2965,21 @@ impl Document {
             Namespace::Svg => e.name.as_str() == "svg",
             _ => false,
         })
+    }
+
+    /// Whether `id` is a child of a closed `<details>` that only an open one
+    /// shows (those in a `::details-content` have that hidden instead).
+    pub fn in_closed_details(&self, id: NodeId) -> bool {
+        let Some(parent) = self.node(id).parent() else {
+            return false;
+        };
+        let closed = self.element(parent).is_some_and(|e| {
+            e.namespace == Namespace::Html && e.is("details") && !e.has_attr("open")
+        });
+        closed && !self.element_state(parent).contains(ElementState::WRAPPED) && {
+            let summary = |c: &NodeId| self.element(*c).is_some_and(|e| e.is("summary"));
+            self.children(parent).find(summary) != Some(id)
+        }
     }
 
     /// Parent of `id` in the flat tree: a shadow root's child → the host;

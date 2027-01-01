@@ -595,14 +595,14 @@ fn list_box_rows_highlight_checked_options() {
     let s = el(&doc, "s");
     // (A row has a pixel of padding below its line, which is that of the
     // font whatever the `line-height`.)
-    let row = 16.0 * 1.2 + 1.0;
+    let row = 20.0 * 1.2 + 1.0;
     doc.control_mut(s).scroll = Point::new(0.0, row);
     doc.set_focus(Some(s));
-    let tree = layout(&doc, &styles(&doc, |_, _| {}));
+    let tree = layout(&doc, &styles(&doc, |_, s| s.font_size = 20.0));
     let f = frag(&tree, &doc, "s");
     assert_eq!(widget(f), Widget::Plain);
     // 4 rows by default for `multiple`.
-    assert_eq!(f.rect.height, (4.0 * row + 6.0).round());
+    assert_eq!(f.rect.height, 4.0 * row + 6.0);
     let rows: Vec<&Fragment> = f.children.iter().map(|&c| tree.get(c)).collect();
     // Scrolled by one row: options 1..=4 are visible.
     let ids: Vec<NodeId> = rows.iter().filter_map(|r| r.node).collect();

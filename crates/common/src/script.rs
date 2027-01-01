@@ -502,6 +502,13 @@ pub trait ScriptHost {
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
 
+    /// Whether `node` has boxes for script only: a closed `<details>` or
+    /// `content-visibility: hidden` hides it.
+    fn concealed(&mut self, node: NodeId) -> bool {
+        let _ = node;
+        false
+    }
+
     /// [`Self::layout_rects`] of the bytes `bytes` of a text node.
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
         let _ = bytes;
