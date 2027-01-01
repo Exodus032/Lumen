@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::NodeId;
 use lumen_common::json::Json;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey, PictureInPictureNews};
-use lumen_common::net::POLICY_REFUSAL;
+use lumen_common::net::is_told;
 use lumen_common::patience;
 use lumen_common::script::{
     ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, Leave, MediaControl, NavigateEvent,
@@ -816,7 +816,7 @@ impl JsContext {
                 continue;
             }
             if let Err(e) = &done.result
-                && e != POLICY_REFUSAL
+                && !is_told(e)
             {
                 for line in e.split('\n') {
                     s.console(ConsoleLevel::Error, line, None);
@@ -847,7 +847,7 @@ impl JsContext {
                 }
                 Ok(Err(e)) => self.report_error(ctx, i, e),
                 Err(message) => {
-                    if message != POLICY_REFUSAL {
+                    if !is_told(&message) {
                         s.console(ConsoleLevel::Error, &message, None);
                     }
                     self.call::<_, ()>(ctx, i, "netFail", (id,));

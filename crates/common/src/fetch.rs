@@ -4,7 +4,14 @@
 //! preflight, §4.9 CORS check; RFC 6265bis `SameSite`). The fetcher drives a
 //! [`Walk`] hop by hop; test fetchers share it.
 
-use crate::net::{Credentials, Destination, Initiator, Method, Mode, Redirect, Request, Tainting};
+use std::borrow::Cow;
+
+use url::Host;
+
+use crate::net::{
+    Credentials, Destination, Initiator, Method, Mode, Redirect, Request, Tainting,
+    on_this_computer,
+};
 use crate::{Error, Result, Url, site};
 
 /// Maximum number of redirects followed before failing.
@@ -80,6 +87,124 @@ pub fn check_port(url: &Url) -> Result<()> {
             )))
         }
         _ => Ok(()),
+    }
+}
+
+/// Whether whoever is on the network reads and changes what comes from `url`.
+fn is_insecure(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "ws") && !on_this_computer(url)
+}
+
+/// The `https` page that a request of `initiator` is for, if it is for one:
+/// the page in the tab, or a document in it. One without an origin of its own
+/// (sandboxed, `data:`) is as its address, `own`, says.
+fn secure_page<'a>(
+    initiator: &Initiator,
+    top_level: Option<&'a Url>,
+    own: Option<&'a Url>,
+) -> Option<Cow<'a, str>> {
+    let https = |url: &&Url| url.scheme() == "https";
+    if let Some(page) = own.filter(https).or(top_level.filter(https)) {
+        let theirs = matches!(initiator, Initiator::Origin(source) if !source.is_tuple());
+        // (A referrer is what script says; the origin is not.)
+        if theirs || initiator.same_origin(page) || top_level.is_some_and(|t| https(&t)) {
+            return Some(page.as_str().into());
+        }
+    }
+    match initiator {
+        Initiator::Origin(source) if matches!(&source.origin, url::Origin::Tuple(s, ..) if s == "https") => {
+            Some(source.ascii_serialization().into())
+        }
+        _ => None,
+    }
+}
+
+/// How every message about mixed content begins.
+pub const MIXED_CONTENT: &str = "Mixed Content: ";
+
+/// Mixed content: an `https` page lets nobody on the network choose what it
+/// runs, looks like or learns. Requests of its documents for `http`, at every
+/// hop of a redirect, are refused, as are frames with such documents; what is
+/// only shown or heard is asked for over `https` instead ([`secured`]).
+/// Exempt are this computer, navigations of the tab and downloads.
+pub(crate) fn check_mixed(request: &Request, url: &Url) -> Result<()> {
+    let Some(page) = mixed(request, url).filter(|_| !is_shown(request)) else {
+        return Ok(());
+    };
+    let what = match request.destination {
+        Destination::Script => "script",
+        Destination::Style => "stylesheet",
+        Destination::Font => "font",
+        Destination::Track => "text track",
+        Destination::Frame => "frame",
+        _ => "resource",
+    };
+    Err(Error::Blocked(format!(
+        "{MIXED_CONTENT}The page at '{page}' was loaded over HTTPS, but requested an insecure {what} '{url}'. This request has been blocked; the content must be served over HTTPS."
+    )))
+}
+
+/// The page at which `url` is mixed content, for `request`.
+fn mixed<'a>(request: &'a Request, url: &Url) -> Option<Cow<'a, str>> {
+    let leaves = request.destination == Destination::Document
+        || request.mode == Mode::Navigate && request.destination != Destination::Frame;
+    if leaves || !is_insecure(url) {
+        return None;
+    }
+    secure_page(
+        &request.initiator,
+        request.top_level.as_ref(),
+        request.referrer.as_ref(),
+    )
+}
+
+/// Pictures, sound and films.
+fn is_shown(request: &Request) -> bool {
+    request.destination == Destination::Image || request.passive
+}
+
+/// What to ask for instead of `url`, as Chromium does: a picture or a film of
+/// an `https` page over `https`. If that fails, it is missing: there is no
+/// second try without. Servers without a name have no certificate; theirs
+/// come as they are, and the address bar says so ([`is_mixed`]).
+fn secured(request: &Request, url: &Url) -> Option<Url> {
+    if !is_shown(request) || !matches!(url.host(), Some(Host::Domain(_))) {
+        return None;
+    }
+    mixed(request, url)?;
+    let mut url = url.clone();
+    url.set_scheme("https").ok()?;
+    Some(url)
+}
+
+/// Whether the response that came from `url` is mixed content all the same.
+pub fn is_mixed(request: &Request, url: &Url) -> bool {
+    mixed(request, url).is_some()
+}
+
+/// The line for the console if `request` went to another address because its
+/// own is mixed content.
+pub fn upgrade_note(request: &Request) -> Option<String> {
+    secured(request, &request.url)?;
+    let page = mixed(request, &request.url)?;
+    Some(format!(
+        "{MIXED_CONTENT}The page at '{page}' was loaded over HTTPS, but requested an insecure element '{}'. This request was automatically upgraded to HTTPS, For more information see https://blog.chromium.org/2019/10/no-more-mixed-messages-about-https.html",
+        request.url
+    ))
+}
+
+/// [`check_mixed`] for a WebSocket of `client`.
+pub fn check_socket(client: &crate::net::Client, url: &Url) -> Result<()> {
+    let page = secure_page(
+        &client.initiator,
+        Some(&client.top_level),
+        Some(&client.url),
+    );
+    match page.filter(|_| is_insecure(url)) {
+        None => Ok(()),
+        Some(page) => Err(Error::Blocked(format!(
+            "{MIXED_CONTENT}The page at '{page}' was loaded over HTTPS, but attempted to connect to the insecure WebSocket endpoint '{url}'. This request has been blocked; this endpoint must be available over WSS."
+        ))),
     }
 }
 
@@ -188,7 +313,7 @@ impl<'a> Walk<'a> {
     pub fn new(request: &'a Request) -> Result<Walk<'a>> {
         let mut walk = Walk {
             request,
-            url: request.url.clone(),
+            url: secured(request, &request.url).unwrap_or_else(|| request.url.clone()),
             method: request.method,
             body: request.body.as_deref(),
             tainting: Tainting::Basic,
@@ -198,7 +323,7 @@ impl<'a> Walk<'a> {
             redirects: 0,
             timing_allowed: true,
         };
-        request.check_policies()?;
+        request.check_hop(&walk.url, None)?;
         walk.enter()?;
         Ok(walk)
     }
@@ -214,6 +339,7 @@ impl<'a> Walk<'a> {
         } = self.request;
         check_local(initiator, &self.url, *destination)?;
         check_port(&self.url)?;
+        check_mixed(self.request, &self.url)?;
         if let Initiator::Origin(origin) = initiator {
             let target = self.url.origin();
             self.site = self.site.max(if *origin == target {
@@ -477,6 +603,9 @@ impl<'a> Walk<'a> {
                 next = secure;
             }
         }
+        if let Some(secure) = secured(self.request, &next) {
+            next = secure;
+        }
         // §10.5: web content must not reach `about:`/`file:` (or any other
         // local scheme) through a server redirect.
         if self.request.destination.is_navigation() && crate::external::is_external(&next) {
@@ -626,6 +755,7 @@ pub fn visible_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Origin;
     use crate::net::Client;
 
     const A: &str = "https://a.test/page";
@@ -656,6 +786,131 @@ mod tests {
     /// Follow a 302 to `to`.
     fn hop(walk: &mut Walk<'_>, to: &str) {
         assert!(walk.redirect(302, Some(to)).unwrap());
+    }
+
+    /// What becomes of a request for `target`: where it goes, or how the
+    /// console's line goes on.
+    fn goes(request: &Request) -> String {
+        match Walk::new(request) {
+            Ok(walk) => walk.url.to_string(),
+            Err(Error::Blocked(why)) => {
+                let why = why.strip_prefix(MIXED_CONTENT).expect("mixed content");
+                let (_, why) = why.split_once("requested an ").unwrap();
+                why.split_once(". This request has been blocked")
+                    .unwrap()
+                    .0
+                    .to_owned()
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn secure_pages_take_nothing_from_the_network_in_between() {
+        use Destination::{Document, Font, Frame, Image, Other, Script, Style, Track};
+        let refused = |what: &str| format!("insecure {what} 'http://b.test/x'");
+        for (destination, what) in [
+            (Script, "script"),
+            (Style, "stylesheet"),
+            (Font, "font"),
+            (Track, "text track"),
+            (Other, "resource"),
+            (Frame, "frame"),
+        ] {
+            assert_eq!(goes(&by(A, "http://b.test/x", destination)), refused(what));
+            // Its own host as well; other ports; not this computer.
+            assert!(goes(&by(A, "http://a.test:8080/x", destination)).starts_with("insecure"));
+            assert!(goes(&by(A, "http://127.0.0.1.b.test/", destination)).starts_with("insecure"));
+            for here in [
+                "http://localhost:3000/",
+                "http://a.localhost/",
+                "http://127.0.0.1/",
+                "http://127.9.9.9:81/",
+                "http://[::1]/",
+                "https://b.test/",
+            ] {
+                assert_eq!(goes(&by(A, here, destination)), here);
+            }
+            // Nobody vouched for a page over `http`.
+            let plain = by("http://a.test/", "http://b.test/x", destination);
+            assert_eq!(goes(&plain), "http://b.test/x");
+        }
+        // Pictures and films, also on the way; to servers without a name.
+        let film = Request {
+            passive: true,
+            ..by(A, "http://b.test:8080/x", Other)
+        };
+        assert_eq!(goes(&film), "https://b.test:8080/x");
+        let picture = by(A, "http://b.test/x", Image);
+        assert_eq!(goes(&picture), "https://b.test/x");
+        assert!(
+            upgrade_note(&picture)
+                .unwrap()
+                .contains("'http://b.test/x'")
+        );
+        let mut walk = Walk::new(&picture).unwrap();
+        hop(&mut walk, "http://c.test/y");
+        assert_eq!(walk.url.as_str(), "https://c.test/y");
+        assert!(!is_mixed(&picture, &walk.url));
+        let camera = by(A, "http://10.0.0.5/x", Image);
+        assert_eq!(goes(&camera), "http://10.0.0.5/x");
+        assert!(is_mixed(&camera, &camera.url) && upgrade_note(&camera).is_none());
+        assert!(!is_mixed(
+            &by("http://a.test/", "http://b.test/", Image),
+            &url("http://b.test/")
+        ));
+
+        // Every hop of a redirect.
+        for destination in [Script, Style, Other, Frame] {
+            let request = Request {
+                mode: if destination == Frame {
+                    Mode::Navigate
+                } else {
+                    Mode::NoCors
+                },
+                ..by(A, "https://b.test/r", destination)
+            };
+            let mut walk = Walk::new(&request).unwrap();
+            let away = walk.redirect(302, Some("http://b.test/x"));
+            assert!(matches!(away, Err(Error::Blocked(why)) if why.starts_with(MIXED_CONTENT)));
+        }
+        // The user goes where he likes, and saves what he likes.
+        assert_eq!(goes(&by(A, "http://b.test/x", Document)), "http://b.test/x");
+        let download = Request {
+            mode: Mode::Navigate,
+            passive: true,
+            ..by(A, "http://b.test/x", Other)
+        };
+        assert_eq!(goes(&download), "http://b.test/x");
+    }
+
+    #[test]
+    fn documents_in_secure_pages_are_as_strict() {
+        let script = |initiator: Origin, own: &str, top: &str| {
+            let mut client = Client::top(url(own));
+            client.initiator = Initiator::Origin(initiator.into());
+            client.top_level = url(top);
+            let request =
+                Request::from_client(url("http://b.test/x"), Destination::Script, &client);
+            let socket = check_socket(&client, &url("ws://b.test/x")).is_ok();
+            let here = check_socket(&client, &url("ws://localhost:1/x")).is_ok();
+            assert!(here && Walk::new(&request).is_ok() == socket);
+            socket
+        };
+        let (https, http) = ("https://a.test/", "http://a.test/");
+        let of = |page: &str| url(page).origin();
+        // Without an origin (sandboxed, `data:`), in a page over `https` or
+        // from an address over it.
+        assert!(!script(Origin::new_opaque(), https, https));
+        assert!(!script(Origin::new_opaque(), "data:text/html,x", https));
+        assert!(!script(Origin::new_opaque(), https, http));
+        assert!(script(Origin::new_opaque(), http, http));
+        // `about:blank`, `blob:` workers: by their origin.
+        assert!(!script(of(https), "about:blank", http));
+        assert!(!script(of(https), "blob:https://a.test/1", http));
+        assert!(script(of(http), http, http));
+        // A referrer says nothing of who asks.
+        assert!(script(of(http), https, http));
     }
 
     /// Every hop is still checked; the target is neither visited nor shown.

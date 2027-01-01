@@ -31,7 +31,7 @@ use lumen_common::Origin;
 use lumen_common::Url;
 use lumen_common::csp::{Csp, Directive};
 use lumen_common::msg::TabId;
-use lumen_common::net::POLICY_REFUSAL;
+use lumen_common::net::is_told;
 use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
 use lumen_common::text::FontScope;
 use rquickjs::allocator::RustAllocator;
@@ -880,7 +880,7 @@ pub(crate) fn worker_main_with(
                 csp = script.csp;
             }
             Err(e) => {
-                let message = if e == POLICY_REFUSAL {
+                let message = if is_told(&e) {
                     String::new()
                 } else {
                     format!("Failed to load worker script '{}': {e}", options.url)
@@ -1641,7 +1641,7 @@ impl WorkerThread {
                 continue;
             }
             if let Err(e) = &done.result
-                && e != POLICY_REFUSAL
+                && !is_told(e)
             {
                 for line in e.split('\n') {
                     s.console(4, line.to_owned());
@@ -1673,7 +1673,7 @@ impl WorkerThread {
                 }
                 Ok(Err(e)) => self.report_error(ctx, i, e),
                 Err(message) => {
-                    if message != POLICY_REFUSAL {
+                    if !is_told(&message) {
                         s.console(4, message);
                     }
                     self.call::<_, ()>(ctx, i, "netFail", (id,));
@@ -2365,7 +2365,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                         )
                     };
                     let (source, muted) = sh.paused(|| fetch_import(&sh, &url)).map_err(|e| {
-                        if e != POLICY_REFUSAL {
+                        if !is_told(&e) {
                             sh.console(4, format!("importScripts('{url}'): {e}"));
                         }
                         failed()

@@ -926,6 +926,7 @@ fn request(url: &Url, client: Option<&Client>) -> Request {
         }
     };
     request.unbounded = true;
+    request.passive = true;
     request
 }
 

@@ -5259,6 +5259,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::ScrollRestoration(_)
         | EngineEvent::WindowsCut
         | EngineEvent::DocumentOrigin(_)
+        | EngineEvent::InsecureContent
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
         | EngineEvent::Guarded(_)

@@ -731,6 +731,9 @@ pub struct Request {
     /// The body is taken as it arrives (a download, a film): it may be of any
     /// size, and is never cached.
     pub unbounded: bool,
+    /// What comes is only shown, played or saved (a film, a download), as
+    /// every picture is: no script gets it to run.
+    pub passive: bool,
     /// Takes the bodies no document shows.
     pub divert: Option<Divert>,
     /// The developer tools follow it.
@@ -842,6 +845,7 @@ impl Request {
             integrity: None,
             keepalive: false,
             unbounded: false,
+            passive: false,
             divert: None,
             watch: None,
         }
@@ -902,9 +906,10 @@ impl Request {
         self.checks.iter_mut().for_each(change);
     }
 
-    /// Ask the policies about the request's URL, for whoever answers it
-    /// without a [`crate::fetch::Walk`].
+    /// Ask the policies about the request's URL, and whether it is mixed
+    /// content, for whoever answers it without a [`crate::fetch::Walk`].
     pub fn check_policies(&self) -> Result<()> {
+        crate::fetch::check_mixed(self, &self.url)?;
         self.check_hop(&self.url, None)
     }
 
@@ -934,6 +939,12 @@ impl Request {
 /// the page and the console why: whoever logs failures leaves it out.)
 pub const POLICY_REFUSAL: &str =
     "Refused to connect because it violates the document's Content Security Policy.";
+
+/// Whether the console has heard why a request failed that failed with `why`
+/// (from the policies, or from the engine's fetcher).
+pub fn is_told(why: &str) -> bool {
+    why == POLICY_REFUSAL || why.starts_with(crate::fetch::MIXED_CONTENT)
+}
 
 /// Fetch "response tainting": what the initiator may learn from a response.
 /// It never improves along a redirect chain (own origin → other → own stays

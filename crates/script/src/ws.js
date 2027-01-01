@@ -72,7 +72,7 @@ class WebSocket extends EventTarget {
     const k = { id: 0, state: CONNECTING, url: '', origin: '', protocol: '', extensions: '', binaryType: 'blob', queue: [], buffered: 0 };
     this[KEY] = k;
     const u = new (urlClass())(S.upgraded(socketURL(url).href));
-    if (G.location.protocol === 'https:' && u.protocol === 'ws:') throw domErr('SecurityError', "Failed to construct 'WebSocket': The page was loaded over HTTPS, but attempted to connect to the insecure WebSocket endpoint '" + u.href + "'. This request has been blocked.");
+    if (G.location.protocol === 'https:' && u.protocol === 'ws:' && !/^(localhost|.+\.localhost|127\.[\d.]+|\[::1\])\.?$/.test(u.hostname)) throw domErr('SecurityError', "Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.");
     const list = protocolList(protocols);
     k.url = u.href;
     k.origin = u.protocol + '//' + u.host;

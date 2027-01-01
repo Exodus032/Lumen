@@ -352,6 +352,7 @@ impl App {
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::NavigationCommitted { .. }
             | EngineEvent::DocumentOrigin(_)
+            | EngineEvent::InsecureContent
             | EngineEvent::TitleChanged(_)
             | EngineEvent::LoadFinished
             | EngineEvent::LoadFailed { .. }

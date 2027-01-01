@@ -1492,6 +1492,7 @@ impl Tenant for Nest {
             | EngineEvent::Download(_)
             | EngineEvent::Notification(_)
             | EngineEvent::DisplayCapture(_)
+            | EngineEvent::InsecureContent
             | EngineEvent::HistoryTraverse(_) => route.emit(event),
             EngineEvent::EvalResult(_) => {
                 route.answered();

@@ -158,9 +158,7 @@ fn ws_session(
         other => return Err(format!("unsupported WebSocket scheme {other}")),
     };
     let client = &request.client;
-    if !tls && (client.url.scheme() == "https" || client.top_level.scheme() == "https") {
-        return Err("mixed content: ws: from an HTTPS document is blocked".to_owned());
-    }
+    fetch::check_socket(client, url).map_err(|e| e.to_string())?;
     fetch::check_port(url).map_err(|e| e.to_string())?;
     let host = url
         .host_str()
@@ -536,11 +534,6 @@ fn sse_connection(
     let url = &request.url;
     if !matches!(url.scheme(), "http" | "https") {
         return SseOutcome::Fatal(format!("unsupported EventSource scheme {url:?}"));
-    }
-    if url.scheme() == "http" && request.client.url.scheme() == "https" {
-        return SseOutcome::Fatal(
-            "mixed content: http: EventSource from an HTTPS document is blocked".to_owned(),
-        );
     }
     let mut headers = vec![
         ("Accept".to_owned(), "text/event-stream".to_owned()),

@@ -686,6 +686,7 @@ choice!(EngineEvent {
     68 => Tools(a),
     69 => OutOfMemory,
     70 => CookieWindow(a),
+    72 => InsecureContent,
 });
 
 // --- accessibility -----------------------------------------------------------
