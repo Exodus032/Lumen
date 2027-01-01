@@ -5,6 +5,40 @@ use std::sync::mpsc::channel;
 #[global_allocator]
 static ALLOCATOR: lumen_memory::Allocator = lumen_memory::Allocator;
 
+/// Debug builds find what uses a block that is free: in a process of its own,
+/// which they end.
+#[cfg(debug_assertions)]
+#[test]
+fn uses_of_free_blocks_are_found() {
+    use std::alloc::{Layout, alloc, dealloc};
+    let Ok(fault) = std::env::var("LUMEN_POCKET_FAULT") else {
+        let me = std::env::current_exe().unwrap();
+        for (fault, want) in [("write", "written to after"), ("free", "freed twice")] {
+            let out = std::process::Command::new(&me)
+                .args(["--exact", "uses_of_free_blocks_are_found", "--nocapture"])
+                .env("LUMEN_POCKET_FAULT", fault)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && said.contains(want), "{said}");
+        }
+        return;
+    };
+    lumen_memory::start_pockets();
+    let _pocket = lumen_memory::expendable();
+    let layout = Layout::from_size_align(200, 8).unwrap();
+    // SAFETY: it is not: that is to be found.
+    unsafe {
+        let p = alloc(layout);
+        dealloc(p, layout);
+        match &*fault {
+            "write" => p.add(100).write(1),
+            _ => dealloc(p, layout),
+        }
+        alloc(layout);
+    }
+}
+
 /// Blocks of all sizes, grown, shrunk and freed in other orders and by other
 /// threads, keep what is in them.
 #[test]

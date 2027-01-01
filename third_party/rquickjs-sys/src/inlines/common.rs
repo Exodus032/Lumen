@@ -95,9 +95,15 @@ unsafe fn ref_count(live: *mut c_void) -> *mut i32 {
     live.cast::<i32>().sub(1)
 }
 
+/// Stress builds count in C, which looks whether the block is a live one.
+const IN_PLACE: bool = !cfg!(lumen_stress);
+
 /// `JS_DupValue`, without a call.
 #[inline(always)]
 pub unsafe fn JS_DupValueInline(v: JSValue) -> JSValue {
+    if !IN_PLACE {
+        return JS_DupValue(ptr::null_mut(), v);
+    }
     if JS_VALUE_HAS_REF_COUNT(v) {
         *ref_count(JS_VALUE_GET_PTR(v)) += 1;
     }
@@ -109,7 +115,7 @@ pub unsafe fn JS_DupValueInline(v: JSValue) -> JSValue {
 pub unsafe fn JS_FreeValueInline(ctx: *mut JSContext, v: JSValue) {
     if JS_VALUE_HAS_REF_COUNT(v) {
         let count = ref_count(JS_VALUE_GET_PTR(v));
-        if *count > 1 {
+        if IN_PLACE && *count > 1 {
             *count -= 1;
         } else {
             JS_FreeValue(ctx, v);
@@ -120,6 +126,10 @@ pub unsafe fn JS_FreeValueInline(ctx: *mut JSContext, v: JSValue) {
 /// `JS_DupContext`, without a call.
 #[inline(always)]
 pub unsafe fn JS_DupContextInline(ctx: *mut JSContext) {
+    if !IN_PLACE {
+        JS_DupContext(ctx);
+        return;
+    }
     *ref_count(ctx.cast()) += 1;
 }
 
@@ -127,7 +137,7 @@ pub unsafe fn JS_DupContextInline(ctx: *mut JSContext) {
 #[inline(always)]
 pub unsafe fn JS_FreeContextInline(ctx: *mut JSContext) {
     let count = ref_count(ctx.cast());
-    if *count > 1 {
+    if IN_PLACE && *count > 1 {
         *count -= 1;
     } else {
         JS_FreeContext(ctx);

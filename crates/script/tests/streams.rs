@@ -382,6 +382,7 @@ fn fetch_resolves_at_the_response_head() {
         fetcher: dummy,
         canvas,
         services,
+        pocket: pocket(),
     };
     f.run(
         "fetch('/slow').then(r => { console.log('HEAD ' + r.status); const rd = r.body.getReader();

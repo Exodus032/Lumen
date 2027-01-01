@@ -61,6 +61,7 @@ fn page_fixture(
         fetcher: rec.clone(),
         canvas,
         services,
+        pocket: pocket(),
     }
 }
 

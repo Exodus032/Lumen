@@ -45,6 +45,54 @@ struct Free {
     next: *mut Free,
 }
 
+/// Debug builds look whether a block in a pocket stays as it was, and hands
+/// out no zeros that nobody promised.
+#[cfg(debug_assertions)]
+mod check {
+    use super::Free;
+    use std::io::Write;
+
+    const FREED: u8 = 0xd5;
+
+    /// (A panic would allocate.)
+    fn end(what: &[u8]) -> ! {
+        let _ = std::io::stderr().write_all(what);
+        std::process::abort()
+    }
+
+    /// `block` is about to join the list from `first`.
+    pub unsafe fn put(block: *mut u8, size: usize, mut first: *mut Free) {
+        while !first.is_null() {
+            if first.cast() == block {
+                end(b"lumen: a block was freed twice\n");
+            }
+            // SAFETY: in the pocket.
+            first = unsafe { (*first).next };
+        }
+        // SAFETY: nobody's any more.
+        unsafe { block.write_bytes(FREED, size) };
+    }
+
+    /// `block` leaves the pocket.
+    pub unsafe fn take(block: *mut u8, size: usize) {
+        let link = size_of::<Free>();
+        // SAFETY: filled by `put`.
+        let rest = unsafe { std::slice::from_raw_parts(block.add(link), size - link) };
+        if rest.iter().any(|&b| b != FREED) {
+            end(b"lumen: a block was written to after it was freed\n");
+        }
+        // SAFETY: as above.
+        unsafe { block.write_bytes(FREED, link) };
+    }
+}
+#[cfg(not(debug_assertions))]
+mod check {
+    #[inline(always)]
+    pub unsafe fn put(_: *mut u8, _: usize, _: *mut super::Free) {}
+    #[inline(always)]
+    pub unsafe fn take(_: *mut u8, _: usize) {}
+}
+
 struct Pocket {
     blocks: [*mut Free; SIZES],
     counts: [u8; SIZES],
@@ -132,6 +180,7 @@ pub fn empty() {
             (*pocket).counts[class] = 0;
             while !block.is_null() {
                 let next = (*block).next;
+                check::take(block.cast(), size(class));
                 System.dealloc(block.cast(), whole(class));
                 block = next;
             }
@@ -151,6 +200,7 @@ pub fn take(class: usize) -> Option<*mut u8> {
         }
         (*pocket).blocks[class] = (*block).next;
         (*pocket).counts[class] -= 1;
+        check::take(block.cast(), size(class));
         Some(block.cast())
     }
 }
@@ -164,6 +214,7 @@ pub fn put(class: usize, block: *mut u8) -> bool {
         if (*pocket).counts[class] >= most(class) {
             return false;
         }
+        check::put(block, size(class), (*pocket).blocks[class]);
         let block = block.cast::<Free>();
         (*block).next = (*pocket).blocks[class];
         (*pocket).blocks[class] = block;

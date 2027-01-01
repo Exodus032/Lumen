@@ -1241,6 +1241,21 @@ impl DisplayListBuilder for NoDisplay {
     }
 }
 
+/// The browser's, whose pockets debug builds check.
+#[global_allocator]
+static ALLOCATOR: lumen_memory::Allocator = lumen_memory::Allocator;
+
+/// A page's thread has a pocket, unless `LUMEN_NO_POCKETS` is set.
+pub fn pocket() -> lumen_memory::Expendable {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        if std::env::var_os("LUMEN_NO_POCKETS").is_none() {
+            lumen_memory::start_pockets();
+        }
+    });
+    lumen_memory::expendable()
+}
+
 pub struct Fixture {
     pub host: Rc<RefCell<TestHost>>,
     pub ctx: Box<dyn ScriptContext>,
@@ -1248,6 +1263,8 @@ pub struct Fixture {
     pub fetcher: Arc<Recorder>,
     pub canvas: Arc<TestCanvas>,
     pub services: EngineServices,
+    /// (Last: what is dropped before it may still go there.)
+    pub pocket: lumen_memory::Expendable,
 }
 
 impl Fixture {
@@ -1683,6 +1700,7 @@ pub fn fixture_with(engine: &ScriptEngine, doc: Document, fetcher: MapFetcher) -
         fetcher,
         canvas,
         services: services.clone(),
+        pocket: pocket(),
     }
 }
 
@@ -1729,6 +1747,7 @@ pub fn fixture_waking() -> Fixture {
         fetcher,
         canvas,
         services: services.clone(),
+        pocket: pocket(),
     }
 }
 
@@ -1751,6 +1770,7 @@ pub fn fixture_prefs(prefs: Arc<lumen_common::prefs::EnginePrefs>) -> Fixture {
         fetcher,
         canvas,
         services: services.clone(),
+        pocket: pocket(),
     }
 }
 
@@ -2099,6 +2119,7 @@ pub fn fixture_with_media(doc: Document, media: Arc<FakeMedia>) -> Fixture {
         fetcher,
         canvas,
         services: services.clone(),
+        pocket: pocket(),
     }
 }
 

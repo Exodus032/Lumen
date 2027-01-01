@@ -166,8 +166,10 @@ fn main() {
 
     // Lumen patch: the memory checks of README-patch.md, "Stress builds".
     println!("cargo:rerun-if-env-changed=LUMEN_JS_STRESS");
+    println!("cargo:rustc-check-cfg=cfg(lumen_stress)");
     if env::var_os("LUMEN_JS_STRESS").is_some() {
         defines.push(("LUMEN_STRESS".into(), None));
+        println!("cargo:rustc-cfg=lumen_stress");
     }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();

@@ -90,6 +90,12 @@ pub fn start(low: impl Fn() + Send + 'static) {
     alloc::set_hook();
 }
 
+/// Threads that are [`expendable`] get pockets, as in the browser, but nobody
+/// waits for memory: for tests. (Nothing without [`Allocator`].)
+pub fn start_pockets() {
+    pocket::start();
+}
+
 /// A process that can be replaced: allocations wait a moment.
 pub fn start_helper() {
     MODE.store(Mode::Helper as u8, Ordering::Relaxed);
