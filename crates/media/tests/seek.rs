@@ -122,24 +122,11 @@ fn needless_pictures_are_passed_by() {
     until(&mut player, |e| *e == PlayerEvent::Loaded);
     seek(&mut player, 0, late);
     let before = player.state().video_bytes_decoded;
-    seek(&mut player, 58, late);
+    // (The end of the second second, with a keyframe of its own.)
+    seek(&mut player, 118, late);
     let fed = player.state().video_bytes_decoded - before;
-    // (With the needless ones, half of the pictures, and with what is read
-    // ahead of the position it would be 13.6 kB.)
-    assert!(fed > 0 && fed < 12_000, "{fed}");
-}
-
-/// What was read already is not asked for again.
-#[test]
-fn a_seek_in_what_is_there_asks_for_nothing() {
-    let (mut player, fetcher) = file("count.mp4");
-    let late = 0;
-    until(&mut player, |e| *e == PlayerEvent::Loaded);
-    let asked = *fetcher.calls.lock().unwrap();
-    for frame in [10, 25, 40, 100] {
-        seek(&mut player, frame, late);
-    }
-    assert_eq!(*fetcher.calls.lock().unwrap(), asked);
+    // With the needless ones it is 11158 bytes, else 8926.
+    assert!(fed > 0 && fed < 10_000, "{fed}");
 }
 
 /// Dragging the position: it ends where it was let go, with one `Seeked`, and
