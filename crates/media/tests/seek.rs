@@ -240,3 +240,25 @@ fn a_seek_that_waits_for_the_network_is_left() {
     server.over.notify_all();
     seek(&mut player, 150, late);
 }
+
+/// Whoever takes the events is told of them: a page that only looked now and
+/// then got `seeked` up to 40 ms late.
+#[test]
+fn events_are_announced() {
+    let (mut player, _) = file("count.mp4");
+    let (tell, told) = std::sync::mpsc::channel();
+    player.set_event_waker(Arc::new(move || {
+        let _ = tell.send(());
+    }));
+    let mut wait = |player: &mut Player, event: PlayerEvent| {
+        while !player.take_events().contains(&event) {
+            told.recv_timeout(Duration::from_secs(20))
+                .expect("something happens");
+        }
+    };
+    wait(&mut player, PlayerEvent::Loaded);
+    for frame in PLACES {
+        player.seek(f64::from(frame) / 60.0);
+        wait(&mut player, PlayerEvent::Seeked);
+    }
+}

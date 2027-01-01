@@ -685,7 +685,7 @@ fn keep(tracks: &mut [TrackSlot], generation: u64, target: f64) -> bool {
     if files().all(|buffer| buffer.generation == Some(generation)) {
         return true;
     }
-    if !files().all(|buffer| buffer.covers(target, PREROLL)) {
+    if !files().all(|buffer| buffer.covers(target)) {
         return false;
     }
     for slot in tracks.iter_mut() {

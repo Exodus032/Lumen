@@ -222,12 +222,10 @@ impl TrackBuffer {
 
     /// Whether the samples around `t` are all here: a seek there needs
     /// nothing from the file.
-    /// (Sound starts `lead` seconds earlier.)
-    pub fn covers(&self, t: f64, lead: f64) -> bool {
-        let first = (t - lead).max(0.0);
+    pub fn covers(&self, t: f64) -> bool {
         let begins = match self.kind {
             Kind::Video => self.can_replay(t),
-            Kind::Audio => self.samples.front().is_some_and(|s| s.pts <= first),
+            Kind::Audio => self.samples.front().is_some_and(|s| s.pts <= t),
         };
         begins && (self.eos || self.end_time().is_some_and(|end| end > t))
     }
@@ -578,7 +576,7 @@ mod tests {
         }
         assert!(buffer.peek().is_some_and(|s| s.keyframe));
         assert_eq!(buffer.len(), 130);
-        assert!(buffer.covers(12.0, 0.0) && !buffer.covers(13.5, 0.0));
+        assert!(buffer.covers(12.0) && !buffer.covers(13.5));
         // What nobody refers to and nobody would see.
         assert!(!buffer.next_is_needless(12.0), "a keyframe");
         buffer.pass_video(12.0);
