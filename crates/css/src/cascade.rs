@@ -331,7 +331,7 @@ struct ScopeGroup {
     /// The sheets (only `CssEngine` ones): `index` positions refer to
     /// them, and they keep the addresses unique while cached.
     keep: Vec<Arc<dyn Stylesheet>>,
-    index: RuleIndex,
+    index: Arc<RuleIndex>,
 }
 
 impl ScopeGroup {
@@ -343,51 +343,85 @@ impl ScopeGroup {
     }
 }
 
-/// Group the shadow roots of `input` by sheet list and index each distinct
-/// list once (reusing `old`'s indexes, built with the same media and
-/// quirks mode). Returns the groups and each shadow root's group.
-fn scope_groups(
-    input: &StyleInput<'_>,
-    quirks: bool,
-    old: &mut [ScopeGroup],
-) -> (Vec<ScopeGroup>, HashMap<NodeId, usize>) {
-    let mut groups: Vec<ScopeGroup> = Vec::new();
-    let mut scopes = HashMap::default();
-    for s in input.scoped_sheets {
-        let keep: Vec<Arc<dyn Stylesheet>> = s
-            .sheets
+/// The shadow roots with sheets, by their sheet lists.
+struct Scopes {
+    groups: Vec<ScopeGroup>,
+    /// Each shadow root's group.
+    of: HashMap<NodeId, usize>,
+    /// The same in the order of [`StyleInput::scoped_sheets`].
+    order: Vec<(NodeId, usize)>,
+}
+
+impl Scopes {
+    /// The addresses of the sheets that count.
+    fn key(s: &lumen_common::style::ScopedSheets) -> impl Iterator<Item = usize> + '_ {
+        s.sheets
             .iter()
             .filter(|x| x.as_any().is::<Sheet>())
-            .cloned()
-            .collect();
-        if keep.is_empty() {
-            continue;
-        }
-        let key: Vec<usize> = keep
-            .iter()
             .map(|x| Arc::as_ptr(x) as *const u8 as usize)
-            .collect();
-        let g = match groups.iter().position(|g| g.key == key) {
-            Some(g) => g,
-            None => {
-                let index = match old.iter_mut().find(|g| g.key == key) {
-                    // The old group keeps its key for `mark_shadow`.
-                    Some(o) => std::mem::take(&mut o.index),
-                    None => {
-                        let sheets: Vec<&Sheet> = keep
-                            .iter()
-                            .filter_map(|x| x.as_any().downcast_ref::<Sheet>())
-                            .collect();
-                        RuleIndex::build(&sheets, input.media, quirks)
-                    }
-                };
-                groups.push(ScopeGroup { key, keep, index });
-                groups.len() - 1
-            }
-        };
-        scopes.insert(s.scope, g);
     }
-    (groups, scopes)
+
+    /// The sheets of a shadow root.
+    fn key_of(&self, root: &NodeId) -> Option<&[usize]> {
+        self.of.get(root).map(|&g| &*self.groups[g].key)
+    }
+
+    /// The shadow roots of `input`: `old` while they and their sheets are the
+    /// same, which a restyle must find out without looking for groups (a page
+    /// may have hundreds of roots, each with sheets of its own, and ask for a
+    /// style after every change). Else each distinct list is indexed once,
+    /// reusing `old`'s indexes (built with the same media and quirks mode).
+    fn new(input: &StyleInput<'_>, quirks: bool, old: Option<&Arc<Scopes>>) -> Arc<Scopes> {
+        let scoped = || {
+            let counts = |s: &&lumen_common::style::ScopedSheets| Scopes::key(s).next().is_some();
+            input.scoped_sheets.iter().filter(counts)
+        };
+        if let Some(old) = old {
+            let mut now = scoped();
+            let same = |&(root, g): &(NodeId, usize)| {
+                now.next().is_some_and(|s| {
+                    s.scope == root && Scopes::key(s).eq(old.groups[g].key.iter().copied())
+                })
+            };
+            if old.order.iter().all(same) && now.next().is_none() {
+                return Arc::clone(old);
+            }
+        }
+        let indexed: HashMap<&[usize], &Arc<RuleIndex>> = old
+            .iter()
+            .flat_map(|o| o.groups.iter().map(|g| (&*g.key, &g.index)))
+            .collect();
+        let mut groups: Vec<ScopeGroup> = Vec::new();
+        let mut by_key: HashMap<Vec<usize>, usize> = HashMap::default();
+        let mut of = HashMap::default();
+        let mut order = Vec::new();
+        for s in scoped() {
+            let key: Vec<usize> = Scopes::key(s).collect();
+            let g = match by_key.get(&key) {
+                Some(&g) => g,
+                None => {
+                    let sheets = s.sheets.iter().filter(|x| x.as_any().is::<Sheet>());
+                    let keep: Vec<Arc<dyn Stylesheet>> = sheets.cloned().collect();
+                    let index = match indexed.get(&*key) {
+                        Some(&index) => Arc::clone(index),
+                        None => {
+                            let sheets: Vec<&Sheet> = keep
+                                .iter()
+                                .filter_map(|x| x.as_any().downcast_ref::<Sheet>())
+                                .collect();
+                            Arc::new(RuleIndex::build(&sheets, input.media, quirks))
+                        }
+                    };
+                    by_key.insert(key.clone(), groups.len());
+                    groups.push(ScopeGroup { key, keep, index });
+                    groups.len() - 1
+                }
+            };
+            of.insert(s.scope, g);
+            order.push((s.scope, g));
+        }
+        Arc::new(Scopes { groups, of, order })
+    }
 }
 
 /// Per-document state kept in the `StyleMap` between (re)styles: the rule
@@ -416,9 +450,7 @@ struct DocCache {
     url: Url,
     /// [`meta_color_scheme_key`] the root's hints used.
     scheme: Option<Box<str>>,
-    /// Shadow-tree sheet groups and the group of each shadow root.
-    groups: Vec<ScopeGroup>,
-    scopes: HashMap<NodeId, usize>,
+    scopes: Arc<Scopes>,
     /// Running CSS animations and transitions (see [`crate::motion`]).
     motion: Motion,
     /// [`StyleInput::container_sizes`] the styles were computed with: a
@@ -444,7 +476,6 @@ struct DocCache {
 
 impl DocCache {
     fn new(sheets: &[&Sheet], input: &StyleInput<'_>, quirks: bool, base: &Url) -> DocCache {
-        let (groups, scopes) = scope_groups(input, quirks, &mut []);
         DocCache {
             sheets: sheet_key(sheets),
             author: input.author_sheets.to_vec(),
@@ -456,8 +487,7 @@ impl DocCache {
             base: base.clone(),
             url: input.document.url.clone(),
             scheme: meta_color_scheme_key(input.document),
-            groups,
-            scopes,
+            scopes: Scopes::new(input, quirks, None),
             motion: Motion::default(),
             container_sizes: input.container_sizes.clone(),
             svg_filters: Vec::new(),
@@ -688,7 +718,7 @@ pub(crate) fn run(
     });
     let (marks, cache, base) = match (changes, old) {
         (Some(ch), Some(mut old)) => {
-            let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
+            let scopes = Scopes::new(input, quirks, Some(&old.scopes));
             let same = old.sheets == sheet_key(sheets);
             let mut answers = std::mem::take(&mut old.has_answers);
             let diff = match mode {
@@ -708,7 +738,7 @@ pub(crate) fn run(
                 Some((added, removed)) => {
                     let mut dep_sheets = sheets.to_vec();
                     dep_sheets.extend(removed.iter().copied());
-                    for g in &groups {
+                    for g in &scopes.groups {
                         dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
                     }
                     steps.lap("rules");
@@ -735,14 +765,13 @@ pub(crate) fn run(
                         if !added.is_empty() || !removed.is_empty() {
                             *any |= mark_sheet_diff(doc, styles, &added, &removed, input.media, m);
                         }
-                        *any |= mark_shadow(doc, ch, &old, (sheets, &groups, &scopes), m);
+                        *any |= mark_shadow(doc, ch, &old, sheets, &scopes, m);
                         *any |= mark_containers(doc, &old, input, m);
                         *any |= mark_svg_filters(doc, styles, &old.svg_filters, m);
                         *any |= mark_tree_deps(doc, ch, &old.tree_deps, m);
                     }
                     old.has_answers = answers;
                     if same && marks.as_ref().is_some_and(|(_, any)| !any) {
-                        old.groups = groups;
                         old.scopes = scopes;
                         *styles.engine_data() = Some(old);
                         return StyleDamage::None;
@@ -752,17 +781,12 @@ pub(crate) fn run(
                         old.scheme = meta_color_scheme_key(doc);
                     }
                     let cache = if same {
-                        DocCache {
-                            groups,
-                            scopes,
-                            ..*old
-                        }
+                        DocCache { scopes, ..*old }
                     } else {
                         DocCache {
                             sheets: sheet_key(sheets),
                             author: input.author_sheets.to_vec(),
                             index: RuleIndex::build(sheets, input.media, quirks),
-                            groups,
                             scopes,
                             ..*old
                         }
@@ -828,7 +852,6 @@ pub(crate) fn run(
         base: _,
         url: _,
         scheme,
-        groups,
         scopes,
         motion,
         container_sizes,
@@ -860,9 +883,10 @@ pub(crate) fn run(
         motion.forget_effects();
     }
     let motion = RefCell::new(motion);
+    let groups = &scopes.groups;
     let mut offsets = Vec::with_capacity(groups.len());
     let mut count = index.rules.len();
-    for g in &groups {
+    for g in groups {
         offsets.push(count as u32);
         count += g.index.rules.len();
     }
@@ -871,12 +895,12 @@ pub(crate) fn run(
     key.extend(groups.iter().flat_map(|g| g.key.iter().copied()));
     if facts.key != key {
         matches.clear();
-        facts = RuleFacts::new(key, sheets, &index, &groups);
+        facts = RuleFacts::new(key, sheets, &index, groups);
     }
     let rules = Rules {
         sheets,
         index: &index,
-        groups: &groups,
+        groups,
         offsets: &offsets,
         facts: &facts,
     };
@@ -964,7 +988,7 @@ pub(crate) fn run(
         index: &index,
         groups: &groups,
         offsets: &offsets,
-        scopes: &scopes,
+        scopes: &scopes.of,
         has_pseudo_rules: index.has_pseudo_rules()
             || groups.iter().any(|g| g.index.has_pseudo_rules()),
         box_rules: facts.box_rules,
@@ -1117,7 +1141,6 @@ pub(crate) fn run(
         base,
         url: doc.url.clone(),
         scheme,
-        groups,
         scopes,
         motion: motion.into_inner().settled(),
         // A probe styles nothing: changed sizes stay pending.
@@ -1301,7 +1324,8 @@ fn mark_shadow(
     doc: &Document,
     changes: &ChangeLog,
     old: &DocCache,
-    (sheets, groups, scopes): (&[&Sheet], &[ScopeGroup], &HashMap<NodeId, usize>),
+    sheets: &[&Sheet],
+    scopes: &Arc<Scopes>,
     marks: &mut [u8],
 ) -> bool {
     let mut any = false;
@@ -1316,19 +1340,14 @@ fn mark_shadow(
             .then(|| doc.shadow_host(root))
             .flatten()
     };
-    for (&root, &g) in scopes {
-        let before = old.scopes.get(&root).map(|&o| &old.groups[o].key);
-        if before != Some(&groups[g].key)
-            && let Some(h) = host_of(root)
-        {
-            mark(h, D_SUBTREE);
-        }
-    }
-    for &root in old.scopes.keys() {
-        if !scopes.contains_key(&root)
-            && let Some(h) = host_of(root)
-        {
-            mark(h, D_SUBTREE);
+    if !Arc::ptr_eq(&old.scopes, scopes) {
+        let roots = scopes.order.iter().chain(&old.scopes.order);
+        for (root, _) in roots {
+            if old.scopes.key_of(root) != scopes.key_of(root)
+                && let Some(h) = host_of(*root)
+            {
+                mark(h, D_SUBTREE);
+            }
         }
     }
     if !doc.has_shadow_roots() {
@@ -1340,7 +1359,7 @@ fn mark_shadow(
         matches!(change, DomChange::Attribute { name, .. }
             if ["dir", "lang", "slot", "exportparts"].iter().any(|n| name.eq_ignore_ascii_case(n)))
             || sheets.iter().any(|s| s.deps.reaches_into_shadow(change))
-            || groups.iter().any(|g| {
+            || scopes.groups.iter().any(|g| {
                 (0..g.keep.len() as u32).any(|i| g.sheet(i).deps.reaches_into_shadow(change))
             })
     };
@@ -3430,7 +3449,7 @@ impl<'a> Ctx<'a> {
         let group = |root: NodeId| {
             self.scopes
                 .get(&root)
-                .map(|&g| (&self.groups[g].index, self.offsets[g]))
+                .map(|&g| (&*self.groups[g].index, self.offsets[g]))
         };
         let kind = |sel: &Selector| sel.pseudo.is_some() == pseudos;
         let prev = mctx.shadow.get();
@@ -3673,7 +3692,7 @@ impl<'a> Ctx<'a> {
         let group = |root: NodeId| {
             self.scopes
                 .get(&root)
-                .map(|&g| (&self.groups[g].index, self.offsets[g]))
+                .map(|&g| (&*self.groups[g].index, self.offsets[g]))
         };
         each(0, &self.index.generated, tree.is_some());
         let prev = mctx.shadow.get();
@@ -9034,6 +9053,85 @@ mod tests {
         let walked = crate::deps::WALKED.take();
         assert!(walked <= 2 * f.doc.len(), "{walked} of {}", f.doc.len());
         f.assert_fresh(&map);
+    }
+
+    /// A page may have hundreds of shadow roots with sheets of their own and
+    /// ask for a style after every change: the roots are grouped again only
+    /// when they or their sheets change, and no list is indexed twice.
+    #[test]
+    fn shadow_roots_are_grouped_when_they_change() {
+        use lumen_common::dom::ShadowRootData;
+        use lumen_common::style::ScopedSheets;
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let mut doc = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .open("body", &[])
+            .close()
+            .close()
+            .finish();
+        let body = doc.elements_by_tag("body").next().unwrap();
+        let shared = engine.parse_stylesheet("p{z-index:1}", &base, &[]);
+        let mut scoped = Vec::new();
+        for i in 0..20 {
+            let host = doc.create_element("div", Vec::new());
+            doc.append_child(body, host);
+            let scope = doc.attach_shadow(host, ShadowRootData::default()).unwrap();
+            let own = engine.parse_stylesheet(&format!("p{{z-index:{i}}}"), &base, &[]);
+            let sheets = match i % 2 {
+                0 => vec![shared.clone()],
+                _ => vec![shared.clone(), own],
+            };
+            scoped.push(ScopedSheets { scope, sheets });
+        }
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let scopes = |scoped: &[ScopedSheets], old: Option<&Arc<Scopes>>| {
+            let input = StyleInput {
+                document: &doc,
+                author_sheets: &[],
+                scoped_sheets: scoped,
+                container_sizes: &NO_SIZES,
+                media: &media,
+                text: &FixedWidthText,
+            };
+            Scopes::new(&input, false, old)
+        };
+        let first = scopes(&scoped, None);
+        assert_eq!((first.groups.len(), first.of.len()), (11, 20));
+        assert!(Arc::ptr_eq(&first, &scopes(&scoped, Some(&first))));
+
+        // One more, one less, other sheets: the rest keeps its index.
+        for change in 0..3 {
+            let mut scoped = scoped.clone();
+            let (from, to) = match change {
+                0 => (scoped.remove(3).scope, None),
+                1 => {
+                    let s = scoped.pop().unwrap();
+                    let short = scopes(&scoped, Some(&first));
+                    scoped.push(s);
+                    let long = scopes(&scoped, Some(&short));
+                    assert!(!Arc::ptr_eq(&short, &long));
+                    (scoped[19].scope, Some(2))
+                }
+                _ => {
+                    scoped[3].sheets.pop();
+                    (scoped[3].scope, Some(1))
+                }
+            };
+            let now = scopes(&scoped, Some(&first));
+            assert_eq!(now.key_of(&from).map(<[usize]>::len), to, "{change}");
+            for s in scoped.iter().filter(|s| s.scope != from) {
+                assert_eq!(now.key_of(&s.scope), first.key_of(&s.scope));
+                let index = |of: &Scopes| of.groups[of.of[&s.scope]].index.clone();
+                assert!(Arc::ptr_eq(&index(&now), &index(&first)));
+            }
+        }
     }
 
     #[test]
