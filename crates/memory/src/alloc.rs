@@ -3,9 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-use crate::pocket;
-use crate::{MODE, Mode, Slot, now, slot};
+use crate::{MODE, Mode, Slot, now, pocket, slot};
 
 /// Script asks for this much at once, and again when it is refused.
 const BLOCK: usize = 1 << 20;
@@ -31,24 +29,6 @@ const LONG: u64 = 30_000;
 const AGAIN: u64 = 2_000;
 /// What a thread that gave up may need until its page is gone.
 pub(crate) const GRACE: u64 = 20_000;
-
-/// The pocket's part on other systems: no block is small.
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-mod pocket {
-    use std::alloc::Layout;
-    pub fn class(_: usize, _: usize) -> Option<usize> {
-        None
-    }
-    pub fn whole(_: usize) -> Layout {
-        unreachable!("there are no classes")
-    }
-    pub fn take(_: usize) -> Option<*mut u8> {
-        None
-    }
-    pub fn put(_: usize, _: *mut u8) -> bool {
-        false
-    }
-}
 
 /// The system's allocator. When it has nothing, see the crate; small blocks
 /// see `pocket`.

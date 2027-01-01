@@ -102,6 +102,7 @@ impl HostLink {
 
     /// Sleep until the next [`Self::ring`] or `due`.
     fn sleep(&self, due: Option<Instant>) {
+        lumen_memory::rest();
         lumen_common::jitter::point();
         let mut desk = self.desk();
         while !desk.rung && desk.arrivals.is_empty() {

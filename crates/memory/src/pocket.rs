@@ -3,16 +3,15 @@
 //! later, and Windows' heap takes as long for one as the work they are made
 //! for: a third of a write to `style` was spent there.
 //!
-//! A pocket belongs to its thread and holds a few blocks of each size, less
-//! than 30 KB in all. All blocks up to [`LARGEST`] have one of its sizes,
-//! whether a pocket is there or not.
+//! Threads that work for a page have a pocket. It holds a few blocks of each
+//! size, less than 30 KB in all, until the thread rests. All blocks up to
+//! [`LARGEST`] have one of its sizes, whether a pocket is there or not.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows_sys::Win32::System::Threading::{FLS_OUT_OF_INDEXES, FlsAlloc, FlsSetValue, TlsAlloc};
+use windows_sys::Win32::System::Threading::TlsAlloc;
 
 /// 8, 24, 40, … bytes: what blocks of the heap hold (16 less 8 for its own).
 const SIZES: usize = 16;
@@ -49,15 +48,10 @@ struct Pocket {
     counts: [u8; SIZES],
 }
 
-/// Where the thread's pocket is: a slot for thread-local values in the thread's
+/// Where a thread's pocket is: a slot for thread-local values in the thread's
 /// own block (`gs:[0x1480 + 8 * slot]`); 0: nobody has one. `thread_local!`
 /// allocates on this target, and `TlsGetValue` clears the last error.
 static PLACE: AtomicUsize = AtomicUsize::new(0);
-/// Its value there tells Windows to call [`gone`] as the thread ends.
-static ENDING: AtomicU32 = AtomicU32::new(FLS_OUT_OF_INDEXES);
-
-/// The thread has given its pocket back.
-const GONE: *mut Pocket = 1 as *mut Pocket;
 
 #[inline(always)]
 fn read(place: usize) -> *mut Pocket {
@@ -78,31 +72,76 @@ fn write(place: usize, pocket: *mut Pocket) {
     }
 }
 
-/// From now on threads have pockets.
+/// From now on threads can [`open`] one.
 pub fn start() {
     if PLACE.load(Ordering::Relaxed) != 0 {
         return;
     }
-    // SAFETY: two plain calls; `gone` has the signature asked for.
-    let (slot, ending) = unsafe { (TlsAlloc(), FlsAlloc(Some(gone))) };
+    // SAFETY: a plain call.
+    let slot = unsafe { TlsAlloc() };
     // (The first 64 slots are in the block; nobody has taken them yet.)
-    if slot < 64 && ending != FLS_OUT_OF_INDEXES {
-        ENDING.store(ending, Ordering::Relaxed);
+    if slot < 64 {
         PLACE.store(0x1480 + slot as usize * 8, Ordering::Release);
+    }
+}
+
+/// The thread's pocket, if it has one.
+#[inline(always)]
+fn mine() -> Option<*mut Pocket> {
+    let place = PLACE.load(Ordering::Relaxed);
+    if place == 0 {
+        return None;
+    }
+    let pocket = read(place);
+    (!pocket.is_null()).then_some(pocket)
+}
+
+/// Give this thread a pocket until [`close`]; whether it got one.
+pub fn open() -> bool {
+    let place = PLACE.load(Ordering::Acquire);
+    if place == 0 || mine().is_some() {
+        return false;
+    }
+    // SAFETY: the layout has a size; zeros are an empty pocket. The heap is
+    // asked directly, not through this file.
+    let pocket = unsafe { System.alloc_zeroed(Layout::new::<Pocket>()) };
+    write(place, pocket.cast());
+    !pocket.is_null()
+}
+
+/// The thread has no pocket any more.
+pub fn close() {
+    empty();
+    if let Some(pocket) = mine() {
+        write(PLACE.load(Ordering::Relaxed), null_mut());
+        // SAFETY: from `open`, and nobody finds it any more.
+        unsafe { System.dealloc(pocket.cast(), Layout::new::<Pocket>()) };
+    }
+}
+
+/// Give back what is in the pocket. A block that a resting thread keeps also
+/// keeps its surroundings: two hundred of them held 9 MB of a page that had
+/// just been laid out.
+pub fn empty() {
+    let Some(pocket) = mine() else { return };
+    // SAFETY: this thread's alone; `put` left whole blocks there.
+    unsafe {
+        for class in 0..SIZES {
+            let mut block = std::mem::replace(&mut (*pocket).blocks[class], null_mut());
+            (*pocket).counts[class] = 0;
+            while !block.is_null() {
+                let next = (*block).next;
+                System.dealloc(block.cast(), whole(class));
+                block = next;
+            }
+        }
     }
 }
 
 /// A block of `class`, if the thread has one.
 #[inline(always)]
 pub fn take(class: usize) -> Option<*mut u8> {
-    let place = PLACE.load(Ordering::Relaxed);
-    if place == 0 {
-        return None;
-    }
-    let pocket = read(place);
-    if pocket <= GONE {
-        return None;
-    }
+    let pocket = mine()?;
     // SAFETY: this thread's alone; `put` left whole blocks there.
     unsafe {
         let block = (*pocket).blocks[class];
@@ -118,20 +157,7 @@ pub fn take(class: usize) -> Option<*mut u8> {
 /// Keep `block`, of `class` and nobody's any more; false: there is no room.
 #[inline(always)]
 pub fn put(class: usize, block: *mut u8) -> bool {
-    let place = PLACE.load(Ordering::Acquire);
-    if place == 0 {
-        return false;
-    }
-    let mut pocket = read(place);
-    if pocket <= GONE {
-        pocket = match pocket {
-            GONE => return false,
-            _ => make(place),
-        };
-        if pocket.is_null() {
-            return false;
-        }
-    }
+    let Some(pocket) = mine() else { return false };
     // SAFETY: this thread's alone; the block has room for a pointer.
     unsafe {
         if (*pocket).counts[class] >= most(class) {
@@ -143,47 +169,4 @@ pub fn put(class: usize, block: *mut u8) -> bool {
         (*pocket).counts[class] += 1;
     }
     true
-}
-
-#[cold]
-#[inline(never)]
-fn make(place: usize) -> *mut Pocket {
-    // SAFETY: the layout has a size; zeros are an empty pocket. The heap is
-    // asked directly, not through this file.
-    unsafe {
-        let pocket = System
-            .alloc_zeroed(Layout::new::<Pocket>())
-            .cast::<Pocket>();
-        if pocket.is_null() {
-            return null_mut();
-        }
-        if FlsSetValue(ENDING.load(Ordering::Relaxed), pocket.cast::<c_void>()) == 0 {
-            System.dealloc(pocket.cast(), Layout::new::<Pocket>());
-            write(place, GONE);
-            return null_mut();
-        }
-        write(place, pocket);
-        pocket
-    }
-}
-
-/// The thread ends. (It may still free what it has after this.)
-unsafe extern "system" fn gone(pocket: *const c_void) {
-    let pocket = pocket.cast_mut().cast::<Pocket>();
-    if pocket.is_null() {
-        return;
-    }
-    write(PLACE.load(Ordering::Relaxed), GONE);
-    // SAFETY: from `make`, for this thread; nobody finds it any more.
-    unsafe {
-        for (class, &first) in (*pocket).blocks.iter().enumerate() {
-            let mut block = first;
-            while !block.is_null() {
-                let next = (*block).next;
-                System.dealloc(block.cast(), whole(class));
-                block = next;
-            }
-        }
-        System.dealloc(pocket.cast(), Layout::new::<Pocket>());
-    }
 }

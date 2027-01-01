@@ -11,9 +11,11 @@ static ALLOCATOR: lumen_memory::Allocator = lumen_memory::Allocator;
 fn blocks_are_whole_wherever_they_come_from() {
     let early: Vec<Vec<u8>> = (1..400).map(|n| vec![n as u8; n]).collect();
     lumen_memory::start(|| ());
+    let pocket = lumen_memory::expendable();
     drop(early);
     let (send, receive) = channel::<(u8, Vec<u8>)>();
     let other = std::thread::spawn(move || {
+        let _pocket = lumen_memory::expendable();
         for (with, block) in receive {
             assert!(block.iter().all(|&b| b == with));
         }
@@ -21,6 +23,9 @@ fn blocks_are_whole_wherever_they_come_from() {
     let mut kept: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut at = 1usize;
     for i in 0..200_000usize {
+        if i % 1000 == 999 {
+            lumen_memory::rest();
+        }
         at = at.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         let (with, len) = (i as u8, 1 + (at >> 40) % 300);
         match (at >> 33) % 5 {
@@ -43,6 +48,8 @@ fn blocks_are_whole_wherever_they_come_from() {
             }
         }
     }
+    // (What came from a pocket goes back without one.)
+    drop(pocket);
     drop(send);
     other.join().unwrap();
     assert!(kept.iter().all(|(with, b)| b.iter().all(|b| b == with)));

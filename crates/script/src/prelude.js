@@ -434,15 +434,16 @@ function together(id, prev, next, f) {
   try { f(); } finally { merged = null; }
   if (m.added.length || m.removed.length) childListRecord(id, m.added, m.removed, prev, next);
 }
-function removeNode(node, p = N.parent(node[ID])) {
+function removeNode(node, p) {
   const id = node[ID];
-  if (p == null) return;
   if (quiet() && I.owners === undefined && N.take(id)) {
     if (node[TREE] !== undefined) splitTrees.add(node);
     epoch++;
     sweepDirty = true;
     return;
   }
+  p ??= N.parent(id);
+  if (p == null) return;
   let prev = null, next = null;
   if (observers.length) { prev = N.prev(id); next = N.next(id); }
   const post = I.ceRem ? I.ceRem(p, [id]) : null, doc = I.owners && node.ownerDocument;

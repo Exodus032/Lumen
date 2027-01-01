@@ -2777,13 +2777,15 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         })
     });
     // `remove`, unless something has the focus, which may have to go first.
+    // (Nothing is to be done without a parent.)
     def!("take", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
-        let (id, focused) = sh.with_doc(|d| {
+        let (id, focused, orphan) = sh.with_doc(|d| {
             let id = node(&ctx, d, raw)?;
-            Ok::<_, rquickjs::Error>((id, d.focused().is_some()))
+            let orphan = d.node(id).parent().is_none();
+            Ok::<_, rquickjs::Error>((id, d.focused().is_some(), orphan))
         })?;
-        if focused {
-            return Ok(false);
+        if focused || orphan {
+            return Ok(orphan);
         }
         crate::leave::removing(&sh, &[id]);
         sh.with_doc_mut(|d| d.detach(id));
