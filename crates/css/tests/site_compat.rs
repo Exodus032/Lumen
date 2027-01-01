@@ -1144,6 +1144,26 @@ fn layer_order_for_normal_and_important() {
     assert_eq!(p.z_index, Some(1), "earlier layer wins important");
 }
 
+/// A mask keeps its second picture whatever the lengths in it are made of
+/// (youtube.com fades a description out beside "more").
+#[test]
+fn masks_keep_every_layer() {
+    let doc = page(|b| b.open("p", &[("id", "p")]).text("x").close());
+    for end in ["50px", "calc(100% - 50px)", "2em", "currentcolor 50px"] {
+        let css = format!(
+            "p{{mask-image:linear-gradient(to top,transparent 20px,#000 20px),linear-gradient(to right,#000 0%,{end},transparent 100%)}}"
+        );
+        let s = style(doc.clone(), &[&css]);
+        let layers = s.get("p").mask_layers.clone().expect(end);
+        assert_eq!(layers.len(), 2, "{end}");
+        let second = match &layers[1].image {
+            lumen_common::style::MaskImage::Gradient(g) => format!("{g:?}"),
+            image => panic!("{end}: {image:?}"),
+        };
+        assert_ne!(second, format!("{:?}", layers[0].image), "{end}");
+    }
+}
+
 /// `revert-layer` takes back what its own layer says, nothing else (Chromium's
 /// results; linkedin.com shows boxes again with it that it hid in the same
 /// layer).
