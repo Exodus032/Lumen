@@ -3468,7 +3468,8 @@ impl ComputedStyle {
     /// axis that does not.
     pub fn contents_clip(&self, border: &EdgeSizes, padding: &EdgeSizes) -> EdgeSizes {
         const OPEN: f32 = -1e7;
-        let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
+        let scrolls =
+            |o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
         let mut inset = *border;
         if scrolls(self.overflow_x) || scrolls(self.overflow_y) {
             return inset;

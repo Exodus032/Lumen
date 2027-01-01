@@ -153,7 +153,11 @@ impl Section {
         // SAFETY: as in `append_to`: both are long enough, and the bytes are
         // what they are.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.view.add(part.start), out.as_mut_ptr(), part.len());
+            std::ptr::copy_nonoverlapping(
+                self.view.add(part.start),
+                out.as_mut_ptr(),
+                part.len(),
+            );
         }
     }
 

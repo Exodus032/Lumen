@@ -98,7 +98,11 @@ fn render_all(cases: &str) -> Vec<(String, Rendered)> {
             let name = fields.next().expect("case name").to_owned();
             let result = if fields.next() == Some("ok") {
                 Ok(fields
-                    .map(|ch| ch.split(' ').map(|v| v.parse().expect("sample")).collect())
+                    .map(|ch| {
+                        ch.split(' ')
+                            .map(|v| v.parse().expect("sample"))
+                            .collect()
+                    })
                     .collect())
             } else {
                 Err(fields.collect::<Vec<_>>().join(" "))
@@ -221,11 +225,7 @@ fn offline_rendering_matches_chrome() {
     }
     let results = render_all(CASES);
     let chrome = chrome();
-    assert_eq!(
-        results.len(),
-        chrome.len(),
-        "case list and chrome.txt differ"
-    );
+    assert_eq!(results.len(), chrome.len(), "case list and chrome.txt differ");
     let mut failures = String::new();
     let mut count = 0;
     for (name, result) in &results {
@@ -249,9 +249,5 @@ fn offline_rendering_matches_chrome() {
             _ => {}
         }
     }
-    assert!(
-        count == 0,
-        "{count} of {} cases:\n{failures}",
-        results.len()
-    );
+    assert!(count == 0, "{count} of {} cases:\n{failures}", results.len());
 }
