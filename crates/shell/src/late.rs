@@ -177,7 +177,7 @@ late! {
     c"ole32.dll":
         CoCreateFreeThreadedMarshaler CoCreateInstance CoIncrementMTAUsage CoInitializeEx
         CoUninitialize OleInitialize PropVariantClear PropVariantCopy RegisterDragDrop
-        RevokeDragDrop;
+        RevokeDragDrop RoGetAgileReference;
     c"oleaut32.dll":
         GetErrorInfo SafeArrayAccessData SafeArrayCreateVector SafeArrayDestroy
         SafeArrayGetElement SafeArrayPutElement SafeArrayUnaccessData SetErrorInfo
