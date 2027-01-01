@@ -294,7 +294,7 @@ fn worker() {
             }
             let bytes = compiler.as_ref()?.compile(&job)?;
             if let Some(disk) = job.disk {
-                crate::code_cache::store(disk, &bytes);
+                crate::code_cache::store(disk, bytes.clone());
             }
             Some(bytes)
         };

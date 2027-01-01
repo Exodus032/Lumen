@@ -668,10 +668,11 @@ impl ureq::unversioned::transport::Connector for Connector {
             .uri
             .host()
             .map(|h| h.trim_start_matches('[').trim_end_matches(']'));
-        let buffers = LazyBuffers::new(
+        let sizes = (
             details.config.input_buffer_size(),
             details.config.output_buffer_size(),
         );
+        let buffers = LazyBuffers::new(sizes.0, sizes.1);
         if let Some(proxy) = details.config.proxy()
             && !details.needs_tls()
             && matches!(proxy.protocol(), ProxyProtocol::Http | ProxyProtocol::Https)
@@ -681,6 +682,7 @@ impl ureq::unversioned::transport::Connector for Connector {
             let shutdown = Arc::new(stream.socket().try_clone()?);
             (details.register_shutdown)(Arc::downgrade(&shutdown) as Weak<dyn ShutdownHandle>)?;
             return Ok(Some(Box::new(StreamTransport {
+                sizes,
                 buffers,
                 stream,
                 absolute: Some(AbsoluteForm::new(proxy, server.as_str())),
@@ -698,6 +700,7 @@ impl ureq::unversioned::transport::Connector for Connector {
             let shutdown = Arc::new(sock.try_clone()?);
             (details.register_shutdown)(Arc::downgrade(&shutdown) as Weak<dyn ShutdownHandle>)?;
             return Ok(Some(Box::new(StreamTransport {
+                sizes,
                 buffers,
                 stream: sock,
                 absolute: None,
@@ -723,6 +726,7 @@ impl ureq::unversioned::transport::Connector for Connector {
         let shutdown = Arc::new(stream.sock.try_clone()?);
         (details.register_shutdown)(Arc::downgrade(&shutdown) as Weak<dyn ShutdownHandle>)?;
         Ok(Some(Box::new(StreamTransport {
+            sizes,
             buffers,
             stream: rustls::StreamOwned::new(stream.tls, stream.sock),
             absolute: None,
@@ -761,6 +765,8 @@ impl Stream for proxy::Stream {
 
 /// An HTTP/1.1 stream driven by ureq.
 struct StreamTransport<S> {
+    /// Of the buffers for input and output.
+    sizes: (usize, usize),
     buffers: LazyBuffers,
     stream: S,
     /// It goes to a proxy that gets whole addresses.
@@ -838,6 +844,11 @@ impl<S: Stream> Transport for StreamTransport<S> {
         }
         let mut probe = [0u8; 1];
         let open = matches!(sock.peek(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        // (Asked when it goes to the pool: a quarter of a megabyte that the
+        // next request, if one comes, makes again.)
+        if self.buffers.input().is_empty() {
+            self.buffers = LazyBuffers::new(self.sizes.0, self.sizes.1);
+        }
         open && sock.set_nonblocking(false).is_ok()
     }
 

@@ -142,3 +142,47 @@ fn streaming_statuses_and_bodies_without_timers() {
         assert!(logs.iter().any(|l| l == want), "missing {want}: {logs:?}");
     }
 }
+
+/// A file a request got as an `ArrayBuffer` is there once, however long the
+/// page keeps the request (radar maps keep dozens of them, 20 MB each).
+#[test]
+fn the_buffer_of_a_request_is_the_only_copy() {
+    const SIZE: usize = 4 << 20;
+    let body = "x".repeat(SIZE);
+    let fetcher = MapFetcher::new()
+        .with("https://example.com/file", "text/plain", body.as_str())
+        .with("https://example.com/json", "text/plain", r#"{"a":1}"#)
+        .with("https://example.com/empty", "text/plain", "");
+    let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
+    f.run(
+        "const get = (path, type) => new Promise(done => {
+             const x = new XMLHttpRequest();
+             x.open('GET', path);
+             x.responseType = type;
+             x.onload = () => done(x);
+             x.send();
+         });
+         var kept;
+         get('/file', 'arraybuffer').then(x => { kept = x; console.log('there'); });",
+    );
+    pump_until(&mut f, "the file", |f| f.host.borrow().logs().len() == 1);
+    f.ctx.collect_garbage();
+    let before = f.ctx.heap_bytes();
+    f.run(
+        "const buffer = kept.response;
+         new Uint8Array(buffer)[1] = 7;
+         console.log(buffer.byteLength, kept.response === buffer, new Uint8Array(kept.response)[1]);",
+    );
+    let more = f.ctx.heap_bytes().saturating_sub(before);
+    assert!(more < SIZE / 2, "{more} bytes");
+    f.run(
+        "get('/json', 'json').then(x => console.log(JSON.stringify(x.response), x.response === x.response));
+         get('/json', 'blob').then(x => x.response.text().then(t => console.log(t, x.response.size)));
+         get('/empty', 'arraybuffer').then(x => console.log(x.response.byteLength));",
+    );
+    pump_until(&mut f, "the others", |f| f.host.borrow().logs().len() == 5);
+    let mut logs = f.host.borrow().logs();
+    logs[2..].sort();
+    assert_eq!(logs[1], format!("{SIZE} true 7"));
+    assert_eq!(logs[2..], ["0", r#"{"a":1} 7"#, r#"{"a":1} true"#]);
+}

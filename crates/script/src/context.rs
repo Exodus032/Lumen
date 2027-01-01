@@ -1164,6 +1164,9 @@ impl Drop for JsContext {
         self.internals = None;
         let realms = &self.shared.realms;
         if let Some(other) = realms.live() {
+            if realms.abandoned.get().is_none() {
+                realms.abandoned.set(Some(Instant::now()));
+            }
             // What this one made for windows of other origins would keep it.
             let host = &self.shared.host;
             realms.forget_windows(|id, w| w.foreign && host.borrow().context_closed(id));
@@ -1290,12 +1293,11 @@ fn eval_stripped<'js>(
                 if buf.is_null() {
                     return Err(rquickjs::Error::Exception);
                 }
-                let bytes = std::slice::from_raw_parts(buf, size as usize);
-                if let Some(key) = key {
-                    crate::code_cache::store(key, bytes);
-                }
-                let bytes = Arc::from(bytes);
+                let bytes: Arc<[u8]> = std::slice::from_raw_parts(buf, size as usize).into();
                 qjs::js_free(raw, buf.cast());
+                if let Some(key) = key {
+                    crate::code_cache::store(key, bytes.clone());
+                }
                 let obj = read_bytecode(ctx, bytes);
                 obj?
             };
@@ -1324,6 +1326,14 @@ fn eval_stripped<'js>(
     ret
 }
 
+/// Ends the engine's use of bytecode: `bytes` is a `Box<B>`.
+#[allow(unsafe_code)]
+pub(crate) extern "C" fn free_bytes<B>(bytes: *mut std::ffi::c_void) {
+    // SAFETY: the pointer `read_bytecode` or `read_module_code` made of such a
+    // box; called once.
+    drop(unsafe { Box::from_raw(bytes.cast::<B>()) });
+}
+
 /// A compiled global script (`JS_WriteObject` bytecode) read into `ctx`,
 /// owned by the caller (consumed by [`run_bytecode`]); on failure the
 /// exception is pending in `ctx`. Its functions are read from `bytes` when they
@@ -1344,10 +1354,6 @@ pub(crate) fn read_bytecode<B: AsRef<[u8]> + 'static>(
             free: extern "C" fn(*mut c_void),
         ) -> qjs::JSValue;
     }
-    extern "C" fn free<B>(bytes: *mut c_void) {
-        // SAFETY: the pointer made of the box below; called once.
-        drop(unsafe { Box::from_raw(bytes.cast::<B>()) });
-    }
     let owner = Box::new(bytes);
     let (buf, len) = {
         let bytes = (*owner).as_ref();
@@ -1363,7 +1369,13 @@ pub(crate) fn read_bytecode<B: AsRef<[u8]> + 'static>(
     // and fails with an exception otherwise. `owner` keeps the bytes, which
     // nobody changes, where they are until the engine calls `free`.
     unsafe {
-        let obj = JS_ReadObjectLazy(ctx.as_raw().as_ptr(), buf, len, owner.cast(), free::<B>);
+        let obj = JS_ReadObjectLazy(
+            ctx.as_raw().as_ptr(),
+            buf,
+            len,
+            owner.cast(),
+            free_bytes::<B>,
+        );
         if qjs::JS_IsException(obj) {
             Err(rquickjs::Error::Exception)
         } else {
@@ -1392,6 +1404,13 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
 /// ([`ScriptContext::heap_grew`]), and how often there is one.
 const GROWN_HEAP: usize = 24 << 20;
 const GROWN_HEAP_GC_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The realm of a document that is gone is half a megabyte and more, garbage
+/// of the documents that share its heap: a page at rest would keep those of
+/// all the frames it took out. They go this long after the first…
+const ABANDONED_GC_DELAY: Duration = Duration::from_secs(1);
+/// …and so many times as long as the last collection took after that one.
+const ABANDONED_GC_REST: u32 = 100;
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
@@ -2475,6 +2494,7 @@ impl ScriptContext for JsContext {
         {
             return;
         }
+        let started = Instant::now();
         // The window of a closed browsing context of another origin comes from
         // the realm of its first, empty document.
         let host = &self.shared.host;
@@ -2488,7 +2508,22 @@ impl ScriptContext for JsContext {
             self.run(|_, _| ());
             self.runtime.run_gc();
         }
-        collected.set(Some((realm, Instant::now())));
+        let ended = Instant::now();
+        collected.set(Some((realm, ended)));
+        self.shared.realms.collecting.set(ended - started);
+        self.shared.realms.abandoned.set(None);
+    }
+
+    fn collection_due(&self) -> Option<Instant> {
+        let realms = &self.shared.realms;
+        let due = realms.abandoned.get()? + ABANDONED_GC_DELAY;
+        let rest = ABANDONED_GC_DELAY.max(realms.collecting.get() * ABANDONED_GC_REST);
+        Some(
+            realms
+                .collected
+                .get()
+                .map_or(due, |(_, at)| due.max(at + rest)),
+        )
     }
 
     fn heap_grew(&self) -> bool {
@@ -2758,7 +2793,8 @@ fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
 }
 
 /// Compile the module script `source` of `url`. The functions of a large one
-/// do not keep their text, as in [`eval_stripped`].
+/// do not keep their text and wait as bytecode for their first call, and the
+/// code cache has it for the next visit, as in [`eval_stripped`].
 fn declare_external<'js>(
     ctx: &Ctx<'js>,
     s: &Shared,
@@ -2778,7 +2814,16 @@ fn declare_external<'js>(
     if let Some(module) = code.and_then(|(code, doc)| code.module(ctx, key, doc)) {
         return module;
     }
-    let module = Module::declare_without_source(ctx.clone(), url, source)?;
+    // (Nor there.)
+    let stored = crate::code_cache::key(url, source.len(), !digest);
+    let module = match stored.and_then(|key| crate::code::stored_module(ctx, key)) {
+        Some(module) => module?,
+        None => {
+            let module = Module::declare_without_source(ctx.clone(), url, source)?;
+            crate::code::make_lazy(ctx, &module, stored);
+            module
+        }
+    };
     if let Some((code, doc)) = code {
         code.keep_module(ctx, key, doc, &module);
     }

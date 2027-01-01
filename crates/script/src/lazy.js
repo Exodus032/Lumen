@@ -961,10 +961,12 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const bytes = k.bytes || new Uint8Array(0);
     switch (k.responseType) {
       case 'json': try { k.cache = JSON.parse(N.utf8Decode(toLatin1(bytes), false, false)); } catch (_) { k.cache = null; } break;
-      case 'arraybuffer': k.cache = bytes.slice().buffer; break;
+      case 'arraybuffer': k.cache = bytes.buffer; break;
       case 'blob': k.cache = new Blob([bytes], { type: k.mime || (k.res && headersFrom(k.res.headers).get('content-type')) || 'text/xml' }); break;
       default: k.cache = responseDocument(k);
     }
+    // (Nothing else reads it: pages keep requests with files of 20 MB.)
+    k.bytes = null;
     return k.cache;
   }
   open(method, url, async = true, user = null, password = null) {

@@ -179,7 +179,7 @@ impl SegmentParser {
         let mut at = 0;
         let result = self.complete_boxes(&mut at, &mut out);
         // (Once per append: a segment may consist of eight-byte boxes.)
-        self.pending.drain(..at);
+        crate::segment::consumed(&mut self.pending, at);
         self.stream_pos += at as u64;
         result.map(|()| out)
     }
@@ -685,6 +685,21 @@ mod tests {
         assert!(takes(500, b"abcd"));
         assert!(SegmentParser::new().append(&[0; 100]).is_err());
         assert!(SegmentParser::new().append(&[0; 7]).is_ok());
+    }
+
+    /// A page appended many segments at once: nothing of that room stays,
+    /// and what came of the next box does.
+    #[test]
+    fn room_for_a_large_append_goes_with_it() {
+        let one = fixture("tiny-frag-v.mp4");
+        let mut bytes = one.repeat((1 << 20) / one.len() + 1);
+        bytes.extend_from_slice(&one[..5]);
+        let mut parser = SegmentParser::new();
+        parser.append(&bytes).expect("append");
+        assert_eq!(parser.pending, one[..5]);
+        assert!(parser.pending.capacity() <= 64 << 10);
+        let more = parser.append(&one[5..]).expect("the rest");
+        assert!(!more.samples.is_empty());
     }
 
     #[test]

@@ -6,6 +6,16 @@ use crate::audio::mpeg::{self, Format};
 use crate::mp4::Kind;
 use crate::mp4::fragment::{Append, Init, ParsedSample};
 
+/// The first `done` bytes of what a parser waits with are read. (A page may
+/// append ten megabytes at once: the room for them goes, too.)
+pub(crate) fn consumed(pending: &mut Vec<u8>, done: usize) {
+    const ROOM: usize = 64 << 10;
+    pending.drain(..done);
+    if pending.capacity() > ROOM && pending.len() < pending.capacity() / 4 {
+        pending.shrink_to(ROOM);
+    }
+}
+
 /// Which demuxer backs a `SourceBuffer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Container {
