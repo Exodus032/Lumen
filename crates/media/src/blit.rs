@@ -209,7 +209,7 @@ enum Level {
 impl Level {
     fn best() -> Level {
         #[cfg(target_arch = "x86_64")]
-        return if std::arch::is_x86_feature_detected!("avx2") {
+        return if lumen_wide::avx2_here() {
             Level::Avx2
         } else {
             Level::Sse2

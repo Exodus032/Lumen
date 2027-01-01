@@ -206,10 +206,6 @@ pub(crate) fn markup(
         );
     }
     let mut refs: Vec<Reference> = Vec::new();
-    let numbers: HashMap<NodeId, usize> = numbered(doc, svg)
-        .enumerate()
-        .map(|(k, n)| (n, k))
-        .collect();
     let missing = Cell::new(false);
     let sources = RefCell::new(Vec::new());
     let unstyled = RefCell::new(Vec::new());
@@ -228,11 +224,7 @@ pub(crate) fn markup(
         missing: &missing,
         sources: &sources,
     };
-    let root_info = Root {
-        color,
-        numbers: &numbers,
-        size,
-    };
+    let root_info = Root { color, size };
     write_subtree(&w, svg, &mut out, Some(&root_info), &mut refs);
     // What it refers to elsewhere in the document, copied once each.
     let mut defs = String::new();
@@ -370,9 +362,8 @@ struct Writer<'a> {
 /// The document element being serialized: its `color`, the hit-test ids of
 /// its unnamed elements, and the used content-box size to write as its
 /// `width`/`height` when it has no `viewBox`.
-struct Root<'a> {
+struct Root {
     color: Color,
-    numbers: &'a HashMap<NodeId, usize>,
     size: Option<(f32, f32)>,
 }
 
@@ -384,7 +375,7 @@ fn write_subtree(
     w: &Writer<'_>,
     top: NodeId,
     out: &mut String,
-    root: Option<&Root<'_>>,
+    root: Option<&Root>,
     refs: &mut Vec<Reference>,
 ) {
     let Writer {
@@ -410,7 +401,12 @@ fn write_subtree(
         style
     };
     let root_color = root.map(|r| r.color);
-    let numbers = root.map(|r| r.numbers);
+    // Of the elements of the document element, in the order of [`numbered`].
+    let mut number = 0usize;
+    let elements_in = |id: NodeId| {
+        let inside = doc.descendants(id);
+        inside.filter(|&n| doc.node(n).is_element()).count()
+    };
     // Used size for a root without a `viewBox` (its user units are CSS px).
     let root_size = root.and_then(|r| r.size);
     enum Step {
@@ -420,11 +416,15 @@ fn write_subtree(
     let inside = |n: NodeId| n == top || doc.ancestors(n).any(|a| a == top);
     // `id` is used: whether the document has it.
     let mut refer = |by: NodeId, id: &str| {
+        let target = doc.element_by_id(id);
+        if target.is_some_and(inside) {
+            return true;
+        }
+        // (The first with that id may be another one.)
         let named = |n: &NodeId| doc.element(*n).is_some_and(|e| e.id() == Some(id));
         if named(&top) || doc.descendants(top).any(|n| named(&n)) {
             return true;
         }
-        let target = doc.element_by_id(id);
         if let Some(target) = target.filter(|t| !inside(*t) && !refs.iter().any(|(r, _)| r == t)) {
             refs.push((target, user.unwrap_or(by)));
         }
@@ -450,10 +450,15 @@ fn write_subtree(
         };
         match &doc.node(id).data {
             NodeData::Element(el) => {
+                let here_number = number;
+                number += 1;
                 let style = style_of(id);
                 if !writable(el)
                     || (renders(&el.name) && style.is_some_and(|s| s.display == Display::None))
                 {
+                    if root.is_some() {
+                        number += elements_in(id);
+                    }
                     continue;
                 }
                 let start = out.len();
@@ -496,6 +501,11 @@ fn write_subtree(
                         || (GEOMETRY.contains(&name)
                             && style.is_some_and(|s| s.property_text(name).is_some()))
                     {
+                        continue;
+                    }
+                    if name == "d" {
+                        // (Long, and it refers to nothing.)
+                        write_attr(out, name, &attr.value);
                         continue;
                     }
                     has_id |= name == "id";
@@ -642,8 +652,8 @@ fn write_subtree(
                         write_attr(out, name, v);
                     }
                 }
-                if !has_id && let Some(k) = numbers.and_then(|m| m.get(&id)) {
-                    write_attr(out, "id", &format!("{HIT_ID_PREFIX}{k}"));
+                if !has_id && root.is_some() {
+                    write_attr(out, "id", &format!("{HIT_ID_PREFIX}{here_number}"));
                 }
                 // Copied `<use>` targets sit inside the root, whose
                 // declarations they inherit.
@@ -759,6 +769,8 @@ fn write_subtree(
                     let start = stack.len();
                     stack.extend(doc.children(id).map(Step::Open));
                     stack[start..].reverse();
+                } else if root.is_some() {
+                    number += elements_in(id);
                 }
             }
             NodeData::Text(text) => escape(out, text, false),
@@ -1263,6 +1275,11 @@ fn write_attr(out: &mut String, name: &str, value: &str) {
 
 /// XML escaping; control characters XML 1.0 forbids are dropped.
 fn escape(out: &mut String, text: &str, attribute: bool) {
+    let plain = |b: u8| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'"');
+    if text.bytes().fold(true, |all, b| all & plain(b)) {
+        out.push_str(text);
+        return;
+    }
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),

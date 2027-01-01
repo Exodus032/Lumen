@@ -21,3 +21,5 @@ with far away points wrote beside the row; everything else draws as before.
   (`lumen-wide`) instead of in up to six stages.
 - `Shader::with_premultiplied_stops`: gradients mix premultiplied colors.
 - `source_over_rgba` (`src/pipeline/lowp.rs`): the same sums, a pixel at a time.
+- `PixmapMut::apply_mask`, `Mask::from_pixmap`: loops over whole rows; every clipped
+  group of a vector image goes through them.
