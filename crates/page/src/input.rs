@@ -155,6 +155,7 @@ impl Engine {
         if self.inspector.is_some() && self.picks(&event) {
             return;
         }
+        self.cookie_windows_input(&event);
         if self.locked_input(&event) || self.route_to_frame(&event) {
             return;
         }

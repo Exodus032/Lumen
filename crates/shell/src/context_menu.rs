@@ -92,6 +92,8 @@ pub enum MenuAction {
     ReopenWindow(usize),
     /// An earlier session.
     RestoreSession(String),
+    /// What is known about the page's site.
+    SiteInformation,
     /// The settings' "Site settings" section.
     SiteSettings,
     /// About the certificate this host showed.
@@ -195,6 +197,19 @@ impl MenuEntry {
             MenuEntry::Item { label, .. } => Some(label),
             MenuEntry::Note { text, .. } => Some(text),
             MenuEntry::Separator => None,
+        }
+    }
+
+    /// Of a site's permission or switch: what its row says, and whether that
+    /// is on.
+    pub fn switched(&self) -> Option<(&str, bool)> {
+        match self {
+            MenuEntry::Item {
+                shortcut: Some(says),
+                action: MenuAction::Permission { .. },
+                ..
+            } => Some((says, matches!(&**says, "On" | "Allowed"))),
+            _ => None,
         }
     }
 

@@ -1979,7 +1979,8 @@ impl ScriptContext for JsContext {
         if matches!(
             event.event_type,
             "click" | "keydown" | "mouseup" | "pointerup"
-        ) {
+        ) && !s.host.borrow().presses_itself()
+        {
             s.sticky_activation.set(true);
         }
         if event.is_gesture() {

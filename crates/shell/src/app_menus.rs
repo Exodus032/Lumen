@@ -127,6 +127,7 @@ impl App {
         };
         let url = tab.url().clone();
         let connection = connection(&self.fetcher, tab);
+        let answered = tab.cookies_rejected();
         if url.as_str() == NEW_TAB_URL {
             self.focus_omnibox();
             return;
@@ -165,6 +166,9 @@ impl App {
                 let mut switch = menus::Switch::new(name, on, usual);
                 if name == PermissionName::Ads && on {
                     switch.news = Some(self.ads_news(&url));
+                }
+                if name == PermissionName::CookieWindows && answered {
+                    switch.news = Some("Cookie window answered: rejected".to_owned());
                 }
                 switch
             })
@@ -282,6 +286,7 @@ impl App {
                 }
             }
             MenuAction::RestoreSession(id) => self.restore_backup(&id, None),
+            MenuAction::SiteInformation => self.open_site_info(),
             MenuAction::SiteSettings => {
                 let url = Url::parse(&format!("{SETTINGS_URL}#sites")).expect("static URL");
                 self.tabs.open_tab(url, OpenMode::Foreground, None, now);

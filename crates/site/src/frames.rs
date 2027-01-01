@@ -965,6 +965,7 @@ impl Nest {
             | EngineCommand::Mute(_)
             | EngineCommand::SetColorScheme(_)
             | EngineCommand::Accessibility(_)
+            | EngineCommand::CookieWindow(_)
             | EngineCommand::ScrollPosition(_)
             | EngineCommand::ReplaceEntry
             | EngineCommand::Stop
@@ -1395,6 +1396,7 @@ impl Tenant for Nest {
             | EngineEvent::AudioPlaying(_)
             | EngineEvent::DragOperation(_)
             | EngineEvent::FrameFocused
+            | EngineEvent::CookieWindow(_)
             | EngineEvent::WheelPassed { .. } => self.to_parent(event),
             EngineEvent::LoadFailed { error, .. } => {
                 let error = match error {

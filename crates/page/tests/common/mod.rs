@@ -890,6 +890,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PlaceWindow(_) => "PlaceWindow",
             EngineEvent::Asleep(_) => "Asleep",
             EngineEvent::OutOfMemory => "OutOfMemory",
+            EngineEvent::CookieWindow(_) => "CookieWindow",
             EngineEvent::ScrollTo(_) => "ScrollTo",
             EngineEvent::Exited => "Exited",
             EngineEvent::HistoryUpdate { .. } => "HistoryUpdate",

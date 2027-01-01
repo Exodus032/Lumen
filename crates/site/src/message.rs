@@ -557,6 +557,8 @@ choice!(inspect::ToolsRequest {
     4 => Copy(a),
 });
 
+plain!(CookieWindowCommand { Look, Stop });
+plain!(CookieWindowEvent { Rejected });
 choice!(EngineCommand {
     0 => GiveUp,
     1 => Respell(a),
@@ -609,6 +611,7 @@ choice!(EngineCommand {
     48 => Ping,
     49 => Inspect(a),
     50 => Tools(a),
+    51 => CookieWindow(a),
 });
 
 choice!(EngineEvent {
@@ -682,6 +685,7 @@ choice!(EngineEvent {
     67 => Inspect(a),
     68 => Tools(a),
     69 => OutOfMemory,
+    70 => CookieWindow(a),
 });
 
 // --- accessibility -----------------------------------------------------------

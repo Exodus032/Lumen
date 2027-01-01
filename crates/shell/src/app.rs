@@ -5226,6 +5226,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::KeyUnhandled(_)
         | EngineEvent::DragOperation(_)
         | EngineEvent::FrameFocused
+        | EngineEvent::CookieWindow(_)
         | EngineEvent::WheelPassed { .. }
         | EngineEvent::Dialog(_)
         | EngineEvent::SelectPopup(_)

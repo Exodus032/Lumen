@@ -23,9 +23,10 @@ use lumen_common::external;
 use lumen_common::fetch::check_local;
 use lumen_common::image::ImageRef;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
-    EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PopupShape, PostData,
-    SessionEntry, SleepingWindow, TabId, TabMemory, TabSpawner, TextInputState, WindowPlace,
+    ConsoleLevel, ConsoleMessage, CookieWindowEvent, DialogKind, DialogReply, Disposition,
+    EngineCommand, EngineEvent, EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow,
+    PopupShape, PostData, SessionEntry, SleepingWindow, TabId, TabMemory, TabSpawner,
+    TextInputState, WindowPlace,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
 use lumen_common::rtc;
@@ -225,6 +226,8 @@ pub struct Tab {
     committed_url: Option<Url>,
     /// That is an error page.
     failed: bool,
+    /// Lumen answered its cookie window.
+    cookies_rejected: bool,
     /// A script of its page runs and runs: whether to ask the user about it.
     slow: Option<bool>,
     /// The last click or key for the page.
@@ -335,6 +338,7 @@ impl Tab {
             committed: false,
             committed_url: None,
             failed: false,
+            cookies_rejected: false,
             slow: None,
             last_input: None,
             origin: Origin::new_opaque(),
@@ -449,6 +453,11 @@ impl Tab {
         self.failed
     }
 
+    /// Lumen refused what the page's cookie window asked for.
+    pub fn cookies_rejected(&self) -> bool {
+        self.cookies_rejected
+    }
+
     /// A new tab nothing was done with.
     pub fn is_untouched(&self) -> bool {
         self.url().as_str() == NEW_TAB_URL
@@ -477,6 +486,7 @@ impl Tab {
     fn forget_document(&mut self) {
         self.committed_url = None;
         self.failed = false;
+        self.cookies_rejected = false;
         self.slow = None;
         self.origin = Origin::new_opaque();
         self.pending = Pending::None;
@@ -2736,6 +2746,13 @@ impl TabManager {
                 t.entered = true;
                 return false;
             }
+            EngineEvent::CookieWindow(CookieWindowEvent::Rejected) => {
+                t.cookies_rejected = true;
+                if std::env::var_os("LUMEN_AUTOMATION").is_some() {
+                    eprintln!("lumen-cookie-window: rejected");
+                }
+                return false;
+            }
             EngineEvent::CopiedSession(storage) => {
                 t.copied_session = Some(storage);
                 return false;
@@ -2832,6 +2849,7 @@ impl TabManager {
             | EngineEvent::Guarded(_)
             | EngineEvent::OutOfMemory
             | EngineEvent::Entered
+            | EngineEvent::CookieWindow(_)
             | EngineEvent::CopiedSession(_)
             | EngineEvent::NextWindow { .. }
             | EngineEvent::CloseAnswer(_) => unreachable!("handled above"),
@@ -2843,6 +2861,7 @@ impl TabManager {
                 t.committed = true;
                 t.empty &= url.as_str() == "about:blank";
                 if !fragment {
+                    t.cookies_rejected = false;
                     t.used = false;
                 }
                 t.committed_url = Some(url.clone());
@@ -4578,6 +4597,23 @@ mod tests {
                 .visits,
             3
         );
+    }
+
+    #[test]
+    fn an_answered_cookie_window_is_told_of_its_page_only() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        assert!(!h.mgr.tabs()[0].cookies_rejected());
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::CookieWindow(CookieWindowEvent::Rejected),
+        );
+        assert!(h.mgr.tabs()[0].cookies_rejected());
+        h.mgr.navigate(Url::parse("https://b.test/").unwrap());
+        h.loaded();
+        assert!(!h.mgr.tabs()[0].cookies_rejected());
     }
 
     #[test]
