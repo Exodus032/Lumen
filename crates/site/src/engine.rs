@@ -4,13 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen_common::disk::{self, Stores};
 use lumen_common::display::{GapSheet, Rasterizer};
 use lumen_common::msg::*;
 use lumen_common::net::{Destination, Fetcher, Request};
-use lumen_common::prefs::EnginePrefs;
+use lumen_common::prefs::Prefs;
+use lumen_common::script::PortLinks;
 use lumen_common::text::TextSystem;
 use lumen_common::web_storage::SessionStorage;
 use lumen_common::{EngineServices, Url};
@@ -23,7 +24,7 @@ use crate::film::Reels;
 use crate::frames::NUMBERS;
 use crate::keep::{self, Remote};
 use crate::live::{Hold, Taps};
-use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
+use crate::message::{FromSite, Opened, Paged, Printed, Settings, ToSite, crosses};
 use crate::paint::Painter;
 use crate::tidy::{self, Clean, Tidy};
 use crate::wire::{Origins, decode, encode};
@@ -43,7 +44,8 @@ pub struct Crew {
     pub spawner: Arc<dyn TabSpawner>,
     pub rasterizer: Arc<dyn Rasterizer>,
     pub text: Arc<dyn TextSystem>,
-    pub prefs: Arc<EnginePrefs>,
+    /// The user has changed his settings.
+    pub set_prefs: Box<dyn Fn(Prefs)>,
     /// Has the painter told when a video has a new picture.
     pub on_video: Box<dyn FnOnce(Waker)>,
     /// For the engines of frames of pages elsewhere.
@@ -56,10 +58,12 @@ pub struct Crew {
     pub serve: Serve,
     /// The window a worker wished for ([`Wish::Open`]).
     pub window_opened: WindowOpened,
+    /// The message ports of its scripts.
+    pub ports: Option<Arc<dyn PortLinks>>,
     /// Gives memory back to Windows ([`crate::tidy`]).
     pub clean: Clean,
     /// Write a job as a PDF file, with its notes in the margins.
-    pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
+    pub pdf: Box<dyn Fn(PrintJob) -> Paged>,
 }
 
 /// Takes what service workers want from the browser.
@@ -69,11 +73,38 @@ pub type OnWish = Arc<dyn Fn(Wish) + std::marker::Send + Sync>;
 struct Way {
     send: Send<FromSite>,
     sheet: Arc<GapSheet>,
+    ports: Arc<OnceLock<Arc<dyn PortLinks>>>,
 }
 
 impl Abroad for Way {
     fn say(&self, word: Word) {
-        (self.send)(FromSite::Word(word));
+        let send = |word| {
+            (self.send)(FromSite::Word(word));
+        };
+        match (word, self.ports.get()) {
+            (
+                Word::Command {
+                    to,
+                    command:
+                        EngineCommand::ContextMessage {
+                            message,
+                            origin,
+                            from,
+                            target,
+                        },
+                },
+                Some(ports),
+            ) => ports.ship(message, &mut |message| {
+                let command = EngineCommand::ContextMessage {
+                    message,
+                    origin: origin.clone(),
+                    from,
+                    target: target.clone(),
+                };
+                send(Word::Command { to, command });
+            }),
+            (word, _) => send(word),
+        }
     }
 
     fn sheet(&self) -> Arc<GapSheet> {
@@ -249,9 +280,11 @@ pub fn run(
         )
     };
     let sheet = Arc::<GapSheet>::default();
+    let ports = Arc::<OnceLock<Arc<dyn PortLinks>>>::default();
     let way = Way {
         send: Arc::clone(&send),
         sheet: Arc::clone(&sheet),
+        ports: Arc::clone(&ports),
     };
     abroad::install(Arc::new(way), settings.first);
     let taps = {
@@ -324,6 +357,21 @@ pub fn run(
         })
     };
     let crew = make(&settings, Arc::clone(&fetcher), stores, wish, lender);
+    if let Some(links) = crew.ports {
+        let send = Arc::clone(&send);
+        links.connect(Arc::new(move |link, news| {
+            let link = link.to_owned();
+            send(FromSite::Word(Word::Port { link, news }));
+        }));
+        let _ = ports.set(links);
+    }
+    let land = |command: &mut EngineCommand| {
+        if let EngineCommand::ContextMessage { message, .. } = command
+            && let Some(ports) = ports.get()
+        {
+            *message = ports.land(std::mem::take(message));
+        }
+    };
     let painter = {
         let send = Arc::clone(&send);
         let news = Arc::new(move |news| send(FromSite::Paint(news)));
@@ -360,12 +408,13 @@ pub fn run(
         match message {
             // (Read above.)
             ToSite::Start(_) | ToSite::Net(_) | ToSite::Live(_) => return,
-            ToSite::Prefs(prefs) => crew.prefs.set(prefs),
+            ToSite::Prefs(prefs) => (crew.set_prefs)(prefs),
             ToSite::Open { tab } => {
                 let commands = crew.spawner.spawn(TabId(tab), Arc::clone(&sink) as _);
                 lock(&engines).insert(tab, commands);
             }
-            ToSite::Command { tab, command } => {
+            ToSite::Command { tab, mut command } => {
+                land(&mut command);
                 // (The painter hears of it here, however busy the engine is.)
                 match &command {
                     EngineCommand::Resize { viewport, .. } => {
@@ -395,8 +444,9 @@ pub fn run(
                     job.links = whole.links;
                     (crew.pdf)(job)
                 });
-                let file = Bytes(file.unwrap_or_default());
-                (sink.send)(FromSite::Pdf { order, file });
+                let (file, holes) = file.unwrap_or_default();
+                let file = Bytes(file);
+                (sink.send)(FromSite::Pdf { order, file, holes });
             }
             ToSite::Paint(paint) => painter.paint(paint),
             ToSite::Frame { tab, start } => {
@@ -427,7 +477,17 @@ pub fn run(
             }
             ToSite::Forsake(token) => drop(lock(&sink.own.asleep).remove(&token)),
             ToSite::Reel { tab, reel } => reels.told(tab, reel),
-            ToSite::Word(word) => abroad::hear(word),
+            ToSite::Word(Word::Port { link, news }) => {
+                if let Some(ports) = ports.get() {
+                    ports.told(&link, news);
+                }
+            }
+            ToSite::Word(mut word) => {
+                if let Word::Command { command, .. } = &mut word {
+                    land(command);
+                }
+                abroad::hear(word);
+            }
             ToSite::Site(event) => permissions.tell(&event),
             ToSite::Clear(origins) => (crew.clear)(origins.map(|o| o.into_iter().collect())),
             ToSite::Serve { id, request } => {

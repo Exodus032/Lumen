@@ -97,7 +97,7 @@ pub fn sites(
 /// The whole life of a site's process.
 #[cfg(windows)]
 pub fn serve(to: lumen_sandbox::channel::Answerer) {
-    use lumen_common::prefs::EnginePrefs;
+    use lumen_common::prefs::{EnginePrefs, Prefs};
     use lumen_sandbox::Role;
     use lumen_sandbox::broker::Broker;
     use lumen_site::engine::{Crew, run};
@@ -131,6 +131,7 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
     let Ok((outbox, inbox)) = lumen_sandbox::partner::connect(to) else {
         return;
     };
+    crate::tune_process();
     let local = Arc::new(lumen_net::NetFetcher::new());
     run(
         outbox,
@@ -149,7 +150,15 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             let painter = Arc::new(lumen_paint::Painter::new());
             let text = Arc::new(lumen_text::LumenTextSystem::new());
             let media = Arc::new(lumen_media::MediaEngine::new());
-            let prefs = Arc::new(EnginePrefs::new(settings.prefs));
+            let prefs = Arc::new(EnginePrefs::default());
+            let set_prefs = {
+                let prefs = Arc::clone(&prefs);
+                move |new: Prefs| {
+                    prefs.set(new);
+                    lumen_media::accel::enable(new.hardware_video);
+                }
+            };
+            set_prefs(settings.prefs);
             let script = settings.scripts.then(|| {
                 let engine = lumen_script::ScriptEngine::new()
                     .with_build(stores.build)
@@ -190,6 +199,7 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             let workers = script.map(|script| script.service_workers());
             let (serving, waiting, with) = (workers.clone(), workers, services.clone());
             Crew {
+                ports: clearing.as_ref().map(|script| script.port_links()),
                 clean: {
                     let text = Arc::clone(&text);
                     Arc::new(move |nobody| {
@@ -209,9 +219,8 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
                     Box::new(move |mut job| {
                         let font = crate::chrome::Fonts::default().small;
                         job.marks = crate::preview::marks(&job, &*text, &font);
-                        let file =
-                            crate::pdf_out::write(&job, Vec::new(), &*painter, &*text, |_| {});
-                        file.unwrap_or_default()
+                        let write = crate::pdf_out::write_with_holes;
+                        write(&job, Vec::new(), &*painter, &*text, |_| {}).unwrap_or_default()
                     })
                 },
                 finish: Box::new(move || {
@@ -246,7 +255,7 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
                 services,
                 rasterizer: painter,
                 text,
-                prefs,
+                set_prefs: Box::new(set_prefs),
                 on_video: Box::new(move |waker| media.set_frame_waker(waker)),
             }
         },

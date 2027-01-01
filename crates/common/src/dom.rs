@@ -523,13 +523,6 @@ impl Names {
             }
         }
     }
-
-    fn add_all(&mut self, other: Names) {
-        match other.0 {
-            Some(all) => all.into_iter().for_each(|key| self.add(key)),
-            None => self.0 = None,
-        }
-    }
 }
 
 /// The kinds of names [`name_key`] knows.
@@ -703,6 +696,8 @@ pub struct Document {
     free: Vec<NodeId>,
     /// Recycled slots not yet reusable (see [`Self::release_recycled`]).
     recycled: Vec<NodeId>,
+    /// Memory for [`Self::recycle`], empty.
+    recycling: Vec<NodeId>,
     hovered: Option<NodeId>,
     active: Option<NodeId>,
     focused: Option<NodeId>,
@@ -820,6 +815,7 @@ impl Document {
             changes: None,
             free: Vec::new(),
             recycled: Vec::new(),
+            recycling: Vec::new(),
             hovered: None,
             active: None,
             focused: None,
@@ -1368,25 +1364,38 @@ impl Document {
             self.record_child(parent, child, was_empty);
             return;
         }
-        let left = self.names_in(child);
-        if let Some(log) = &mut self.changes
-            && let Some(DomChange::Removed { parent: p, names }) = log.changes.last_mut()
-            && *p == parent
+        // (Several in a row share their names.)
+        let same = match self.changes.as_mut().and_then(|log| log.changes.last_mut()) {
+            Some(DomChange::Removed { parent: p, names }) if *p == parent => {
+                Some(std::mem::take(names))
+            }
+            _ => None,
+        };
+        let go_on = same.is_some();
+        // (Nobody reads them any more.)
+        let names = match &self.changes {
+            Some(log) if log.overflowed => Names(None),
+            _ => self.names_with(child, same.unwrap_or(Names(Some(Vec::new())))),
+        };
+        if go_on
+            && let Some(log) = &mut self.changes
+            && let Some(DomChange::Removed { names: all, .. }) = log.changes.last_mut()
         {
-            names.add_all(left);
+            *all = names;
             self.tree_version += 1;
             return;
         }
         self.record(DomChange::Children { parent });
-        self.record(DomChange::Removed {
-            parent,
-            names: left,
-        });
+        self.record(DomChange::Removed { parent, names });
     }
 
     /// What selectors can name in the subtree of `root`.
     pub fn names_in(&self, root: NodeId) -> Names {
-        let mut names = Names(Some(Vec::new()));
+        self.names_with(root, Names(Some(Vec::new())))
+    }
+
+    /// These and `names`.
+    fn names_with(&self, root: NodeId, mut names: Names) -> Names {
         for id in std::iter::once(root).chain(self.descendants(root)) {
             let Some(el) = self.element(id) else { continue };
             names.add(name_key(NAME_TAG, &el.name));
@@ -1617,8 +1626,7 @@ impl Document {
         let frame = |id: NodeId| self.element(id).is_some_and(ElementData::may_be_frame);
         let mut found: Vec<Vec<NodeId>> = Vec::new();
         for &id in self.frame_like.iter().filter(|&&id| frame(id)) {
-            let mut path: Vec<NodeId> =
-                std::iter::once(id).chain(self.ancestors(id)).collect();
+            let mut path: Vec<NodeId> = std::iter::once(id).chain(self.ancestors(id)).collect();
             if path.last() == Some(&NodeId::ROOT) {
                 path.reverse();
                 found.push(path);
@@ -1750,6 +1758,23 @@ impl Document {
         self.nodes[parent.index()].last_child = Some(child);
         self.record_child(parent, child, was_empty);
         self.record(DomChange::Inserted { node: child });
+    }
+
+    /// Create a node as the last child of `parent`, which is in no document
+    /// yet: what a parser makes is reported when its top is inserted.
+    pub fn append_new(&mut self, parent: NodeId, data: NodeData) -> NodeId {
+        debug_assert!(!self.is_connected(parent));
+        let id = self.create_node(data);
+        let last = self.nodes[parent.index()].last_child.replace(id);
+        match last {
+            Some(last) => self.nodes[last.index()].next_sibling = Some(id),
+            None => self.nodes[parent.index()].first_child = Some(id),
+        }
+        let node = &mut self.nodes[id.index()];
+        node.parent = Some(parent);
+        node.prev_sibling = last;
+        self.tree_version += 1;
+        id
     }
 
     /// Insert `child` into `parent` right before `reference` (which must be a
@@ -1973,9 +1998,11 @@ impl Document {
             self.nodes[id.index()].parent.is_none(),
             "recycle: node is still attached"
         );
-        let mut subtree: Vec<NodeId> = Vec::new();
-        let mut trees = vec![id];
-        while let Some(tree) = trees.pop() {
+        // (Not a new list for each of many small ones.)
+        let mut subtree = std::mem::take(&mut self.recycling);
+        let mut trees = Vec::new();
+        let mut next = Some(id);
+        while let Some(tree) = next {
             let start = subtree.len();
             subtree.push(tree);
             subtree.extend(self.descendants(tree));
@@ -2007,8 +2034,9 @@ impl Document {
                     }
                 }
             }
+            next = trees.pop();
         }
-        for n in subtree {
+        for n in subtree.drain(..) {
             for slot in [
                 &mut self.hovered,
                 &mut self.active,
@@ -2042,6 +2070,8 @@ impl Document {
             self.recycled.push(n);
             self.record(DomChange::Recycled { node: n });
         }
+        subtree.shrink_to(1024);
+        self.recycling = subtree;
     }
 
     /// `id` is being linked into a tree: if it was recycled (a caller kept
@@ -3207,6 +3237,13 @@ pub trait HtmlParser: Send + Sync {
         scripting: bool,
     ) -> Document;
 
+    /// What the parser has made of `html`, the beginning of a document, when
+    /// more may come: nothing that only its end implies (a `<body>` after
+    /// `</head>`).
+    fn parse_beginning(&self, html: &str, url: &Url) -> Document {
+        self.parse(html.as_bytes(), Some("utf-8"), url, true)
+    }
+
     /// HTML fragment parsing algorithm (`innerHTML`, `insertAdjacentHTML`,
     /// `document.write` approximation) with `context` as the context element
     /// and scripting enabled. Creates the nodes **unattached** in `doc`
@@ -3249,7 +3286,7 @@ pub trait HtmlParser: Send + Sync {
 /// global history (a shared set of URL hashes); `fakes::NoVisitedLinks` for
 /// tests. Called from tab threads, so it must be cheap and non-blocking.
 pub trait VisitedLinks: Send + Sync {
-    /// Whether `url` (fragment ignored) was visited.
+    /// Whether `url` (with its fragment) was visited.
     fn is_visited(&self, url: &Url) -> bool;
 }
 

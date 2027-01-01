@@ -97,17 +97,6 @@ pub(crate) fn key(url: &str, len: usize, digest: u64) -> Option<u64> {
     Some(h.finish())
 }
 
-/// The cache key of a file of the browser's own that is `known` to the
-/// realms of this process as that.
-pub(crate) fn own_key(known: u64) -> Option<u64> {
-    dir()?;
-    let mut h = DefaultHasher::new();
-    build().hash(&mut h);
-    "own".hash(&mut h);
-    known.hash(&mut h);
-    Some(h.finish())
-}
-
 fn checksum(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     bytes.hash(&mut h);

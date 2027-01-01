@@ -1,6 +1,7 @@
 //! `lumen` — the browser binary: builds the shared services and starts the shell.
 //!
-//! Usage: `lumen [--size=WxH] [--disable-javascript] [url…]`.
+//! Usage: `lumen [--size=WxH] [--disable-javascript] [url…]` (all switches:
+//! `lumen_shell::start`).
 
 // Release builds are a GUI app (no console window on double-click); debug
 // builds keep the console for stderr logging.
@@ -41,19 +42,16 @@ struct LoadConfig(windows_sys::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CON
 #[global_allocator]
 static ALLOCATOR: lumen_memory::Allocator = lumen_memory::Allocator;
 
-/// Turns JavaScript off for every tab (no `ScriptEngine` is created).
-const DISABLE_JS: &str = "--disable-javascript";
-
 fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
-    {
-        if lumen_shell::isolate::run_helper(&args) {
-            return;
-        }
-        for (what, error) in lumen_sandbox::harden::protect_process() {
-            eprintln!("lumen: no protection of {what}: {error}");
-        }
+    if lumen_shell::isolate::run_helper(&args) {
+        return;
+    }
+    let options = lumen_shell::start::options(args);
+    #[cfg(windows)]
+    for (what, error) in lumen_sandbox::harden::protect_process() {
+        eprintln!("lumen: no protection of {what}: {error}");
     }
     let settings = Settings::load(Settings::default_path().as_deref());
     lumen_shell::proxy::apply(&settings);
@@ -62,9 +60,8 @@ fn main() {
     // `--disable-javascript` is authoritative: no script engine at all, so
     // the setting cannot turn JavaScript on. Otherwise lumen-page reads
     // `prefs.javascript` per navigation (the setting applies live).
-    let script_available = !args.iter().any(|a| a == DISABLE_JS);
+    let script_available = !options.no_javascript;
     prefs.javascript &= script_available;
-    args.retain(|a| a != DISABLE_JS);
     let prefs = Arc::new(EnginePrefs::new(prefs));
     let painter = Arc::new(lumen_paint::Painter::new());
     // The concrete fetcher is kept so cookie imports can be persisted.
@@ -167,8 +164,7 @@ fn main() {
         script: script_engine.clone(),
         rasterizer: painter,
     };
-    let start_urls = args;
-    let result = lumen_shell::run(deps, start_urls);
+    let result = lumen_shell::run(deps, options);
     // Clean shutdown (quit, last window closed): write pending site storage.
     engines.finish();
     if let Some(engine) = &script_engine {

@@ -562,6 +562,9 @@ impl Settings {
             throttle_background: self.throttle_background,
             download_pdfs: self.download_pdfs,
             ask_when_slow: true,
+            // (`App::apply_theme`: the setting may follow the system.)
+            dark: false,
+            hardware_video: self.hardware_video,
         }
     }
 
@@ -1269,6 +1272,7 @@ mod tests {
         let s = Settings::default();
         let engine = Prefs {
             ask_when_slow: true,
+            hardware_video: s.hardware_video,
             ..Prefs::default()
         };
         assert_eq!(s.engine_prefs(), engine);

@@ -41,6 +41,22 @@ pub struct Sample {
     pub alpha: Option<Vec<u8>>,
 }
 
+/// Whether the picture of sample `at` would be neither shown on the way to
+/// `position` nor missed by another one. (Its codec says the latter.)
+pub fn needless(samples: &VecDeque<Sample>, at: usize, position: f64) -> bool {
+    /// Pictures are reordered by at most sixteen.
+    const AHEAD: usize = 32;
+    let Some(sample) = samples.get(at) else {
+        return false;
+    };
+    // (The last one in front of the position shows until the next one.)
+    let covered = |s: &Sample| s.pts > sample.pts && s.pts <= position;
+    !sample.keyframe
+        && sample.crypt.is_none()
+        && sample.pts < position
+        && samples.iter().skip(at + 1).take(AHEAD).any(covered)
+}
+
 /// Coded samples of one track.
 pub struct TrackBuffer {
     pub kind: Kind,
@@ -204,6 +220,27 @@ impl TrackBuffer {
         self.keyframe_for(t).is_some()
     }
 
+    /// Whether the samples around `t` are all here: a seek there needs
+    /// nothing from the file.
+    pub fn covers(&self, t: f64) -> bool {
+        let begins = match self.kind {
+            Kind::Video => self.can_replay(t),
+            Kind::Audio => self.samples.front().is_some_and(|s| s.pts <= t),
+        };
+        begins && (self.eos || self.end_time().is_some_and(|end| end > t))
+    }
+
+    /// The keyframe to start with for `t`: its time.
+    pub fn key_time(&self, t: f64) -> Option<f64> {
+        self.keyframe_for(t).map(|at| self.samples[at].pts)
+    }
+
+    /// Whether the samples read last came after the keyframe that `t` needs:
+    /// a decoder that got them only has to go on.
+    pub fn goes_on(&self, t: f64) -> bool {
+        self.keyframe_for(t).is_some_and(|key| key < self.pos)
+    }
+
     /// Hand out the samples again from the keyframe a new decoder needs to
     /// show `t`; earlier ones go. (For a clock that runs on without a
     /// decoder this also skips what is over.)
@@ -221,6 +258,15 @@ impl TrackBuffer {
     /// on stay for [`Self::replay`].
     pub fn take_video(&mut self, clock: f64) -> Option<Sample> {
         let sample = self.samples.get(self.pos)?.clone();
+        self.pass_video(clock);
+        Some(sample)
+    }
+
+    /// The same without the sample.
+    pub fn pass_video(&mut self, clock: f64) {
+        let Some(sample) = self.samples.get(self.pos) else {
+            return;
+        };
         self.pos += 1;
         self.bytes -= sample.data.len();
         self.played += sample.data.len();
@@ -245,14 +291,25 @@ impl TrackBuffer {
                 self.pop_front();
             }
         }
-        Some(sample)
     }
 
     pub fn evict_older(&mut self) -> usize {
         let cutoff = self.playhead - RETAIN_SECONDS;
+        let over = |s: &Sample| s.pts + s.dur <= cutoff;
+        if !self.samples.front().is_some_and(over) {
+            return 0;
+        }
+        // (A position may lie far behind its keyframe: what leads there stays
+        // until it is read.)
+        let needed = match self.kind {
+            Kind::Video if self.pos == 0 => self.keyframe_for(self.playhead),
+            _ => None,
+        };
         let mut removed = 0;
-        while let Some(front) = self.samples.front() {
-            if front.pts + front.dur > cutoff {
+        while removed < needed.unwrap_or(usize::MAX)
+            && let Some(front) = self.samples.front()
+        {
+            if !over(front) {
                 break;
             }
             self.pop_front();
@@ -304,6 +361,11 @@ impl TrackBuffer {
     /// The next sample without consuming it.
     pub fn peek(&self) -> Option<&Sample> {
         self.samples.get(self.pos)
+    }
+
+    /// See [`needless`].
+    pub fn next_is_needless(&self, position: f64) -> bool {
+        needless(&self.samples, self.pos, position)
     }
 
     /// Move the next sample out (the data buffer is moved, not copied).
@@ -473,13 +535,14 @@ mod tests {
     fn quota_evicts_behind_the_playhead_then_fails() {
         let mut buffer = TrackBuffer::new(Kind::Video, 1000);
         buffer.playhead = 0.0;
-        buffer.insert([sample(100, 1.0, 900, true)]).expect("fits");
-        // Far in the future: the old sample is evicted, so this fits.
+        let old = [sample(100, 1.0, 800, true), sample(150, 1.0, 100, true)];
+        buffer.insert(old).expect("fits");
+        // Far in the future: the first of them is evicted, so this fits.
         buffer.playhead = 200.0;
         buffer
             .insert([sample(300, 1.0, 900, true)])
             .expect("evicts");
-        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.len(), 2);
         // Two large samples at the playhead cannot both fit -> quota error.
         let err = buffer
             .insert([sample(300, 1.0, 900, true), sample(301, 1.0, 900, true)])
@@ -501,6 +564,25 @@ mod tests {
         let removed = buffer.evict_older();
         assert!(removed > 0);
         assert!(buffer.bytes < 300 * 10);
+    }
+
+    /// On the way to a position twelve seconds behind its keyframe.
+    #[test]
+    fn what_leads_to_a_position_stays_until_it_is_read() {
+        let mut buffer = TrackBuffer::new(Kind::Video, 10_000);
+        buffer.playhead = 12.0;
+        for i in 0..130 {
+            buffer.insert([sample(i, 10.0, 10, i == 0)]).unwrap();
+        }
+        assert!(buffer.peek().is_some_and(|s| s.keyframe));
+        assert_eq!(buffer.len(), 130);
+        assert!(buffer.covers(12.0) && !buffer.covers(13.5));
+        // What nobody refers to and nobody would see.
+        assert!(!buffer.next_is_needless(12.0), "a keyframe");
+        buffer.pass_video(12.0);
+        assert!(buffer.next_is_needless(12.0));
+        assert!(!buffer.next_is_needless(0.1), "the one that shows there");
+        assert!(buffer.goes_on(12.0) && !buffer.goes_on(-1.0));
     }
 
     #[test]

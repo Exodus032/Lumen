@@ -63,6 +63,7 @@ mod h2;
 mod h2_loopback;
 mod h3;
 mod hpack;
+mod hints;
 mod hsts;
 mod huffman;
 mod local;
@@ -101,6 +102,7 @@ pub use crate::certs::Shown as ShownCertificate;
 pub use crate::cookie::CookieIn;
 use crate::cookie::Jar;
 pub use crate::doh::{secure_dns_address, use_secure_dns};
+use crate::hints::Hints;
 use crate::hsts::Hsts;
 pub use crate::quic::random_bytes;
 use crate::route::Routes;
@@ -153,6 +155,7 @@ pub struct NetFetcher {
     alt_svc_file: Option<PathBuf>,
     /// Sites to visit over HTTPS only.
     hsts: Mutex<Hsts>,
+    hints: Mutex<Hints>,
     /// How the last responses came, by requested URL (newest last).
     /// By initiator and URL: what one origin may see, another may not.
     timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
@@ -279,6 +282,7 @@ impl NetFetcher {
             alt_svc: Mutex::default(),
             alt_svc_file: None,
             hsts: Mutex::default(),
+            hints: Mutex::default(),
             timings: Mutex::default(),
         }
     }
@@ -308,6 +312,7 @@ impl NetFetcher {
     /// server can know a client again by any of them.
     fn forget_servers(&self) {
         self.hsts().clear();
+        self.hints().clear();
         self.tcp.certs().forget();
         self.alt_svc().clear();
         if let Some(path) = &self.alt_svc_file {
@@ -355,6 +360,7 @@ impl NetFetcher {
         fetcher.alt_svc().load(&alt_path, Instant::now());
         fetcher.alt_svc_file = Some(alt_path);
         *fetcher.hsts() = Hsts::load(path.with_file_name("hsts.tsv"));
+        *fetcher.hints() = Hints::load(path.with_file_name("hints.txt"));
         fetcher
     }
 
@@ -365,6 +371,10 @@ impl NetFetcher {
 
     fn hsts(&self) -> MutexGuard<'_, Hsts> {
         self.hsts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hints(&self) -> MutexGuard<'_, Hints> {
+        self.hints.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What `host` showed to prove who it is, on the last connection made.
@@ -635,6 +645,10 @@ impl NetFetcher {
                 .is_some_and(|top| site::is_third_party(&walk.url, top));
         let with_cookies = walk.with_credentials() && !third_party;
         let mut headers = request_headers(prefs, request, walk, None);
+        if request.destination == Destination::Document && self.hints().asked(&walk.url) {
+            let scheme = if prefs.dark { "dark" } else { "light" };
+            headers.push((hints::COLOR_SCHEME.to_owned(), scheme.to_owned()));
+        }
         if with_cookies {
             let cookies = self.jar().header(&walk.url, walk.site_context(), true);
             if !cookies.is_empty() {
@@ -743,6 +757,18 @@ impl NetFetcher {
                     headers: cache::updated(stored.headers, &hop.headers),
                     body: HopBody::Stored(std::io::Cursor::new(stored.body), hop.protocol()),
                 };
+            }
+            if request.destination == Destination::Document
+                && cookie::trustworthy(&walk.url)
+                && let Some(accept) = hop.header("accept-ch")
+                && self.hints().learn(&walk.url, accept)
+                && prefs.dark
+                && walk.method == Method::Get
+                && (200..300).contains(&hop.status)
+            {
+                // The page is light, as far as the server knew. (Chrome hears
+                // of the wish while it connects.)
+                continue;
             }
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {

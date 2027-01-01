@@ -404,7 +404,7 @@ impl Visited {
         *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
     }
 
-    /// Number of distinct (fragment-less) URLs.
+    /// Number of distinct URLs.
     pub fn len(&self) -> usize {
         self.keys
             .read()
@@ -428,13 +428,13 @@ impl lumen_common::dom::VisitedLinks for Visited {
     }
 }
 
-/// Hash of a serialized URL without its fragment (the first `#` starts it).
+/// Hash of a serialized URL: a part of a page is visited for itself, as in
+/// Chrome (the contents of a Wikipedia article are not).
 /// `DefaultHasher::new()` uses fixed keys, so values are stable within the
 /// process, which is all the in-memory set needs.
 pub fn url_key(url: &str) -> u64 {
-    let base = url.split_once('#').map_or(url, |(b, _)| b);
     let mut h = DefaultHasher::new();
-    base.hash(&mut h);
+    url.hash(&mut h);
     h.finish()
 }
 
@@ -610,11 +610,8 @@ mod tests {
         let v = h.visited();
         assert!(v.is_empty());
         h.add_visit(&u("https://a.com/x#top"), "");
-        assert!(v.is_visited(&u("https://a.com/x")));
-        assert!(
-            v.is_visited(&u("https://a.com/x#other")),
-            "fragment ignored"
-        );
+        assert!(v.is_visited(&u("https://a.com/x#top")));
+        assert!(!v.is_visited(&u("https://a.com/x#other")));
         assert!(!v.is_visited(&u("https://a.com/")));
         h.add_visit(&u("about:blank"), "");
         assert!(!v.is_visited(&u("about:blank")), "not recorded");
@@ -622,7 +619,7 @@ mod tests {
             h.add_visit(&u(&format!("https://s{i}.com/")), "");
         }
         assert!(
-            !v.is_visited(&u("https://a.com/x")),
+            !v.is_visited(&u("https://a.com/x#top")),
             "evicted with its entry"
         );
         assert!(v.is_visited(&u("https://s4.com/")));

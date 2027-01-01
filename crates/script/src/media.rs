@@ -24,6 +24,9 @@ use crate::shared::{MediaSlot, Shared};
 
 fn add_player(sh: &Shared, mut player: Box<dyn MediaPlayer>, element: Option<NodeId>) -> u32 {
     let surface = player.surface();
+    if let Some(wake) = sh.waker.borrow().clone() {
+        player.set_event_waker(wake);
+    }
     let id = {
         let mut media = sh.media.borrow_mut();
         if media.muted {

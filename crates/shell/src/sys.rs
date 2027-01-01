@@ -323,6 +323,54 @@ pub fn high_resolution_timers() {
 #[cfg(not(windows))]
 pub fn high_resolution_timers() {}
 
+/// Text printed from here on goes to the console that started Lumen (a
+/// release build has none of its own), unless it is redirected already.
+#[cfg(windows)]
+pub fn attach_console() {
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: no pointers; without such a console nothing changes.
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() && GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn attach_console() {}
+
+/// The user's own `%APPDATA%` and `%LOCALAPPDATA%`, whatever the environment
+/// says.
+#[cfg(windows)]
+pub fn profile_folders() -> [Option<std::path::PathBuf>; 2] {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+    };
+    [FOLDERID_RoamingAppData, FOLDERID_LocalAppData].map(|id| {
+        let mut path: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `id` and `path` live across the call; on success `path` is
+        // a zero-terminated string, and ours to free in either case.
+        unsafe {
+            let found = SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut path) >= 0;
+            let text = found.then(|| {
+                let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+                std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+            });
+            CoTaskMemFree(path.cast());
+            text
+        }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn profile_folders() -> [Option<std::path::PathBuf>; 2] {
+    [None, None]
+}
+
 /// The local time zone's current offset from UTC in seconds (east
 /// positive; daylight saving included), for `about:history`'s days and
 /// times.

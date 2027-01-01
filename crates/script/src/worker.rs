@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::Origin;
@@ -47,22 +47,12 @@ use rquickjs::{
 use crate::ScriptLimits;
 use crate::hub::{HubEvent, OriginKey, Parcel};
 use crate::natives::{
-    self, Nullable, minify, net_result, percent_decode, spawn_fetch, spawn_stream,
-    stream_head_result, url_parts, url_set,
+    self, Nullable, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
+    url_parts, url_set,
 };
 use crate::net::{self, ScriptRequest, ScriptResponse};
+use crate::own_files::{self, Kind};
 use crate::shared::{NetRealm, NetState, Pace, SocketState, Timers};
-
-/// The dedicated-worker global prelude (`worker.js`).
-static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| {
-    let own = crate::natives::own_script;
-    minify(own("worker.js", include_str!("worker.js")))
-});
-
-#[cfg(debug_assertions)]
-pub(crate) fn prelude_text() -> &'static str {
-    &WORKER_PRELUDE_MIN
-}
 
 /// A worker runs its own QuickJS context; like tab threads (`TAB_STACK_SIZE`),
 /// reserve enough native stack for [`ScriptLimits::max_stack`] plus Rust
@@ -1021,12 +1011,10 @@ pub(crate) fn worker_main_with(
             n.set("primordials", natives::primordials(&ctx, None)?)?;
             n.set("markLink", natives::mark_link(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
-            let source = WORKER_PRELUDE_MIN.as_str();
             let prelude = crate::code::OwnFile {
                 name: "worker",
-                id: crate::code::id_of(source),
-                text: &|| source.into(),
-                strict: true,
+                kind: Kind::Prelude,
+                text: &|| Some(own_files::worker_text()),
             };
             let i = Object::from_value(prelude.run(&ctx, None, None)?)?;
             // (The prelude reads the Trusted Types directives itself.)
@@ -2419,13 +2407,10 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
              internals: Object<'js>,
              natives: Object<'js>|
              -> Result<Object<'js>> {
-                let source = natives::part_text(&name, &before, &after)
-                    .ok_or_else(|| Exception::throw_type(&ctx, &format!("unknown part {name}")))?;
                 let part = crate::code::OwnFile {
                     name: &name,
-                    id: crate::code::id_of(&source),
-                    text: &|| source.as_str().into(),
-                    strict: false,
+                    kind: own_files::part_kind(&before, &after),
+                    text: &|| own_files::part_text(&name, &before, &after),
                 };
                 natives::run_private(&ctx, None, &part, internals, natives)
             },

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use lumen_common::display::DisplayList;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
-use lumen_common::inspect::{self, InspectCommand, TAB};
+use lumen_common::inspect::{self, HERE, InspectCommand, TAB};
 use lumen_common::json::Json;
 use lumen_common::msg::{EngineCommand, InputEvent, Key, MouseButton, NamedKey};
 use lumen_common::obj;
@@ -29,9 +29,6 @@ pub(crate) use network::Watched;
 
 use crate::engine::{Content, Engine};
 use crate::state::DocState;
-
-/// Whoever gets the message is meant.
-const HERE: u32 = u32::MAX;
 
 /// One engine's end of the line.
 pub(crate) struct Inspector {
