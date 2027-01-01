@@ -986,7 +986,7 @@ pub(crate) fn run(
         doc,
         rules: &rules,
         index: &index,
-        groups: &groups,
+        groups,
         offsets: &offsets,
         scopes: &scopes.of,
         has_pseudo_rules: index.has_pseudo_rules()

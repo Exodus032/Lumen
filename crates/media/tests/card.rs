@@ -324,18 +324,14 @@ fn a_loop_with_one_keyframe_comes_to_the_card() {
     player.append(sb, &data[..second]).expect("append");
     player.end_of_stream();
     let mut film = Watched::new(player);
-    // (Everything has gone to the decoder by then, and it still plays.)
-    let near_the_end = |w: &Watched| w.seen.last().is_some_and(|(n, _)| *n >= 26);
-    film.until(near_the_end);
+    film.until(|w| w.ended);
     assert_eq!(film.most, 0);
     accel::enable(true);
     for _ in 0..12 {
-        film.player.seek(0.0);
-        // (If the end came first.)
+        film.ended = false;
+        // (From the start, as an element that loops does it.)
         film.player.play();
-        film.seen.clear();
-        film.until(|w| w.seen.last().is_some_and(|(n, _)| *n < 15));
-        film.until(near_the_end);
+        film.until(|w| w.ended);
     }
     assert_eq!(accel::videos(), 1);
 }
