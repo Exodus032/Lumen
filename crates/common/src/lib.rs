@@ -58,6 +58,7 @@ pub mod charset;
 pub mod codecs;
 pub mod corner;
 pub mod csp;
+pub mod dark;
 pub mod datetime;
 pub mod direction;
 pub mod disk;
