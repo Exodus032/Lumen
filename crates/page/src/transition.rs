@@ -889,7 +889,11 @@ impl DocState {
         let display = &self.services.display;
         let mut list = if html.is_some_and(|h| elements.contains(&h)) {
             // The root's picture has the page.
-            DisplayList::new(self.layout.document_size, lumen_common::style::Color::WHITE)
+            let page = match self.layout.dark {
+                true => lumen_common::dark::PAGE,
+                false => lumen_common::style::Color::WHITE,
+            };
+            DisplayList::new(self.layout.document_size, page)
         } else {
             display.build_without(&self.layout, &|n| elements.contains(&n))
         };

@@ -1139,6 +1139,8 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
 const sendTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   // (Most frames have nobody who hears of it: no need for its interface.)
   if ((type === 'pageshow' || type === 'pagehide') && targetId < 0 && !I.listens(G, type)) return false;
+  // (No event of the page's: its color scheme changed.)
+  if (type === 'media') { if (I.checkMediaLists) I.checkMediaLists(); return false; }
   const target = targetId < 0 ? G : wrap(targetId);
   if (!target) return false;
   let C = Event, init = {};

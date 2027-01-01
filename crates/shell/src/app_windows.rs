@@ -954,6 +954,7 @@ impl Browser {
         app.hand_over();
         let requests = std::mem::take(&mut app.requests);
         let bookmarks = std::mem::take(&mut app.bookmarks_changed);
+        let switches = std::mem::take(&mut app.switches_changed);
         let sessions_cleared = std::mem::take(&mut app.sessions_cleared);
         let closed_cleared = std::mem::take(&mut app.closed_cleared);
         let settings = (app.settings != self.settings).then(|| app.settings.clone());
@@ -972,6 +973,11 @@ impl Browser {
                     w.refresh_bar_items();
                     w.request_redraw();
                 }
+            }
+        }
+        if switches {
+            for w in &mut self.windows {
+                w.tabs.repeat_color_scheme();
             }
         }
         if sessions_cleared {

@@ -19,8 +19,9 @@ use lumen_common::msg::{
     DialogReply, Disposition, EngineCommand, EngineEvent, EventSink, Frame, InputEvent, LoadKind,
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
-use lumen_common::net::Initiator;
+use lumen_common::net::{Initiator, is_internal_page};
 use lumen_common::patience::{self, Patience};
+use lumen_common::permissions::{PermissionName, switch_key};
 use lumen_common::script::{
     DomEvent, EventTarget, Leave, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
@@ -564,7 +565,11 @@ pub(crate) struct Engine {
     pub focused: bool,
     /// Shell scroll offset (`ScrollPosition`).
     pub scroll: Point,
+    /// The browser's ([`Self::scheme`] has the page's).
     pub color_scheme: ColorScheme,
+    /// The page for which it was last asked whether it is to be dark, and
+    /// the answer.
+    pub(crate) dark: RefCell<Option<(Url, bool)>>,
     /// Generation of the last emitted frame.
     pub(crate) generation: u64,
     pub(crate) last_frame: Option<Instant>,
@@ -871,6 +876,7 @@ impl Engine {
             focused: true,
             scroll: Point::ZERO,
             color_scheme: ColorScheme::Light,
+            dark: RefCell::new(None),
             generation: 0,
             last_frame: None,
             last_list_len: 0,
@@ -1206,13 +1212,54 @@ impl Engine {
         self.out.emit(event);
     }
 
+    /// Whether the page at `url` is to be dark: the user's switch for the
+    /// site in the tab, else the setting.
+    pub(crate) fn dark(&self, url: &Url) -> bool {
+        let site = self.frame_top.as_ref().unwrap_or(url);
+        if is_internal_page(site) {
+            return false;
+        }
+        let mut dark = self.dark.borrow_mut();
+        if let Some((of, answer)) = &*dark
+            && of.origin() == site.origin()
+        {
+            return *answer;
+        }
+        let usual = self.services.prefs.get().dark_pages;
+        // (Files have no switch of their own.)
+        let script = self.services.script.as_ref();
+        let answer = match script.filter(|_| switch_key(site).is_some()) {
+            Some(script) => script.switched(site, PermissionName::DarkPages, usual),
+            None => usual,
+        };
+        *dark = Some((site.clone(), answer));
+        answer
+    }
+
+    /// The color scheme the page at `url` is asked for: sites with a dark
+    /// version show that when pages are to be dark.
+    pub(crate) fn scheme(&self, url: &Url) -> ColorScheme {
+        match self.dark(url) {
+            true => ColorScheme::Dark,
+            false => self.color_scheme,
+        }
+    }
+
+    /// [`Self::scheme`] of the page shown.
+    fn scheme_now(&self) -> ColorScheme {
+        match &self.content {
+            Content::Page(page) => self.scheme(&page.state.borrow().doc.url),
+            Content::Blank | Content::Crashed(_) => self.color_scheme,
+        }
+    }
+
     /// The engine's media facts; `scripting` is `false` here — a built
     /// document keeps its own (`DocState::set_media`), set by the pipeline.
     pub fn media(&self) -> MediaContext {
         MediaContext {
             viewport: self.viewport,
             device_pixel_ratio: self.scale,
-            color_scheme: self.color_scheme,
+            color_scheme: self.scheme_now(),
             scripting: false,
             print: false,
         }
@@ -1225,7 +1272,7 @@ impl Engine {
             device_pixel_ratio: self.scale,
             visible: self.visible,
             focused: self.focused,
-            preferred_color_scheme: self.color_scheme,
+            preferred_color_scheme: self.scheme_now(),
             print: false,
         }
     }
@@ -1234,9 +1281,10 @@ impl Engine {
     /// them through `ScriptHost::viewport`; styles follow the media lazily).
     pub fn push_viewport(&self) {
         if let Content::Page(page) = &self.content {
+            let (viewport, media) = (self.viewport_info(), self.media());
             let mut st = page.state.borrow_mut();
-            st.viewport = self.viewport_info();
-            st.set_media(self.media());
+            st.viewport = viewport;
+            st.set_media(media);
             // `position: sticky` boxes are positioned against the document
             // scrollport.
             let scroll = Arc::make_mut(&mut st.layout.scroll);
@@ -1479,8 +1527,21 @@ impl Engine {
             EngineCommand::PictureInPicture(news) => self.picture_in_picture(news),
             EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
+                let told =
+                    |state: Rc<RefCell<DocState>>| state.borrow().viewport.preferred_color_scheme;
+                let before = self.state().map(told);
                 self.color_scheme = scheme;
+                *self.dark.borrow_mut() = None;
+                for rt in self.frames.iter().filter_map(|s| s.runtime.as_ref()) {
+                    let _ = rt.commands.send(EngineCommand::SetColorScheme(scheme));
+                }
                 self.push_viewport();
+                // (Whether its colors are turned may be all that changed.)
+                self.frame_dirty = true;
+                if self.state().map(told) != before {
+                    // Lists of media queries look again.
+                    self.dispatch(EventTarget::Window, DomEvent::simple("media", false, false));
+                }
             }
             // (Replies for this thread are consumed inside `dialog()`.)
             EngineCommand::DialogReply(_) => self.frame_dialog_reply(cmd),
@@ -2536,8 +2597,9 @@ impl Engine {
         };
         let mut laps = Laps::of("frame");
         {
+            let media = self.media();
             let mut st = state.borrow_mut();
-            st.set_media(self.media());
+            st.set_media(media);
             st.update_style();
         }
         Laps::lap(&mut laps, "style");
@@ -2635,6 +2697,8 @@ impl Engine {
         }
         st.layout.css_images = Arc::clone(&st.css_images);
         st.layout.transparent_canvas = self.frame_parent.is_some();
+        // (The PDF viewer has a dark theme and shows paper.)
+        st.layout.dark = st.pdf.is_none() && self.dark(&st.doc.url);
         st.refresh_cues();
         if st.transition.is_some() {
             if st.paint_dirty || self.frame_dirty {

@@ -146,7 +146,7 @@ impl App {
             .filter(|&(name, _, automatic)| !automatic && !name.is_switch())
             .map(|(name, setting, _)| (name, setting))
             .collect();
-        let usual = self.settings.engine_prefs();
+        let usual = self.prefs.get();
         let store = self.script.as_ref().filter(|_| origin.is_some());
         let switches: Vec<_> = store
             .into_iter()
@@ -314,11 +314,13 @@ impl App {
                         self.run_action(Action::Reload);
                     }
                 }
+                self.switches_changed = true;
             }
             MenuAction::ResetPermissions(origin) => {
                 if let Some(script) = &self.script {
                     script.permissions().reset_origin(&origin);
                 }
+                self.switches_changed = true;
             }
             MenuAction::OpenInWindow {
                 url,

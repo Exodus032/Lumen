@@ -523,6 +523,21 @@ fn fresh_build(painter: &Painter, tree: &LayoutTree) -> DisplayList {
 
 #[test]
 fn patched_list_equals_fresh_build() {
+    patches_equal_builds(false);
+}
+
+/// The colors of a dark page depend on what lies under an item, which may
+/// be outside of what a patch paints again.
+#[test]
+fn patched_list_of_a_dark_page_equals_fresh_build() {
+    patches_equal_builds(true);
+}
+
+fn patches_equal_builds(dark: bool) {
+    let flatten = |doc: &Spec| LayoutTree {
+        dark,
+        ..flatten(doc)
+    };
     let painter = Painter::new();
     let (mut patched_count, mut declined, mut cases, mut changed) = (0, 0, 0, 0);
     let mut repaints = 0;
@@ -601,9 +616,11 @@ fn patched_list_equals_fresh_build() {
         "{cases} edits: {patched_count} patched ({changed} changed the list), {declined} declined; \
          {repaints} repaints patched"
     );
+    // (Moving a surface under something else is a build.)
+    let least = if dark { 3 } else { 7 };
     assert!(repaints as u64 >= seeds / 4, "too few repaints: {repaints}");
     assert!(
-        patched_count * 10 >= cases * 7 && changed * 2 >= patched_count,
+        patched_count * 10 >= cases * least && changed * 2 >= patched_count,
         "too few patches: {patched_count} of {cases} ({declined} declined, {changed} changed)"
     );
 }

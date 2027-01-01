@@ -12,7 +12,7 @@ use lumen_common::csp::{Directive, FetchCheck};
 use lumen_common::dom::{ChangeLog, Document, DomChange, ElementState, NodeId};
 use lumen_common::forms::{EntryValue, InputType, TextSelection};
 use lumen_common::geom::{Point, Rect};
-use lumen_common::layout::{CaretLine, TextControlGeometry};
+use lumen_common::layout::{CaretLine, FragmentId, TextControlGeometry};
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, EngineEvent, SelectPopup, SelectPopupItem, TextInputState,
     ValidationMessage,
@@ -857,6 +857,7 @@ impl DocState {
             .styles
             .get(el)
             .map_or(Color::BLACK, |s| s.caret_color.unwrap_or(s.color));
+        let color = self.shown_color(el, color).0;
         let password = matches!(
             forms::kind(&self.doc, el),
             Some(Kind::Input(InputType::Password))
@@ -875,6 +876,18 @@ impl DocState {
             clip,
             show_caret: sel.is_collapsed(),
             password,
+        })
+    }
+
+    /// The color a thing colored `color` in `element` is shown in, and
+    /// whether the page was turned dark there.
+    pub(crate) fn shown_color(&self, element: NodeId, color: Color) -> (Color, bool) {
+        let tree = &self.layout;
+        let at = tree
+            .dark
+            .then(|| tree.own_fragment(element, None, &self.geometry));
+        at.flatten().map_or((color, false), |i| {
+            lumen_common::dark::shown(tree, FragmentId(i as u32), color)
         })
     }
 

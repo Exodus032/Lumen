@@ -36,6 +36,7 @@ use std::iter::Peekable;
 use std::slice::Iter;
 use std::vec::IntoIter;
 
+use lumen_common::dark::Ground;
 use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect, Size};
@@ -43,6 +44,7 @@ use lumen_common::layout::{Fragment, FragmentKind, GeometryTables, LayoutTree};
 use lumen_common::planes::Planes;
 use lumen_common::style::{BackgroundClip, BlendMode, Color, Float, Position};
 
+use super::dark::{self, Turner};
 use super::{
     Builder, ClipKind, ClipNode, NONE, SLOT_ABS_FILTER, SLOT_FILTER, SLOT_FIXED_FILTER, SLOTS,
     Unit, UnitKind, push_item, subtree_end,
@@ -101,6 +103,10 @@ pub(super) struct Table {
     pushes: Vec<(u32, u64)>,
     /// 3D scenes painted; their insides are not in `units`.
     scenes: u32,
+    /// The page was turned.
+    dark: bool,
+    /// The surfaces of a turned page and their items, ascending.
+    grounds: Vec<(u32, Ground)>,
 }
 
 impl Table {
@@ -110,10 +116,14 @@ impl Table {
         mut units: Vec<Unit>,
         mut pushes: Vec<(u32, u64)>,
         scenes: u32,
+        dark: Option<Box<Turner>>,
     ) -> Table {
+        let turned = dark.is_some();
+        let mut grounds = dark.map_or_else(Vec::new, |d| d.log);
         units.sort_unstable_by_key(|u| (u.frag, u.kind as u8));
         units.shrink_to_fit();
         pushes.shrink_to_fit();
+        grounds.shrink_to_fit();
         Table {
             items: list.items.len(),
             size: list.size,
@@ -123,6 +133,8 @@ impl Table {
             units,
             pushes,
             scenes,
+            dark: turned,
+            grounds,
         }
     }
 
@@ -219,7 +231,9 @@ pub(crate) fn patch(
     let Some((builder, plan)) = plan(&table, (tree, geometry), list, roots, repainted) else {
         decline!("{} roots, {repainted:?}", roots.len());
     };
-    let (list, table) = apply(table, builder, plan, list);
+    let Some((list, table)) = apply(table, builder, plan, list) else {
+        decline!("a surface changed under something else");
+    };
     store(table);
     Some(list)
 }
@@ -440,7 +454,7 @@ fn plan<'t>(
     for &i in &init {
         b.init(i as usize);
     }
-    if b.list.background != list.background {
+    if b.list.background != list.background || b.dark.is_some() != table.dark {
         decline!();
     }
 
@@ -643,7 +657,16 @@ fn layers_now(
             continue;
         }
         let new = push_item(layers.get(&(u64::from(frag) * SLOTS + key % SLOTS))?);
-        if *list.items.get(at as usize)? != new {
+        let old = list.items.get(at as usize)?;
+        let keeps = |item: &DisplayItem| match item {
+            DisplayItem::PushFilter { ops, .. } => dark::keeps(ops),
+            _ => false,
+        };
+        if b.dark.is_some() && keeps(old) != keeps(&new) {
+            // Everything in it has other colors.
+            return None;
+        }
+        if *old != new {
             changed.push((at, new));
         }
         unseen.remove(&u64::from(frag));
@@ -759,6 +782,14 @@ struct Splice<'t, 'l> {
     /// Clips pushed at this point of the old list (keys, push items).
     old_stack: Vec<(u64, DisplayItem)>,
     regions: Vec<Region>,
+    /// The surfaces of a turned page in the old list.
+    old_grounds: Peekable<IntoIter<(u32, Ground)>>,
+    /// Those of the range being replaced.
+    replaced: Vec<Ground>,
+    /// Surfaces that are gone, new or not the same any more. What lies on
+    /// them outside of the replaced ranges has the wrong color.
+    changed: Vec<Rect>,
+    wrong: bool,
 }
 
 impl<'l> Splice<'_, 'l> {
@@ -824,10 +855,31 @@ impl<'l> Splice<'_, 'l> {
         Some((item, key))
     }
 
+    /// The surface that the old item `at` is.
+    fn old_ground(&mut self, at: u32) -> Option<Ground> {
+        Some(self.old_grounds.next_if(|(i, _)| *i == at)?.1)
+    }
+
+    /// Keep what a patch of a turned page has to know of a copied item.
+    fn copied(&mut self, item: &DisplayItem) {
+        let ground = self.old_ground(self.pos - 1);
+        let Some(dark) = &mut self.b.dark else { return };
+        dark.copied(item);
+        if let Some(ground) = ground {
+            dark.record(self.b.list.items.len() as u32, ground);
+        }
+        if !self.changed.is_empty()
+            && let Some(r) = item.bounds()
+        {
+            self.wrong |= (self.changed.iter()).any(|c| c.intersection(&r).is_some());
+        }
+    }
+
     fn copy_old(&mut self) {
         let Some((item, key)) = self.next_old() else {
             return;
         };
+        self.copied(&item);
         match &*item {
             open if open.opens() => {
                 let id = self.node(key);
@@ -844,10 +896,26 @@ impl<'l> Splice<'_, 'l> {
         self.b.list.items.push(item.into_owned());
     }
 
+    /// Compare the surfaces of a replaced range with those now there, the
+    /// ones from `first` on.
+    fn compare_grounds(&mut self, first: usize) {
+        let Some(dark) = &self.b.dark else { return };
+        let old = std::mem::take(&mut self.replaced);
+        let new = || dark.log[first..].iter().map(|(_, g)| g);
+        if new().eq(old.iter()) {
+            return;
+        }
+        let gone = old.iter().filter(|o| !new().any(|n| n == *o));
+        let come = new().filter(|n| !old.contains(n));
+        self.changed.extend(gone.chain(come).map(|g| g.rect));
+    }
+
     fn skip_old(&mut self) {
         let Some((item, key)) = self.next_old() else {
             return;
         };
+        let ground = self.old_ground(self.pos - 1);
+        self.replaced.extend(ground);
         match &*item {
             open if open.opens() => {
                 self.old_stack.push((key, open.clone()));
@@ -908,7 +976,13 @@ impl<'l> Splice<'_, 'l> {
 }
 
 /// `list` with the new calls' items spliced in, and how it was painted.
-fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (DisplayList, Table) {
+/// `None` when the replaced items changed the color of others.
+fn apply(
+    table: Table,
+    b: Builder<'_>,
+    plan: Plan,
+    list: &DisplayList,
+) -> Option<(DisplayList, Table)> {
     let Plan {
         regions,
         ranges,
@@ -925,6 +999,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
     let Table {
         units: old_units,
         pushes,
+        grounds,
         ..
     } = table;
     let mut s = Splice {
@@ -936,6 +1011,10 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         nodes,
         old_stack: Vec::new(),
         regions,
+        old_grounds: grounds.into_iter().peekable(),
+        replaced: Vec::new(),
+        changed: Vec::new(),
+        wrong: false,
     };
     s.b.list.items = Vec::with_capacity(total + 64);
     s.b.active.clear();
@@ -950,7 +1029,9 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
             s.skip_old();
         }
         let first = s.b.units.len();
+        let surfaces = s.b.dark.as_ref().map_or(0, |d| d.log.len());
         s.paint(&r.op);
+        s.compare_grounds(surfaces);
         let units = (first, s.b.units.len());
         let ne = s.b.list.items.len() as u32;
         let adjacent = ranges.get(k + 1).is_some_and(|next| next.start == r.end);
@@ -982,6 +1063,9 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
     }
     while s.src.peek().is_some() {
         s.copy_old();
+    }
+    if s.wrong {
+        return None;
     }
 
     // The new list's calls: the old ones outside the replaced subtrees,
@@ -1064,6 +1148,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
     );
     // `plan` saw as many scenes as before.
     let scenes = s.b.planes.map_or(0, Planes::scene_count);
-    let table = Table::new(&list, frags, units, pushes, scenes);
-    (list, table)
+    let dark = s.b.dark.take();
+    let table = Table::new(&list, frags, units, pushes, scenes, dark);
+    Some((list, table))
 }

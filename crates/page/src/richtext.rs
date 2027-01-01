@@ -44,6 +44,7 @@ impl DocState {
         let sel = self.selection.filter(|_| self.selection_in(host));
         let style = self.styles.style_for(&self.doc, host);
         let color = style.map_or(Color::rgb(0, 0, 0), |s| s.caret_color.unwrap_or(s.color));
+        let color = self.shown_color(host, color).0;
         let caret = sel
             .and_then(|s| {
                 self.caret_point(s.focus)

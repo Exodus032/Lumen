@@ -18,7 +18,9 @@ use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::forms::InputType;
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, NamedKey, PickerRequest};
-use lumen_common::style::{ColorScheme, Display, Position, PseudoElement, StyleMap, Visibility};
+use lumen_common::style::{
+    Color, ColorScheme, Display, Position, PseudoElement, StyleMap, Visibility,
+};
 use lumen_common::text::FontDescriptor;
 
 use crate::engine::Engine;
@@ -230,6 +232,10 @@ impl DocState {
             .styles
             .get(element)
             .map_or(ColorScheme::Light, |s| s.color_scheme);
+        let color_scheme = match self.shown_color(element, Color::BLACK) {
+            (_, true) => ColorScheme::Dark,
+            _ => color_scheme,
+        };
         // On the indicator no field has focus: the first list takes the keys.
         let focus = editor(&self.doc, element)
             .filter(|ed| usize::from(ed.edit.focus) < ed.ranges.len())

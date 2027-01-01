@@ -197,7 +197,10 @@ impl DocState {
         let highlights = self.layout.highlights.take();
         self.layout.css_images = Arc::clone(&self.css_images);
         self.layout.printing = !settings.backgrounds;
+        // (Paper is white.)
+        let dark = std::mem::take(&mut self.layout.dark);
         let list = self.services.display.build(&self.layout);
+        self.layout.dark = dark;
         self.layout.printing = false;
         self.layout.highlights = highlights;
         let title = self

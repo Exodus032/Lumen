@@ -444,6 +444,11 @@ pub struct LayoutTree {
     /// dropped), their light text is darkened, the canvas is white —
     /// Chrome's print economy.
     pub printing: bool,
+    /// The page is to be dark (set by the page engine like `css_images`):
+    /// unless it is dark by its own doing, the display-list builder turns
+    /// its colors. Nothing else of the tree says so, and nothing a script
+    /// can read.
+    pub dark: bool,
     /// Editing geometry of the focused text control, if any (phase 3).
     pub text_control: Option<Box<TextControlGeometry>>,
     /// CSS transforms: `(fragment, its own transform)` for every fragment

@@ -90,6 +90,51 @@ impl Startup {
     }
 }
 
+/// When pages without a dark version are turned dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DarkPages {
+    #[default]
+    Off,
+    /// While the browser's theme is a dark one.
+    Theme,
+    Always,
+}
+
+impl DarkPages {
+    pub const ALL: [DarkPages; 3] = [DarkPages::Off, DarkPages::Theme, DarkPages::Always];
+
+    /// File / form value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DarkPages::Off => "off",
+            DarkPages::Theme => "theme",
+            DarkPages::Always => "always",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<DarkPages> {
+        DarkPages::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+
+    /// Text on the settings page.
+    pub fn label(self) -> &'static str {
+        match self {
+            DarkPages::Off => "Off",
+            DarkPages::Theme => "With a dark theme",
+            DarkPages::Always => "Always",
+        }
+    }
+
+    /// Whether it is on while the browser's theme is `dark` or not.
+    pub fn on(self, dark: bool) -> bool {
+        match self {
+            DarkPages::Off => false,
+            DarkPages::Theme => dark,
+            DarkPages::Always => true,
+        }
+    }
+}
+
 /// The omnibox's search engine for non-URL input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchEngine {
@@ -265,6 +310,8 @@ pub struct Settings {
     /// Default page zoom, percent (25–500).
     pub page_zoom: u16,
     pub show_bookmarks_bar: bool,
+    /// Pages are dark even if their site has no dark version.
+    pub dark_pages: DarkPages,
 
     // Startup.
     pub startup: Startup,
@@ -339,6 +386,7 @@ impl Default for Settings {
             theme: ThemeId::System,
             page_zoom: 100,
             show_bookmarks_bar: false,
+            dark_pages: DarkPages::Off,
             startup: Startup::NewTab,
             startup_pages: Vec::new(),
             search: SearchEngine::DuckDuckGoHtml,
@@ -410,6 +458,9 @@ impl Settings {
                 }
                 "show_bookmarks_bar" => {
                     s.show_bookmarks_bar = parse_bool(value).unwrap_or(defaults.show_bookmarks_bar);
+                }
+                "dark_pages" => {
+                    s.dark_pages = DarkPages::parse(value).unwrap_or(defaults.dark_pages);
                 }
                 "startup" => s.startup = Startup::parse(value).unwrap_or(defaults.startup),
                 "startup_page" => {
@@ -519,6 +570,7 @@ impl Settings {
         put("theme", self.theme.as_str());
         put("page_zoom", &self.page_zoom.to_string());
         put("show_bookmarks_bar", b(self.show_bookmarks_bar));
+        put("dark_pages", self.dark_pages.as_str());
         put("startup", self.startup.as_str());
         for page in &self.startup_pages {
             put("startup_page", page);
@@ -583,6 +635,7 @@ impl Settings {
             hardware_video: self.hardware_video,
             block_ads: self.block_ads,
             answer_cookie_windows: self.answer_cookie_windows,
+            // (So does this one.)
             dark_pages: false,
         }
     }
@@ -653,6 +706,9 @@ impl Settings {
                     self.page_zoom = z;
                 }
                 self.show_bookmarks_bar = checked("show_bookmarks_bar");
+                if let Some(v) = get("dark_pages").and_then(DarkPages::parse) {
+                    self.dark_pages = v;
+                }
             }
             "startup" => {
                 if let Some(v) = get("startup").and_then(Startup::parse) {
@@ -1322,6 +1378,7 @@ mod tests {
             theme: ThemeId::Midnight,
             page_zoom: 150,
             show_bookmarks_bar: true,
+            dark_pages: DarkPages::Always,
             startup: Startup::Pages,
             startup_pages: vec!["https://a.test/".into(), "about:bookmarks".into()],
             search: SearchEngine::Custom,

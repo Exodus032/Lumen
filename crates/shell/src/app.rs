@@ -330,6 +330,8 @@ struct App {
     tab_drag: Option<TabDrag>,
     /// Bookmarks changed here: the other windows refresh their bars.
     bookmarks_changed: bool,
+    /// What the user decided for a site changed: pages look again.
+    switches_changed: bool,
     gfx: Option<Gfx>,
     fonts: Fonts,
     omnibox: Omnibox,
@@ -615,6 +617,7 @@ impl App {
             closed_cleared: false,
             tab_drag: None,
             bookmarks_changed: false,
+            switches_changed: false,
             gfx: None,
             fonts: Fonts::default(),
             omnibox: Omnibox::new(),
@@ -3457,14 +3460,20 @@ impl App {
     /// frame yet, internal pages (open new-tab pages reload), the frame.
     fn apply_theme(&mut self) {
         let resolved = themes::resolve(self.settings.theme, self.os_scheme);
+        let mut prefs = self.prefs.get();
+        prefs.dark = resolved.scheme == ColorScheme::Dark;
+        prefs.dark_pages = self.settings.dark_pages.on(prefs.dark);
+        let turned = prefs.dark_pages != self.prefs.get().dark_pages;
+        self.prefs.set(prefs);
+        self.tabs.spawner().prefs_changed();
         // Pages keep the user's scheme; an incognito window's chrome (and
         // its internal pages) is always the dark incognito palette.
         self.tabs.set_color_scheme(resolved.scheme);
-        let mut prefs = self.prefs.get();
-        prefs.dark = resolved.scheme == ColorScheme::Dark;
-        self.prefs.set(prefs);
-        self.tabs.spawner().prefs_changed();
+        if turned {
+            self.tabs.repeat_color_scheme();
+        }
         let canvas = match resolved.scheme {
+            _ if prefs.dark_pages => lumen_common::dark::PAGE,
             ColorScheme::Dark => lumen_paint::DARK_CANVAS,
             ColorScheme::Light => Color::WHITE,
         };

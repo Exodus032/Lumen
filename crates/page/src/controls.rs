@@ -1527,6 +1527,7 @@ impl Engine {
     /// a fragment.
     pub(crate) fn autofocus(&mut self) {
         let Some(state) = self.state() else { return };
+        let media = self.media();
         let candidate = {
             let mut st = state.borrow_mut();
             st.sync_forms_pending();
@@ -1537,7 +1538,7 @@ impl Engine {
             if candidates.is_empty() {
                 return;
             }
-            st.set_media(self.media());
+            st.set_media(media);
             st.update_style();
             let st = &*st;
             candidates.into_iter().find(|&n| {

@@ -74,6 +74,7 @@
 //! border so it never shows as an unmasked block.
 
 mod corners;
+mod dark;
 mod patch;
 
 pub(crate) use patch::patch;
@@ -81,6 +82,7 @@ pub(crate) use patch::patch;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lumen_common::dark::{Mode, canvas, ink};
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, GlyphRun, Icon,
     ImageTiling,
@@ -411,13 +413,23 @@ struct Builder<'a> {
     isolate: Option<Vec<bool>>,
     /// Nodes whose own painting is recorded ([`UnitKind::Own`]).
     watched: HashSet<NodeId>,
+    /// Turns the colors ([`LayoutTree::dark`]); `None`: they stay.
+    dark: Option<Box<dark::Turner>>,
+    /// What the canvas made of the things on it then.
+    canvas: Mode,
 }
 
 impl<'a> Builder<'a> {
     /// A builder with no fragment initialized yet ([`Self::init`]).
     fn new(tree: &'a LayoutTree, root: FragmentId, geometry: &'a GeometryTables) -> Builder<'a> {
         let n = tree.fragments.len();
-        let (background, canvas_source) = canvas_background(tree, root);
+        let (mut background, canvas_source) = canvas_background(tree, root);
+        let mut turner = None;
+        let mut on_canvas = Mode::Keep;
+        if let Some((color, mode)) = canvas(tree, background) {
+            (background, on_canvas) = (color, mode);
+            turner = Some(Box::new(dark::Turner::new(mode, tree.document_size.height)));
+        }
         let mut top = vec![false; n];
         for &id in &tree.top_layer {
             if let Some(slot) = top.get_mut(id.index()) {
@@ -454,6 +466,8 @@ impl<'a> Builder<'a> {
             item_shift: Point::ZERO,
             isolate: None,
             watched: patch::watched(),
+            dark: turner,
+            canvas: on_canvas,
         }
     }
 
@@ -608,7 +622,12 @@ impl<'a> Builder<'a> {
         };
         // `filter` applies under `mask-image` (CSS Masking §1): its layer
         // sits inside the mask node.
-        let blend = style.mix_blend_mode != BlendMode::Normal;
+        let blend = style.mix_blend_mode != BlendMode::Normal
+            && !(self.dark.is_some() && dark::drops_blend(tree, frag, self.canvas));
+        let turned_filter = (self.dark.is_some() && is_box && !style.filter.is_empty())
+            .then(|| dark::turning_filter(tree, frag, self.canvas, &style.filter))
+            .flatten();
+        let filters = turned_filter.as_ref().unwrap_or(&style.filter);
         let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
         let filter = (map.is_some()
             || is_box && (!style.filter.is_empty() || blend || isolate || grouped))
@@ -621,9 +640,8 @@ impl<'a> Builder<'a> {
                     return (ops, xf.apply_rect(&around));
                 }
                 let content = subtree_bounds(tree, i);
-                let reach = filter_reach(&style.filter);
-                let (placed, drawn) =
-                    place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));
+                let reach = filter_reach(filters);
+                let (placed, drawn) = place_filters(filters, &f.rect, &xf.apply_rect(&f.rect));
                 let ops = if blend || grouped || map.is_some() {
                     // The blend mode and the map ride on the layer as its last ops.
                     let mut ops = placed.to_vec();
@@ -802,6 +820,7 @@ impl<'a> Builder<'a> {
             self.units,
             self.pushes,
             self.scenes,
+            self.dark,
         ));
         self.list
     }
@@ -1213,11 +1232,13 @@ impl<'a> Builder<'a> {
         if f.style.scrollbar_width == ScrollbarWidth::None {
             return;
         }
-        let [track_color, thumb, overlay_thumb] = scrollbar_colors(f.style.color_scheme);
+        let scheme = self.native_scheme(i, f.style.color_scheme);
+        let [track_color, thumb, overlay_thumb] = scrollbar_colors(scheme);
         let offset = self.tree.scroll.offset(node);
         let (gutter_v, gutter_h) = f.style.scrollbar_gutters();
         let (vbar, hbar) = (gutter_v > 0.0, gutter_h > 0.0);
         self.enter(i);
+        self.in_their_colors(true);
         let clip = self.self_clip[i as usize];
         let track = if vbar || hbar {
             Some((gutter_v, gutter_h))
@@ -1314,6 +1335,33 @@ impl<'a> Builder<'a> {
                 },
             );
         }
+        self.in_their_colors(false);
+    }
+
+    /// The color scheme for what the browser itself draws in box `i`.
+    fn native_scheme(&self, i: u32, own: ColorScheme) -> ColorScheme {
+        match &self.dark {
+            Some(d) if d.under(&self.painted_rect(i)) != Mode::Keep => ColorScheme::Dark,
+            _ => own,
+        }
+    }
+
+    /// The items that follow are not turned: their colors were chosen for a
+    /// dark page.
+    fn in_their_colors(&mut self, on: bool) {
+        if let Some(d) = &mut self.dark {
+            d.raw = on;
+        }
+    }
+
+    /// Where the border box of `i` is painted.
+    fn painted_rect(&self, i: u32) -> Rect {
+        let xf = self.transforms.as_ref().map(|t| t[i as usize]);
+        let r = xf
+            .unwrap_or(AxisTransform::IDENTITY)
+            .apply_rect(&self.frag(i).rect);
+        let shift = self.frag_shift(i);
+        Rect::new(r.x + shift.x, r.y + shift.y, r.width, r.height)
     }
 
     // --- item emission -----------------------------------------------------------
@@ -1331,6 +1379,9 @@ impl<'a> Builder<'a> {
             self.xf = t[i as usize];
         }
         self.item_shift = self.frag_shift(i);
+        if let Some(d) = &mut self.dark {
+            d.enter();
+        }
     }
 
     /// The paint translation of fragment `i` (inner scroll offsets and
@@ -1517,6 +1568,10 @@ impl<'a> Builder<'a> {
         } else {
             clip
         };
+        if let Some(d) = &mut self.dark {
+            d.alpha = Some(style.background_color.a);
+            d.photo = dark::has_photo(self.tree, style);
+        }
         if i != self.canvas_source
             && !background.is_transparent()
             && let Some(b) = &shaped
@@ -1700,9 +1755,36 @@ impl<'a> Builder<'a> {
         if f.rect.is_empty() || f.style.mask_image == MaskImage::Unsupported {
             return;
         }
-        let clip = self.self_clip[i as usize];
         let disabled = state.contains(ElementState::DISABLED);
-        let colors = ControlColors::new(&f.style, disabled, op);
+        let turned = self
+            .dark
+            .as_ref()
+            .map(|d| d.under(&self.painted_rect(i)))
+            .filter(|mode| *mode != Mode::Keep);
+        let colors = match turned {
+            Some(mode) => {
+                let mut style = (*f.style).clone();
+                style.color_scheme = ColorScheme::Dark;
+                style.color = ink(style.color, mode);
+                ControlColors::new(&style, disabled, op)
+            }
+            None => ControlColors::new(&f.style, disabled, op),
+        };
+        self.in_their_colors(true);
+        self.paint_widget_in(i, widget, state, &colors, op);
+        self.in_their_colors(false);
+    }
+
+    fn paint_widget_in(
+        &mut self,
+        i: u32,
+        widget: Widget,
+        state: ElementState,
+        colors: &ControlColors,
+        op: f32,
+    ) {
+        let f = self.frag(i);
+        let clip = self.self_clip[i as usize];
         let framed = painted_border(f, 1.0).is_some();
         let rtl = f.style.direction == Direction::Rtl;
         // The shape the focus ring surrounds (checkbox, radio, range).
@@ -1733,7 +1815,7 @@ impl<'a> Builder<'a> {
                         },
                     );
                 } else if !framed {
-                    self.native_frame(clip, f.rect, radii, &colors);
+                    self.native_frame(clip, f.rect, radii, colors);
                 }
                 focus_shape = Some((f.rect, radii));
             }
@@ -1750,7 +1832,7 @@ impl<'a> Builder<'a> {
                     self.fill(clip, gap, colors.field, round);
                     self.fill(clip, dot, colors.accent, round);
                 } else if !framed {
-                    self.native_frame(clip, circle, round, &colors);
+                    self.native_frame(clip, circle, round, colors);
                 }
                 focus_shape = Some((circle, round));
             }
@@ -2725,8 +2807,49 @@ impl<'a> Builder<'a> {
                 self.list.push(push_item(node));
             }
         }
+        if let Some(d) = &mut self.dark {
+            let place = place(&self.clips, clip);
+            let parts = d.split(&item, &place);
+            if !parts.is_empty() {
+                self.list.items.extend(parts);
+                return;
+            }
+            d.turn(&mut item, self.list.items.len() as u32, &place);
+        }
         self.list.push(item);
     }
+}
+
+/// What the clips from node `clip` outwards mean for the color of an item.
+fn place(clips: &[ClipNode], mut clip: u32) -> dark::Place {
+    const FAR: f32 = 1e9;
+    let mut place = dark::Place {
+        shown: Rect::new(-FAR, -FAR, 2.0 * FAR, 2.0 * FAR),
+        stencil: false,
+        filtered: false,
+    };
+    // (A mask over a larger box only fades its edges.)
+    let icon = |r: &Rect| r.width <= 128.0 && r.height <= 128.0;
+    while let Some(node) = clips.get(clip as usize) {
+        match &node.kind {
+            ClipKind::Rect { rect, .. } => {
+                let (x, y) = (node.scroll.x, node.scroll.y);
+                let r = Rect::new(rect.x + x, rect.y + y, rect.width, rect.height);
+                place.shown = place.shown.intersection(&r).unwrap_or(Rect::ZERO);
+            }
+            ClipKind::Text { .. } => place.stencil = true,
+            ClipKind::Mask { tiling, .. } | ClipKind::GradientMask { tiling, .. } => {
+                place.stencil |= icon(&tiling.area);
+            }
+            ClipKind::Masks { layers } => {
+                place.stencil |= layers.iter().all(|l| icon(&l.tiling.area));
+            }
+            ClipKind::Filter { ops, .. } => place.filtered |= dark::keeps(ops),
+            ClipKind::Polygon { .. } => {}
+        }
+        clip = node.parent;
+    }
+    place
 }
 
 /// The item that pushes clip `node`.

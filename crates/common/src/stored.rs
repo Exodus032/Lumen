@@ -9,7 +9,7 @@
 //! decodes), so nothing is ever drawn without them.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::image::ImageDecoder;
@@ -31,11 +31,31 @@ pub struct StoredImage {
     source: Option<Source>,
     held: Mutex<Held>,
     decoded: Condvar,
+    opaque: OnceLock<bool>,
 }
 
-struct Source {
-    file: Box<[u8]>,
-    decoder: Arc<dyn ImageDecoder>,
+enum Source {
+    File {
+        file: Box<[u8]>,
+        decoder: Arc<dyn ImageDecoder>,
+    },
+    /// Another image, its pixels changed.
+    Image {
+        of: Arc<StoredImage>,
+        change: Change,
+    },
+}
+
+/// Changes premultiplied RGBA8 pixels, so many per row, in place.
+type Change = Box<dyn Fn(&mut [u8], usize) + Send + Sync>;
+
+impl Source {
+    fn file(&self) -> &[u8] {
+        match self {
+            Source::File { file, .. } => file,
+            Source::Image { .. } => &[],
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,12 +94,13 @@ impl StoredImage {
             return Ok(StoredImage {
                 width,
                 height,
-                source: Some(Source {
+                source: Some(Source::File {
                     file: file.into_boxed_slice(),
                     decoder: Arc::clone(decoder),
                 }),
                 held: Mutex::default(),
                 decoded: Condvar::new(),
+                opaque: OnceLock::new(),
             });
         }
         match decoder.decode(&file, None) {
@@ -97,7 +118,7 @@ impl StoredImage {
         pixels: Vec<u8>,
         decoder: &Arc<dyn ImageDecoder>,
     ) -> StoredImage {
-        let source = pays(pixels.len(), file.len()).then(|| Source {
+        let source = pays(pixels.len(), file.len()).then(|| Source::File {
             file: file.into_boxed_slice(),
             decoder: Arc::clone(decoder),
         });
@@ -114,7 +135,39 @@ impl StoredImage {
                 ..Held::default()
             }),
             decoded: Condvar::new(),
+            opaque: OnceLock::new(),
         }
+    }
+
+    /// `of` with its pixels changed by `change` whenever they are decoded.
+    pub fn derived(
+        of: &Arc<StoredImage>,
+        change: impl Fn(&mut [u8], usize) + Send + Sync + 'static,
+    ) -> StoredImage {
+        StoredImage {
+            width: of.width,
+            height: of.height,
+            source: Some(Source::Image {
+                of: Arc::clone(of),
+                change: Box::new(change),
+            }),
+            held: Mutex::default(),
+            decoded: Condvar::new(),
+            opaque: OnceLock::new(),
+        }
+    }
+
+    /// Whether it covers all of its box, as far as its file says so without
+    /// being decoded: a file that only may have clear parts counts as clear.
+    pub fn opaque(&self) -> bool {
+        *self.opaque.get_or_init(|| match &self.source {
+            Some(source) => opaque_file(source.file()),
+            None => {
+                let held = self.held();
+                let level = held.levels.iter().min_by_key(|l| l.level);
+                level.is_some_and(|l| l.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255))
+            }
+        })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -210,13 +263,21 @@ impl StoredImage {
     }
 
     fn decode(&self, level: u8) -> Option<Vec<u8>> {
-        let source = self.source.as_ref()?;
+        let (file, decoder) = match self.source.as_ref()? {
+            Source::File { file, decoder } => (file, decoder),
+            Source::Image { of, change } => {
+                let mip = of.pixels(level)?;
+                let mut pixels = mip.pixels.to_vec();
+                // (Nobody else draws it, or soon wants it again.)
+                of.trim(None, Instant::now(), Duration::ZERO);
+                change(&mut pixels, mip.width as usize);
+                return Some(pixels);
+            }
+        };
         // (A panicking decoder must not leave the others waiting.)
-        let image = panic::catch_unwind(AssertUnwindSafe(|| {
-            source.decoder.decode(&source.file, None)
-        }))
-        .ok()?
-        .ok()?;
+        let image = panic::catch_unwind(AssertUnwindSafe(|| decoder.decode(file, None)))
+            .ok()?
+            .ok()?;
         let whole = (image.width, image.height) == (self.width, self.height)
             && image.pixels.len() == self.level_bytes(0);
         whole.then(|| match level {
@@ -277,7 +338,30 @@ impl StoredImage {
 
     /// Bytes held: the file and the pixels.
     pub fn byte_size(&self) -> usize {
-        self.pixel_bytes() + self.source.as_ref().map_or(0, |s| s.file.len())
+        self.pixel_bytes() + self.source.as_ref().map_or(0, |s| s.file().len())
+    }
+}
+
+/// Whether the picture in `file` has no clear parts, by its first bytes.
+fn opaque_file(file: &[u8]) -> bool {
+    let head = &file[..file.len().min(2048)];
+    let says = |what: &[u8]| head.windows(what.len()).any(|w| w == what);
+    if head.starts_with(b"\xFF\xD8") {
+        true
+    } else if head.starts_with(b"\x89PNG") {
+        // Color types 4 and 6 have an alpha channel.
+        head.get(25).is_some_and(|t| t & 4 == 0) && !says(b"tRNS")
+    } else if head.starts_with(b"RIFF") && head.len() > 24 {
+        match &head[12..16] {
+            b"VP8 " => true,
+            b"VP8X" => head[20] & 0x10 == 0,
+            b"VP8L" => head[24] & 0x10 == 0,
+            _ => false,
+        }
+    } else if says(b"ftypavif") {
+        !says(b":alpha")
+    } else {
+        false
     }
 }
 
@@ -296,7 +380,7 @@ impl StoredImages {
         let mut images = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         images.retain(|image| image.strong_count() > 0);
         let same = |other: &Arc<StoredImage>| {
-            (other.source.as_ref()).is_some_and(|source| source.file == own.file)
+            (other.source.as_ref()).is_some_and(|source| source.file() == own.file())
         };
         if let Some(there) = images.iter().filter_map(Weak::upgrade).find(same) {
             return there;
@@ -487,6 +571,45 @@ mod tests {
         assert!(image.pixels(1).is_none());
         assert!(image.broken() && image.ready(0));
         assert_eq!(fake.decodes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn derived_images_change_every_level() {
+        let (fake, image) = open(&[100, 50, 7]);
+        let image = Arc::new(image);
+        let brighter = StoredImage::derived(&image, |px, _| px.iter_mut().for_each(|v| *v += 1));
+        assert_eq!(brighter.size(), image.size());
+        let mip = brighter.pixels(1).unwrap();
+        assert_eq!((mip.width, mip.height), (200, 100));
+        assert!(mip.pixels.iter().all(|&b| b == 8));
+        assert_eq!(image.pixel_bytes(), 0, "only the changed pixels are held");
+        brighter.pixels(1).unwrap();
+        assert_eq!(fake.decodes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn files_say_whether_they_cover_their_box() {
+        let png = |kind: u8, more: &[u8]| {
+            let mut f = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x08\0\0\0\x08\x08".to_vec();
+            f.push(kind);
+            f.extend_from_slice(more);
+            f
+        };
+        assert!(opaque_file(&png(2, b"")) && !opaque_file(&png(6, b"")));
+        assert!(!opaque_file(&png(3, b"....PLTE....tRNS")));
+        assert!(opaque_file(b"\xFF\xD8\xFF\xE0"));
+        let webp = |kind: &[u8; 4], flags: [u8; 5]| {
+            let mut f = b"RIFF\0\0\0\0WEBP".to_vec();
+            f.extend_from_slice(kind);
+            f.extend_from_slice(&[0; 4]);
+            f.extend_from_slice(&flags);
+            f.extend_from_slice(&[0; 8]);
+            f
+        };
+        assert!(opaque_file(&webp(b"VP8 ", [0; 5])));
+        assert!(!opaque_file(&webp(b"VP8X", [0x10, 0, 0, 0, 0])));
+        assert!(!opaque_file(&webp(b"VP8L", [0x2F, 0, 0, 0, 0x10])));
+        assert!(opaque_file(&webp(b"VP8L", [0x2F, 0, 0, 0, 0])));
     }
 
     #[test]

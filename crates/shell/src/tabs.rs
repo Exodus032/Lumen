@@ -1500,6 +1500,13 @@ impl TabManager {
             return;
         }
         self.color_scheme = scheme;
+        self.repeat_color_scheme();
+    }
+
+    /// Whether pages are to be dark changed, for all or for a site: every
+    /// engine looks again when it hears the scheme.
+    pub fn repeat_color_scheme(&mut self) {
+        let scheme = self.color_scheme;
         for t in &mut self.tabs {
             t.send(EngineCommand::SetColorScheme(scheme));
         }
