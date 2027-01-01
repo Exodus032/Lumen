@@ -772,7 +772,13 @@ impl Process {
                         }
                         EngineEvent::Inspect(news)
                     }
-                    event if !guard::may_say(&self.site, &event) => return false,
+                    event if !guard::may_say(&self.site, &event) => {
+                        // (Only what it was: the rest may be private.)
+                        let what = format!("{event:?}");
+                        let what = what.split([' ', '(', '{']).next().unwrap_or_default();
+                        eprintln!("lumen: {:?} may not say {what}", self.site);
+                        return false;
+                    }
                     event => event,
                 };
                 if let Some(tenant) = self.tenant(tab) {
@@ -1165,7 +1171,9 @@ impl Process {
                 match last.filter(|url| !guard::keeps_frame(&process.site, url)) {
                     None => network.answer_with(id, response, timing, refused),
                     Some(last) => {
-                        let here = response.as_ref().ok();
+                        // (A page of its own here speaks for its site only.)
+                        let inner = process.moving(&request.url).is_none();
+                        let here = response.as_ref().ok().filter(|_| inner);
                         let here = here.and_then(|r| guard::stand_in(&request.url, r));
                         if let Some(here) = here {
                             return network.answer(id, Ok(here), None);

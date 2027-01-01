@@ -126,6 +126,37 @@ fn frames_with_nothing_in_them_get_no_process() {
     page.close();
 }
 
+/// The page of a frame goes on to nothing of another site: its process does
+/// not say that it shows that.
+#[test]
+fn frames_go_on_to_nothing_elsewhere() {
+    let html = "<!doctype html><script>let loads = 0</script>\
+        <iframe onload=loads++ src=https://b.test/></iframe>";
+    let leaves = "<script>onmessage = () => location = 'https://empty.test/'</script>";
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", html)
+        .with("https://b.test/", "text/html", leaves)
+        .with("https://empty.test/", "text/html", "");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    assert_eq!(page.eval("loads"), "1");
+    let gone = page.run(
+        "const f = document.querySelector('iframe');
+         return await new Promise(r => {
+             f.onload = () => r('there'); setTimeout(r, 5000, 'not there');
+             frames[0].postMessage(0, '*');
+         });",
+    );
+    assert_eq!(gone, "there");
+    let sites = page.residents();
+    assert!(
+        sites
+            .iter()
+            .any(|(_, s)| s.contains("empty.test\"): https")),
+        "{sites:?}"
+    );
+    page.close();
+}
+
 /// Without that a page moves half as often, and dates are American.
 #[test]
 fn time_is_as_fine_there() {
