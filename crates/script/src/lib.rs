@@ -148,6 +148,9 @@ mod natives;
 mod net;
 mod observe;
 mod offsets;
+// (`build.rs` uses some of it.)
+#[allow(unsafe_code, dead_code)]
+mod own_files;
 mod pac;
 mod permissions;
 mod pixels;
@@ -387,6 +390,11 @@ impl ScriptEngine {
     /// The profile's permission store.
     pub fn permissions(&self) -> Arc<lumen_common::permissions::PermissionStore> {
         self.perms.store.clone()
+    }
+
+    /// The ports of its realms, for a browser with several processes.
+    pub fn port_links(&self) -> Arc<dyn lumen_common::script::PortLinks> {
+        Arc::new(hub::Links(self.hub.clone()))
     }
 
     /// The process-wide service worker manager (the shell wraps its fetcher

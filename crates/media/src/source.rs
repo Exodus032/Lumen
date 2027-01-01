@@ -29,6 +29,8 @@ const PIECE: usize = 64 << 10;
 const SKIP: u64 = 512 << 10;
 /// A range nobody has read for so long gives its connection back.
 const REST: Duration = Duration::from_secs(3);
+/// How often a reader that waits looks whether it still has to.
+const LOOK: Duration = Duration::from_millis(20);
 /// How often a broken connection is made again without getting anywhere.
 const TRIES: u32 = 4;
 /// Bytes held at once.
@@ -142,7 +144,8 @@ pub struct RangeLoader {
     fetcher: Arc<dyn Fetcher>,
     /// Marked before unreadable (opaque) bytes are handed out.
     surface: Arc<SharedSurface>,
-    /// Whether nobody wants the bytes any more.
+    /// Whether nobody wants the bytes any more: for good, or those that are
+    /// being waited for.
     stopped: Box<dyn Fn() -> bool + Send>,
     /// Two of them: badly interleaved files are read in two places in turn.
     streams: Vec<Stream>,
@@ -256,6 +259,7 @@ impl RangeLoader {
                 None => self.open(pos).map(|()| Next::Bytes(0)),
             };
             match result {
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Ok(Next::Bytes(n)) => {
                     if n > 0 {
                         failures = 0;
@@ -404,10 +408,7 @@ impl RangeLoader {
             if (self.stopped)() {
                 return Err(Error::Cancelled);
             }
-            let waited = stream
-                .flow
-                .changed
-                .wait_timeout(state, Duration::from_millis(200));
+            let waited = stream.flow.changed.wait_timeout(state, LOOK);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
         Ok(state)

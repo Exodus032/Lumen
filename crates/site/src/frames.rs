@@ -17,6 +17,7 @@ use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
 use lumen_common::net::{Destination, Fetcher, Initiator, Request};
 use lumen_common::permissions::PermissionName;
+use lumen_common::script::{PortNews, PostedMessage};
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
 use lumen_common::{Error, Origin, Url};
@@ -76,9 +77,32 @@ pub struct Windows {
     /// Places in the history of frames, which the pages around them know by
     /// number only, and which frame each is of.
     points: Vec<(u32, FramePoint)>,
+    /// Message ports whose ends are in two processes.
+    links: HashMap<String, [Weak<Process>; 2]>,
 }
 
 impl Windows {
+    /// `message` goes from one process to another: so do the ports it brings.
+    fn link(&mut self, from: &Arc<Process>, to: &Arc<Process>, message: &mut PostedMessage) {
+        message.links.retain(|link| {
+            let new =
+                link.len() <= 64 && self.links.len() < 16 * MOST && !self.links.contains_key(link);
+            if new {
+                let ends = [from, to].map(Arc::downgrade);
+                self.links.insert(link.clone(), ends);
+            }
+            new
+        });
+    }
+
+    /// The process at the other end of `link`, if `process` is at one.
+    fn linked(&self, process: &Arc<Process>, link: &str) -> Option<Arc<Process>> {
+        let ends = self.links.get(link)?;
+        let own = |end: &Weak<Process>| end.as_ptr() == Arc::as_ptr(process);
+        let at = ends.iter().position(own)?;
+        ends[1 - at].upgrade()
+    }
+
     /// Every process with a window of `family`, but `except`.
     fn others(&self, family: u64, except: &Arc<Process>) -> Vec<Arc<Process>> {
         let mut seen = HashSet::new();
@@ -342,17 +366,42 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
             }
         }
         Word::Start(number, start) => return begin(sites, from, number, *start),
-        Word::Command { to, command } => pass(sites, from, to, command),
+        Word::Command { to, command } => {
+            let links = match &command {
+                EngineCommand::ContextMessage { message, .. } => message.links.clone(),
+                _ => Vec::new(),
+            };
+            pass(sites, from, to, command);
+            // (A message for nobody: nor is anybody at its ports.)
+            for link in links {
+                if lock(&sites.windows).linked(from, &link).is_none() {
+                    let news = PortNews::Closed;
+                    say(from, &Word::Port { link, news });
+                }
+            }
+        }
+        Word::Port { link, mut news } => {
+            let mut windows = lock(&sites.windows);
+            let Some(other) = windows.linked(from, &link) else {
+                return true;
+            };
+            match &mut news {
+                PortNews::Message(message) => windows.link(from, &other, message),
+                PortNews::Closed => drop(windows.links.remove(&link)),
+            }
+            say(&other, &Word::Port { link, news });
+        }
         Word::Window { to, event } => {
             let event_may = guard::may_say(&from.site, &event)
-                && matches!(
-                    event,
-                    EngineEvent::OpenUrl {
-                        disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
-                        ..
-                    } | EngineEvent::CloseWindow
-                        | EngineEvent::FocusWindow
-                );
+                && match &event {
+                    EngineEvent::OpenUrl { disposition, .. } => matches!(
+                        disposition,
+                        Disposition::CurrentTab | Disposition::CurrentTabReplace
+                    ),
+                    EngineEvent::CloseWindow | EngineEvent::FocusWindow => true,
+                    EngineEvent::Inspect(news) => answers_for(sites, from, news.from),
+                    _ => false,
+                };
             let tenant = {
                 let windows = lock(&sites.windows);
                 let Some(held) = windows.held.get(&to) else {
@@ -508,6 +557,10 @@ fn pass(sites: &Sites, from: &Arc<Process>, to: u32, command: EngineCommand) {
     } else if let Some((host, engine)) = host
         && !Arc::ptr_eq(&host, from)
     {
+        let mut command = command;
+        if let EngineCommand::ContextMessage { message, .. } = &mut command {
+            lock(&sites.windows).link(from, &host, message);
+        }
         match engine {
             Some(engine) => drop(host.command(engine, command)),
             None => say(&host, &Word::Command { to, command }),
@@ -680,6 +733,9 @@ impl Nest {
         }
         for word in &state.sights {
             say(&process, word);
+        }
+        for command in self.route.upgrade().iter().flat_map(|r| r.looked_at()) {
+            process.command(engine, command);
         }
         if let Some(storage) = self.route.upgrade().and_then(|r| r.storage()) {
             process.command(engine, EngineCommand::SetSessionStorage(storage));
@@ -867,6 +923,11 @@ impl Nest {
                     return;
                 }
             }
+            EngineCommand::FrameDrag { .. } => {
+                if !route.is_some_and(|r| r.pointer_passes()) {
+                    return;
+                }
+            }
             EngineCommand::SetFocus(on) => {
                 if let Some(route) = route {
                     match on {
@@ -928,15 +989,20 @@ impl Nest {
                     sender.map(|h| h.window.origin.ascii_serialization())
                 };
                 let Some(origin) = origin else { return };
-                return self.say(&Word::Command {
+                let seat = lock(&self.state).seat.clone();
+                let Some((process, _)) = seat else { return };
+                let mut message = message.clone();
+                lock(&sites.windows).link(from, &process, &mut message);
+                let word = Word::Command {
                     to: self.frame,
                     command: EngineCommand::ContextMessage {
-                        message: message.clone(),
+                        message,
                         origin,
                         from: *sender,
                         target: target.clone(),
                     },
-                });
+                };
+                return say(&process, &word);
             }
             // (What it opens, chooses or types is between it and the user.)
             _ => return,
@@ -982,6 +1048,17 @@ impl Nest {
         // (The page around it does not know how far the frame is scrolled.)
         let command = match command {
             EngineCommand::Input(event) => EngineCommand::Input(within(event, state.scroll)),
+            EngineCommand::FrameDrag {
+                phase,
+                pos,
+                data,
+                files,
+            } => EngineCommand::FrameDrag {
+                phase,
+                pos: Point::new(pos.x + state.scroll.x, pos.y + state.scroll.y),
+                data,
+                files: from.given_back(files),
+            },
             command => command,
         };
         self.command_in(&state, command);
@@ -1523,6 +1600,10 @@ impl Tenant for Nest {
         Some(self.top())
     }
 
+    fn shows(&self) -> Option<Url> {
+        lock(&self.state).url.clone()
+    }
+
     /// In the name of the page it is in, if that passed the permission on.
     fn speaks_as(&self, name: PermissionName) -> Option<String> {
         let top = lock(&self.state).start.top.clone();
@@ -1585,6 +1666,36 @@ pub fn nest(sites: &Sites, frame: u32) -> Option<Arc<Nest>> {
     lock(&sites.windows).nests.get(&frame).cloned()
 }
 
+/// The nest that the window or frame `id` is in, or is itself.
+pub(crate) fn nest_around(sites: &Sites, id: u32) -> Option<Arc<Nest>> {
+    let windows = lock(&sites.windows);
+    let mut at = id;
+    for _ in 0..64 {
+        if let Some(nest) = windows.nests.get(&at) {
+            return Some(Arc::clone(nest));
+        }
+        at = windows.held.get(&at)?.window.parent?;
+    }
+    None
+}
+
+/// All nests in the tab of `route`.
+pub(crate) fn nests_in(sites: &Sites, route: &Weak<Route>) -> Vec<Arc<Nest>> {
+    let windows = lock(&sites.windows);
+    let nests = windows.nests.values();
+    let nests = nests.filter(|nest| nest.route.ptr_eq(route));
+    nests.cloned().collect()
+}
+
+/// Whether the developer tools hear of the document in `id` from `process`.
+pub(crate) fn answers_for(sites: &Sites, process: &Arc<Process>, id: u32) -> bool {
+    let windows = lock(&sites.windows);
+    match windows.held.get(&id) {
+        Some(held) => held.is_of(process),
+        None => id >> NUMBERS == process.number,
+    }
+}
+
 /// Whose file chooser `id` is.
 pub fn chooser(sites: &Sites, id: u64) -> Option<Arc<Nest>> {
     let nests: Vec<_> = lock(&sites.windows).nests.values().cloned().collect();
@@ -1603,6 +1714,17 @@ pub fn lost(sites: &Sites, process: &Arc<Process>) {
             windows.held.remove(&id);
             for other in windows.others(family, process) {
                 say(&other, &Word::Gone(id));
+            }
+        }
+        let ports: Vec<String> = windows.links.keys().cloned().collect();
+        for link in ports {
+            if let Some(other) = windows.linked(process, &link) {
+                let (link, news) = (link.clone(), PortNews::Closed);
+                say(&other, &Word::Port { link, news });
+            }
+            let gone = |end: &Weak<Process>| end.as_ptr() == Arc::as_ptr(process);
+            if windows.links[&link].iter().any(gone) {
+                windows.links.remove(&link);
             }
         }
         windows

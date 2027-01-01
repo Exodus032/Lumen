@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, DisplayListBuilder,
-    GlyphRun, ImageTiling, object_fit_rect,
+    GlyphRun, Hole, ImageTiling, object_fit_rect,
 };
 use lumen_common::geom::{Edges, Point, Rect, Size};
 use lumen_common::image::ImageRef;
@@ -73,6 +73,8 @@ struct Face {
     open: Option<usize>,
 }
 
+const END_OF_STREAM: &[u8] = b"\nendstream\nendobj\n";
+
 struct Pdf<'a, W: Write> {
     out: W,
     written: usize,
@@ -83,6 +85,7 @@ struct Pdf<'a, W: Write> {
     /// With the index of their face.
     fonts: Vec<(usize, Font)>,
     images: Vec<usize>,
+    holes: Vec<Hole>,
     /// Pictures already written, by where they are in memory.
     known_images: HashMap<usize, Option<usize>>,
     /// Alphas in use.
@@ -297,6 +300,7 @@ impl<'a, W: Write> Pdf<'a, W> {
             faces: Vec::new(),
             fonts: Vec::new(),
             images: Vec::new(),
+            holes: Vec::new(),
             known_images: HashMap::new(),
             alphas: Vec::new(),
             painter,
@@ -330,7 +334,7 @@ impl<'a, W: Write> Pdf<'a, W> {
         let len = data.len();
         self.put(format!("{n} 0 obj\n<< {dict} /Length {len} >>\nstream\n").as_bytes())?;
         self.put(data)?;
-        self.put(b"\nendstream\nendobj\n")?;
+        self.put(END_OF_STREAM)?;
         Ok(n)
     }
 
@@ -531,6 +535,38 @@ impl<'a, W: Write> Pdf<'a, W> {
         let object = self.stream(&dict, &data)?;
         self.images.push(object);
         Ok(self.images.len() - 1)
+    }
+
+    /// White pixels where the page of `frame` belongs, which is painted
+    /// elsewhere.
+    fn hole(&mut self, page: &mut Page, rect: &Rect, frame: u32) -> io::Result<()> {
+        /// Most pixels of one.
+        const MOST: f32 = 2e6;
+        let area = rect.width * rect.height;
+        if area.is_nan() || area < 1.0 {
+            return Ok(());
+        }
+        let scale = page.scale.min((MOST / area).sqrt());
+        let side = |px: f32| (px * scale).round().max(1.0) as u32;
+        let (width, height) = (side(rect.width), side(rect.height));
+        let white = vec![255; width as usize * height as usize * 3];
+        let dict = format!(
+            "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8"
+        );
+        let object = self.stream(&dict, &white)?;
+        self.images.push(object);
+        let at = self.written - END_OF_STREAM.len() - white.len();
+        self.holes.push(Hole {
+            frame,
+            at: at as u64,
+            width,
+            height,
+            scale,
+        });
+        self.alpha(page, 255);
+        draw(page, self.images.len() - 1, rect);
+        Ok(())
     }
 
     /// The bitmap of `image` as it is, if it is one and not far finer than
@@ -865,6 +901,12 @@ impl<'a, W: Write> Pdf<'a, W> {
                         page.rect(&all);
                         page.ops.push_str("f\n");
                     }
+                    if let Some(gap) = &inner.gap
+                        && inside.width * inside.height > 0.0
+                    {
+                        let all = Rect::from_origin_size(scroll, rect.size());
+                        self.hole(page, &all, gap.frame)?;
+                    }
                     self.items(page, &inner)?;
                     page.fixed = fixed;
                     page.clips.pop();
@@ -1150,15 +1192,26 @@ pub fn write<W: Write>(
     out: W,
     painter: &dyn DisplayListBuilder,
     text: &dyn TextSystem,
-    mut progress: impl FnMut(usize),
+    progress: impl FnMut(usize),
 ) -> io::Result<W> {
+    write_with_holes(job, out, painter, text, progress).map(|(out, _)| out)
+}
+
+/// [`write`], and where frames are missing in it.
+pub fn write_with_holes<W: Write>(
+    job: &PrintJob,
+    out: W,
+    painter: &dyn DisplayListBuilder,
+    text: &dyn TextSystem,
+    mut progress: impl FnMut(usize),
+) -> io::Result<(W, Vec<Hole>)> {
     // (The page's process has what it is made of.)
     if let Some(page) = &job.list.remote {
         let (mut out, gone) = (out, "the page's process does not answer");
         let file = page.pdf(job).ok_or_else(|| io::Error::other(gone))?;
         out.write_all(&file)?;
         progress(job.pages.len());
-        return Ok(out);
+        return Ok((out, Vec::new()));
     }
     let mut pdf = Pdf::new(out, painter, text)?;
     let (width, height) = (job.paper.width * 0.75, job.paper.height * 0.75);
@@ -1247,7 +1300,8 @@ pub fn write<W: Write>(
         pdf.pages.push(object);
         progress(index + 1);
     }
-    pdf.finish(&job.title)
+    let holes = std::mem::take(&mut pdf.holes);
+    Ok((pdf.finish(&job.title)?, holes))
 }
 
 #[cfg(test)]

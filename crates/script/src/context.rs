@@ -26,26 +26,13 @@ use crate::ScriptLimits;
 use crate::natives::{
     self, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
 };
+use crate::own_files::{self, JS_EVAL_FLAG_STRIP_SOURCE, Kind};
 use crate::shared::{MEDIA_POLL, NET_POLL, Pace, ReadyState, Shared, Window};
 use crate::worker::{FromWorker, PageEvent};
 
-/// The DOM/window prelude (see `prelude.js`).
-fn prelude() -> &'static str {
-    natives::own_script("prelude.js", include_str!("prelude.js"))
-}
-/// The prelude without comments and indentation, built once per process.
-static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
-    let text = natives::minify(&natives::without_lazy_globals(prelude()));
-    let id = crate::code::id_of(&text);
-    (text, id)
-});
-#[cfg(debug_assertions)]
-pub(crate) fn prelude_text() -> &'static str {
-    &PRELUDE_MIN.0
-}
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
-    LazyLock::new(|| natives::lazy_globals(prelude()));
+    LazyLock::new(|| natives::lazy_globals(own_files::prelude()));
 /// Compiled `<input pattern>` regexps kept per context (LRU).
 const PATTERN_CACHE: usize = 16;
 
@@ -496,9 +483,8 @@ impl JsContext {
                 ctx.globals().set("__lumenNatives", n)?;
                 let prelude = crate::code::OwnFile {
                     name: "prelude",
-                    id: PRELUDE_MIN.1,
-                    text: &|| PRELUDE_MIN.0.as_str().into(),
-                    strict: true,
+                    kind: Kind::Prelude,
+                    text: &|| Some(own_files::prelude_text()),
                 };
                 let i = Object::from_value(prelude.run(&ctx, code, None)?)?;
                 natives::sync_policies(&ctx, &shared);
@@ -759,7 +745,7 @@ impl JsContext {
                 })
                 .flatten();
                 let obj = precompiled.and_then(|bytes| {
-                    let read = read_bytecode(ctx, bytes.into());
+                    let read = read_bytecode(ctx, bytes);
                     if read.is_err() {
                         let _ = ctx.catch();
                     }
@@ -1210,10 +1196,6 @@ impl Drop for JsContext {
 /// functions matters the least.
 pub(crate) const STRIP_SOURCE_MIN: usize = 16 << 10;
 
-/// Compile functions without a copy of their text (the generated bindings
-/// have the flag under its old name).
-pub(crate) const JS_EVAL_FLAG_STRIP_SOURCE: u32 = rquickjs::qjs::JS_EVAL_FLAG_UNUSED;
-
 /// Compile `source` as a sloppy-mode global script with
 /// [`JS_EVAL_FLAG_STRIP_SOURCE`], round-trip the compiled function through
 /// QuickJS's bytecode writer (for the disk code cache), and run the result.
@@ -1258,7 +1240,7 @@ fn eval_stripped<'js>(
     };
     let mut compiled = t0;
     let loaded_bytes = bytes.and_then(|bytes| {
-        let read = read_bytecode(ctx, bytes.into());
+        let read = read_bytecode(ctx, bytes);
         if read.is_err() {
             // A stale entry: drop the error and compile instead.
             let _ = ctx.catch();
@@ -1345,12 +1327,12 @@ fn eval_stripped<'js>(
     ret
 }
 
-/// Ends the engine's use of bytecode: `bytes` is a `Box<Arc<[u8]>>`.
+/// Ends the engine's use of bytecode: `bytes` is a `Box<B>`.
 #[allow(unsafe_code)]
-pub(crate) extern "C" fn free_bytes(bytes: *mut std::ffi::c_void) {
+pub(crate) extern "C" fn free_bytes<B>(bytes: *mut std::ffi::c_void) {
     // SAFETY: the pointer `read_bytecode` or `read_module_code` made of such a
     // box; called once.
-    drop(unsafe { Box::from_raw(bytes.cast::<Arc<[u8]>>()) });
+    drop(unsafe { Box::from_raw(bytes.cast::<B>()) });
 }
 
 /// A compiled global script (`JS_WriteObject` bytecode) read into `ctx`,
@@ -1358,9 +1340,9 @@ pub(crate) extern "C" fn free_bytes(bytes: *mut std::ffi::c_void) {
 /// exception is pending in `ctx`. Its functions are read from `bytes` when they
 /// are first called: most never are.
 #[allow(unsafe_code)]
-pub(crate) fn read_bytecode(
+pub(crate) fn read_bytecode<B: AsRef<[u8]> + 'static>(
     ctx: &Ctx<'_>,
-    bytes: Arc<[u8]>,
+    bytes: B,
 ) -> rquickjs::Result<rquickjs::qjs::JSValue> {
     use rquickjs::qjs;
     use std::ffi::c_void;
@@ -1373,17 +1355,28 @@ pub(crate) fn read_bytecode(
             free: extern "C" fn(*mut c_void),
         ) -> qjs::JSValue;
     }
-    let (buf, len) = (bytes.as_ptr(), bytes.len());
-    let owner = Box::into_raw(Box::new(bytes));
+    let owner = Box::new(bytes);
+    let (buf, len) = {
+        let bytes = (*owner).as_ref();
+        (bytes.as_ptr(), bytes.len())
+    };
+    let owner = Box::into_raw(owner);
     // SAFETY: `ctx` is live and its runtime lock held (inside
     // `Context::with`). `bytes` is bytecode QuickJS wrote: in this runtime,
-    // on a compile thread of this process (`precompile.rs`), or a disk cache
-    // entry this same executable wrote (the key covers the build) whose
-    // checksum matched, so it is well formed; QuickJS still bounds-checks it
+    // on a compile thread of this process (`precompile.rs`), when this
+    // program was built (`build.rs`), or a disk cache entry this same
+    // executable wrote (the key covers the build) whose checksum matched, so
+    // it is well formed; QuickJS still bounds-checks it
     // and fails with an exception otherwise. `owner` keeps the bytes, which
     // nobody changes, where they are until the engine calls `free`.
     unsafe {
-        let obj = JS_ReadObjectLazy(ctx.as_raw().as_ptr(), buf, len, owner.cast(), free_bytes);
+        let obj = JS_ReadObjectLazy(
+            ctx.as_raw().as_ptr(),
+            buf,
+            len,
+            owner.cast(),
+            free_bytes::<B>,
+        );
         if qjs::JS_IsException(obj) {
             Err(rquickjs::Error::Exception)
         } else {

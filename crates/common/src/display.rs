@@ -666,6 +666,19 @@ pub struct GapSheet {
     seen: std::sync::Mutex<Vec<GapSeen>>,
 }
 
+/// A [`Gap`] in a file: room for its picture, `width` × `height` pixels of
+/// three bytes from the byte `at` on. (Whoever puts that in is the only one
+/// who sees both.)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hole {
+    pub frame: u32,
+    pub at: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Its pixels per px.
+    pub scale: f32,
+}
+
 /// A gap in what was painted, in pixels of the target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GapSeen {

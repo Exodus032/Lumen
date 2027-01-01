@@ -25,7 +25,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use super::card::Reader;
 use super::com::ComGuard;
 use super::nv12::{
-    Geometry, OutputBuffer, limit_memory, make_sample, read_frame, seconds_to_100ns, select_output,
+    Geometry, OutputBuffer, make_sample, read_frame, seconds_to_100ns, select_output, set_threads,
 };
 use crate::convert::Nv12Frame;
 use crate::mp4::hevc;
@@ -132,7 +132,12 @@ pub struct StoreDecoder {
 
 impl StoreDecoder {
     pub fn new(codec: StoreCodec, width: u32, height: u32) -> Result<StoreDecoder, Error> {
-        StoreDecoder::with(codec, width, height, None)
+        StoreDecoder::with(codec, width, height, None, false)
+    }
+
+    /// One that gets to a picture far ahead soon ([`set_threads`]).
+    pub fn hasty(codec: StoreCodec, width: u32, height: u32) -> Result<StoreDecoder, Error> {
+        StoreDecoder::with(codec, width, height, None, true)
     }
 
     /// One that decodes on the graphics card, or an error.
@@ -142,7 +147,7 @@ impl StoreDecoder {
         height: u32,
         card: Arc<Reader>,
     ) -> Result<StoreDecoder, Error> {
-        StoreDecoder::with(codec, width, height, Some(card))
+        StoreDecoder::with(codec, width, height, Some(card), false)
     }
 
     fn with(
@@ -150,13 +155,15 @@ impl StoreDecoder {
         width: u32,
         height: u32,
         card: Option<Arc<Reader>>,
+        hasty: bool,
     ) -> Result<StoreDecoder, Error> {
         let com = ComGuard::new();
         let width = width.max(2) & !1;
         let height = height.max(2) & !1;
         let transform = find_decoder(&codec)?;
         if matches!(codec, StoreCodec::Hevc { .. } | StoreCodec::Av1) {
-            limit_memory(&transform, u64::from(width) * u64::from(height));
+            let pixels = u64::from(width) * u64::from(height);
+            set_threads(&transform, pixels, hasty);
         }
         if card.as_ref().is_some_and(|card| !card.attach(&transform)) {
             let label = codec.label();

@@ -1689,14 +1689,16 @@ impl Shared {
         {
             return;
         }
-        let mut trees = vec![top];
-        while let Some(tree) = trees.pop() {
+        let mut trees = Vec::new();
+        let mut next = Some(top);
+        while let Some(tree) = next {
             for n in std::iter::once(tree).chain(doc.shadow_including_descendants(tree)) {
                 if wrapped.contains(n) || Some(n) == current {
                     return;
                 }
                 trees.extend(doc.existing_template_content(n));
             }
+            next = trees.pop();
         }
         doc.recycle(top);
     }
