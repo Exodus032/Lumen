@@ -114,7 +114,7 @@ for (const markup of ['<!doctype html><p>', '<p>']) {
   p.style.width = '5';
   modes.push(d.compatMode, p.style.width);
 }
-document.title = ['done', ...modes].join(' ');
+document.title = ['done', ...modes].join('|');
 </script>"#;
 
 /// A blank frame's realm has every built-in of the page's: `DOMException`
@@ -416,7 +416,7 @@ fn child_frames_are_indexed_window_properties() {
 fn written_documents_have_the_mode_of_what_is_written() {
     assert_eq!(
         run_page(WRITTEN_MODE).as_deref(),
-        Some("done BackCompat CSS1Compat  BackCompat 5px")
+        Some("done|BackCompat|CSS1Compat||BackCompat|5px")
     );
 }
 

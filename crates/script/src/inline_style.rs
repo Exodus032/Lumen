@@ -808,11 +808,21 @@ pub(crate) struct InlineStyles {
     names: HashMap<String, Rc<Vec<String>>>,
     /// The last write: pages do the same to many elements.
     last: Written,
+    /// What `blocks` and `last` are right for: `document.open()` can change it.
+    quirks: bool,
 }
 
 impl InlineStyles {
     const BLOCKS: usize = 32;
     const NAMES: usize = 512;
+
+    fn in_mode(&mut self, quirks: bool) {
+        if self.quirks != quirks {
+            self.quirks = quirks;
+            self.blocks.clear();
+            self.last = Written::default();
+        }
+    }
 
     fn parsed(&mut self, style: &dyn StyleEngine, quirks: bool, text: &str) -> Rc<Vec<CssDecl>> {
         if let Some(i) = self.blocks.iter().position(|b| b.text == text) {
@@ -873,6 +883,7 @@ impl InlineStyles {
 
     /// `getPropertyValue(name)` of the attribute `text`.
     pub fn get(&mut self, style: &dyn StyleEngine, quirks: bool, text: &str, name: &str) -> String {
+        self.in_mode(quirks);
         let longhands = self.longhands(style, name);
         let list = self.parsed(style, quirks, text);
         let [name] = &longhands[..] else {
@@ -892,6 +903,7 @@ impl InlineStyles {
         text: &str,
         (name, value, important): (&str, &str, bool),
     ) -> Option<String> {
+        self.in_mode(quirks);
         let last = &self.last;
         if last.from == text
             && last.name == name
