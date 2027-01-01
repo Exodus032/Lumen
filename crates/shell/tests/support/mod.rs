@@ -104,7 +104,6 @@ impl Page {
             fetcher,
             script.service_workers(),
         ));
-        let prefs: Arc<lumen_common::prefs::EnginePrefs> = Arc::default();
         let services = EngineServices {
             fetcher,
             html: Arc::new(lumen_html::Html5everParser::new()),
