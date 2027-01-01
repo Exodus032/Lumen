@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 pub struct Pace {
     /// Since when, and how many pictures were shown and dropped until then.
     from: Option<(Instant, u32, u32)>,
+    /// When it was last seen.
+    last: Option<Instant>,
     /// Bad spans in a row.
     bad: u32,
     pub late: bool,
@@ -21,6 +23,8 @@ pub struct Pace {
 impl Pace {
     /// Looked at in spans this long.
     const SPAN: Duration = Duration::from_secs(2);
+    /// A film that starts again or jumps has nothing to show for a moment.
+    const BREAK: Duration = Duration::from_secs(1);
     /// The first ones tell nothing.
     const FIRST: u32 = 2;
     /// A film that was seen for this many goes on.
@@ -31,7 +35,14 @@ impl Pace {
     /// `seen`: it plays, and somebody looks. `shown` and `dropped` pictures
     /// so far.
     pub fn look(&mut self, now: Instant, seen: bool, shown: u32, dropped: u32) {
-        if !seen {
+        if seen {
+            self.last = Some(now);
+        } else if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Pace::BREAK)
+        {
+            return;
+        } else {
             (self.from, self.bad, self.spans, self.rate) = (None, 0, 0, 0);
             self.lasting = false;
             return;
@@ -64,6 +75,25 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each round of a looping film begins with a seek.
+    #[test]
+    fn a_film_that_goes_round_goes_on() {
+        let start = Instant::now();
+        let mut pace = Pace::default();
+        // 60 pictures a second, rounds of 4.8 seconds, 0.2 without a picture.
+        let (mut shown, mut lasting) = (0, 0);
+        for i in 0..300u32 {
+            let seen = i % 50 >= 2;
+            shown += if seen { 6 } else { 0 };
+            pace.look(start + Duration::from_millis(100) * i, seen, shown, 0);
+            lasting += u32::from(pace.lasting && pace.rate >= 50);
+        }
+        assert!(lasting > 200, "{lasting}");
+        // Nobody looks any more.
+        pace.look(start + Duration::from_secs(40), false, shown, 0);
+        assert_eq!((pace.rate, pace.lasting), (0, false));
+    }
 
     #[test]
     fn only_a_lasting_loss_of_seen_pictures_counts() {

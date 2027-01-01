@@ -2139,7 +2139,8 @@ fn run_decode(
                 && decoder.as_ref().is_some_and(VideoDecoder::is_hasty);
             queue.bridges = moves || leaving.is_some();
             let moves = moves || hurried;
-            passed_key &= moves;
+            // (Those of a film with a single one come round after round.)
+            passed_key &= moves || eos_sent;
             // Too few pictures to bridge the change: at the next keyframe,
             // then in any case.
             let mut passes_key =

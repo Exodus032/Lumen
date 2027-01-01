@@ -309,6 +309,37 @@ fn another_size_goes_on_on_the_card() {
     assert_eq!(film.numbers().last(), Some(&59));
 }
 
+/// Its only keyframe comes by once a round, after the end of the film.
+#[test]
+fn a_loop_with_one_keyframe_comes_to_the_card() {
+    let Some(_card) = card() else { return };
+    accel::enable(false);
+    let mut player = Player::open_media_source(true, None);
+    let sb = player
+        .add_source_buffer("video/mp4; codecs=\"avc1.640028\"")
+        .expect("a type");
+    // Its first half second.
+    let data = fixture("count-a.mp4");
+    let second = data.windows(4).rposition(|w| w == b"moof").unwrap() - 4;
+    player.append(sb, &data[..second]).expect("append");
+    player.end_of_stream();
+    let mut film = Watched::new(player);
+    // (Everything has gone to the decoder by then, and it still plays.)
+    let near_the_end = |w: &Watched| w.seen.last().is_some_and(|(n, _)| *n >= 26);
+    film.until(near_the_end);
+    assert_eq!(film.most, 0);
+    accel::enable(true);
+    for _ in 0..12 {
+        film.player.seek(0.0);
+        // (If the end came first.)
+        film.player.play();
+        film.seen.clear();
+        film.until(|w| w.seen.last().is_some_and(|(n, _)| *n < 15));
+        film.until(near_the_end);
+    }
+    assert_eq!(accel::videos(), 1);
+}
+
 #[test]
 fn at_most_four_films_are_on_the_card() {
     let Some(_card) = card() else { return };
