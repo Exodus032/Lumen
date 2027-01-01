@@ -212,6 +212,12 @@ class P{};for(let i=0;i<30;i++){const o=new P;for(let j=0;j<i;j++)o['p'+j]=j;for
 //module
 import {f,c,ns} from 'm1';import d,{x} from 'm2';export {x};f()+c+ns.x;import('m3').then(m=>m.y);import('m4').catch(e=>e.stack);import('m5').catch(e=>e.stack);import('m6').catch(e=>e.stack);import('zz').catch(e=>e.stack);import.meta;
 //---
+//modulecode
+import {f,c,ns} from 'm1';import d,{x} from 'm2';export {x};export * from 'm3';const t=s=>s;export function g(a){return t`q${a}w`.raw[0]+f()+c+ns.x}g(1);import('m4').catch(e=>e.stack);await 0;import.meta;
+//---
+//modulecode
+import 'zz'
+//---
 //module
 import 'm5'
 //---

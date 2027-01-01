@@ -1,4 +1,4 @@
-//! On-disk cache of compiled bytecode for large classic scripts (Chrome's
+//! On-disk cache of compiled bytecode for large scripts and modules (Chrome's
 //! code cache): compiling a multi-megabyte app bundle (YouTube's 10 MiB
 //! `kevlar_base`) costs QuickJS about a second, every time the page loads —
 //! including the reload right after a cookie consent. A hit reads the

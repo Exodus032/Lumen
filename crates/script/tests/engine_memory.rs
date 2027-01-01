@@ -5,7 +5,8 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString};
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_void};
 use std::ptr;
 
 use rquickjs::qjs;
@@ -14,9 +15,49 @@ unsafe extern "C" {
     /// The `n`th allocation from now on fails (0: none); returns how many
     /// there were. Does nothing in an ordinary build.
     fn JS_StressFailAt(rt: *mut qjs::JSRuntime, n: u64) -> u64;
+    fn JS_ReadModuleCode(
+        ctx: *mut qjs::JSContext,
+        buf: *const u8,
+        len: usize,
+        opaque: *mut c_void,
+        free: unsafe extern "C" fn(*mut c_void),
+    ) -> *mut qjs::JSModuleDef;
+    fn JS_SetModuleCode(
+        ctx: *mut qjs::JSContext,
+        m: *mut qjs::JSModuleDef,
+        code: *mut qjs::JSModuleDef,
+    );
+    fn JS_NewModuleOfCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef) -> qjs::JSValue;
+    fn JS_FreeModuleCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef);
 }
 
-/// Separated by `//---`; `//module` and `//bytecode` say how to run one.
+thread_local! {
+    /// The modules a program imports run as bytecode.
+    static READ_AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The module `v`, which stays the caller's, written and read again.
+unsafe fn read_again(ctx: *mut qjs::JSContext, v: qjs::JSValue) -> *mut qjs::JSModuleDef {
+    unsafe extern "C" fn free(bytes: *mut c_void) {
+        drop(unsafe { Box::from_raw(bytes.cast::<Box<[u8]>>()) });
+    }
+    unsafe {
+        let mut len = 0;
+        let flags = qjs::JS_WRITE_OBJ_BYTECODE as i32;
+        let bytes = qjs::JS_WriteObject(ctx, &raw mut len, v, flags);
+        if bytes.is_null() {
+            return ptr::null_mut();
+        }
+        let own: Box<[u8]> = std::slice::from_raw_parts(bytes, len as usize).into();
+        qjs::js_free(ctx, bytes.cast());
+        let buf = own.as_ptr();
+        let own = Box::into_raw(Box::new(own));
+        JS_ReadModuleCode(ctx, buf, len as usize, own.cast(), free)
+    }
+}
+
+/// Separated by `//---`; `//module`, `//bytecode` and `//modulecode` say how to
+/// run one.
 const PROGRAMS: &str = include_str!("data/engine_memory.js");
 
 const MODULES: &[(&CStr, &CStr)] = &[
@@ -45,6 +86,14 @@ unsafe extern "C" fn load(
             return ptr::null_mut();
         }
         let module = qjs::JS_VALUE_GET_PTR(v).cast();
+        if READ_AGAIN.get() {
+            let code = read_again(ctx, v);
+            if code.is_null() {
+                qjs::JS_FreeValue(ctx, qjs::JS_GetException(ctx));
+            } else {
+                JS_SetModuleCode(ctx, module, code);
+            }
+        }
         qjs::JS_FreeValue(ctx, v);
         module
     }
@@ -58,7 +107,24 @@ unsafe fn eval(ctx: *mut qjs::JSContext, source: &CStr, name: &CStr, flags: u32)
 unsafe fn run(rt: *mut qjs::JSRuntime, ctx: *mut qjs::JSContext, source: &CStr) {
     unsafe {
         let text = source.to_bytes();
-        let v = if text.starts_with(b"//module") {
+        READ_AGAIN.set(text.starts_with(b"//modulecode"));
+        let v = if READ_AGAIN.get() {
+            let flags = qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+            let mut v = eval(ctx, source, c"main", flags);
+            if !qjs::JS_IsException(v) {
+                let code = read_again(ctx, v);
+                qjs::JS_FreeValue(ctx, v);
+                v = qjs::JS_EXCEPTION;
+                if !code.is_null() {
+                    v = JS_NewModuleOfCode(ctx, code);
+                    JS_FreeModuleCode(ctx, code);
+                }
+                if !qjs::JS_IsException(v) {
+                    v = qjs::JS_EvalFunction(ctx, v);
+                }
+            }
+            v
+        } else if text.starts_with(b"//module") {
             eval(ctx, source, c"main", qjs::JS_EVAL_TYPE_MODULE)
         } else if text.starts_with(b"//bytecode") {
             let mut v = eval(ctx, source, c"b.js", qjs::JS_EVAL_FLAG_COMPILE_ONLY);

@@ -44748,6 +44748,8 @@ static bool lumen_copy_module(JSContext *ctx, JSModuleDef *to, const JSModuleDef
     return true;
 }
 
+JS_EXTERN bool JS_ModuleHasAttributes(JSModuleDef *m);
+
 /* The code of `m`, which was just compiled, for JS_NewModuleOfCode() in other
    realms of the runtime; NULL if they cannot have it. It is a module in no
    realm's list. */
@@ -44755,14 +44757,9 @@ JS_EXTERN JSModuleDef *JS_GetModuleCode(JSContext *ctx, JSModuleDef *m);
 JSModuleDef *JS_GetModuleCode(JSContext *ctx, JSModuleDef *m)
 {
     JSModuleDef *code;
-    int i;
 
-    if (!JS_IsShareableCode(ctx, m->func_obj))
+    if (!JS_IsShareableCode(ctx, m->func_obj) || JS_ModuleHasAttributes(m))
         return NULL;
-    for(i = 0; i < m->req_module_entries_count; i++) {
-        if (!JS_IsUndefined(m->req_module_entries[i].attributes))
-            return NULL;
-    }
     code = js_new_module_def(ctx, JS_DupAtom(ctx, m->module_name));
     if (code) {
         list_del(&code->link);
@@ -46628,6 +46625,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
+            /* Lumen patch: JS_NewModuleOfCode() does. */
+            if (s->blob)
+                continue;
             // Resolves a module either from the cache or by requesting
             // it from the module loader. From cache is not ideal because
             // the module may not be the one it was a time of serialization
@@ -47289,53 +47289,55 @@ JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     return obj;
 }
 
-typedef struct JSOwnCode {
-    JSRuntime *rt;
-    uint8_t *buf;
-} JSOwnCode;
-
-static void js_free_own_code(void *opaque)
+/* Lumen patch: a module written by JS_WriteObject(), for JS_NewModuleOfCode()
+   or JS_SetModuleCode(): in no realm's list, its imports are not looked for,
+   and its functions are read when they are first called (`buf` and the rest as
+   in JS_ReadObjectLazy()). */
+JS_EXTERN JSModuleDef *JS_ReadModuleCode(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                         void *opaque, void (*free_func)(void *opaque));
+JSModuleDef *JS_ReadModuleCode(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                               void *opaque, void (*free_func)(void *opaque))
 {
-    JSOwnCode *own = opaque;
-    js_free_rt(own->rt, own->buf);
-    js_free_rt(own->rt, own);
+    JSValue obj = JS_ReadObjectLazy(ctx, buf, buf_len, opaque, free_func);
+    JSModuleDef *code;
+
+    if (JS_IsException(obj))
+        return NULL;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_MODULE) {
+        JS_FreeValue(ctx, obj);
+        JS_ThrowSyntaxError(ctx, "not a module");
+        return NULL;
+    }
+    code = JS_VALUE_GET_PTR(obj);
+    list_del(&code->link);
+    init_list_head(&code->link);
+    JS_FreeValue(ctx, obj);
+    return code;
 }
 
-/* Lumen patch: `m` was just compiled and is not linked yet. From now on it
-   has its functions as bytecode until they are called, as scripts have
-   (JS_ReadObjectLazy()); its imports and exports stay as they are. Without
-   memory for that it stays as a whole. */
-JS_EXTERN void JS_MakeModuleLazy(JSContext *ctx, JSModuleDef *m);
-void JS_MakeModuleLazy(JSContext *ctx, JSModuleDef *m)
+/* Lumen patch: `m`, which was just compiled and is not linked yet, runs the
+   functions of `code`, its own written and read again (`code` is freed). */
+JS_EXTERN void JS_SetModuleCode(JSContext *ctx, JSModuleDef *m, JSModuleDef *code);
+void JS_SetModuleCode(JSContext *ctx, JSModuleDef *m, JSModuleDef *code)
 {
-    JSOwnCode *own;
-    JSValue code;
-    uint8_t *buf;
-    size_t size;
+    JSValue compiled = m->func_obj;
 
-    if (JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_FUNCTION_BYTECODE)
-        return;
-    own = js_malloc(ctx, sizeof(*own));
-    if (!own)
-        goto fail;
-    own->rt = ctx->rt;
-    own->buf = JS_WriteObject(ctx, &size, m->func_obj, JS_WRITE_OBJ_BYTECODE);
-    if (!own->buf) {
-        js_free(ctx, own);
-        goto fail;
+    m->func_obj = code->func_obj;
+    code->func_obj = JS_UNDEFINED;
+    js_free_module_def(ctx, code);
+    JS_FreeValue(ctx, compiled);
+}
+
+/* Lumen patch: whether JS_WriteObject() leaves out something of `m`. */
+JS_EXTERN bool JS_ModuleHasAttributes(JSModuleDef *m);
+bool JS_ModuleHasAttributes(JSModuleDef *m)
+{
+    int i;
+    for(i = 0; i < m->req_module_entries_count; i++) {
+        if (!JS_IsUndefined(m->req_module_entries[i].attributes))
+            return true;
     }
-    /* (It grew by half each time.) */
-    buf = js_realloc_rt(ctx->rt, own->buf, size);
-    if (buf)
-        own->buf = buf;
-    code = JS_ReadObjectLazy(ctx, own->buf, size, own, js_free_own_code);
-    if (JS_IsException(code))
-        goto fail;
-    JS_FreeValue(ctx, m->func_obj);
-    m->func_obj = code;
-    return;
- fail:
-    JS_FreeValue(ctx, JS_GetException(ctx));
+    return false;
 }
 
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,

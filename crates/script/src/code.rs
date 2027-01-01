@@ -9,14 +9,14 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::module::Declared;
 use rquickjs::{Ctx, Error, Module, Result, Value, qjs};
 
-use crate::context::{JS_EVAL_FLAG_STRIP_SOURCE, read_bytecode};
+use crate::context::{JS_EVAL_FLAG_STRIP_SOURCE, free_bytes, read_bytecode};
 use crate::shared::{RealmRegistry, Shared};
 
 unsafe extern "C" {
@@ -30,17 +30,75 @@ unsafe extern "C" {
         ctx: *mut qjs::JSContext,
         m: *mut qjs::JSModuleDef,
     ) -> *mut qjs::JSModuleDef;
-    fn JS_MakeModuleLazy(ctx: *mut qjs::JSContext, m: *mut qjs::JSModuleDef);
+    fn JS_ReadModuleCode(
+        ctx: *mut qjs::JSContext,
+        buf: *const u8,
+        len: usize,
+        opaque: *mut c_void,
+        free: extern "C" fn(*mut c_void),
+    ) -> *mut qjs::JSModuleDef;
+    fn JS_SetModuleCode(
+        ctx: *mut qjs::JSContext,
+        m: *mut qjs::JSModuleDef,
+        code: *mut qjs::JSModuleDef,
+    );
+    fn JS_ModuleHasAttributes(m: *mut qjs::JSModuleDef) -> bool;
     fn JS_FreeModuleCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef);
     fn JS_NewModuleOfCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef) -> qjs::JSValue;
 }
 
+/// The module [`write_bytecode`] made `bytes` of, owned by the caller and in no
+/// realm; `None` if they are not a module.
+fn read_module_code(ctx: &Ctx<'_>, bytes: Arc<[u8]>) -> Option<*mut qjs::JSModuleDef> {
+    let (buf, len) = (bytes.as_ptr(), bytes.len());
+    let owner = Box::into_raw(Box::new(bytes));
+    // SAFETY: as in `read_bytecode`.
+    let code = unsafe {
+        let ctx = ctx.as_raw().as_ptr();
+        JS_ReadModuleCode(ctx, buf, len, owner.cast(), free_bytes)
+    };
+    if code.is_null() {
+        let _ = ctx.catch();
+        return None;
+    }
+    Some(code)
+}
+
 /// The functions of `module`, which was just compiled, are bytecode until they
-/// are called: most never are.
-pub(crate) fn make_lazy(ctx: &Ctx<'_>, module: &Module<'_, Declared>) {
-    // SAFETY: a live module of this context that is not linked yet; the call
-    // replaces its code by an equal one or leaves it alone.
-    unsafe { JS_MakeModuleLazy(ctx.as_raw().as_ptr(), module.as_raw()) };
+/// are called: most never are. The code cache has it as `key` then.
+pub(crate) fn make_lazy(ctx: &Ctx<'_>, module: &Module<'_, Declared>, key: Option<u64>) {
+    let (raw, m) = (ctx.as_raw().as_ptr(), module.as_raw());
+    let Some(bytes) = write_bytecode(ctx, qjs::JS_MKPTR(qjs::JS_TAG_MODULE, m.cast())) else {
+        return;
+    };
+    // SAFETY: a live module.
+    if let Some(key) = key
+        && !unsafe { JS_ModuleHasAttributes(m) }
+    {
+        crate::code_cache::store(key, &bytes);
+    }
+    if let Some(code) = read_module_code(ctx, bytes) {
+        // SAFETY: a live module of this context that is not linked yet, and
+        // its own code, which the call frees.
+        unsafe { JS_SetModuleCode(raw, m, code) };
+    }
+}
+
+/// The module `key` of the code cache, declared as by compiling it.
+pub(crate) fn stored_module<'js>(
+    ctx: &Ctx<'js>,
+    key: u64,
+) -> Option<Result<Module<'js, Declared>>> {
+    let code = read_module_code(ctx, crate::code_cache::load(key)?.into())?;
+    crate::code_cache::touch(key);
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `code` is owned here, in use until it is freed; the value is an
+    // owned module or the exception marker.
+    Some(unsafe {
+        let value = JS_NewModuleOfCode(raw, code);
+        JS_FreeModuleCode(raw, code);
+        Module::from_value(ctx.clone(), value)
+    })
 }
 
 /// Code only one document used is let go of after this long: what it runs

@@ -1345,6 +1345,14 @@ fn eval_stripped<'js>(
     ret
 }
 
+/// Ends the engine's use of bytecode: `bytes` is a `Box<Arc<[u8]>>`.
+#[allow(unsafe_code)]
+pub(crate) extern "C" fn free_bytes(bytes: *mut std::ffi::c_void) {
+    // SAFETY: the pointer `read_bytecode` or `read_module_code` made of such a
+    // box; called once.
+    drop(unsafe { Box::from_raw(bytes.cast::<Arc<[u8]>>()) });
+}
+
 /// A compiled global script (`JS_WriteObject` bytecode) read into `ctx`,
 /// owned by the caller (consumed by [`run_bytecode`]); on failure the
 /// exception is pending in `ctx`. Its functions are read from `bytes` when they
@@ -1365,10 +1373,6 @@ pub(crate) fn read_bytecode(
             free: extern "C" fn(*mut c_void),
         ) -> qjs::JSValue;
     }
-    extern "C" fn free(bytes: *mut c_void) {
-        // SAFETY: the pointer made of the box below; called once.
-        drop(unsafe { Box::from_raw(bytes.cast::<Arc<[u8]>>()) });
-    }
     let (buf, len) = (bytes.as_ptr(), bytes.len());
     let owner = Box::into_raw(Box::new(bytes));
     // SAFETY: `ctx` is live and its runtime lock held (inside
@@ -1379,7 +1383,7 @@ pub(crate) fn read_bytecode(
     // and fails with an exception otherwise. `owner` keeps the bytes, which
     // nobody changes, where they are until the engine calls `free`.
     unsafe {
-        let obj = JS_ReadObjectLazy(ctx.as_raw().as_ptr(), buf, len, owner.cast(), free);
+        let obj = JS_ReadObjectLazy(ctx.as_raw().as_ptr(), buf, len, owner.cast(), free_bytes);
         if qjs::JS_IsException(obj) {
             Err(rquickjs::Error::Exception)
         } else {
@@ -2797,8 +2801,8 @@ fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
 }
 
 /// Compile the module script `source` of `url`. The functions of a large one
-/// do not keep their text and wait as bytecode for their first call, as in
-/// [`eval_stripped`].
+/// do not keep their text and wait as bytecode for their first call, and the
+/// code cache has it for the next visit, as in [`eval_stripped`].
 fn declare_external<'js>(
     ctx: &Ctx<'js>,
     s: &Shared,
@@ -2818,8 +2822,16 @@ fn declare_external<'js>(
     if let Some(module) = code.and_then(|(code, doc)| code.module(ctx, key, doc)) {
         return module;
     }
-    let module = Module::declare_without_source(ctx.clone(), url, source)?;
-    crate::code::make_lazy(ctx, &module);
+    // (Nor there.)
+    let stored = crate::code_cache::key(url, source.len(), !digest);
+    let module = match stored.and_then(|key| crate::code::stored_module(ctx, key)) {
+        Some(module) => module?,
+        None => {
+            let module = Module::declare_without_source(ctx.clone(), url, source)?;
+            crate::code::make_lazy(ctx, &module, stored);
+            module
+        }
+    };
     if let Some((code, doc)) = code {
         code.keep_module(ctx, key, doc, &module);
     }
