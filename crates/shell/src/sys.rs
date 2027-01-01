@@ -151,6 +151,40 @@ fn private_bytes_of(id: u32) -> u64 {
     }
 }
 
+/// When process `id` began (Unix seconds); `None`: there is none.
+#[cfg(windows)]
+pub fn process_started(id: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut began, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the four times are live plain-data structs; the handle is
+    // closed after its only use.
+    let known = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let known = GetProcessTimes(process, &mut began, &mut ended, &mut kernel, &mut user) != 0;
+        CloseHandle(process);
+        known
+    };
+    // (One that ended is there as long as somebody holds it.)
+    let over = ended.dwLowDateTime != 0 || ended.dwHighDateTime != 0;
+    let ticks = u64::from(began.dwHighDateTime) << 32 | u64::from(began.dwLowDateTime);
+    (known && !over).then(|| (ticks / 10_000_000).saturating_sub(11_644_473_600))
+}
+
+#[cfg(not(windows))]
+pub fn process_started(_: u32) -> Option<u64> {
+    None
+}
+
 /// Private bytes of this process and of those its pages run in (as of a
 /// moment ago: looking for them takes milliseconds).
 #[cfg(windows)]

@@ -36,9 +36,11 @@ pub enum Part {
     Downloads,
     Print,
     Status,
+    Search,
+    Group,
 }
 
-const fn id_of(part: Part, n: u32) -> u64 {
+pub const fn id_of(part: Part, n: u32) -> u64 {
     (SHELL as u64) << 32 | (part as u64) << 16 | n as u64
 }
 

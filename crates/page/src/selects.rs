@@ -398,7 +398,7 @@ impl Engine {
                 .unwrap_or(rows.len());
             let size = forms::display_size(&st.doc, el) as isize;
             let target = match key.key {
-                Key::Character('a' | 'A') if m.ctrl && multiple => {
+                Key::Character('a' | 'A') if m.ctrl && !m.shift && multiple => {
                     let first = rows.next(-1, 1, 1);
                     if let Some(first) = first {
                         st.anchor_at(el, first, Vec::new(), true);

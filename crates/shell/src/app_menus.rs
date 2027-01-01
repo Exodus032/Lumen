@@ -72,6 +72,27 @@ impl App {
         self.open_menu_below(entries, self.layout().menu, true);
     }
 
+    /// "Recently closed…" of that menu: what can be opened again, in its place.
+    fn open_closed_menu(&mut self) {
+        let tabs: Vec<_> = self.tabs.closed_tabs().collect();
+        let tabs: Vec<_> = tabs
+            .into_iter()
+            .map(|t| (t.title().to_owned(), t.at))
+            .collect();
+        let (mut windows, mut sessions) = (Vec::new(), Vec::new());
+        if !self.incognito {
+            let closed = self.closed_windows.borrow();
+            windows.extend(closed.iter().rev().map(|w| {
+                let title = w.active().map_or("", |t| t.title());
+                (title.to_owned(), w.tabs().len(), w.at)
+            }));
+            sessions = self.sessions.borrow().list();
+        }
+        let (now, offset) = (crate::autofill::now_secs(), crate::sys::local_utc_offset());
+        let entries = menus::recently_closed(&tabs, &windows, &sessions, now, offset);
+        self.open_menu_below(entries, self.layout().menu, true);
+    }
+
     /// The warning about a certificate was answered: `proceed` with what it
     /// is for, else back to where the user was.
     pub(super) fn certificate_answer(&mut self, tab: TabId, proceed: Option<(&str, [u8; 32])>) {
@@ -136,8 +157,14 @@ impl App {
                 if i >= self.tabs.tabs().len() {
                     return;
                 }
-                let entries = menus::tab(self.tabs.tabs(), i, self.can_reopen());
+                let groups = self.tabs.groups().len();
+                let entries = menus::tab(self.tabs.tabs(), i, groups, self.can_reopen());
                 self.open_menu(entries, p);
+            }
+            Hit::Group(i) => {
+                if let Some(id) = self.group_at(i) {
+                    self.open_group_menu(id, p);
+                }
             }
             Hit::Omnibox => {
                 if !self.omnibox.is_focused() {
@@ -156,6 +183,22 @@ impl App {
         match action {
             MenuAction::Run(action) => self.run_action(action),
             MenuAction::OpenSettings => self.open_settings(),
+            MenuAction::RecentlyClosed => self.open_closed_menu(),
+            MenuAction::ReopenTab(n) => {
+                if self.tabs.reopen_closed_at(n, now) {
+                    self.omnibox.blur();
+                    self.find_focus = false;
+                    self.request_redraw();
+                }
+            }
+            MenuAction::ReopenWindow(n) => {
+                let mut closed = self.closed_windows.borrow_mut();
+                if let Some(at) = closed.len().checked_sub(n + 1) {
+                    let window = closed.remove(at);
+                    self.requests.push(WindowRequest::Reopen(window));
+                }
+            }
+            MenuAction::RestoreSession(id) => self.restore_backup(&id, None),
             MenuAction::SiteSettings => {
                 let url = Url::parse(&format!("{SETTINGS_URL}#sites")).expect("static URL");
                 self.tabs.open_tab(url, OpenMode::Foreground, None, now);
@@ -206,6 +249,7 @@ impl App {
             }
             MenuAction::SaveAs { url, initiator } => self.save_target(url, *initiator),
             MenuAction::Tab(id, action) => self.tab_action(id, action, now),
+            MenuAction::Group(id, action) => self.group_action(id, action),
             _ => {}
         }
     }
@@ -240,6 +284,19 @@ impl App {
         );
     }
 
+    /// Close these tabs, as far as their pages agree.
+    pub(super) fn close_tabs(&mut self, gone: &[TabId]) {
+        let now = Instant::now();
+        self.as_tabs_close(|tabs| {
+            for id in gone {
+                if let Some(i) = tabs.tabs().iter().position(|t| t.id() == *id) {
+                    tabs.close_tab(i, now);
+                }
+            }
+        });
+        self.request_redraw();
+    }
+
     fn tab_action(&mut self, id: TabId, action: TabAction, now: Instant) {
         let Some(idx) = self.tabs.tabs().iter().position(|t| t.id() == id) else {
             return;
@@ -250,13 +307,7 @@ impl App {
                 .filter(|(i, _)| !keep(*i))
                 .map(|(_, t)| t.id())
                 .collect();
-            app.as_tabs_close(|tabs| {
-                for id in gone {
-                    if let Some(i) = tabs.tabs().iter().position(|t| t.id() == id) {
-                        tabs.close_tab(i, now);
-                    }
-                }
-            });
+            app.close_tabs(&gone);
         };
         match action {
             TabAction::NewRight => {
@@ -291,6 +342,10 @@ impl App {
                 }
                 close(self, &|i| i <= idx);
             }
+            TabAction::NewGroup => self.group_tab(idx),
+            TabAction::ChooseGroup => self.open_groups_menu(idx),
+            TabAction::ToGroup(group) => self.tabs.add_to_group(idx, group),
+            TabAction::LeaveGroup => self.tabs.ungroup_tab(idx),
         }
         self.request_redraw();
     }

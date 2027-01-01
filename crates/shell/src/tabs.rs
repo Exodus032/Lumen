@@ -49,6 +49,10 @@ use crate::popup::Popup;
 use crate::session::SessionHistory;
 use crate::settings::{SavedSession, SavedTab};
 
+#[path = "tab_groups.rs"]
+mod tab_groups;
+pub use tab_groups::{Group, GroupColor, GroupId, Moving};
+
 /// From the end of a load to when its garbage was collected and pictures out
 /// of sight let go of their pixels; the same for a tab that was hidden.
 const FREED_AFTER_LOAD: Duration = Duration::from_secs(5);
@@ -164,6 +168,9 @@ pub struct Tab {
     muted: bool,
     /// Kept at the start of the strip, as its icon only.
     pinned: bool,
+    group: Option<GroupId>,
+    /// Its group is folded away.
+    folded_since: Option<Instant>,
     /// Only the visible tab, and one a page watches, keeps its display list.
     frame: Option<Frame>,
     /// A page is shown this tab: it goes on as if visible.
@@ -297,6 +304,8 @@ impl Tab {
             audible: false,
             muted: false,
             pinned: false,
+            group: None,
+            folded_since: None,
             icon: None,
             icon_wanted: None,
             frame: None,
@@ -455,6 +464,7 @@ impl Tab {
             sandbox: self.sandbox,
             title: self.title.clone(),
             pinned: self.pinned,
+            group: None,
         }
     }
 
@@ -521,6 +531,13 @@ impl Tab {
                     .unwrap_or(r)
             })
         }
+    }
+
+    /// When it was in front last, or opened; `None`: it sleeps since the
+    /// session it is from was opened again.
+    pub fn last_used(&self) -> Option<Instant> {
+        let loaded = self.is_live() || self.session.current().document != 0;
+        loaded.then_some(self.last_used)
     }
 
     pub fn is_loading(&self) -> bool {
@@ -656,6 +673,8 @@ pub struct TabManager {
     spawner: Arc<dyn TabSpawner>,
     deliver: Deliver,
     tabs: Vec<Tab>,
+    /// Those with tabs here, in no order.
+    groups: Vec<Group>,
     active: usize,
     next_epoch: u64,
     viewport: Size,
@@ -700,13 +719,28 @@ type HistorySink = Box<dyn Fn(&GlobalHistory, &Url)>;
 const MAX_CLOSED: usize = 10;
 
 /// A closed tab: its back/forward history and where it was in the strip.
-struct ClosedTab {
+pub struct ClosedTab {
     session: SessionHistory,
     session_storage: SessionStorage,
     sandbox: Sandbox,
     pinned: bool,
+    group: Option<Group>,
     index: usize,
-    at: Instant,
+    pub at: Instant,
+}
+
+impl ClosedTab {
+    pub fn url(&self) -> &Url {
+        &self.session.current().url
+    }
+
+    /// What its page was called, or its address.
+    pub fn title(&self) -> &str {
+        match self.session.current().title.trim() {
+            "" => self.url().as_str(),
+            title => title,
+        }
+    }
 }
 
 /// A closed window, for Ctrl+Shift+T like a closed tab.
@@ -714,6 +748,17 @@ pub struct ClosedWindow {
     tabs: Vec<ClosedTab>,
     active: usize,
     pub at: Instant,
+}
+
+impl ClosedWindow {
+    pub fn tabs(&self) -> &[ClosedTab] {
+        &self.tabs
+    }
+
+    /// The tab that was shown.
+    pub fn active(&self) -> Option<&ClosedTab> {
+        self.tabs.get(self.active)
+    }
 }
 
 impl TabManager {
@@ -732,6 +777,7 @@ impl TabManager {
             spawner,
             deliver,
             tabs: Vec::new(),
+            groups: Vec::new(),
             active: 0,
             next_epoch: 1,
             viewport,
@@ -868,13 +914,18 @@ impl TabManager {
         storages: Vec<SessionStorage>,
         now: Instant,
     ) {
-        let SavedSession { tabs, active } = session;
+        let SavedSession {
+            tabs,
+            active,
+            groups,
+        } = session;
         let before = self.tabs.len();
         let storages = Some(storages).filter(|s| s.len() == tabs.len());
         let mut storages = storages.into_iter().flatten();
         let mut tabs: Vec<(SavedTab, Option<SessionStorage>)> =
             tabs.into_iter().map(|tab| (tab, storages.next())).collect();
         let mut pinned = Vec::new();
+        let mut grouped = Vec::new();
         let mut open = |(tab, storage): (SavedTab, _), mode, position| {
             let (initiator, sandbox) = (tab.initiator, tab.sandbox);
             let idx = self.open_tab_with(
@@ -887,6 +938,7 @@ impl TabManager {
             if tab.pinned {
                 pinned.push(opened.id);
             }
+            grouped.extend(tab.group.map(|n| (opened.id, n)));
         };
         open(tabs.remove(active), OpenMode::Foreground, None);
         for (i, tab) in tabs.into_iter().enumerate() {
@@ -898,6 +950,23 @@ impl TabManager {
                 self.pin(idx, true);
             }
         }
+        if !groups.is_empty() {
+            self.group_again(&groups, &grouped);
+        }
+    }
+
+    /// Open one tab of an earlier session, in front.
+    pub fn open_saved(&mut self, tab: SavedTab, now: Instant) {
+        self.open_tab_with(
+            tab.url,
+            OpenMode::Foreground,
+            None,
+            now,
+            None,
+            tab.initiator,
+            tab.sandbox,
+            None,
+        );
     }
 
     /// [`TabManager::open_tab`] for a navigation that may be a POST, from a
@@ -944,17 +1013,44 @@ impl TabManager {
     /// back/forward history) where it was, in the foreground; whether one
     /// was left.
     pub fn reopen_closed(&mut self, now: Instant) -> bool {
-        let Some(closed) = self.closed.pop() else {
+        self.reopen_closed_at(0, now)
+    }
+
+    /// The same for the `n`th of [`TabManager::closed_tabs`].
+    pub fn reopen_closed_at(&mut self, n: usize, now: Instant) -> bool {
+        let Some(at) = self.closed.len().checked_sub(n + 1) else {
             return false;
         };
+        let closed = self.closed.remove(at);
         let id = TabId::fresh();
         let mut tab = Tab::new(id, closed.session.current().url.clone(), now);
         tab.session = closed.session;
         tab.session_storage = closed.session_storage;
         tab.sandbox = closed.sandbox;
         tab.pinned = closed.pinned;
-        self.insert_tab(tab, OpenMode::Foreground, Some(closed.index), now);
+        // Back into its group, which may be gone by now.
+        let place = match closed.group {
+            Some(group) => {
+                let id = self.bring_group(Group {
+                    folded: false,
+                    ..group
+                });
+                tab.group = Some(id);
+                let range = self.group_range(id);
+                match range.is_empty() {
+                    true => closed.index,
+                    false => closed.index.clamp(range.start, range.end),
+                }
+            }
+            None => closed.index,
+        };
+        self.insert_tab(tab, OpenMode::Foreground, Some(place), now);
         true
+    }
+
+    /// The tabs that can be opened again, the last one first.
+    pub fn closed_tabs(&self) -> impl Iterator<Item = &ClosedTab> {
+        self.closed.iter().rev()
     }
 
     /// When the last tab was closed that Ctrl+Shift+T opens.
@@ -980,6 +1076,7 @@ impl TabManager {
                 session_storage: t.session_storage.copy(),
                 sandbox: t.sandbox,
                 pinned: t.pinned,
+                group: t.group.and_then(|id| self.group(id)).cloned(),
                 index,
                 at: now,
             }
@@ -1002,6 +1099,10 @@ impl TabManager {
             tab.session_storage = closed.session_storage;
             tab.sandbox = closed.sandbox;
             tab.pinned = closed.pinned;
+            if let Some(group) = closed.group {
+                tab.folded_since = group.folded.then_some(now);
+                tab.group = Some(self.bring_group(group));
+            }
             self.insert_tab(tab, OpenMode::Background, None, now);
         }
         self.live = live;
@@ -1032,6 +1133,7 @@ impl TabManager {
         let scroll = t.scroll;
         t.session.current_mut().scroll = scroll;
         let (session, sandbox, pinned) = (t.session.clone(), t.sandbox, t.pinned);
+        let group = t.group;
         let session_storage = t.session_storage.copy();
         let id = TabId::fresh();
         let mut tab = Tab::new(id, session.current().url.clone(), now);
@@ -1039,6 +1141,7 @@ impl TabManager {
         tab.session_storage = session_storage;
         tab.sandbox = sandbox;
         tab.pinned = pinned;
+        tab.group = group;
         self.insert_tab(tab, OpenMode::Foreground, Some(idx + 1), now);
     }
 
@@ -1077,23 +1180,25 @@ impl TabManager {
             self.tabs[self.active].asked_program = false;
             self.ask_launch(self.active, &url, &initiator);
         } else if !refused(t.id, &initiator, &url) {
-            self.open_tab_with(
+            let (place, group) = (self.end_of_group(self.active), t.group);
+            let idx = self.open_tab_with(
                 url,
                 OpenMode::Background,
-                None,
+                place,
                 now,
                 None,
                 initiator,
                 sandbox,
                 None,
             );
+            self.join(idx, group);
         }
     }
 
     /// Insert `tab` at `position` (default: end) and return its index.
     fn insert_tab(
         &mut self,
-        tab: Tab,
+        mut tab: Tab,
         mode: OpenMode,
         position: Option<usize>,
         now: Instant,
@@ -1104,6 +1209,8 @@ impl TabManager {
             true => idx.min(pins),
             false => idx.clamp(pins, self.tabs.len()),
         };
+        // (Between two tabs of a group there is nothing else.)
+        tab.group = self.group_around(idx).or(tab.group);
         if !self.tabs.is_empty() && idx <= self.active {
             self.active += 1;
         }
@@ -1137,9 +1244,12 @@ impl TabManager {
         let active = self.tabs[self.active].id;
         let mut tab = self.tabs.remove(idx);
         tab.pinned = pinned;
+        tab.group = None;
+        tab.folded_since = None;
         let pins = self.pins();
         self.tabs.insert(pins, tab);
         self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+        self.drop_empty_groups();
     }
 
     /// Assistive technology reads the active tab, and only that one.
@@ -1170,28 +1280,6 @@ impl TabManager {
         }
     }
 
-    /// Ctrl+Shift+PageUp/PageDown and tab dragging: move tab `from` to
-    /// strip position `to` (clamped); the same tab stays active. Whether
-    /// anything moved.
-    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.tabs.len() {
-            return false;
-        }
-        let pins = self.pins();
-        let to = match self.tabs[from].pinned {
-            true => to.min(pins - 1),
-            false => to.clamp(pins, self.tabs.len() - 1),
-        };
-        if from == to {
-            return false;
-        }
-        let active = self.tabs[self.active].id;
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
-        true
-    }
-
     /// Take tab `idx` out of this window, engine and all, to move it into
     /// another one ([`TabManager::adopt_tab`]); the neighbour becomes active
     /// as when closing it. `None` for the window's only tab (the window
@@ -1206,10 +1294,14 @@ impl TabManager {
         let mut tab = self.tabs.remove(idx);
         tab.closing = None;
         tab.let_go = false;
+        tab.group = None;
+        tab.folded_since = None;
+        self.drop_empty_groups();
         if idx < self.active {
             self.active -= 1;
         } else if idx == self.active {
-            self.active = idx.min(self.tabs.len() - 1);
+            self.active = self.neighbour(idx);
+            self.show_front();
             self.show(self.active, now);
         }
         Some(tab)
@@ -1222,7 +1314,9 @@ impl TabManager {
         }
         self.hide(0, now);
         self.active = 0;
-        self.tabs.pop()
+        let tab = self.tabs.pop();
+        self.groups.clear();
+        tab.map(|tab| Tab { group: None, ..tab })
     }
 
     /// Add a tab taken from another window at `position` (default: the end of
@@ -1246,6 +1340,7 @@ impl TabManager {
             self.hide(self.active, now);
             self.active = idx;
         }
+        self.show_front();
         self.show(idx, now);
         self.enforce(now);
     }
@@ -1746,7 +1841,9 @@ impl TabManager {
             return;
         }
         self.shutdown_tab(idx, EngineCommand::Shutdown);
+        let group = self.tabs[idx].group.and_then(|id| self.group(id)).cloned();
         let mut tab = self.tabs.remove(idx);
+        self.drop_empty_groups();
         // Remembered for Ctrl+Shift+T unless it never left the new-tab page.
         let blank = tab.is_untouched();
         if remember && !blank {
@@ -1759,6 +1856,7 @@ impl TabManager {
                 session_storage: tab.session_storage,
                 sandbox: tab.sandbox,
                 pinned: tab.pinned,
+                group,
                 index: idx,
                 at: now,
             });
@@ -1777,7 +1875,8 @@ impl TabManager {
         if idx < self.active {
             self.active -= 1;
         } else if idx == self.active {
-            self.active = idx.min(self.tabs.len() - 1);
+            self.active = self.neighbour(idx);
+            self.show_front();
             self.show(self.active, now);
         }
         self.enforce(now);
@@ -1859,6 +1958,7 @@ impl TabManager {
         let mut tab = Tab::new(window.tab, url.clone().unwrap_or(blank), now);
         tab.session.current_mut().initiator = initiator;
         tab.family = self.tabs[at].family;
+        tab.group = self.tabs[at].group.filter(|_| shape.is_none());
         tab.empty = true;
         tab.sandbox = sandbox;
         if let Some(copy) = self.tabs[at].copied_session.take() {
@@ -1915,7 +2015,9 @@ impl TabManager {
             Some(_) => (OpenMode::Background, self.tabs.len()),
             None => (mode, at + 1),
         };
+        let group = self.tabs[at].group.filter(|_| shape.is_none());
         let idx = self.open_tab_with(url, mode, Some(place), now, post, initiator, sandbox, copy);
+        self.join(idx, group);
         if !self.tabs[idx].is_live() && shape.is_some() {
             let post = self.tabs[idx].deferred_post.take();
             self.load_current(idx, LoadKind::Normal, None, post);
@@ -2494,6 +2596,7 @@ impl TabManager {
                     || t.entered
                     || capture_use::of(t.id).any()
                     || rtc::in_use(t.id),
+                folded_since: t.folded_since,
                 family: t.family,
                 bytes: 0,
             })
@@ -3948,8 +4051,8 @@ mod tests {
         // At the next start they are what they were: the user opened the
         // first tab only.
         let saved = SavedSession {
-            tabs: h.mgr.tabs().iter().map(Tab::saved).collect(),
             active: 1,
+            ..h.mgr.saved()
         };
         let mut h = harness();
         let storages: Vec<SessionStorage> = (0..3).map(|_| SessionStorage::default()).collect();
@@ -5749,15 +5852,15 @@ mod tests {
         let id = h.mgr.tabs()[2].id();
         h.mgr.pin(2, true);
         assert_eq!((h.mgr.tabs()[0].id(), h.mgr.active_index()), (id, 0));
-        assert!(!h.mgr.move_tab(0, 2) && !h.mgr.move_tab(1, 0));
+        assert!(!h.mgr.move_tab(0, 2, None) && !h.mgr.move_tab(1, 0, None));
         assert_eq!(
             h.mgr
                 .open_tab(u("https://d.test/"), OpenMode::Background, Some(0), h.now),
             1
         );
         let session = SavedSession {
-            tabs: h.mgr.tabs().iter().map(Tab::saved).collect(),
             active: 2,
+            ..h.mgr.saved()
         };
         let mut other = harness();
         other.mgr.open_session(session, Vec::new(), h.now);
@@ -5775,15 +5878,321 @@ mod tests {
         h.open("https://c.test/", OpenMode::Background);
         h.activate(1);
         // Ctrl+Shift+PageDown on b: b moves right, stays active.
-        assert!(h.mgr.move_tab(1, 2));
+        assert!(h.mgr.move_tab(1, 2, None));
         assert_eq!(h.hosts(), ["a.test", "c.test", "b.test"]);
         assert_eq!(h.mgr.active_index(), 2);
-        assert!(!h.mgr.move_tab(2, 5), "clamped to the last position");
+        assert!(!h.mgr.move_tab(2, 5, None), "clamped to the last position");
         // Dragging a (inactive) to the end shifts the active index left.
-        assert!(h.mgr.move_tab(0, 2));
+        assert!(h.mgr.move_tab(0, 2, None));
         assert_eq!(h.hosts(), ["c.test", "b.test", "a.test"]);
         assert_eq!(h.mgr.active().unwrap().url().as_str(), "https://b.test/");
-        assert!(!h.mgr.move_tab(3, 0), "no such tab");
+        assert!(!h.mgr.move_tab(3, 0, None), "no such tab");
+    }
+
+    /// `a b [c d] (e f) g`: groups in brackets, folded ones round, the tab in
+    /// front marked.
+    fn strip(m: &TabManager) -> String {
+        let mut out = String::new();
+        for (i, t) in m.tabs().iter().enumerate() {
+            let groups = m.groups();
+            let of = groups.iter().find(|(_, r)| r.contains(&i));
+            if let Some((g, r)) = of
+                && r.start == i
+            {
+                out.push(if g.folded { '(' } else { '[' });
+            }
+            if i == m.active_index() {
+                out.push('*');
+            }
+            let host = t.url().host_str().unwrap_or("new");
+            out.push_str(host.strip_suffix(".test").unwrap_or(host));
+            if let Some((g, r)) = of
+                && r.end == i + 1
+            {
+                out.push(if g.folded { ')' } else { ']' });
+            }
+            out.push(' ');
+        }
+        out.trim_end().to_owned()
+    }
+
+    fn with_tabs(names: &str) -> Harness {
+        let mut h = harness();
+        for (i, name) in names.chars().enumerate() {
+            let mode = match i {
+                0 => OpenMode::Foreground,
+                _ => OpenMode::Background,
+            };
+            h.open(&format!("https://{name}.test/"), mode);
+        }
+        h
+    }
+
+    /// `b c` of `a b c d e f` in a group.
+    fn grouped() -> (Harness, GroupId) {
+        let mut h = with_tabs("abcdef");
+        let id = h.mgr.new_group(1).unwrap();
+        h.mgr.add_to_group(2, id);
+        assert_eq!(strip(&h.mgr), "*a [b c] d e f");
+        (h, id)
+    }
+
+    #[test]
+    fn tabs_come_into_groups_and_out() {
+        let (mut h, id) = grouped();
+        // From both sides, to its end.
+        h.mgr.add_to_group(4, id);
+        h.mgr.add_to_group(0, id);
+        assert_eq!(strip(&h.mgr), "[b c e *a] d f");
+        // Out of its middle: behind it. Into a new one from there.
+        h.mgr.ungroup_tab(1);
+        assert_eq!(strip(&h.mgr), "[b e *a] c d f");
+        let other = h.mgr.new_group(1).unwrap();
+        assert_eq!(strip(&h.mgr), "[b *a] [e] c d f");
+        assert_ne!(
+            h.mgr.group(id).unwrap().color,
+            h.mgr.group(other).unwrap().color
+        );
+        // A pinned tab is in none; a group without tabs is gone.
+        h.mgr.pin(2, true);
+        assert_eq!(strip(&h.mgr), "e [b *a] c d f");
+        assert!(h.mgr.group(other).is_none());
+        h.mgr.ungroup(id);
+        assert_eq!(strip(&h.mgr), "e b *a c d f");
+        assert!(h.mgr.groups().is_empty());
+        // What is named goes by its name, others by their tabs.
+        let id = h.mgr.new_group(1).unwrap();
+        h.mgr.add_to_group(2, id);
+        assert_eq!(h.mgr.group_label(id), "b.test and 1 more");
+        h.mgr.set_group(id, "Trip", GroupColor::Pink);
+        assert_eq!(h.mgr.group_label(id), "Trip");
+    }
+
+    #[test]
+    fn new_tabs_join_the_group_they_are_opened_in() {
+        let (mut h, id) = grouped();
+        h.open("https://x.test/", OpenMode::Background);
+        assert_eq!(strip(&h.mgr), "*a [b c] d e f x");
+        h.activate(2);
+        // A link of c, a copy of it, a new tab in the group.
+        let site = site("https://c.test/");
+        h.mgr
+            .open_link(u("https://l.test/"), site, Sandbox::NONE, h.now);
+        h.mgr.duplicate(2, h.now);
+        h.mgr.open_in_group(id, h.now);
+        assert_eq!(strip(&h.mgr), "a [b c c l *new] d e f x");
+        // A link of a tab outside goes to the end, as ever.
+        h.activate(0);
+        let site = self::site("https://a.test/");
+        h.mgr
+            .open_link(u("https://m.test/"), site, Sandbox::NONE, h.now);
+        assert_eq!(strip(&h.mgr), "*a [b c c l new] d e f x m");
+        // A page's own new tab stands beside it.
+        h.activate(5);
+        let to_b = h.mgr.tabs()[1].id();
+        h.mgr.close_tab(5, h.now);
+        assert!(h.mgr.has_tab(to_b));
+        h.activate(4);
+        h.loaded();
+        let event = page_opens(
+            "https://p.test/",
+            Disposition::NewForegroundTab,
+            "https://l.test",
+        );
+        page_event(&mut h, 4, event);
+        assert!(strip(&h.mgr).contains("p] d"), "{}", strip(&h.mgr));
+    }
+
+    #[test]
+    fn a_folded_group_is_passed_over() {
+        let (mut h, id) = grouped();
+        h.activate(2);
+        // The tab in front goes to the next one outside.
+        h.mgr.fold(id, true, h.now);
+        assert_eq!(strip(&h.mgr), "a (b c) *d e f");
+        assert_eq!(h.mgr.shown_tab(1), Some(3));
+        assert_eq!(h.mgr.last_shown_tab(), Some(5));
+        // Closing the last one behind it leads past it.
+        for _ in 0..3 {
+            h.mgr.close_tab(3, h.now);
+        }
+        assert_eq!(strip(&h.mgr), "*a (b c)");
+        // Going to one of its tabs shows them.
+        h.activate(1);
+        assert_eq!(strip(&h.mgr), "a [*b c]");
+        h.mgr.fold(id, true, h.now);
+        h.mgr.close_tab(0, h.now);
+        assert_eq!(strip(&h.mgr), "[*b c]", "somebody has to be in front");
+        // Nothing outside is left: a new tab.
+        h.mgr.fold(id, true, h.now);
+        assert_eq!(strip(&h.mgr), "(b c) *new");
+    }
+
+    #[test]
+    fn the_keyboard_moves_tabs_through_groups() {
+        let (mut h, id) = grouped();
+        let mut steps = |from: usize, right, n: usize| {
+            let tab = h.mgr.tabs()[from].id();
+            let mut seen = Vec::new();
+            for _ in 0..n {
+                let at = h.mgr.tabs().iter().position(|t| t.id() == tab).unwrap();
+                h.mgr.step_tab(at, right);
+                seen.push(strip(&h.mgr));
+            }
+            seen
+        };
+        assert_eq!(
+            steps(0, true, 5),
+            [
+                "[*a b c] d e f",
+                "[b *a c] d e f",
+                "[b c *a] d e f",
+                "[b c] *a d e f",
+                "[b c] d *a e f",
+            ]
+        );
+        assert_eq!(
+            steps(2, false, 4),
+            [
+                "[b c d] *a e f",
+                "[b d c] *a e f",
+                "[d b c] *a e f",
+                "d [b c] *a e f",
+            ]
+        );
+        h.mgr.fold(id, true, h.now);
+        assert!(h.mgr.step_tab(3, false));
+        assert_eq!(strip(&h.mgr), "d *a (b c) e f");
+        assert!(h.mgr.step_tab(1, true));
+        assert_eq!(strip(&h.mgr), "d (b c) *a e f");
+        // Groups over groups.
+        let other = h.mgr.new_group(4).unwrap();
+        assert!(h.mgr.step_group(id, true));
+        assert!(h.mgr.step_group(id, true));
+        assert_eq!(strip(&h.mgr), "d *a [e] (b c) f");
+        assert!(h.mgr.step_group(other, false));
+        assert_eq!(strip(&h.mgr), "d [e] *a (b c) f");
+        assert!(h.mgr.step_group(other, false));
+        assert!(!h.mgr.step_group(other, false));
+    }
+
+    #[test]
+    fn dragging_keeps_groups_together() {
+        let (mut h, id) = grouped();
+        // Into it, within it, out of it at its edge.
+        assert!(h.mgr.move_tab(4, 2, Some(id)));
+        assert_eq!(strip(&h.mgr), "*a [b e c] d f");
+        assert!(h.mgr.move_tab(3, 3, None));
+        assert_eq!(strip(&h.mgr), "*a [b e] c d f");
+        // Nobody stands between two of its tabs without being one.
+        assert!(h.mgr.move_tab(5, 2, None));
+        assert_eq!(strip(&h.mgr), "*a [b f e] c d");
+        // The group as one, never into another.
+        let other = h.mgr.new_group(4).unwrap();
+        h.mgr.add_to_group(5, other);
+        assert_eq!(strip(&h.mgr), "*a [b f e] [c d]");
+        assert!(h.mgr.move_group(id, 2));
+        assert_eq!(strip(&h.mgr), "*a [c d] [b f e]");
+        assert!(h.mgr.move_group(other, 99));
+        assert!(h.mgr.move_group(other, 0));
+        assert_eq!(strip(&h.mgr), "[c d] *a [b f e]");
+        // Pinned tabs stay in front of everything.
+        h.mgr.pin(2, true);
+        assert!(!h.mgr.move_group(other, 0));
+        assert_eq!(strip(&h.mgr), "*a [c d] [b f e]");
+    }
+
+    #[test]
+    fn groups_come_back_from_disk_and_from_closing() {
+        let (mut h, id) = grouped();
+        h.mgr.set_group(id, "Trip", GroupColor::Green);
+        h.mgr.fold(id, true, h.now);
+        let saved = h.mgr.saved();
+        assert_eq!(saved.groups.len(), 1);
+        let mut other = harness();
+        other.mgr.open_session(saved.clone(), Vec::new(), h.now);
+        assert_eq!(strip(&other.mgr), "*a (b c) d e f");
+        let found = other.mgr.groups()[0].0.clone();
+        assert_eq!(
+            (found.name.as_str(), found.color),
+            ("Trip", GroupColor::Green)
+        );
+        assert_eq!(other.mgr.saved(), saved);
+        // The tab in front was in it: it opens. Numbers that fit nothing and
+        // tabs that stand apart do no harm.
+        let mut odd = saved;
+        odd.active = 1;
+        odd.tabs[4].group = Some(0);
+        odd.tabs[5].group = Some(7);
+        let mut other = harness();
+        other.mgr.open_session(odd, Vec::new(), h.now);
+        assert_eq!(strip(&other.mgr), "a [*b c] d e f");
+
+        // A closed tab goes back into its group, even if that is gone.
+        h.mgr.fold(id, false, h.now);
+        h.mgr.close_tab(1, h.now);
+        h.mgr.reopen_closed(h.now);
+        assert_eq!(strip(&h.mgr), "a [*b c] d e f");
+        h.mgr.close_tab(1, h.now);
+        h.mgr.close_tab(1, h.now);
+        assert!(h.mgr.groups().is_empty());
+        h.mgr.reopen_closed(h.now);
+        h.mgr.reopen_closed(h.now);
+        assert_eq!(strip(&h.mgr), "a [*b c] d e f");
+        assert_eq!(h.mgr.groups()[0].0.name, "Trip");
+        // So does a closed window.
+        let closed = h.mgr.as_closed(h.now).unwrap();
+        let mut other = harness();
+        other.mgr.reopen_window(closed, h.now);
+        assert_eq!(strip(&other.mgr), "a [*b c] d e f");
+    }
+
+    #[test]
+    fn a_group_moves_to_another_window_with_its_engines() {
+        let (mut h, id) = grouped();
+        h.activate(2);
+        h.loaded();
+        let spawns = h.spawner.spawns.load(Ordering::SeqCst);
+        let moving = h.mgr.take_group(id, h.now).unwrap();
+        assert_eq!(strip(&h.mgr), "a *d e f");
+        let taken = h.spawner.spawns.load(Ordering::SeqCst);
+        assert!(taken <= spawns + 1, "only the one in front loads");
+        let mut other = with_tabs("xy");
+        let inner = other.mgr.new_group(0).unwrap();
+        other.mgr.add_to_group(1, inner);
+        // (Not into the middle of a group there.)
+        other.mgr.adopt_group(moving, Some(1), h.now);
+        assert_eq!(strip(&other.mgr), "[x y] [b *c]");
+        // A window may give its last tabs away.
+        let moving = other.mgr.take_group(id, h.now).unwrap();
+        let rest = other.mgr.take_group(inner, h.now).unwrap();
+        assert!(other.mgr.tabs().is_empty());
+        let mut empty = harness();
+        empty.mgr.adopt_group(rest, None, h.now);
+        empty.mgr.adopt_group(moving, Some(0), h.now);
+        assert_eq!(strip(&empty.mgr), "[b *c] [x y]");
+    }
+
+    #[test]
+    fn folded_tabs_sleep_unless_they_are_needed() {
+        let (mut h, id) = grouped();
+        h.mgr.set_discard_policy(Live::AtMost(6), Duration::MAX);
+        for i in [1, 2, 0] {
+            h.activate(i);
+            h.loaded();
+        }
+        let b = h.mgr.tabs()[1].id();
+        h.activate(1);
+        h.inject(EngineEvent::AudioPlaying(true));
+        h.activate(0);
+        h.mgr.fold(id, true, h.now);
+        let at = h.mgr.tick(h.now).expect("looks again");
+        assert!(at <= h.now + discard::FOLDED);
+        h.now += discard::FOLDED + Duration::from_secs(1);
+        h.mgr.tick(h.now);
+        let live: Vec<bool> = h.mgr.tabs()[1..3].iter().map(Tab::is_live).collect();
+        assert_eq!(live, [true, false], "b plays, c sleeps");
+        assert!(h.mgr.has_tab(b));
     }
 
     #[test]

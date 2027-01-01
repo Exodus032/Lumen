@@ -3,6 +3,8 @@
 //! keyboard state. Drawing lives in `chrome::build_context_menu`; the app
 //! routes input here and runs the chosen [`MenuAction`].
 
+use std::borrow::Cow;
+
 use lumen_common::msg::{ContextMenuRequest, TabId};
 use lumen_common::net::Initiator;
 use lumen_common::permissions::{PermissionName, Setting};
@@ -10,6 +12,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::{Point, Rect, Size, Url};
 
 use crate::keys::Action;
+use crate::tabs::GroupId;
 
 /// Vertical padding inside the menu's border.
 pub const MENU_PAD_Y: f32 = 4.0;
@@ -81,11 +84,20 @@ pub enum MenuAction {
     /// A browser command (the browser's own menus).
     Run(Action),
     OpenSettings,
+    /// The menu of what can be opened again.
+    RecentlyClosed,
+    /// A tab of this window by its place in the list of closed ones.
+    ReopenTab(usize),
+    /// A closed window, the same way.
+    ReopenWindow(usize),
+    /// An earlier session.
+    RestoreSession(String),
     /// The settings' "Site settings" section.
     SiteSettings,
     /// About the certificate this host showed.
     Certificate(String),
     Tab(TabId, TabAction),
+    Group(GroupId, GroupAction),
     /// Ctrl+`char` in the omnibox.
     Omnibox(char),
     /// Allow or block for a site, as its page is.
@@ -111,13 +123,33 @@ pub enum TabAction {
     Close,
     CloseOthers,
     CloseRight,
+    /// Into a new group of its own.
+    NewGroup,
+    /// The menu of the groups it can go to.
+    ChooseGroup,
+    ToGroup(GroupId),
+    LeaveGroup,
+}
+
+/// What the menu of a group of tabs does with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupAction {
+    NewTab,
+    /// Its name and color.
+    Edit,
+    /// Fold it away, or show its tabs again.
+    Fold,
+    NewWindow,
+    Ungroup,
+    Close,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuEntry {
     Item {
         label: String,
-        shortcut: Option<&'static str>,
+        /// Its keys, or something short about it.
+        shortcut: Option<Cow<'static, str>>,
         enabled: bool,
         action: MenuAction,
     },
@@ -137,10 +169,18 @@ impl MenuEntry {
     ) -> Self {
         MenuEntry::Item {
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.map(Cow::Borrowed),
             enabled: true,
             action,
         }
+    }
+
+    /// With `text` where the keys of others are.
+    pub fn detail(mut self, text: String) -> Self {
+        if let MenuEntry::Item { shortcut, .. } = &mut self {
+            *shortcut = Some(Cow::Owned(text));
+        }
+        self
     }
 
     pub fn enabled(mut self, on: bool) -> Self {

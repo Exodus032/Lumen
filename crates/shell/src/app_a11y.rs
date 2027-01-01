@@ -5,7 +5,7 @@ use lumen_common::a11y::{Action, Role, States};
 use lumen_common::geom::Point;
 use winit::event::{ElementState, MouseButton};
 
-use super::App;
+use super::{App, Hit};
 use crate::a11y::{PAGE, Part, Parts, Shown};
 use crate::sys;
 
@@ -46,16 +46,31 @@ impl App {
         let mut p = Parts::new(&self.window_title, window);
         if !self.small {
             let strip = p.add(0, (Part::Tabs, 0), Role::TabList, "Tabs", layout.strip);
+            let focus = self.strip_focus_hit();
             for (i, (tab, rect)) in self.tabs.tabs().iter().zip(&layout.tabs).enumerate() {
-                let name = tab.display_title().to_owned();
+                self.group_part(i, &layout, strip, &mut p);
+                // (What is folded away, its group's label tells of.)
+                if rect.width == 0.0 {
+                    continue;
+                }
+                let mut name = tab.display_title().to_owned();
+                if let Some(group) = tab.group() {
+                    name = format!("{name}, in group {}", self.tabs.group_label(group));
+                }
                 let at = p.add(strip, (Part::Tabs, i + 1), Role::Tab, name, *rect);
                 let node = p.node(at);
                 node.states.set(States::CLICKABLE, true);
                 let active = i == self.tabs.active_index();
                 node.states.set(States::SELECTED, active);
                 node.place = (i as u32 + 1, layout.tabs.len() as u32);
+                if focus == Some(Hit::Tab(i)) {
+                    p.focus(at);
+                }
             }
             p.button(0, (Part::Tabs, 0xffff), "New tab", layout.new_tab);
+            if let Some(rect) = layout.search {
+                p.button(0, (Part::Tabs, 0xfffe), "Search tabs", rect);
+            }
             let bar = p.add(0, (Part::Toolbar, 0), Role::ToolBar, "Toolbar", {
                 let top = layout.back.y;
                 lumen_common::geom::Rect::new(0.0, top, layout.width, layout.back.height)
@@ -199,6 +214,8 @@ impl App {
         }
         self.prompt_parts(p);
         self.restore_parts(p);
+        self.search_parts(p);
+        self.card_parts(p);
         self.preview_parts(p);
         if let (Some(dialog), Some(layout)) = (self.tabs.dialog(), self.dialog_layout()) {
             let at = p.dialog(Part::Dialog, dialog.title(), layout.rect);
@@ -261,6 +278,14 @@ impl App {
                 if let Action::SetValue(text) = action {
                     self.omnibox.select_all();
                     self.paste_text(&text);
+                }
+            }
+            // (Scrolled out of the strip the pointer cannot reach it.)
+            Action::Click if node.role == Role::Tab => {
+                let tab = (0..self.tabs.tabs().len())
+                    .find(|i| crate::a11y::id_of(Part::Tabs, *i as u32 + 1) == target);
+                if let Some(i) = tab {
+                    self.activate(i);
                 }
             }
             // (Buttons of the shell are pressed, never focused.)

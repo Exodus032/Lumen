@@ -188,8 +188,13 @@ impl HitRegions {
             let (x, right) = (t.x.max(start), t.max_x().min(end));
             (right > x).then(|| Rect::new(x, t.y, right - x, t.height))
         });
-        let mut controls: Vec<Rect> = shown.collect();
+        let labels = layout.groups.iter().filter_map(|g| {
+            let (x, right) = (g.slot.x.max(start), g.slot.max_x().min(end));
+            (right > x).then(|| Rect::new(x, g.slot.y, right - x, g.slot.height))
+        });
+        let mut controls: Vec<Rect> = shown.chain(labels).collect();
         controls.push(layout.new_tab);
+        controls.extend(layout.search);
         HitRegions {
             caption: layout.caption,
             strip: Rect::new(0.0, 0.0, layout.width, crate::chrome::TAB_STRIP_H),

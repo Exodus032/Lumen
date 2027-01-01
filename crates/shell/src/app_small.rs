@@ -162,6 +162,9 @@ impl App {
                     | Action::ReopenTab
                     | Action::Home
                     | Action::AppMenu
+                    | Action::SearchTabs
+                    | Action::FocusTabs
+                    | Action::Group(_)
                     | Action::ToggleBookmarksBar
             )
     }

@@ -11,10 +11,12 @@ use std::path::PathBuf;
 use lumen_common::Url;
 use lumen_import::Bookmark;
 
+use crate::backups::Backup;
 use crate::downloads::DownloadAction;
 use crate::history::HistoryEntry;
 use crate::icons::IconSheet;
 use crate::internal::{esc, pct_encode};
+use crate::settings::{SavedTab, SavedWindows};
 
 pub const HISTORY_URL: &str = "about:history";
 pub const DOWNLOADS_URL: &str = "about:downloads";
@@ -31,6 +33,8 @@ pub enum ListAction {
     RemoveHistory { url: String, q: String },
     /// "Clear browsing data": all history.
     ClearHistory,
+    /// Open an earlier session again, or only one of its windows.
+    RestoreSession { id: String, window: Option<usize> },
     /// Forget a bookmark; the page re-renders with search `q`.
     RemoveBookmark { url: String, q: String },
     /// Give the bookmark of `url` another name and address.
@@ -67,6 +71,10 @@ pub fn parse_action(url: &Url) -> Option<ListAction> {
         "history" => {
             if get("clear").as_deref() == Some("all") {
                 return Some(ListAction::ClearHistory);
+            }
+            if let Some(id) = get("session") {
+                let window = get("window").and_then(|n| n.parse().ok());
+                return Some(ListAction::RestoreSession { id, window });
             }
             let url = get("remove").filter(|u| !u.is_empty())?;
             Some(ListAction::RemoveHistory {
@@ -289,10 +297,101 @@ pub fn short_date(secs: u64, offset: i64) -> String {
     )
 }
 
+/// `n` `what`s.
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// How many tabs, and windows if there are several.
+pub fn session_size(saved: &SavedWindows) -> String {
+    let tabs = count(saved.tab_count(), "tab");
+    match saved.windows.len() {
+        1 => tabs,
+        n => format!("{tabs} in {}", count(n, "window")),
+    }
+}
+
+/// The sessions with pages that match `q`, to open them again.
+fn sessions_section(
+    html: &mut String,
+    sessions: &[Backup],
+    q: &str,
+    now: u64,
+    offset: i64,
+    icons: &mut IconSheet<'_>,
+) {
+    let wanted = q.trim().to_lowercase();
+    let shown = |t: &&SavedTab| {
+        let url = t.url.as_str();
+        url != crate::omnibox::NEW_TAB_URL
+            && (wanted.is_empty()
+                || t.title.to_lowercase().contains(&wanted)
+                || url.to_lowercase().contains(&wanted))
+    };
+    let found = |b: &&Backup| {
+        b.saved
+            .windows
+            .iter()
+            .any(|w| w.tabs.iter().any(|t| shown(&t)))
+    };
+    let mut sessions = sessions.iter().filter(found).peekable();
+    if sessions.peek().is_none() {
+        return;
+    }
+    html.push_str("<section id=\"sessions\"><h2>Earlier sessions</h2>");
+    for b in sessions {
+        let _ = write!(
+            html,
+            "<details{}><summary>{}, {} <span class=\"muted small\">{}</span>\
+             <a class=\"btn kind\" href=\"{HISTORY_URL}?session={}\">Open all</a></summary>\
+             <div class=\"about\">",
+            if wanted.is_empty() { "" } else { " open" },
+            day_label(b.at, now, offset),
+            time_label(b.at, offset),
+            session_size(&b.saved),
+            b.id,
+        );
+        for (i, w) in b.saved.windows.iter().enumerate() {
+            let mut tabs = w.tabs.iter().filter(shown).peekable();
+            if tabs.peek().is_none() {
+                continue;
+            }
+            if b.saved.windows.len() > 1 {
+                let _ = write!(
+                    html,
+                    "<p class=\"label\">Window {} <a class=\"btn\" \
+                     href=\"{HISTORY_URL}?session={}&amp;window={i}\">Open window</a></p>",
+                    i + 1,
+                    b.id,
+                );
+            }
+            for t in tabs {
+                let url = t.url.as_str();
+                let _ = write!(
+                    html,
+                    "<p><span class=\"{}\"></span><a href=\"{}\">{}</a> \
+                     <span class=\"muted small\">{}</span></p>",
+                    icons.class(url),
+                    esc(url),
+                    esc(if t.title.trim().is_empty() {
+                        url
+                    } else {
+                        &t.title
+                    }),
+                    esc(t.url.host_str().unwrap_or_default()),
+                );
+            }
+        }
+        html.push_str("</div></details>");
+    }
+    html.push_str("</section>");
+}
+
 /// The body of `about:history?q=…` for `entries` (oldest first) at Unix
 /// time `now` in a zone `offset` seconds east of UTC.
 pub fn history_body(
     entries: &[HistoryEntry],
+    sessions: &[Backup],
     q: &str,
     now: u64,
     offset: i64,
@@ -306,6 +405,7 @@ pub fn history_body(
          <button>Search</button></form>",
         esc(q)
     );
+    sessions_section(&mut html, sessions, q, now, offset, icons);
     let rows = filter(entries, q);
     if rows.is_empty() {
         html.push_str(if q.trim().is_empty() {
@@ -481,6 +581,54 @@ mod tests {
     }
 
     #[test]
+    fn earlier_sessions_open_whole_or_by_window() {
+        let tab = |url: &str, title: &str| SavedTab {
+            title: title.to_owned(),
+            ..SavedTab::of_user(u(url))
+        };
+        let window = |tabs| crate::settings::SavedSession {
+            tabs,
+            ..Default::default()
+        };
+        let sessions = [Backup {
+            id: "17-4".to_owned(),
+            at: NOW - 86_400,
+            saved: SavedWindows {
+                windows: vec![
+                    window(vec![
+                        tab("https://a.test/?x=\"1", "A <b>"),
+                        tab("about:newtab", ""),
+                    ]),
+                    window(vec![tab("https://b.test/", "Bees")]),
+                ],
+                running: false,
+            },
+        }];
+        let html = |q: &str| {
+            let mut icons = Icons::default();
+            history_body(&[], &sessions, q, NOW, 0, &mut IconSheet::new(&mut icons))
+        };
+        let all = html("");
+        assert!(all.contains("Yesterday, 3:30 PM") && all.contains("2 tabs in 2 windows"));
+        assert!(all.contains("A &lt;b&gt;") && !all.contains("newtab"));
+        let actions: Vec<_> = all
+            .split("href=\"about:history?session=")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap().replace("&amp;", "&"))
+            .map(|s| parse_action(&u(&format!("about:history?session={s}"))))
+            .collect();
+        let open = |window| {
+            let id = "17-4".to_owned();
+            Some(ListAction::RestoreSession { id, window })
+        };
+        assert_eq!(actions, [open(None), open(Some(0)), open(Some(1))]);
+        // A search shows the matching tabs only.
+        let bees = html("bee");
+        assert!(bees.contains("Window 2") && !bees.contains("Window 1"));
+        assert!(!html("wasps").contains("Earlier sessions"));
+    }
+
+    #[test]
     fn action_urls() {
         assert_eq!(parse_action(&u("about:history")), None);
         assert_eq!(parse_action(&u("about:history?q=rust")), None);
@@ -549,6 +697,7 @@ mod tests {
                 h.add_visit(&u("https://a.test/?x=1&y=<2>"), "A & B");
                 h.entries().to_vec()
             },
+            &[],
             "",
             NOW,
             0,

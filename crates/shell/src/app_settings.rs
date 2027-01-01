@@ -132,10 +132,7 @@ pub(super) fn clear_browsing_data(
     downloads: &mut Downloads,
     incognito: bool,
 ) {
-    let from = match u64::from(what.hours) {
-        0 => 0,
-        hours => crate::autofill::now_secs().saturating_sub(hours * 3600),
-    };
+    let from = what.since();
     if what.cookies {
         if from == 0 {
             fetcher.clear_cookies();
@@ -359,8 +356,7 @@ impl App {
                     self.incognito,
                 );
                 if what.history {
-                    self.tabs.forget_closed();
-                    self.closed_windows.borrow_mut().clear();
+                    self.forget_sessions(what.since());
                     self.sweep_icons();
                 }
                 if what.cookies {

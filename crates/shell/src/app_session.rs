@@ -7,6 +7,7 @@ use lumen_common::a11y::Role;
 use std::time::Instant;
 
 use lumen_common::display::DisplayList;
+use lumen_common::msg::TabId;
 use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Point, Rect, Url};
 use winit::event::{ElementState, MouseButton};
@@ -18,7 +19,6 @@ use crate::chrome;
 use crate::discard::Live;
 use crate::permissions::PromptHit;
 use crate::settings::{SavedSession, SavedStorage, SavedTab, SavedWindows, Startup};
-use crate::tabs::Tab;
 
 /// "Restore pages?" in the window that starts after a crash.
 #[derive(Debug, Default)]
@@ -73,7 +73,11 @@ impl App {
                 if tabs.is_empty() {
                     return false;
                 }
-                self.open_session(SavedSession { tabs, active: 0 }, storages, now);
+                let session = SavedSession {
+                    tabs,
+                    ..SavedSession::default()
+                };
+                self.open_session(session, storages, now);
                 true
             }
             // (What brought it down could do so again.)
@@ -85,10 +89,7 @@ impl App {
     /// Look at what was open the last time, before anything is written over
     /// it.
     pub(super) fn read_last_session(&mut self) {
-        let Some(path) = SavedSession::default_path() else {
-            return;
-        };
-        let last = SavedWindows::load(&path);
+        let last = self.sessions.borrow_mut().begin();
         if last.running && last.worth_restoring() {
             if automation_enabled() {
                 eprintln!("lumen-restore: offered {}", last.windows.len());
@@ -145,10 +146,7 @@ impl App {
 
     /// The tabs open here, as they are written down.
     pub(super) fn saved_session(&self) -> SavedSession {
-        SavedSession {
-            tabs: self.tabs.tabs().iter().map(Tab::saved).collect(),
-            active: self.tabs.active_index(),
-        }
+        self.tabs.saved()
     }
 
     /// The offer was answered: open what was open, or leave it.
@@ -162,15 +160,77 @@ impl App {
             return;
         }
         // The new-tab page it is offered on makes room.
-        let blank = match self.tabs.tabs() {
-            [only] if only.is_untouched() => Some(only.id()),
-            _ => None,
-        };
+        let blank = self.only_blank();
         if self.open_windows(last.windows, Vec::new(), Instant::now())
             && let Some(blank) = blank
         {
-            self.tabs.discard_blank(blank, Instant::now());
-            self.omnibox.blur();
+            self.make_room(blank);
+        }
+    }
+
+    /// The new-tab page that is all there is in this window.
+    fn only_blank(&self) -> Option<TabId> {
+        match self.tabs.tabs() {
+            [only] if only.is_untouched() => Some(only.id()),
+            _ => None,
+        }
+    }
+
+    fn make_room(&mut self, blank: TabId) {
+        self.tabs.discard_blank(blank, Instant::now());
+        self.omnibox.blur();
+    }
+
+    /// Open an earlier session again, each of its windows as one (or only its
+    /// window number `only`). Their tabs sleep until they are used.
+    pub(super) fn restore_backup(&mut self, id: &str, only: Option<usize>) {
+        if self.incognito {
+            return;
+        }
+        let backups = self.sessions.borrow().list();
+        let Some(backup) = backups.into_iter().find(|b| b.id == id) else {
+            self.show_message("That session is no longer there");
+            return;
+        };
+        let mut windows = backup.saved.windows;
+        if let Some(n) = only {
+            windows = windows.into_iter().skip(n).take(1).collect();
+        }
+        if automation_enabled() {
+            let tabs: usize = windows.iter().map(|w| w.tabs.len()).sum();
+            eprintln!("lumen-restore: {} windows {tabs} tabs", windows.len());
+        }
+        if let Some(blank) = self.only_blank() {
+            if self.open_windows(windows, Vec::new(), Instant::now()) {
+                self.make_room(blank);
+            }
+        } else {
+            let storages = Vec::new;
+            self.requests
+                .extend(windows.into_iter().map(|session| WindowRequest::Restore {
+                    session,
+                    storages: storages(),
+                }));
+        }
+        self.request_redraw();
+    }
+
+    /// The history since `from` (Unix seconds) was cleared: no tab, window or
+    /// session of then comes back.
+    pub(super) fn forget_sessions(&mut self, from: u64) {
+        self.closed_cleared = true;
+        self.forget_closed();
+        if !self.incognito {
+            self.closed_windows.borrow_mut().clear();
+            self.sessions.borrow_mut().forget(from);
+        }
+    }
+
+    pub(super) fn forget_closed(&mut self) {
+        self.tabs.forget_closed();
+        // (What a crash left is a session before this one.)
+        if self.restore.offer.take().is_some() {
+            self.request_redraw();
         }
     }
 

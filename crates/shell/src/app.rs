@@ -48,7 +48,7 @@ use crate::files::{self, FileChooser, OsDrop};
 use crate::find::{FindBar, FindHit, FindInput, FindLayout};
 use crate::frame::{self, CaptionState};
 use crate::internal::{self, Applied, BOOKMARKS_URL, ImportRequest, Pages, SETTINGS_URL};
-use crate::keys::{self, Action, FindKey, KeyContext, PendingShortcut, Route, ToolsKey};
+use crate::keys::{self, Action, FindKey, GroupKey, KeyContext, PendingShortcut, Route, ToolsKey};
 use crate::listing::{self, DOWNLOADS_URL, DownloadRow, HISTORY_URL, ListAction};
 use crate::omnibox::{self, Edit, NEW_TAB_URL, Omnibox};
 use crate::popup::{PopupGeometry, PopupInput};
@@ -57,7 +57,7 @@ use crate::settings::Settings;
 use crate::start::Options;
 use crate::suggest;
 use crate::sys;
-use crate::tabs::{OpenMode, Tab, TabManager};
+use crate::tabs::{GroupId, OpenMode, Tab, TabManager};
 use crate::theme::{self as themes, Theme as ChromeTheme};
 use crate::zoom::{ZoomMap, ZoomStep};
 
@@ -76,6 +76,8 @@ mod app_a11y;
 mod app_frame;
 #[path = "app_full.rs"]
 mod app_full;
+#[path = "app_groups.rs"]
+mod app_groups;
 #[path = "app_menus.rs"]
 mod app_menus;
 #[path = "app_permissions.rs"]
@@ -84,6 +86,8 @@ mod app_permissions;
 mod app_picker;
 #[path = "app_print.rs"]
 mod app_print;
+#[path = "app_search.rs"]
+mod app_search;
 #[path = "app_session.rs"]
 mod app_session;
 #[path = "app_settings.rs"]
@@ -317,6 +321,8 @@ struct App {
     /// The user cleared the sites' data: every window of the profile forgets
     /// its tabs' `sessionStorage`.
     sessions_cleared: bool,
+    /// ... or the history: no window brings back what was closed.
+    closed_cleared: bool,
     /// A left press on a tab: dragging it reorders the strip, dropping it
     /// away from the strip moves it to a new window.
     tab_drag: Option<TabDrag>,
@@ -413,6 +419,8 @@ struct App {
     zoom_map: Rc<RefCell<ZoomMap>>,
     /// See [`app_windows::Common::closed_windows`].
     closed_windows: Rc<RefCell<Vec<crate::tabs::ClosedWindow>>>,
+    /// See [`app_windows::Common::sessions`].
+    sessions: Rc<RefCell<crate::backups::Sessions>>,
     /// The zoom bubble is shown until this time (extended while hovered).
     zoom_bubble: Option<Instant>,
     /// A message in the place of the status bubble, until then.
@@ -512,6 +520,14 @@ struct App {
     os_drop: OsDrop,
     /// The developer tools beside the page.
     tools: app_tools::ToolsUi,
+    /// The open tab search.
+    search: Option<Box<crate::tab_search::Search>>,
+    /// What of the tab strip has the keyboard.
+    strip_focus: Option<app_groups::StripItem>,
+    /// The card with the name and color of a group.
+    group_card: Option<Box<crate::group_card::Card>>,
+    /// What the other windows have open, while the omnibox is edited.
+    elsewhere: Vec<app_search::Elsewhere>,
 }
 
 impl App {
@@ -545,6 +561,7 @@ impl App {
                 offers: 0,
                 small,
                 pinned: 0,
+                groups: &[],
             },
         )
         .height;
@@ -566,9 +583,12 @@ impl App {
         }
         let pages = Arc::clone(&profile.pages);
         let incognito = profile.incognito;
+        let sessions = Rc::clone(&common.sessions);
         tabs.set_history_sink(Box::new(move |history, page| {
             if page.path() == "history" {
-                pages.set_history(history.entries());
+                // (Incognito windows show what they have themselves.)
+                let sessions = (!incognito).then(|| sessions.borrow().list());
+                pages.set_history(history.entries(), sessions.unwrap_or_default());
             } else if !incognito {
                 pages.set_top_sites(suggest::top_sites(history.entries(), now_secs()));
             }
@@ -587,6 +607,7 @@ impl App {
             init: Some(init),
             requests: Vec::new(),
             sessions_cleared: false,
+            closed_cleared: false,
             tab_drag: None,
             bookmarks_changed: false,
             gfx: None,
@@ -638,6 +659,7 @@ impl App {
             find_pressed: None,
             zoom_map: Rc::clone(&profile.zoom_map),
             closed_windows: Rc::clone(&common.closed_windows),
+            sessions: Rc::clone(&common.sessions),
             zoom_bubble: None,
             message: None,
             zoom_reset_hover: false,
@@ -684,6 +706,10 @@ impl App {
             printing: Printing::default(),
             os_drop: OsDrop::default(),
             tools: app_tools::ToolsUi::default(),
+            search: None,
+            strip_focus: None,
+            group_card: None,
+            elsewhere: Vec::new(),
         }
     }
 
@@ -838,16 +864,7 @@ impl App {
 
     /// Ctrl+Shift+PageUp/PageDown: move the active tab one place.
     fn move_active_tab(&mut self, right: bool) {
-        let from = self.tabs.active_index();
-        let to = if right {
-            from + 1
-        } else {
-            match from.checked_sub(1) {
-                Some(to) => to,
-                None => return,
-            }
-        };
-        if self.tabs.move_tab(from, to) {
+        if self.tabs.step_tab(self.tabs.active_index(), right) {
             self.request_redraw();
         }
     }
@@ -937,6 +954,7 @@ impl App {
             }
             ListAction::ClearHistory => {
                 self.tabs.history_mut().clear();
+                self.forget_sessions(0);
                 self.sweep_icons();
                 Some(listing::history_url(""))
             }
@@ -952,6 +970,10 @@ impl App {
                 self.pages.edit_bookmark(&url, &title, &to);
                 self.bookmarks_edited(tab);
                 Some(listing::bookmarks_url(&q))
+            }
+            ListAction::RestoreSession { id, window } => {
+                self.restore_backup(&id, window);
+                None
             }
             ListAction::Download(id, action) => {
                 self.download_action(id, action);
@@ -1225,6 +1247,7 @@ impl App {
 
     fn layout(&self) -> ChromeLayout {
         let w = self.gfx.as_ref().map_or(0, |g| g.size.0);
+        let groups = self.group_places();
         let options = LayoutOptions {
             bookmarks_bar: self
                 .settings
@@ -1238,6 +1261,7 @@ impl App {
                 + usize::from(self.shown_address().is_some()),
             small: self.small,
             pinned: self.tabs.pins(),
+            groups: &groups,
         };
         if self.page_full() {
             return ChromeLayout::none((w as f64 / self.scale) as f32);
@@ -1325,11 +1349,13 @@ impl App {
     fn cycle_tab(&mut self, forward: bool) {
         let n = self.tabs.tabs().len();
         let cur = self.tabs.active_index();
-        self.activate(if forward {
-            (cur + 1) % n
-        } else {
-            (cur + n - 1) % n
-        });
+        // (Not to those that are folded away.)
+        let next = (1..n)
+            .map(|by| (cur + if forward { by } else { n - by }) % n)
+            .find(|&i| !self.tabs.is_folded(i));
+        if let Some(next) = next {
+            self.activate(next);
+        }
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -1636,6 +1662,9 @@ impl App {
             Some(WindowInit::Adopt(tab) | WindowInit::Small(tab)) => {
                 self.tabs.adopt_tab(*tab, None, now);
             }
+            Some(WindowInit::AdoptGroup(moving)) => {
+                self.tabs.adopt_group(*moving, None, now);
+            }
             Some(WindowInit::Link {
                 url,
                 initiator,
@@ -1662,21 +1691,15 @@ impl App {
         {
             return false;
         }
-        let mut index = drag.index;
+        let mut what = drag.what;
         if p.y > -TAB_DETACH && p.y < chrome::TAB_STRIP_H + TAB_DETACH {
-            let layout = self.layout();
-            let target = layout
-                .tabs
-                .iter()
-                .position(|r| p.x < r.max_x())
-                .unwrap_or(layout.tabs.len().saturating_sub(1));
-            if self.tabs.move_tab(index, target) {
-                index = target;
-                self.request_redraw();
+            match &mut what {
+                Dragged::Tab(index) => *index = self.drag_tab_along(*index, p),
+                Dragged::Group(id, grip) => self.drag_group_along(*id, p.x - *grip),
             }
         }
         self.tab_drag = Some(TabDrag {
-            index,
+            what,
             dragging: true,
             ..drag
         });
@@ -1688,7 +1711,7 @@ impl App {
         true
     }
 
-    /// A dragged tab released at `p`: near the strip it stays where the drag
+    /// A dragged tab or group released at `p`: near the strip it stays where the drag
     /// put it; dropped on the strip of another window it goes there; anywhere
     /// else it moves into a new window, unless it is the window's only tab.
     fn drop_tab(&mut self, drag: TabDrag, p: Point) {
@@ -1709,13 +1732,23 @@ impl App {
                 origin.y + (f64::from(p.y - dy) * s) as i32,
             ))
         };
-        self.requests.push(WindowRequest::DropTab {
-            index: drag.index,
-            stays: near,
-            // (Over this window's page there may be another one behind it.)
-            on: desktop(0.0, 0.0).filter(|_| !window.contains(p)),
-            // The new window's tab strip lands under the pointer.
-            at: desktop(48.0, 16.0),
+        // (Over this window's page there may be another one behind it.)
+        let on = desktop(0.0, 0.0).filter(|_| !window.contains(p));
+        // The new window's tab strip lands under the pointer.
+        let at = desktop(48.0, 16.0);
+        self.requests.push(match drag.what {
+            Dragged::Tab(index) => WindowRequest::DropTab {
+                index,
+                stays: near,
+                on,
+                at,
+            },
+            Dragged::Group(group, _) => WindowRequest::DropGroup {
+                group,
+                stays: near,
+                on,
+                at,
+            },
         });
         self.request_redraw();
     }
@@ -1743,7 +1776,8 @@ impl App {
         inside.then(|| {
             let layout = self.layout();
             let middle = |r: &Rect| r.x + r.width / 2.0;
-            let after = layout.tabs.iter().position(|r| p.x < middle(r));
+            let shown = |r: &Rect| r.width > 0.0 && p.x < middle(r);
+            let after = layout.tabs.iter().position(shown);
             after.unwrap_or(layout.tabs.len())
         })
     }
@@ -1776,6 +1810,17 @@ impl App {
                     bar.field_mut().move_to(offset, true);
                 }
                 self.request_page_redraw();
+            }
+            return;
+        }
+        if self.search_pointer(p) || self.card_pointer(p) {
+            if self.pointer_in_page {
+                self.pointer_in_page = false;
+                self.tabs.send_input(InputEvent::MouseLeave);
+            }
+            if self.hover != Hit::None {
+                self.hover = Hit::None;
+                self.request_redraw();
             }
             return;
         }
@@ -2095,6 +2140,14 @@ impl App {
                     self.menu_key(key);
                     return;
                 }
+                if self.strip_has_keys() {
+                    let text = match key {
+                        msg::Key::Character(c) => Some(c.to_string()),
+                        _ => None,
+                    };
+                    self.strip_takes(key, modifiers, text.as_deref());
+                    return;
+                }
                 if self.picker_key(&key, modifiers) {
                     return;
                 }
@@ -2148,6 +2201,9 @@ impl App {
                 self.tabs.send_input(InputEvent::KeyUp(event));
             }
             Command::Text(text) => {
+                if self.search_text(&text) || self.card_text(&text) {
+                    return;
+                }
                 if self.omnibox.is_focused() {
                     self.omnibox.insert(&text, Some(&self.tabs.history()));
                     self.update_suggestions();
@@ -2935,6 +2991,8 @@ impl App {
 
     fn on_mouse_button(&mut self, state: ElementState, button: winit::event::MouseButton) {
         if self.menu_button(state, button)
+            || self.search_button(state, button)
+            || self.card_button(state, button)
             || self.restore_button(state, button)
             || self.prompt_button(state, button)
             || self.autofill_button(state, button)
@@ -2998,7 +3056,15 @@ impl App {
                     Hit::Tab(i) => {
                         self.activate(i);
                         self.tab_drag = Some(TabDrag {
-                            index: i,
+                            what: Dragged::Tab(i),
+                            start: p,
+                            dragging: false,
+                        });
+                    }
+                    Hit::Group(i) => {
+                        let grip = p.x - layout.groups[i].slot.x;
+                        self.tab_drag = self.group_at(i).map(|id| TabDrag {
+                            what: Dragged::Group(id, grip),
                             start: p,
                             dragging: false,
                         });
@@ -3021,11 +3087,13 @@ impl App {
                     }
                     _ => {}
                 }
+                self.leave_strip();
                 if hit != Hit::Omnibox && self.omnibox.is_focused() {
                     self.omnibox.blur();
                     self.request_redraw();
                 }
             } else {
+                self.leave_strip();
                 if self.omnibox.is_focused() {
                     self.omnibox.blur();
                     self.request_redraw();
@@ -3076,11 +3144,17 @@ impl App {
                 return;
             }
             match (button, hit) {
+                (MouseButton::Left, Hit::Group(i)) => {
+                    if let Some(id) = self.group_at(i) {
+                        self.toggle_fold(id);
+                    }
+                }
                 (MouseButton::Left, Hit::CloseTab(i))
                 | (MouseButton::Middle, Hit::Tab(i) | Hit::CloseTab(i)) => {
                     self.close_tab(i);
                 }
                 (MouseButton::Left, Hit::NewTab) => self.new_tab(),
+                (MouseButton::Left, Hit::SearchTabs) => self.toggle_search(),
                 (MouseButton::Left, Hit::Back) => {
                     self.tabs.back();
                     self.request_redraw();
@@ -3234,6 +3308,9 @@ impl App {
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         self.close_context_menu();
+        if self.search_wheel(delta) {
+            return;
+        }
         if self.pointer.is_some_and(|p| p.y < chrome::TAB_STRIP_H) {
             // More tabs than fit: the wheel moves the strip.
             let by = match delta {
@@ -3364,6 +3441,7 @@ impl App {
             && !self.omnibox.is_focused()
             && !self.find_focused()
             && !self.bubble_field_focused()
+            && !self.strip_has_keys()
             && !self.tools_focused();
         self.tabs.set_page_focus(focused);
     }
@@ -3418,9 +3496,10 @@ impl App {
     fn key_context(&self) -> KeyContext {
         KeyContext {
             omnibox_focused: self.omnibox.is_focused(),
-            dialog_shown: self.tabs.dialog().is_some(),
+            dialog_shown: self.tabs.dialog().is_some() && !self.strip_has_keys(),
             popup_shown: self.tabs.popup().is_some()
                 || self.context_menu.is_some()
+                || self.strip_has_keys()
                 || self.picker_of_share()
                 || self.preview_shown(),
             loading: self.tabs.active().is_some_and(|t| t.is_loading()),
@@ -3518,7 +3597,10 @@ impl App {
                 if let Some(key) = keys::dom_key_or_text(&event.logical_key, text) {
                     if self.context_menu.is_some() {
                         self.menu_key(key);
-                    } else if !self.share_key(key, m.shift) && !self.preview_key(key, m, text) {
+                    } else if !self.strip_takes(key, m, text)
+                        && !self.share_key(key, m.shift)
+                        && !self.preview_key(key, m, text)
+                    {
                         self.popup_key(key, m);
                         // The page sees the release of the key that closed it.
                         if self.tabs.popup().is_none()
@@ -3563,14 +3645,38 @@ impl App {
         if self.too_small_for(&action) {
             return;
         }
+        if action != Action::SearchTabs {
+            self.close_search();
+        }
+        if action != Action::FocusTabs {
+            self.leave_strip();
+        }
+        self.close_card(false);
         match action {
             Action::NewTab => self.new_tab(),
+            Action::SearchTabs => self.toggle_search(),
+            Action::FocusTabs => self.focus_strip(),
+            Action::Group(GroupKey::New) => self.group_tab(self.tabs.active_index()),
+            Action::Group(GroupKey::NewTab) => self.new_tab_in_group(None),
+            Action::Group(GroupKey::Close) => {
+                if let Some(id) = self.tabs.active().and_then(Tab::group) {
+                    self.close_group(id);
+                }
+            }
             Action::CloseTab => self.close_tab(self.tabs.active_index()),
             Action::FocusOmnibox => self.focus_omnibox(),
             Action::Reload => self.reload(LoadKind::Reload),
             Action::HardReload => self.reload(LoadKind::HardReload),
-            Action::ActivateTab(i) => self.activate(i),
-            Action::ActivateLastTab => self.activate(self.tabs.tabs().len().saturating_sub(1)),
+            Action::ActivateTab(n) => {
+                if let Some(i) = self.tabs.shown_tab(n) {
+                    self.activate(i);
+                }
+            }
+            Action::ActivateLastTab => {
+                if let Some(i) = self.tabs.last_shown_tab() {
+                    self.activate(i);
+                }
+            }
             Action::CycleTab { forward } => self.cycle_tab(forward),
             Action::Back => {
                 self.tabs.back();
@@ -3813,7 +3919,9 @@ impl App {
                 if self.preedit.take().is_some() {
                     self.request_page_redraw();
                 }
-                if self.omnibox.is_focused() {
+                if self.search_text(&s) || self.card_text(&s) {
+                    // (It took it.)
+                } else if self.omnibox.is_focused() {
                     self.omnibox.insert(&s, Some(&self.tabs.history()));
                     self.update_suggestions();
                     self.request_redraw();
@@ -3851,6 +3959,7 @@ impl App {
             && !self.find_focused()
             && self.tabs.popup().is_none()
             && self.context_menu.is_none()
+            && !self.strip_has_keys()
             && !self.bubble_field_focused()
             && self.typed_into().text_input().is_some()
     }
@@ -3873,6 +3982,7 @@ impl App {
             && self.tabs.dialog().is_none()
             && self.tabs.popup().is_none()
             && self.context_menu.is_none()
+            && !self.strip_has_keys()
             && !self.find_focused()
             && !self.bubble_field_focused()
             && self.preedit.is_none()
@@ -3952,6 +4062,7 @@ impl App {
             && !self.omnibox.is_focused()
             && self.tabs.dialog().is_none()
             && self.tabs.popup().is_none()
+            && !self.strip_has_keys()
             && state.is_some_and(|s| !s.password);
         let Some(gfx) = &self.gfx else { return };
         if allowed != self.ime_allowed {
@@ -4022,6 +4133,7 @@ impl App {
         let (page_px_rect, tools_px) = self.areas();
         let dialog_layout = self.dialog_layout();
         let bookmarked = self.star_state();
+        let (group_views, strip_focus) = (self.group_views(), self.strip_focus_hit());
         let share_lines = self.share_lines();
         let share_lines = share_lines
             .into_iter()
@@ -4087,6 +4199,7 @@ impl App {
             });
         let zoom_bubble = zoom_bubble.or(print_bubble);
         let prompt = self.restore_overlay().or_else(|| self.prompt_overlay());
+        let search = self.search_overlay().or_else(|| self.card_overlay());
         let share = self.share_overlay().or_else(|| self.preview_overlay());
         let autofill = self.autofill_overlays();
         let window_rect = self.window_rect();
@@ -4128,6 +4241,7 @@ impl App {
             .chain(picker.iter())
             .chain(share.iter())
             .chain(preedit.iter())
+            .chain(search.iter())
             .chain(menu.iter())
             .any(|(_, r)| r.y < page_top);
         let Some(gfx) = self.gfx.as_mut() else { return };
@@ -4233,7 +4347,7 @@ impl App {
 
         // Chrome: only when it may have changed (or the buffer lost it).
         if plan == Redraw::Full {
-            let tab_icons = app_suggest::tab_icons(&self.tabs, &self.pages);
+            let tab_icons = app_suggest::tab_icons(&self.tabs, &self.pages, &layout);
             let bookmark_icons = app_suggest::bookmark_icons(&self.bar_items, &self.pages);
             let tab_titles: Vec<TabView<'_>> = self
                 .tabs
@@ -4255,6 +4369,8 @@ impl App {
                 .collect();
             let view = ChromeView {
                 tabs: tab_titles,
+                groups: group_views,
+                strip_focus,
                 active: self.tabs.active_index(),
                 can_back: active.is_some_and(|t| t.can_go_back()),
                 can_forward: active.is_some_and(|t| t.can_go_forward()),
@@ -4282,6 +4398,7 @@ impl App {
                 bookmark_icons: &bookmark_icons,
                 download_progress: self.downloads.borrow().progress(self.incognito),
                 downloads_open: self.downloads_open,
+                searching: self.search.is_some(),
                 bookmarked,
                 shares: share_lines,
             };
@@ -4403,6 +4520,7 @@ impl App {
                 .chain(picker.iter())
                 .chain(share.iter())
                 .chain(preedit.iter())
+                .chain(search.iter())
                 .chain(menu.iter())
                 .chain(dialog.iter())
                 .collect();
@@ -4776,7 +4894,9 @@ impl App {
     /// Clipboard text arrived for this window's focused field.
     fn paste_text(&mut self, text: &str) {
         let text = text.trim_end_matches(['\r', '\n']);
-        if self.omnibox.is_focused() {
+        if self.search_text(text) || self.card_text(text) {
+            // (It took it.)
+        } else if self.omnibox.is_focused() {
             self.omnibox.insert(text, None);
             self.update_suggestions();
         } else if let Some(field) = self.tabs.dialog_mut().and_then(Dialog::field_mut) {
@@ -4844,6 +4964,9 @@ impl App {
                         | self.close_suggestions()
                         | self.close_picker()
                         | self.close_list()
+                        | self.close_search()
+                        | self.close_card(false)
+                        | self.leave_strip()
                     {
                         self.request_redraw();
                     }
@@ -4980,13 +5103,21 @@ fn cursor_icon(cursor: Cursor) -> CursorIcon {
     }
 }
 
-/// A left press on tab `index` (moved along while dragging) at window
-/// point `start`; `dragging` once it moved past the threshold.
+/// A left press in the tab strip at window point `start`; `dragging` once it
+/// moved past the threshold.
 #[derive(Clone, Copy, Debug)]
 struct TabDrag {
-    index: usize,
+    what: Dragged,
     start: Point,
     dragging: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Dragged {
+    /// The tab with this index (moved along).
+    Tab(usize),
+    /// A group, held this far right of where it starts.
+    Group(GroupId, f32),
 }
 
 /// Pointer travel (CSS px) before a pressed tab starts dragging.

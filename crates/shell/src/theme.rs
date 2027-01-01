@@ -141,6 +141,10 @@ pub struct Theme {
     pub warning: Color,
     /// The dot of a tab that uses a camera or microphone.
     pub capture: Color,
+    /// Groups of tabs, in the order of `GroupColor::ALL`, and the names on
+    /// them.
+    pub groups: [Color; 8],
+    pub group_text: Color,
 
     // New-tab page (`about:newtab`, served by the shell).
     pub ntp_background: Color,
@@ -177,6 +181,27 @@ const fn c(rgb: u32) -> Color {
 
 // Palettes. Every text color reaches WCAG 4.5:1 on the backgrounds it is
 // drawn on, icons and focus rings 3:1 (checked by the tests below).
+
+const LIGHT_GROUPS: [Color; 8] = [
+    c(0x5F6368),
+    c(0x1967D2),
+    c(0xC5221F),
+    c(0xA85300),
+    c(0x137333),
+    c(0xB80672),
+    c(0x8430CE),
+    c(0x00707A),
+];
+const DARK_GROUPS: [Color; 8] = [
+    c(0xBDC1C6),
+    c(0x8AB4F8),
+    c(0xF28B82),
+    c(0xFCAD70),
+    c(0x81C995),
+    c(0xFF8BCB),
+    c(0xC58AF9),
+    c(0x78D9EC),
+];
 
 /// Light: the chrome's colors before phase 4 (Chrome-like).
 pub fn light() -> Theme {
@@ -220,6 +245,8 @@ pub fn light() -> Theme {
         status_text: c(0x3C4043),
         warning: c(0xE37400),
         capture: c(0xD93025),
+        groups: LIGHT_GROUPS,
+        group_text: c(0xFFFFFF),
         ntp_background: c(0xFFFFFF),
         ntp_text: c(0x202124),
         ntp_field: c(0xF1F3F4),
@@ -268,6 +295,8 @@ fn dark() -> Theme {
         status_text: c(0xE8EAED),
         warning: c(0xF29900),
         capture: c(0xF2645A),
+        groups: DARK_GROUPS,
+        group_text: c(0x202124),
         ntp_background: c(0x202124),
         ntp_text: c(0xE8EAED),
         ntp_field: c(0x303134),
@@ -338,6 +367,8 @@ fn ocean() -> Theme {
         status_text: c(0x1E3F5C),
         warning: c(0xD96C00),
         capture: c(0xD93025),
+        groups: LIGHT_GROUPS,
+        group_text: c(0xFFFFFF),
         ntp_background: c(0xEEF5FC),
         ntp_text: c(0x0E2233),
         ntp_field: c(0xFFFFFF),
@@ -386,6 +417,8 @@ fn forest() -> Theme {
         status_text: c(0xE3F1E8),
         warning: c(0xF0A030),
         capture: c(0xF2645A),
+        groups: DARK_GROUPS,
+        group_text: c(0x202124),
         ntp_background: c(0x15241C),
         ntp_text: c(0xE3F1E8),
         ntp_field: c(0x22352B),
@@ -434,6 +467,8 @@ fn rose() -> Theme {
         status_text: c(0x5A1F2E),
         warning: c(0xC25E00),
         capture: c(0xD93025),
+        groups: LIGHT_GROUPS,
+        group_text: c(0xFFFFFF),
         ntp_background: c(0xFFF5F7),
         ntp_text: c(0x3A1420),
         ntp_field: c(0xFFFFFF),
@@ -482,6 +517,8 @@ fn midnight() -> Theme {
         status_text: c(0xECE8FA),
         warning: c(0xF2A23C),
         capture: c(0xF2645A),
+        groups: DARK_GROUPS,
+        group_text: c(0x202124),
         ntp_background: c(0x151226),
         ntp_text: c(0xECE8FA),
         ntp_field: c(0x241F3A),
@@ -550,11 +587,13 @@ impl Theme {
             status_text,
             warning,
             capture,
+            groups,
+            group_text,
             ntp_background,
             ntp_text,
             ntp_field,
         } = *self;
-        vec![
+        let mut all = vec![
             frame,
             frame_inactive,
             tab_active,
@@ -592,10 +631,13 @@ impl Theme {
             status_text,
             warning,
             capture,
+            group_text,
             ntp_background,
             ntp_text,
             ntp_field,
-        ]
+        ];
+        all.extend(groups);
+        all
     }
 }
 
@@ -823,6 +865,15 @@ mod tests {
             for (name, fg, bg, min) in pairs {
                 let ratio = contrast(fg(&theme), bg(&theme));
                 assert!(ratio >= *min, "{:?} {name}: {ratio:.2} < {min}", theme.id);
+            }
+            for (i, group) in theme.groups.into_iter().enumerate() {
+                let name = contrast(theme.group_text, group);
+                assert!(name >= 4.5, "{:?} name on group {i}: {name:.2}", theme.id);
+                // (Its line below the tabs, and its chip.)
+                for strip in [theme.frame, theme.frame_inactive, theme.tab_active] {
+                    let line = contrast(group, strip);
+                    assert!(line >= 3.0, "{:?} group {i}: {line:.2}", theme.id);
+                }
             }
         }
     }

@@ -12,11 +12,12 @@ use lumen_common::{Point, Rect, Url};
 use winit::event::MouseButton;
 
 use super::App;
+use super::app_windows::WindowRequest;
 use crate::autofill::now_secs;
-use crate::chrome::{self, BarItem};
+use crate::chrome::{self, BarItem, ChromeLayout};
 use crate::icons::Known;
 use crate::internal::Pages;
-use crate::omnibox::{self, Omnibox};
+use crate::omnibox::{self, NEW_TAB_URL, Omnibox};
 use crate::suggest::{List, OpenTab, Part, Query, Source, rows};
 use crate::tabs::{OpenMode, TabManager};
 
@@ -50,12 +51,18 @@ impl App {
             .tabs()
             .iter()
             .enumerate()
-            .filter(|(i, t)| *i != active && t.url().scheme() != "about")
-            .map(|(_, t)| OpenTab {
-                id: t.id(),
-                title: t.display_title(),
-                url: t.url(),
+            .filter(|(i, _)| *i != active)
+            .map(|(_, t)| (t.id(), t.display_title(), t.url()))
+            .chain(
+                self.elsewhere
+                    .iter()
+                    .map(|t| (t.id, t.title.as_str(), &t.url)),
+            )
+            // (Of the browser's own pages those whose address is typed.)
+            .filter(|(.., url)| {
+                url.scheme() != "about" || (**url == target && url.as_str() != NEW_TAB_URL)
             })
+            .map(|(id, title, url)| OpenTab { id, title, url })
             .collect();
         let mut found = {
             let history = self.tabs.history();
@@ -170,8 +177,9 @@ impl App {
         self.omnibox.blur();
         match row.source {
             Source::Tab(id) if !new_tab => {
-                if let Some(i) = self.tabs.tabs().iter().position(|t| t.id() == id) {
-                    self.activate(i);
+                match self.tabs.tabs().iter().position(|t| t.id() == id) {
+                    Some(i) => self.activate(i),
+                    None => self.requests.push(WindowRequest::FocusTab(id)),
                 }
             }
             _ if new_tab => {
@@ -403,12 +411,20 @@ impl App {
     }
 }
 
-/// What each tab shows in front of its title.
-pub(super) fn tab_icons(tabs: &TabManager, pages: &Pages) -> Vec<Option<ImageRef>> {
+/// What each tab that is in sight shows in front of its title.
+pub(super) fn tab_icons(
+    tabs: &TabManager,
+    pages: &Pages,
+    layout: &ChromeLayout,
+) -> Vec<Option<ImageRef>> {
     let mut icons = pages.icons();
+    let strip = layout.strip;
+    let shown = |r: &Rect| r.width > 0.0 && r.max_x() > strip.x && r.x < strip.max_x();
     tabs.tabs()
         .iter()
-        .map(|t| match t.icon() {
+        .zip(&layout.tabs)
+        .map(|(t, rect)| match t.icon() {
+            _ if !shown(rect) => None,
             Some(icon) => icon.clone(),
             None => icons.of_page(t.url()),
         })

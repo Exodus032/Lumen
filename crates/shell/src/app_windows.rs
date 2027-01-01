@@ -50,6 +50,7 @@ use super::{
 };
 use crate::ShellDeps;
 use crate::automation::Command;
+use crate::backups::Sessions;
 use crate::downloads::{DownloadEvent, Downloads};
 use crate::frame::FrameEvent;
 use crate::history::GlobalHistory;
@@ -57,7 +58,7 @@ use crate::internal::Pages;
 use crate::picture::{PictureWindow, Wish};
 use crate::settings::{SavedSession, SavedStorage, SavedWindows, Settings, Startup};
 use crate::sys;
-use crate::tabs::{ClosedWindow, Deliver, OpenMode, SharedHistory, Tab};
+use crate::tabs::{ClosedWindow, Deliver, GroupId, Moving, OpenMode, SharedHistory, Tab};
 use crate::zoom::ZoomMap;
 
 /// Have what the user writes looked over, or not.
@@ -105,6 +106,8 @@ pub(super) struct Common {
     pub shares: Rc<RefCell<app_share::Shares>>,
     /// The last windows closed (never incognito ones).
     pub closed_windows: Rc<RefCell<Vec<ClosedWindow>>>,
+    /// What is open and was open before, on disk.
+    pub sessions: Rc<RefCell<Sessions>>,
     /// The normal profile's engine services, the template of the
     /// incognito profile's.
     services: EngineServices,
@@ -186,6 +189,8 @@ pub(super) enum WindowInit {
     NewTab,
     /// A tab dragged out of another window (engine and history kept).
     Adopt(Box<Tab>),
+    /// The same for a group of tabs.
+    AdoptGroup(Box<Moving>),
     /// The page of a small window (`app_small`).
     Small(Box<Tab>),
     /// Tabs of the last time.
@@ -206,7 +211,9 @@ pub(super) enum WindowInit {
 /// A window operation a window asks the [`Browser`] for.
 pub(super) enum WindowRequest {
     /// Ctrl+N / Ctrl+Shift+N.
-    Open { incognito: bool },
+    Open {
+        incognito: bool,
+    },
     /// A new window for a link of a page here.
     Link {
         url: Url,
@@ -236,10 +243,23 @@ pub(super) enum WindowRequest {
         on: Option<(i32, i32)>,
         at: Option<(i32, i32)>,
     },
+    /// The same for a whole group of tabs.
+    DropGroup {
+        group: GroupId,
+        stays: bool,
+        on: Option<(i32, i32)>,
+        at: Option<(i32, i32)>,
+    },
     /// A small window a page opened.
-    Small { tab: Box<Tab>, shape: PopupShape },
+    Small {
+        tab: Box<Tab>,
+        shape: PopupShape,
+    },
     /// A tab for an ordinary window.
     Tab(Box<Tab>),
+    /// Go to a tab of another window, or close it there.
+    FocusTab(TabId),
+    CloseTab(TabId),
 }
 
 /// Every browser window, and the profiles behind them.
@@ -559,6 +579,7 @@ impl Browser {
             )),
             shares: Rc::default(),
             closed_windows: Rc::default(),
+            sessions: Rc::new(RefCell::new(Sessions::at(SavedSession::default_path()))),
             services: deps.services,
         };
         let autofill = Arc::new(crate::autofill::Stores {
@@ -823,9 +844,6 @@ impl Browser {
     /// end their `sessionStorage` is kept for [`Self::exiting`] if the next
     /// start wants it.
     fn save_session(&mut self, windows: &[App], running: bool) {
-        let Some(path) = SavedSession::default_path() else {
-            return;
-        };
         let normal = || windows.iter().filter(|w| !w.incognito && !w.small);
         let saved = SavedWindows {
             windows: normal().map(App::saved_session).collect(),
@@ -836,7 +854,7 @@ impl Browser {
         if saved.windows.is_empty() || self.saved.as_ref() == Some(&saved) {
             return;
         }
-        if let Err(e) = saved.save(&path) {
+        if let Err(e) = self.common.sessions.borrow_mut().save(&saved) {
             eprintln!("lumen: session: {e}");
         } else if !running && self.settings.startup == Startup::Continue {
             let storages = normal().flat_map(|w| w.tabs.session_storages());
@@ -917,6 +935,7 @@ impl Browser {
         let requests = std::mem::take(&mut app.requests);
         let bookmarks = std::mem::take(&mut app.bookmarks_changed);
         let sessions_cleared = std::mem::take(&mut app.sessions_cleared);
+        let closed_cleared = std::mem::take(&mut app.closed_cleared);
         let settings = (app.settings != self.settings).then(|| app.settings.clone());
         let incognito = app.incognito;
         if let Some(settings) = settings {
@@ -940,7 +959,13 @@ impl Browser {
                 w.tabs.clear_session_storage();
             }
         }
-        let (mut close, mut emptied) = (false, false);
+        if closed_cleared {
+            let same = |w: &&mut App| w.incognito == incognito;
+            for w in self.windows.iter_mut().filter(same) {
+                w.forget_closed();
+            }
+        }
+        let (mut close, mut emptied, mut close_there) = (false, false, None);
         for request in requests {
             match request {
                 WindowRequest::Open { incognito } => {
@@ -983,11 +1008,47 @@ impl Browser {
                         }
                     }
                 },
+                WindowRequest::DropGroup {
+                    group,
+                    stays,
+                    on,
+                    at,
+                } => {
+                    let to = on.and_then(|on| self.strip_at(idx, on));
+                    let tabs = &self.windows[idx].tabs;
+                    let all = tabs.group_range(group).len() == tabs.tabs().len();
+                    // (A window of its own it has already.)
+                    if to.is_none() && (stays || all) {
+                        continue;
+                    }
+                    self.windows[idx].tab_left();
+                    let now = Instant::now();
+                    let Some(moving) = self.windows[idx].tabs.take_group(group, now) else {
+                        continue;
+                    };
+                    match to {
+                        Some((to, place)) => {
+                            let w = &mut self.windows[to];
+                            w.tabs.adopt_group(moving, Some(place), now);
+                            let front = w.tabs.active().map(Tab::id);
+                            front.and_then(|tab| self.focus_tab(tab));
+                            emptied |= all;
+                        }
+                        None => {
+                            let init = WindowInit::AdoptGroup(Box::new(moving));
+                            self.open_window(event_loop, incognito, init, at);
+                        }
+                    }
+                }
                 WindowRequest::Small { tab, shape } => {
                     self.open_small(event_loop, idx, tab, shape);
                 }
                 WindowRequest::Tab(tab) => self.open_as_tab(event_loop, incognito, tab),
                 WindowRequest::Close => close = true,
+                WindowRequest::FocusTab(tab) => {
+                    let _ = self.focus_tab(tab);
+                }
+                WindowRequest::CloseTab(tab) => close_there = Some(tab),
                 WindowRequest::ShareTabs => self.offer_tabs(idx),
             }
         }
@@ -995,7 +1056,51 @@ impl Browser {
             self.remove_window(event_loop, idx);
         } else if close {
             self.close_window(event_loop, idx);
+        } else if let Some(tab) = close_there {
+            let same = |w: &App| w.incognito == incognito && w.tabs.has_tab(tab);
+            if let Some(there) = self.windows.iter().position(same) {
+                self.windows[there].close_other(tab);
+                self.after(event_loop, there);
+            }
         }
+        self.feed_searches();
+    }
+
+    /// Tell windows that search tabs what is open everywhere.
+    fn feed_searches(&mut self) {
+        for idx in 0..self.windows.len() {
+            if self.windows[idx].search.is_none() {
+                continue;
+            }
+            let incognito = self.windows[idx].incognito;
+            let mut open = Vec::new();
+            for (i, w) in self.windows.iter().enumerate() {
+                if w.incognito == incognito {
+                    w.searchable(i == idx, &mut open);
+                }
+            }
+            self.windows[idx].feed_search(open);
+        }
+    }
+
+    /// Window `idx` is about to edit its address: tell it of the tabs the
+    /// others have open.
+    fn tell_elsewhere(&mut self, idx: usize) {
+        let Some(asks) = self.windows.get_mut(idx) else {
+            return;
+        };
+        if !asks.wants_elsewhere() {
+            asks.elsewhere = Vec::new();
+            return;
+        }
+        let incognito = asks.incognito;
+        let mut tabs = Vec::new();
+        for (i, w) in self.windows.iter().enumerate() {
+            if i != idx && w.incognito == incognito {
+                w.tell_elsewhere(&mut tabs);
+            }
+        }
+        self.windows[idx].elsewhere = tabs;
     }
 }
 
@@ -1039,6 +1144,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             }
             UserEvent::Automation(cmd) => {
                 let idx = self.current;
+                self.tell_elsewhere(idx);
                 let Some(app) = self.windows.get_mut(idx) else {
                     return;
                 };
@@ -1120,6 +1226,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 let Some(idx) = self.window_index(id) else {
                     return;
                 };
+                self.tell_elsewhere(idx);
                 self.windows[idx].paste_text(&text);
                 idx
             }
@@ -1232,7 +1339,11 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.close_window(event_loop, idx);
                 return;
             }
-            WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } => self.current = idx,
+            WindowEvent::KeyboardInput { .. } => {
+                self.current = idx;
+                self.tell_elsewhere(idx);
+            }
+            WindowEvent::Focused(true) => self.current = idx,
             _ => {}
         }
         self.windows[idx].window_event(event);

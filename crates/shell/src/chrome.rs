@@ -21,10 +21,12 @@ use crate::dialog::Dialog;
 use crate::downloads::{BubbleHit, BubbleLayout, Download, DownloadAction};
 use crate::find::{FindBar, FindHit, FindLayout};
 use crate::frame::{self, CaptionButton, CaptionLayout, CaptionState};
+use crate::group_card::{Card, CardLayout, CardPart};
 use crate::menus::Connection;
 use crate::omnibox::{self, Omnibox};
 use crate::popup::{Popup, PopupGeometry, ROW_PAD, SCROLLBAR_W};
 use crate::suggest;
+use crate::tab_search::{self, Search};
 use crate::theme::Theme;
 
 pub const TAB_STRIP_H: f32 = 36.0;
@@ -41,6 +43,12 @@ const MAX_TAB_W: f32 = 240.0;
 /// Room for the first letters of the title; more tabs than fit at this width
 /// scroll.
 const MIN_TAB_W: f32 = 64.0;
+/// Below this width titles are hard to tell apart: the button that searches
+/// tabs shows.
+const NARROW_TAB_W: f32 = 120.0;
+/// Right of the tabs: the button for a new one, and that one.
+const NEW_TAB_ROOM: f32 = 44.0;
+const SEARCH_ROOM: f32 = 28.0;
 /// The icon and what is around it.
 const PINNED_TAB_W: f32 = 36.0;
 const STRIP_LEFT: f32 = 8.0;
@@ -76,7 +84,11 @@ pub enum Hit {
     None,
     Tab(usize),
     CloseTab(usize),
+    /// The label of a group of tabs ([`ChromeLayout::groups`]).
+    Group(usize),
     NewTab,
+    /// The button that searches tabs.
+    SearchTabs,
     Back,
     Forward,
     Reload,
@@ -108,11 +120,17 @@ pub struct ChromeLayout {
     pub tabs: Vec<Rect>,
     /// See [`LayoutOptions::pinned`].
     pub pinned: usize,
+    /// See [`LayoutOptions::groups`].
+    pub groups: Vec<GroupRects>,
     /// The part of the strip tabs show in, and how far they can be scrolled
     /// out of it.
     pub strip: Rect,
     pub max_tab_scroll: f32,
+    /// How far they are now.
+    pub tab_scroll: f32,
     pub new_tab: Rect,
+    /// The button that searches tabs, once they are narrow.
+    pub search: Option<Rect>,
     pub back: Rect,
     pub forward: Rect,
     pub reload: Rect,
@@ -139,6 +157,59 @@ pub struct ChromeLayout {
     /// A small window: its title is where the tabs are, and the address
     /// (`omnibox`) is all there is below.
     pub small: bool,
+}
+
+/// Groups of tabs in the strip: where their tabs are, and how wide their
+/// label's text is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupPlace {
+    pub first: usize,
+    pub count: usize,
+    pub label_w: f32,
+    /// Its tabs are not shown.
+    pub folded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupRects {
+    /// What of the strip the label takes, in front of the first tab.
+    pub slot: Rect,
+    pub label: Rect,
+    /// Where its last tab ends.
+    pub end: f32,
+}
+
+const GROUP_LABEL_H: f32 = 20.0;
+/// Left and right of the label, and of the text in it.
+const GROUP_GAP: f32 = 4.0;
+const GROUP_PAD: f32 = 8.0;
+/// A group without a name has only its color.
+const GROUP_BARE_W: f32 = 20.0;
+/// The text of the label at most.
+pub const GROUP_TEXT_MAX_W: f32 = 140.0;
+/// The line under the tabs of a group.
+const GROUP_LINE_H: f32 = 2.0;
+
+impl GroupPlace {
+    fn label_width(&self) -> f32 {
+        match self.label_w {
+            w if w > 0.0 => w.min(GROUP_TEXT_MAX_W).ceil() + 2.0 * GROUP_PAD,
+            _ => GROUP_BARE_W,
+        }
+    }
+
+    fn slot_width(&self) -> f32 {
+        self.label_width() + 2.0 * GROUP_GAP
+    }
+}
+
+/// What the label of a group says: how many tabs there are when none shows.
+pub fn group_text(name: &str, folded: Option<usize>) -> String {
+    match (name.trim(), folded) {
+        (name, None) => name.to_owned(),
+        ("", Some(n)) => n.to_string(),
+        (name, Some(n)) => format!("{name} \u{00b7} {n}"),
+    }
 }
 
 /// A line of the bar shown while a page sees the screen.
@@ -168,7 +239,7 @@ fn share_bars(width: f32, top: f32, n: usize) -> Vec<ShareBar> {
 
 /// What besides the window width and tab count shapes the chrome.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LayoutOptions {
+pub struct LayoutOptions<'a> {
     /// `Some(n)`: the bookmarks bar is shown with `n` items (P4-Themes lays
     /// it out below the toolbar and grows `height`).
     pub bookmarks_bar: Option<usize>,
@@ -186,6 +257,8 @@ pub struct LayoutOptions {
     pub small: bool,
     /// Tabs at the start that show their icon only.
     pub pinned: usize,
+    /// Groups of tabs, in the order of the strip.
+    pub groups: &'a [GroupPlace],
 }
 
 /// Width of the toolbar's "Incognito" label.
@@ -199,7 +272,7 @@ pub struct BarItem {
 }
 
 impl ChromeLayout {
-    pub fn new(width: f32, tab_count: usize, options: &LayoutOptions) -> ChromeLayout {
+    pub fn new(width: f32, tab_count: usize, options: &LayoutOptions<'_>) -> ChromeLayout {
         if options.small {
             return ChromeLayout::small(width, options);
         }
@@ -209,20 +282,48 @@ impl ChromeLayout {
         };
         let caption = CaptionLayout::new(width, TAB_STRIP_H);
         let strip_end = width - caption.reserved_width();
-        let avail = (strip_end - STRIP_LEFT - 44.0).max(0.0);
         let pinned = options.pinned.min(tab_count);
-        let pins = pinned as f32 * PINNED_TAB_W;
-        let others = (tab_count - pinned) as f32;
+        let hidden = options.groups.iter().filter(|g| g.folded);
+        let hidden: usize = hidden.map(|g| g.count).sum();
+        let labels: f32 = options.groups.iter().map(GroupPlace::slot_width).sum();
+        // (All but the other tabs.)
+        let pins = pinned as f32 * PINNED_TAB_W + labels;
+        let others = (tab_count - pinned).saturating_sub(hidden) as f32;
+        let mut avail = (strip_end - STRIP_LEFT - NEW_TAB_ROOM).max(0.0);
+        let searches = (avail - pins) / others.max(1.0) < NARROW_TAB_W;
+        if searches {
+            avail = (avail - SEARCH_ROOM).max(0.0);
+        }
         let tab_w = ((avail - pins) / others.max(1.0)).clamp(MIN_TAB_W, MAX_TAB_W);
         let all = pins + others * tab_w;
         let max_tab_scroll = (all - avail).max(0.0);
-        let left = STRIP_LEFT - options.tab_scroll.clamp(0.0, max_tab_scroll);
-        let tabs = (0..tab_count)
-            .map(|i| match i.checked_sub(pinned) {
-                None => Rect::new(left + i as f32 * PINNED_TAB_W, 6.0, PINNED_TAB_W, 30.0),
-                Some(n) => Rect::new(left + pins + n as f32 * tab_w, 6.0, tab_w, 30.0),
-            })
-            .collect();
+        let tab_scroll = options.tab_scroll.clamp(0.0, max_tab_scroll);
+        let mut x = STRIP_LEFT - tab_scroll;
+        let mut tabs = Vec::with_capacity(tab_count);
+        let mut groups: Vec<GroupRects> = Vec::with_capacity(options.groups.len());
+        let mut next = options.groups.iter().peekable();
+        let mut folded = 0..0;
+        for i in 0..tab_count {
+            if let Some(g) = next.next_if(|g| g.first == i) {
+                let slot = Rect::new(x, 6.0, g.slot_width(), 30.0);
+                let y = slot.y + (slot.height - GROUP_LABEL_H) / 2.0;
+                let label = Rect::new(x + GROUP_GAP, y, g.label_width(), GROUP_LABEL_H);
+                x = slot.max_x();
+                let shown = if g.folded { 0 } else { g.count };
+                let end = x + shown as f32 * tab_w;
+                groups.push(GroupRects { slot, label, end });
+                if g.folded {
+                    folded = i..i + g.count;
+                }
+            }
+            let w = match i {
+                i if i < pinned => PINNED_TAB_W,
+                i if folded.contains(&i) => 0.0,
+                _ => tab_w,
+            };
+            tabs.push(Rect::new(x, 6.0, w, 30.0));
+            x += w;
+        }
         let new_tab_x = STRIP_LEFT + all.min(avail) + 6.0;
         let y = TAB_STRIP_H + 6.0;
         let omnibox_x = 112.0;
@@ -239,9 +340,12 @@ impl ChromeLayout {
             width,
             tabs,
             pinned,
+            groups,
+            tab_scroll,
             strip: Rect::new(STRIP_LEFT, 0.0, avail, TAB_STRIP_H),
             max_tab_scroll,
             new_tab: Rect::new(new_tab_x, 9.0, 24.0, 24.0),
+            search: searches.then(|| Rect::new(new_tab_x + SEARCH_ROOM, 9.0, 24.0, 24.0)),
             back: Rect::new(8.0, y, 28.0, 28.0),
             forward: Rect::new(42.0, y, 28.0, 28.0),
             reload: Rect::new(76.0, y, 28.0, 28.0),
@@ -275,7 +379,7 @@ impl ChromeLayout {
         }
     }
 
-    fn small(width: f32, options: &LayoutOptions) -> ChromeLayout {
+    fn small(width: f32, options: &LayoutOptions<'_>) -> ChromeLayout {
         let caption = CaptionLayout::new(width, TAB_STRIP_H);
         let title = (width - caption.reserved_width() - 12.0 - 8.0).max(0.0);
         // (The icon is in line with the title.)
@@ -284,9 +388,12 @@ impl ChromeLayout {
             width,
             tabs: Vec::new(),
             pinned: 0,
+            groups: Vec::new(),
+            tab_scroll: 0.0,
             strip: Rect::new(12.0, 0.0, title, TAB_STRIP_H),
             max_tab_scroll: 0.0,
             new_tab: Rect::ZERO,
+            search: None,
             back: Rect::ZERO,
             forward: Rect::ZERO,
             reload: Rect::ZERO,
@@ -347,6 +454,11 @@ impl ChromeLayout {
                 };
             }
         }
+        if self.strip.contains(p)
+            && let Some(i) = self.groups.iter().position(|g| g.slot.contains(p))
+        {
+            return Hit::Group(i);
+        }
         let buttons = [
             (self.new_tab, Hit::NewTab),
             (self.back, Hit::Back),
@@ -359,6 +471,9 @@ impl ChromeLayout {
         ];
         if let Some((_, hit)) = buttons.into_iter().find(|(r, _)| r.contains(p)) {
             return hit;
+        }
+        if self.search.is_some_and(|r| r.contains(p)) {
+            return Hit::SearchTabs;
         }
         if self.downloads.is_some_and(|r| r.contains(p)) {
             return Hit::Downloads;
@@ -375,12 +490,18 @@ impl ChromeLayout {
     /// How far to scroll the strip so that tab `idx` is all in it, with a part
     /// of the next tab on either side.
     pub fn scroll_to_tab(&self, idx: usize) -> f32 {
-        let (Some(first), Some(tab)) = (self.tabs.first(), self.tabs.get(idx)) else {
+        let Some(tab) = self.tabs.get(idx) else {
             return 0.0;
         };
-        let now = STRIP_LEFT - first.x;
+        self.scroll_to(*tab)
+    }
+
+    /// The same for anything in the strip that is at `tab` now.
+    pub fn scroll_to(&self, tab: Rect) -> f32 {
+        let now = self.tab_scroll;
         let peek = (tab.width / 2.0).min(((self.strip.width - tab.width) / 2.0).max(0.0));
-        let (start, end) = (tab.x - first.x, tab.max_x() - first.x);
+        let from = STRIP_LEFT - now;
+        let (start, end) = (tab.x - from, tab.max_x() - from);
         now.min(start - peek)
             .max(end + peek - self.strip.width)
             .clamp(0.0, self.max_tab_scroll)
@@ -552,10 +673,23 @@ pub struct TabView<'a> {
     pub sharing: bool,
 }
 
+/// One group as the strip shows it.
+#[derive(Clone, Debug)]
+pub struct GroupView {
+    /// [`group_text`]
+    pub text: String,
+    /// Its place in `Theme::groups`.
+    pub color: usize,
+    pub folded: bool,
+}
+
 /// Everything the chrome shows.
 #[derive(Debug)]
 pub struct ChromeView<'a> {
     pub tabs: Vec<TabView<'a>>,
+    pub groups: Vec<GroupView>,
+    /// What of the strip has the keyboard: a tab or a group.
+    pub strip_focus: Option<Hit>,
     pub active: usize,
     pub can_back: bool,
     pub can_forward: bool,
@@ -578,6 +712,8 @@ pub struct ChromeView<'a> {
     pub download_progress: Option<Option<f32>>,
     /// The downloads bubble is open (the button looks pressed).
     pub downloads_open: bool,
+    /// So does the button of the open tab search.
+    pub searching: bool,
     /// The omnibox star: `Some(bookmarked)` for pages that can be
     /// bookmarked, `None` hides it.
     pub bookmarked: Option<bool>,
@@ -897,7 +1033,11 @@ fn draw_tabs(
         }
         // Separator between two inactive tabs.
         let next_active = i + 1 == view.active;
-        if !active && !next_active && i + 1 < view.tabs.len() {
+        let label_next = || {
+            let end = rect.max_x();
+            layout.groups.iter().any(|g| (g.slot.x - end).abs() < 0.5)
+        };
+        if !active && !next_active && i + 1 < view.tabs.len() && !label_next() {
             let sep = Rect::new(rect.max_x() - 0.5, rect.y + 8.0, 1.0, 16.0);
             list.push(DisplayItem::Rect {
                 rect: sep,
@@ -997,6 +1137,7 @@ fn draw_tabs(
             });
         }
     }
+    draw_groups(list, layout, view, text, fonts);
     list.push(DisplayItem::PopClip);
     if view.hover == Hit::NewTab {
         list.push(DisplayItem::Rect {
@@ -1006,6 +1147,87 @@ fn draw_tabs(
         });
     }
     push_centered(list, text, "+", &fonts.icon, layout.new_tab, theme.icon);
+    if let Some(button) = layout.search {
+        if view.hover == Hit::SearchTabs || view.searching {
+            list.push(DisplayItem::Rect {
+                rect: button,
+                color: theme.tab_hover,
+                radii: CornerRadii::uniform(12.0),
+            });
+        }
+        let c = center(button);
+        list.push(DisplayItem::Icon {
+            rect: Rect::new(c.x - 5.0, c.y - 5.0, 10.0, 10.0),
+            icon: Icon::ChevronDown,
+            color: theme.icon,
+        });
+    }
+}
+
+/// The labels of the groups and the lines under their tabs, and what of the
+/// strip has the keyboard.
+fn draw_groups(
+    list: &mut DisplayList,
+    layout: &ChromeLayout,
+    view: &ChromeView<'_>,
+    text: &dyn TextSystem,
+    fonts: &Fonts,
+) {
+    let theme = view.theme;
+    let radius = 6.0;
+    for (i, (at, group)) in layout.groups.iter().zip(&view.groups).enumerate() {
+        if at.end <= layout.strip.x || at.slot.x >= layout.strip.max_x() {
+            continue;
+        }
+        let color = theme.groups[group.color % theme.groups.len()];
+        if view.hover == Hit::Group(i) {
+            list.push(DisplayItem::Rect {
+                rect: Rect::new(
+                    at.label.x - 2.0,
+                    at.label.y - 2.0,
+                    at.label.width + 4.0,
+                    at.label.height + 4.0,
+                ),
+                color: theme.tab_hover,
+                radii: CornerRadii::uniform(radius + 2.0),
+            });
+        }
+        list.push(DisplayItem::Rect {
+            rect: at.label,
+            color,
+            radii: CornerRadii::uniform(radius),
+        });
+        if !group.text.is_empty() {
+            let room = at.label.width - 2.0 * GROUP_PAD;
+            let shaped = ellipsize(text, &group.text, &fonts.tab, room + 1.0);
+            let x = at.label.x + GROUP_PAD;
+            push_shaped(list, &shaped, &fonts.tab, x, at.label, theme.group_text);
+        }
+        if !group.folded {
+            let bottom = at.slot.max_y();
+            list.push(DisplayItem::Rect {
+                rect: Rect::new(
+                    at.label.x,
+                    bottom - GROUP_LINE_H,
+                    at.end - at.label.x,
+                    GROUP_LINE_H,
+                ),
+                color,
+                radii: CornerRadii::ZERO,
+            });
+        }
+    }
+    let focus = match view.strip_focus {
+        Some(Hit::Group(i)) => layout.groups.get(i).map(|g| {
+            let l = g.label;
+            Rect::new(l.x - 3.0, l.y - 3.0, l.width + 6.0, l.height + 6.0)
+        }),
+        Some(Hit::Tab(i)) => layout.tabs.get(i).copied(),
+        _ => None,
+    };
+    if let Some(rect) = focus {
+        push_outline(list, rect, 2.0, 8.0, theme.accent);
+    }
 }
 
 fn draw_toolbar(
@@ -2799,6 +3021,268 @@ pub fn build_omnibox_list(
     list
 }
 
+/// Draw the card of a group at `layout` (window CSS px): its name and the
+/// colors to choose from. Rasterize with `scroll = layout.rect.origin()`.
+pub fn build_group_card(
+    card: &Card,
+    layout: &CardLayout,
+    text: &dyn TextSystem,
+    theme: &Theme,
+    fonts: &Fonts,
+) -> DisplayList {
+    let rect = layout.rect;
+    let mut list = DisplayList::new(rect.size(), theme.surface);
+    push_outline(&mut list, rect, 1.0, 0.0, theme.surface_line);
+    let line = if card.on_colors {
+        theme.surface_line
+    } else {
+        theme.accent
+    };
+    push_outline(&mut list, layout.field, 1.0, 4.0, line);
+    let area = layout.text();
+    list.push(DisplayItem::PushClip {
+        rect: area,
+        radii: CornerRadii::ZERO,
+    });
+    if card.name.text().is_empty() {
+        let (font, color) = (&fonts.omnibox, theme.surface_muted);
+        push_text(
+            &mut list,
+            text,
+            "Name this group",
+            font,
+            area.x,
+            area,
+            color,
+        );
+    }
+    draw_field_text(
+        &mut list,
+        text,
+        &card.name,
+        area,
+        &fonts.omnibox,
+        !card.on_colors,
+        theme.surface_text,
+        theme,
+    );
+    list.push(DisplayItem::PopClip);
+    for (i, (dot, color)) in layout.dots.iter().zip(theme.groups).enumerate() {
+        let around = |by: f32| {
+            Rect::new(
+                dot.x - by,
+                dot.y - by,
+                dot.width + 2.0 * by,
+                dot.height + 2.0 * by,
+            )
+        };
+        if card.hover == Some(CardPart::Color(i)) {
+            list.push(DisplayItem::Rect {
+                rect: around(4.0),
+                color: theme.button_hover,
+                radii: CornerRadii::uniform(14.0),
+            });
+        }
+        if card.color as usize == i {
+            let ring = if card.on_colors {
+                theme.accent
+            } else {
+                theme.surface_muted
+            };
+            push_outline(&mut list, around(4.0), 2.0, 14.0, ring);
+        }
+        list.push(DisplayItem::Rect {
+            rect: *dot,
+            color,
+            radii: CornerRadii::uniform(10.0),
+        });
+    }
+    list
+}
+
+/// What the search says instead of a list.
+pub const NO_TABS_FOUND: &str = "No matching tabs";
+
+/// Draw the tab search at `layout` (window CSS px): the field, then the
+/// headings and the entries, each with its title over its address. Rasterize
+/// with `scroll = layout.rect.origin()`.
+pub fn build_tab_search(
+    search: &Search,
+    layout: &tab_search::Layout,
+    text: &dyn TextSystem,
+    theme: &Theme,
+    fonts: &Fonts,
+) -> DisplayList {
+    let rect = layout.rect;
+    let mut list = DisplayList::new(rect.size(), theme.surface);
+    let middle = Point::new(rect.x + 20.0, rect.y + tab_search::FIELD_H / 2.0);
+    push_magnifier(&mut list, middle, theme.surface_muted);
+    list.push(DisplayItem::PushClip {
+        rect: layout.field,
+        radii: CornerRadii::ZERO,
+    });
+    if search.field.text().is_empty() {
+        push_text(
+            &mut list,
+            text,
+            "Search tabs",
+            &fonts.omnibox,
+            layout.field.x,
+            layout.field,
+            theme.surface_muted,
+        );
+    }
+    draw_field_text(
+        &mut list,
+        text,
+        &search.field,
+        layout.field,
+        &fonts.omnibox,
+        true,
+        theme.surface_text,
+        theme,
+    );
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(rect.x, layout.list.y - 1.0, rect.width, 1.0),
+        color: theme.surface_line,
+        radii: CornerRadii::ZERO,
+    });
+    list.push(DisplayItem::PushClip {
+        rect: layout.list,
+        radii: CornerRadii::ZERO,
+    });
+    if search.rows.is_empty() {
+        let row = Rect::new(rect.x, layout.list.y, rect.width, tab_search::ROW_H);
+        push_text(
+            &mut list,
+            text,
+            NO_TABS_FOUND,
+            &fonts.omnibox,
+            row.x + 16.0,
+            row,
+            theme.surface_muted,
+        );
+    }
+    for (i, row, r) in search.shown(layout) {
+        match row {
+            tab_search::Row::Heading(heading) => {
+                let line = Rect::new(r.x, r.y + 4.0, r.width, r.height - 4.0);
+                let (font, color) = (&fonts.small, theme.surface_muted);
+                push_text(&mut list, text, heading, font, r.x + 12.0, line, color);
+            }
+            tab_search::Row::Entry(entry) => {
+                draw_found(&mut list, search, i, entry, r, text, theme, fonts);
+            }
+        }
+    }
+    list.push(DisplayItem::PopClip);
+    if let Some(thumb) = search.thumb(layout) {
+        list.push(DisplayItem::Rect {
+            rect: thumb,
+            color: theme.surface_line,
+            radii: CornerRadii::uniform(1.5),
+        });
+    }
+    push_outline(&mut list, rect, 1.0, 0.0, theme.surface_line);
+    list
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_found(
+    list: &mut DisplayList,
+    search: &Search,
+    i: usize,
+    entry: &tab_search::Entry,
+    r: Rect,
+    text: &dyn TextSystem,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    use tab_search::Part;
+    let chosen = search.chosen == Some(i);
+    let hover = matches!(search.hover, Some(Part::Row(h) | Part::Close(h)) if h == i);
+    if chosen || hover {
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(r.x + 1.0, r.y, r.width - 2.0, r.height),
+            color: theme.button_hover,
+            radii: CornerRadii::ZERO,
+        });
+    }
+    if chosen {
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(r.x + 1.0, r.y + 8.0, 3.0, r.height - 16.0),
+            color: theme.accent,
+            radii: CornerRadii::ZERO,
+        });
+    }
+    let middle = Point::new(r.x + 20.0, r.y + r.height / 2.0);
+    match &entry.url {
+        Some(url) => {
+            let mark = Mark::of(url, entry.icon.as_ref());
+            push_mark(list, middle, mark, theme.surface_muted);
+        }
+        None => {
+            // Two windows, one behind the other.
+            let back = Rect::new(middle.x - 3.5, middle.y - 6.5, 10.0, 8.0);
+            let front = Rect::new(middle.x - 6.5, middle.y - 2.5, 10.0, 8.0);
+            push_outline(list, back, 1.2, 1.5, theme.surface_muted);
+            list.push(DisplayItem::Rect {
+                rect: front,
+                color: if chosen || hover {
+                    theme.button_hover
+                } else {
+                    theme.surface
+                },
+                radii: CornerRadii::uniform(1.5),
+            });
+            push_outline(list, front, 1.2, 1.5, theme.surface_muted);
+        }
+    }
+    let mut end = r.max_x() - 12.0;
+    if search.shows_close(i) {
+        let c = center(tab_search::close_rect(r));
+        if search.hover == Some(Part::Close(i)) {
+            list.push(DisplayItem::Rect {
+                rect: Rect::new(c.x - 11.0, c.y - 11.0, 22.0, 22.0),
+                color: theme.surface_line,
+                radii: CornerRadii::uniform(11.0),
+            });
+        }
+        list.push(DisplayItem::Icon {
+            rect: Rect::new(c.x - 4.0, c.y - 4.0, 8.0, 8.0),
+            icon: Icon::Close,
+            color: theme.surface_muted,
+        });
+        end = tab_search::close_rect(r).x;
+    }
+    if entry.audible || entry.muted {
+        end -= 20.0;
+        list.push(DisplayItem::Icon {
+            rect: Rect::new(end + 4.0, r.y + r.height / 2.0 - 6.0, 12.0, 12.0),
+            icon: if entry.muted {
+                Icon::SpeakerOff
+            } else {
+                Icon::Speaker
+            },
+            color: theme.surface_muted,
+        });
+    }
+    let x = r.x + 40.0;
+    let room = (end - 4.0 - x).max(0.0);
+    let title = ellipsize(text, &entry.title, &fonts.omnibox, room);
+    let (mut top, height) = (r.y + 4.0, 19.0);
+    let below = entry.below();
+    if below.is_empty() {
+        top = r.y + (r.height - height) / 2.0;
+    }
+    let line = Rect::new(x, top, room, height);
+    push_shaped(list, &title, &fonts.omnibox, x, line, theme.surface_text);
+    let detail = ellipsize(text, &below, &fonts.small, room);
+    let line = Rect::new(x, r.y + 23.0, room, 16.0);
+    push_shaped(list, &detail, &fonts.small, x, line, theme.surface_muted);
+}
+
 /// Draw the autofill suggestion list at `g` (window CSS px): rows with
 /// the value and an optional muted second line (datalist label, password
 /// dots), the highlighted row as a surface step, hairlines between the
@@ -3463,7 +3947,7 @@ mod tests {
 
         // Many tabs shrink; narrow inactive tabs hide their close button.
         let l = ChromeLayout::new(500.0, 4, &LayoutOptions::default());
-        let avail = 500.0 - l.caption.reserved_width() - STRIP_LEFT - 44.0;
+        let avail = 500.0 - l.caption.reserved_width() - STRIP_LEFT - 72.0;
         assert!((l.tabs[0].width - avail / 4.0).abs() < 1e-3);
         let l = ChromeLayout::new(800.0, 9, &LayoutOptions::default());
         assert!(l.tabs[0].width < 72.0 && l.max_tab_scroll == 0.0);
@@ -3512,6 +3996,62 @@ mod tests {
     }
 
     #[test]
+    fn narrow_tabs_bring_the_search_button() {
+        let at = |n| ChromeLayout::new(1000.0, n, &LayoutOptions::default());
+        assert_eq!(at(4).search, None);
+        for n in [9, 80] {
+            let l = at(n);
+            let button = l.search.expect("narrow tabs");
+            assert!(button.x >= l.new_tab.max_x());
+            assert!(button.max_x() <= 1000.0 - l.caption.reserved_width());
+            let middle = Point::new(button.x + 12.0, 20.0);
+            assert_eq!(l.hit(middle, 0), Hit::SearchTabs);
+        }
+    }
+
+    #[test]
+    fn groups_stand_in_front_of_their_tabs() {
+        let group = |first, count, label_w, folded| GroupPlace {
+            first,
+            count,
+            label_w,
+            folded,
+        };
+        let groups = [group(1, 2, 40.0, false), group(3, 4, 0.0, true)];
+        let options = LayoutOptions {
+            groups: &groups,
+            ..LayoutOptions::default()
+        };
+        let l = ChromeLayout::new(1000.0, 8, &options);
+        let (named, bare) = (l.groups[0], l.groups[1]);
+        assert_eq!(l.tabs[0].max_x(), named.slot.x);
+        assert_eq!(named.slot.max_x(), l.tabs[1].x);
+        assert_eq!(named.label.width, 40.0 + 2.0 * GROUP_PAD);
+        assert_eq!((named.end, named.end), (l.tabs[2].max_x(), bare.slot.x));
+        // Four tabs are folded away: they take no room and are nowhere.
+        assert!(l.tabs[3..7].iter().all(|t| t.width == 0.0));
+        assert_eq!(l.tabs[7].x, bare.slot.max_x());
+        assert_eq!(l.tabs[7].width, MAX_TAB_W.min(l.tabs[0].width));
+        let hit = |r: Rect| l.hit(Point::new(r.x + r.width / 2.0, 20.0), 0);
+        assert_eq!(hit(named.label), Hit::Group(0));
+        assert_eq!(hit(bare.label), Hit::Group(1));
+        assert_eq!(hit(l.tabs[7]), Hit::Tab(7));
+        assert!(l.new_tab.x > l.tabs[7].max_x());
+        // So many that they scroll: the last one can still be reached.
+        let l = ChromeLayout::new(1000.0, 200, &options);
+        let options = LayoutOptions {
+            tab_scroll: l.scroll_to_tab(199),
+            ..options
+        };
+        let l = ChromeLayout::new(1000.0, 200, &options);
+        assert!(l.tabs[199].max_x() <= l.strip.max_x() + 0.01);
+        assert_eq!(l.tab_scroll, l.max_tab_scroll);
+        assert_eq!(group_text(" Work ", None), "Work");
+        assert_eq!(group_text("Work", Some(3)), "Work \u{00b7} 3");
+        assert_eq!(group_text("", Some(3)), "3");
+    }
+
+    #[test]
     fn small_windows_have_a_title_and_an_address() {
         let options = LayoutOptions {
             small: true,
@@ -3537,6 +4077,8 @@ mod tests {
                 sharing: false,
                 icon: Mark::Site,
             }],
+            groups: Vec::new(),
+            strip_focus: None,
             active: 0,
             can_back: false,
             can_forward: false,
@@ -3551,6 +4093,7 @@ mod tests {
             bookmark_icons: &[],
             download_progress: None,
             downloads_open: false,
+            searching: false,
             bookmarked: None,
             shares: Vec::new(),
         };
@@ -3595,6 +4138,8 @@ mod tests {
                         sharing: false,
                     },
                 ],
+                groups: Vec::new(),
+                strip_focus: None,
                 active: 0,
                 can_back: true,
                 can_forward: false,
@@ -3609,6 +4154,7 @@ mod tests {
                 bookmark_icons: &[],
                 download_progress: None,
                 downloads_open: false,
+                searching: false,
                 bookmarked: None,
                 shares: Vec::new(),
             }
@@ -3673,6 +4219,8 @@ mod tests {
                     capturing,
                     sharing: false,
                 }],
+                groups: Vec::new(),
+                strip_focus: None,
                 active: 0,
                 can_back: false,
                 can_forward: false,
@@ -3687,6 +4235,7 @@ mod tests {
                 bookmark_icons: &[],
                 download_progress: None,
                 downloads_open: false,
+                searching: false,
                 bookmarked: None,
                 shares: Vec::new(),
             };
@@ -3719,6 +4268,8 @@ mod tests {
         };
         let view = |audible| ChromeView {
             tabs: tabs(audible),
+            groups: Vec::new(),
+            strip_focus: None,
             active: 0,
             can_back: false,
             can_forward: false,
@@ -3733,6 +4284,7 @@ mod tests {
             bookmark_icons: &[],
             download_progress: None,
             downloads_open: false,
+            searching: false,
             bookmarked: None,
             shares: Vec::new(),
         };
@@ -3975,6 +4527,7 @@ mod tests {
             offers: 0,
             small: false,
             pinned: 0,
+            groups: &[],
         };
         let l = ChromeLayout::new(1000.0, 2, &options);
         assert_eq!(l.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -4001,6 +4554,7 @@ mod tests {
                 offers: 0,
                 small: false,
                 pinned: 0,
+                groups: &[],
             },
         );
         assert_eq!(empty.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -4017,6 +4571,7 @@ mod tests {
                 offers: 0,
                 small: false,
                 pinned: 0,
+                groups: &[],
             },
         );
         assert!(!many.bookmarks.is_empty() && many.bookmarks.len() < 50);
@@ -4042,6 +4597,7 @@ mod tests {
                 offers: 0,
                 small: false,
                 pinned: 0,
+                groups: &[],
             },
         );
         let o = Omnibox::new();
@@ -4055,6 +4611,8 @@ mod tests {
                 capturing: false,
                 sharing: false,
             }],
+            groups: Vec::new(),
+            strip_focus: None,
             active: 0,
             can_back: false,
             can_forward: false,
@@ -4069,6 +4627,7 @@ mod tests {
             bookmark_icons: &[],
             download_progress: None,
             downloads_open: false,
+            searching: false,
             bookmarked: None,
             shares: Vec::new(),
         };
@@ -4148,6 +4707,7 @@ mod tests {
                         offers: 0,
                         small: false,
                         pinned: 0,
+                        groups: &[],
                     },
                 );
                 let mut o = Omnibox::new();
@@ -4172,6 +4732,8 @@ mod tests {
                                 sharing: false,
                             })
                             .to_vec(),
+                        groups: Vec::new(),
+                        strip_focus: None,
                         active: 0,
                         can_back: true,
                         can_forward: false,
@@ -4189,6 +4751,7 @@ mod tests {
                         bookmark_icons: &[],
                         download_progress: None,
                         downloads_open: false,
+                        searching: false,
                         bookmarked: None,
                         shares: Vec::new(),
                     };
@@ -4200,6 +4763,84 @@ mod tests {
                         theme.frame_inactive
                     };
                     assert_eq!(list.background, bg);
+                }
+                let groups = [0, 1].map(|n| GroupPlace {
+                    first: n,
+                    count: 1,
+                    label_w: 20.0,
+                    folded: n == 1,
+                });
+                let options = LayoutOptions {
+                    groups: &groups,
+                    ..LayoutOptions::default()
+                };
+                let l = ChromeLayout::new(300.0, 2, &options);
+                for color in 0..theme.groups.len() {
+                    let mut list = DisplayList::new(Size::new(300.0, 36.0), theme.frame);
+                    let view = ChromeView {
+                        tabs: Vec::new(),
+                        groups: [false, true]
+                            .map(|folded| GroupView {
+                                text: "g".to_owned(),
+                                color,
+                                folded,
+                            })
+                            .to_vec(),
+                        strip_focus: Some(Hit::Group(0)),
+                        active: 0,
+                        can_back: false,
+                        can_forward: false,
+                        loading: false,
+                        omnibox: &o,
+                        url_text: "",
+                        connection: Connection::Secure,
+                        hover: Hit::Group(1),
+                        theme: &theme,
+                        caption: CaptionState::default(),
+                        bookmarks: &[],
+                        bookmark_icons: &[],
+                        download_progress: None,
+                        downloads_open: false,
+                        searching: false,
+                        bookmarked: None,
+                        shares: Vec::new(),
+                    };
+                    draw_groups(&mut list, &l, &view, &FixedWidthText, &fonts);
+                    check("groups", &list);
+                }
+                let mut card = Card::new(
+                    crate::tabs::GroupId::fresh(),
+                    "",
+                    crate::tabs::GroupColor::Red,
+                );
+                card.hover = Some(CardPart::Color(1));
+                let at = CardLayout::new(l.groups[0].label, 300.0);
+                check(
+                    "group card",
+                    &build_group_card(&card, &at, &FixedWidthText, &theme, &fonts),
+                );
+                let mut search = Search::new(Vec::new());
+                let window = Rect::new(0.0, 0.0, 600.0, 400.0);
+                let tab = |n: u64| tab_search::Entry {
+                    audible: n == 1,
+                    ..tab_search::Entry::page(
+                        tab_search::Target::Tab(lumen_common::msg::TabId(n)),
+                        "T",
+                        &Url::parse("https://x.test/").unwrap(),
+                    )
+                };
+                for n in [0, 30] {
+                    let known = tab_search::Known {
+                        open: (0..n).map(tab).collect(),
+                        closed: Vec::new(),
+                    };
+                    search.feed(known, 0, 0);
+                    search.hover = Some(tab_search::Part::Close(2));
+                    let at = search.layout(l.new_tab, window);
+                    check(
+                        "tab search",
+                        &build_tab_search(&search, &at, &FixedWidthText, &theme, &fonts),
+                    );
                 }
                 let prompt = dialog(DialogKind::Prompt, "name?");
                 let dl = DialogLayout::new(page, &prompt, &FixedWidthText, &fonts);

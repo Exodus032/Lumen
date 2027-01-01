@@ -1271,7 +1271,7 @@ impl Engine {
             if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
                 match key.key {
                     Key::Character('c' | 'C') if engine.copy_page_selection() => return true,
-                    Key::Character('a' | 'A') => {
+                    Key::Character('a' | 'A') if !key.modifiers.shift => {
                         engine.select_all_page();
                         return true;
                     }
@@ -1322,7 +1322,7 @@ impl Engine {
 /// A key no editor uses but the browser binds (Chrome's editing command
 /// table has no entry for it on Windows): Alt chords (Alt+Left = Back,
 /// Alt+D) except Alt+Backspace, function keys, Ctrl+Shift+Delete (clear
-/// browsing data), Ctrl+PageUp/PageDown with or without Shift (tab
+/// browsing data), Ctrl+Shift+A (search tabs), Ctrl+PageUp/PageDown with or without Shift (tab
 /// switching and moving). Text controls and editing hosts leave these
 /// unhandled so the shell can run its shortcut.
 pub(crate) fn browser_chord(key: KeyEvent) -> bool {
@@ -1332,6 +1332,7 @@ pub(crate) fn browser_chord(key: KeyEvent) -> bool {
         Key::Named(NamedKey::Backspace) => false,
         Key::Named(NamedKey::Delete) => m.ctrl && m.shift && !m.alt,
         Key::Named(NamedKey::PageUp | NamedKey::PageDown) if m.ctrl => true,
+        Key::Character('a' | 'A') if m.ctrl => m.shift && !m.alt,
         _ => m.alt && !m.ctrl,
     }
 }

@@ -184,6 +184,7 @@ fn ignored_shortcuts_come_back_even_from_editable_content() {
         (Key::Named(NamedKey::F(5)), Modifiers::default()),
         (Key::Named(NamedKey::ArrowLeft), ALT),
         (Key::Named(NamedKey::Delete), CTRL_SHIFT),
+        (ch('A'), CTRL_SHIFT),
     ];
     assert_eq!(page.unhandled(&shortcuts), shortcuts, "nothing focused");
     let editing = [

@@ -28,6 +28,7 @@ use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::web_storage::SessionStorage;
 
 use crate::discard::Live;
+use crate::tabs::GroupColor;
 use crate::theme::ThemeId;
 
 /// Current file format version.
@@ -761,6 +762,16 @@ pub struct ClearData {
     pub autofill: bool,
 }
 
+impl ClearData {
+    /// From when on things go (Unix seconds; 0: all of them).
+    pub fn since(&self) -> u64 {
+        match u64::from(self.hours) {
+            0 => 0,
+            hours => crate::autofill::now_secs().saturating_sub(hours * 3600),
+        }
+    }
+}
+
 /// A parsed `about:settings?…` URL (the privileged bridge, PLAN.md §10.5).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -953,6 +964,8 @@ pub struct SavedTab {
     /// Shown until it loads.
     pub title: String,
     pub pinned: bool,
+    /// Its group's place in [`SavedSession::groups`].
+    pub group: Option<usize>,
 }
 
 impl SavedTab {
@@ -964,6 +977,7 @@ impl SavedTab {
             sandbox: Sandbox::NONE,
             title: String::new(),
             pinned: false,
+            group: None,
         }
     }
 
@@ -975,11 +989,13 @@ impl SavedTab {
         };
         let sandbox = self.sandbox.bits();
         let title = self.title.replace(['\t', '\r', '\n'], " ");
-        let pinned = if self.pinned { "\tpinned" } else { "" };
-        format!(
-            "tab\t{}\t{initiator}\t{sandbox}\t{title}{pinned}\n",
-            self.url
-        )
+        // (Older versions know of no group; pinned tabs have none.)
+        let more = match self.group {
+            _ if self.pinned => "\tpinned".to_owned(),
+            Some(n) => format!("\t\t{n}"),
+            None => String::new(),
+        };
+        format!("tab\t{}\t{initiator}\t{sandbox}\t{title}{more}\n", self.url)
     }
 
     /// The fields after `tab`. (Lines without an initiator are from before
@@ -999,23 +1015,56 @@ impl SavedTab {
             sandbox: Sandbox::from_bits(bits),
             title: fields.next().unwrap_or_default().to_owned(),
             pinned: fields.next() == Some("pinned"),
+            group: fields.next().and_then(|n| n.parse().ok()),
         })
     }
 }
 
+/// A group of tabs to open again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedGroup {
+    pub name: String,
+    pub color: GroupColor,
+    pub folded: bool,
+}
+
+impl SavedGroup {
+    fn to_line(&self) -> String {
+        let name = self.name.replace(['\t', '\r', '\n'], " ");
+        let color = self.color.label().to_lowercase();
+        format!("group\t{color}\t{}\t{name}\n", u8::from(self.folded))
+    }
+
+    /// The fields after `group`.
+    fn parse(fields: &str) -> SavedGroup {
+        let mut fields = fields.split('\t');
+        SavedGroup {
+            color: fields
+                .next()
+                .and_then(GroupColor::parse)
+                .unwrap_or_default(),
+            folded: fields.next() == Some("1"),
+            name: fields.next().unwrap_or_default().to_owned(),
+        }
+    }
+}
+
 /// The tabs open at exit (`%APPDATA%\Lumen\session.tsv`): `version\t1`,
-/// `active\t<index>`, then one `tab\t<url>\t<initiator>\t<sandbox>\t<title>` line per
-/// tab in strip order. The initiator is `user`, `file` or an origin.
+/// `active\t<index>`, one `group\t<color>\t<folded>\t<name>` line per group,
+/// then one `tab\t<url>\t<initiator>\t<sandbox>\t<title>\t[pinned]\t[<group>]`
+/// line per tab in strip order. The initiator is `user`, `file` or an origin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSession {
     pub tabs: Vec<SavedTab>,
     /// Index into `tabs` of the tab that was visible.
     pub active: usize,
+    pub groups: Vec<SavedGroup>,
 }
 
 impl SavedSession {
-    /// Tabs restored at most (a huge session must not stall startup).
-    pub const MAX_TABS: usize = 100;
+    /// Tabs restored at most (a huge session must not stall startup; only one
+    /// of each window loads).
+    pub const MAX_TABS: usize = 1000;
 
     /// `%APPDATA%\Lumen\session.tsv`, or `None` without `APPDATA`.
     pub fn default_path() -> Option<PathBuf> {
@@ -1033,32 +1082,59 @@ pub struct SavedWindows {
     pub running: bool,
 }
 
-impl SavedWindows {
-    /// Windows restored at most.
-    const MAX_WINDOWS: usize = 20;
+/// A file of [`SavedWindows`] (`crate::backups` has them).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedFile {
+    pub saved: SavedWindows,
+    /// The run of Lumen it is from; empty in files of older versions.
+    pub id: String,
+    /// When it was written (Unix seconds; 0 in files of older versions).
+    pub at: u64,
+    /// Nothing of it is missing.
+    pub whole: bool,
+}
 
-    /// Read `path`; empty when missing or unreadable. Invalid tabs are
-    /// skipped, `active` is clamped to the tabs read.
-    pub fn load(path: &Path) -> SavedWindows {
-        let mut saved = SavedWindows::default();
+impl SavedFile {
+    /// Read `text`. Invalid tabs are skipped, `active` is clamped to the tabs
+    /// read.
+    pub fn parse(text: &str) -> SavedFile {
+        let mut file = SavedFile::default();
+        let saved = &mut file.saved;
         let mut window = SavedSession::default();
-        let mut tabs = 0;
-        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        let (mut tabs, mut lines) = (0, 0);
+        for line in text.lines() {
             let (key, value) = line.split_once('\t').unwrap_or((line, ""));
             match key {
+                // (Files without a session have no end, either.)
+                "version" => file.whole = true,
+                "session" => {
+                    file.id = value.trim().to_owned();
+                    file.whole = false;
+                }
+                "saved" => file.at = value.trim().parse().unwrap_or(0),
+                "end" => file.whole = value.parse() == Ok(lines),
                 "open" => saved.running = value.trim() == "1",
                 "window" => saved.push(std::mem::take(&mut window)),
                 "active" => window.active = value.trim().parse().unwrap_or(0),
-                "tab" if tabs < SavedSession::MAX_TABS => {
-                    window.tabs.extend(SavedTab::parse(value));
-                    tabs += 1;
+                "group" => window.groups.push(SavedGroup::parse(value)),
+                "tab" => {
+                    lines += 1;
+                    if tabs < SavedSession::MAX_TABS {
+                        window.tabs.extend(SavedTab::parse(value));
+                        tabs += 1;
+                    }
                 }
                 _ => {}
             }
         }
         saved.push(window);
-        saved
+        file
     }
+}
+
+impl SavedWindows {
+    /// Windows restored at most.
+    const MAX_WINDOWS: usize = 20;
 
     fn push(&mut self, mut window: SavedSession) {
         if !window.tabs.is_empty() && self.windows.len() < SavedWindows::MAX_WINDOWS {
@@ -1067,20 +1143,30 @@ impl SavedWindows {
         }
     }
 
-    /// Write atomically.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut text = format!("version\t{VERSION}\nopen\t{}\n", u8::from(self.running));
+    /// The file of the run `id`, written at `at`.
+    pub fn to_text(&self, id: &str, at: u64) -> String {
+        let running = u8::from(self.running);
+        let mut text = format!("version\t{VERSION}\nsession\t{id}\nsaved\t{at}\nopen\t{running}\n");
         for window in &self.windows {
             text.push_str(&format!("window\nactive\t{}\n", window.active));
+            text.extend(window.groups.iter().map(SavedGroup::to_line));
             text.extend(window.tabs.iter().map(SavedTab::to_line));
         }
-        write_atomic(path, text)
+        let tabs: usize = self.windows.iter().map(|w| w.tabs.len()).sum();
+        text.push_str(&format!("end\t{tabs}\n"));
+        text
+    }
+
+    /// How many tabs there are, without empty ones.
+    pub fn tab_count(&self) -> usize {
+        let tabs = self.windows.iter().flat_map(|w| &w.tabs);
+        tabs.filter(|t| t.url.as_str() != crate::omnibox::NEW_TAB_URL)
+            .count()
     }
 
     /// Whether there is more in it than empty tabs.
     pub fn worth_restoring(&self) -> bool {
-        let mut tabs = self.windows.iter().flat_map(|w| &w.tabs);
-        tabs.any(|t| t.url.as_str() != crate::omnibox::NEW_TAB_URL)
+        self.tab_count() > 0
     }
 }
 
@@ -1608,7 +1694,6 @@ mod tests {
 
     #[test]
     fn session_round_trip() {
-        let path = temp_path("session").with_file_name("session.tsv");
         let u = |s: &str| Url::parse(s).unwrap();
         let session = SavedSession {
             tabs: vec![
@@ -1620,6 +1705,7 @@ mod tests {
                     sandbox: Sandbox::parse("allow-scripts allow-popups"),
                     title: "B".to_owned(),
                     pinned: true,
+                    group: None,
                 },
                 SavedTab {
                     url: u("file:///C:/b.html"),
@@ -1627,37 +1713,58 @@ mod tests {
                     sandbox: Sandbox::NONE,
                     title: String::new(),
                     pinned: false,
+                    group: Some(1),
                 },
             ],
             active: 2,
+            groups: vec![
+                SavedGroup {
+                    name: String::new(),
+                    color: GroupColor::Grey,
+                    folded: false,
+                },
+                SavedGroup {
+                    name: "Trip to Rome".to_owned(),
+                    color: GroupColor::Cyan,
+                    folded: true,
+                },
+            ],
         };
         let saved = SavedWindows {
             windows: vec![session.clone(), session.clone()],
             running: true,
         };
-        saved.save(&path).unwrap();
-        assert_eq!(SavedWindows::load(&path), saved);
+        let text = saved.to_text("17-4", 99);
+        let file = SavedFile {
+            saved,
+            id: "17-4".to_owned(),
+            at: 99,
+            whole: true,
+        };
+        assert_eq!(SavedFile::parse(&text), file);
+        // Cut off anywhere, it says so.
+        for end in 30..text.len() - 1 {
+            assert!(!SavedFile::parse(&text[..end]).whole, "{end}");
+        }
         // One without windows: bad lines skipped, active clamped.
-        std::fs::write(
-            &path,
-            "version\t1\nactive\t9\ntab\tnot a url\ntab\thttps://b.test/\tuser\tx\ntab\thttps://c.test/\n",
-        )
-        .unwrap();
+        let text = "version\t1\nactive\t9\ntab\tnot a url\ntab\thttps://b.test/\tuser\tx\ntab\thttps://c.test/\n";
+        let file = SavedFile::parse(text);
+        assert!(file.whole);
         assert_eq!(
-            SavedWindows::load(&path),
+            file.saved,
             SavedWindows {
                 windows: vec![SavedSession {
                     tabs: vec![SavedTab::of_user(u("https://c.test/"))],
-                    active: 0
+                    ..SavedSession::default()
                 }],
                 running: false,
             }
         );
         // An opaque origin stays nobody's.
-        std::fs::write(&path, "tab\thttps://c.test/\tnull\t0\n").unwrap();
-        let tabs = &SavedWindows::load(&path).windows[0].tabs;
+        let tabs = &SavedFile::parse("tab\thttps://c.test/\tnull\t0\n")
+            .saved
+            .windows[0]
+            .tabs;
         assert!(matches!(&tabs[0].initiator, Initiator::Origin(o) if !o.is_tuple()));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
-        assert_eq!(SavedWindows::load(&path), SavedWindows::default());
     }
 }

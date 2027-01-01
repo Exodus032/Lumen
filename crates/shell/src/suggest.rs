@@ -37,6 +37,25 @@ pub struct Row {
     pub icon: Option<ImageRef>,
 }
 
+/// `url` without what all addresses have.
+pub fn short_address(url: &Url) -> &str {
+    let url = url.as_str();
+    let short = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let short = short.strip_prefix("www.").unwrap_or(short);
+    short.strip_suffix('/').unwrap_or(short)
+}
+
+/// Whether two addresses are of one page, maybe at different places in it.
+fn same_page(a: &Url, b: &Url) -> bool {
+    fn page(url: &Url) -> Option<&str> {
+        url.as_str().split('#').next()
+    }
+    page(a) == page(b)
+}
+
 impl Row {
     /// What the omnibox shows while the row is chosen with the keyboard.
     pub fn text(&self) -> &str {
@@ -48,13 +67,7 @@ impl Row {
 
     /// Its address as the list shows it.
     pub fn address(&self) -> &str {
-        let url = self.url.as_str();
-        let short = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("http://"))
-            .unwrap_or(url);
-        let short = short.strip_prefix("www.").unwrap_or(short);
-        short.strip_suffix('/').unwrap_or(short)
+        short_address(&self.url)
     }
 
     pub fn removable(&self) -> bool {
@@ -100,7 +113,7 @@ fn frecency(visits: u32, last_visit: u64, now: u64) -> f32 {
 
 /// How well every one of `terms` matches: the start of the host, of a word,
 /// or (three letters and more) anywhere. `None`: one does not.
-fn matches(terms: &[String], url: &str, title: &str) -> Option<f32> {
+pub fn matches(terms: &[String], url: &str, title: &str) -> Option<f32> {
     let url = url.split_once("://").map_or(url, |u| u.1).to_lowercase();
     let url = url.strip_prefix("www.").unwrap_or(&url);
     let title = title.to_lowercase();
@@ -161,6 +174,12 @@ pub fn rows(query: &Query<'_>) -> Vec<Row> {
         let title = visited(&query.target).map_or("", |e| e.title.as_str());
         row(source, title, query.target.clone())
     });
+    // (Where Enter goes is open already.)
+    let open = |t: &&OpenTab<'_>| !searches && same_page(t.url, &query.target);
+    if let Some(tab) = query.tabs.iter().find(open) {
+        rows.push(row(Source::Tab(tab.id), tab.title, tab.url.clone()));
+    }
+    let offered = rows.get(1).map(|r| r.url.clone());
     if !searches && let Some(search) = &query.search {
         rows.push(row(Source::Search, words, search.clone()));
     }
@@ -177,7 +196,8 @@ pub fn rows(query: &Query<'_>) -> Vec<Row> {
             .map_or(100.0, |e| frecency(e.visits, e.last_visit, query.now))
     };
     let mut add = |score: f32, new: Row| {
-        if new.url != query.target && found.iter().all(|(_, r)| r.url != new.url) {
+        let there = new.url == query.target || Some(&new.url) == offered.as_ref();
+        if !there && found.iter().all(|(_, r)| r.url != new.url) {
             found.push((score, new));
         }
     };
@@ -417,6 +437,19 @@ mod tests {
                 (Source::Search, "https://s.test/?q".to_owned()),
                 (Source::Tab(TabId(4)), "https://cats.test/".to_owned()),
             ]
+        );
+        // Its address typed in full.
+        assert_eq!(
+            list("cats.test", "https://cats.test/", false),
+            [
+                (Source::Address, "https://cats.test/".to_owned()),
+                (Source::Tab(TabId(4)), "https://cats.test/".to_owned()),
+                (Source::Search, "https://s.test/?q".to_owned()),
+            ]
+        );
+        assert_eq!(
+            list("https://cats.test/#paws", "https://cats.test/#paws", false)[1].0,
+            Source::Tab(TabId(4))
         );
         assert!(list("? ", "https://s.test/?q", false).is_empty());
         assert_eq!(list("?cat", "https://s.test/?q", false).len(), 1);

@@ -46,11 +46,25 @@ pub struct TabActivity {
     /// peer, or with something the user entered: never discarded (a page would
     /// stop making sound, a call would end, a half-written text be gone).
     pub needed: bool,
+    /// Since when the group it is in is folded away: nobody misses it for a
+    /// while.
+    pub folded_since: Option<Instant>,
     /// The tabs with this number hold on to each other (a page and the
     /// windows it opened): they stay, or go, together.
     pub family: u64,
     /// What it takes.
     pub bytes: u64,
+}
+
+/// So long a folded tab stays (somebody may have folded the wrong group).
+pub const FOLDED: Duration = Duration::from_secs(60);
+
+/// When a hidden tab has been so for too long (`None` also when that is too
+/// long to represent, e.g. `Duration::MAX` = never).
+fn end(t: &TabActivity, timeout: Duration) -> Option<Instant> {
+    let hidden = t.hidden_since?;
+    let folded = t.folded_since.map(|f| f.max(hidden) + FOLDED);
+    folded.into_iter().chain(hidden.checked_add(timeout)).min()
 }
 
 /// Tabs to shut down now: expired hidden tabs first, then the least recently
@@ -61,10 +75,8 @@ pub fn tabs_to_discard(tabs: &[TabActivity], now: Instant, rules: &Rules) -> Vec
     let mut discard = Vec::new();
     let mut keep: Vec<&TabActivity> = Vec::new();
     for t in tabs.iter().filter(|t| t.live) {
-        let expired = !t.visible
-            && !t.needed
-            && t.hidden_since
-                .is_some_and(|h| now.saturating_duration_since(h) >= rules.timeout);
+        let expired =
+            !t.visible && !t.needed && end(t, rules.timeout).is_some_and(|end| now >= end);
         if expired {
             discard.push(t.id);
         } else {
@@ -129,6 +141,10 @@ fn together(tabs: &[TabActivity]) -> Vec<TabActivity> {
             visible: family().any(|o| o.visible),
             needed: family().any(|o| o.needed),
             last_used: family().map(|o| o.last_used).max().unwrap_or(t.last_used),
+            folded_since: match family().any(|o| o.folded_since.is_none()) {
+                true => None,
+                false => family().filter_map(|o| o.folded_since).max(),
+            },
             hidden_since: match family().any(|o| o.hidden_since.is_none()) {
                 true => None,
                 false => family().filter_map(|o| o.hidden_since).max(),
@@ -139,15 +155,13 @@ fn together(tabs: &[TabActivity]) -> Vec<TabActivity> {
     tabs.iter().map(share).collect()
 }
 
-/// When the next hidden-timeout discard is due, if any (`None` also when
-/// the timeout is too long to represent, e.g. `Duration::MAX` = never).
+/// When the next hidden tab has to go, if any.
 pub fn next_deadline(tabs: &[TabActivity], timeout: Duration) -> Option<Instant> {
     together(tabs)
         .iter()
         .filter(|t| t.live && !t.visible && !t.needed)
-        .filter_map(|t| t.hidden_since)
+        .filter_map(|t| end(t, timeout))
         .min()
-        .and_then(|h| h.checked_add(timeout))
 }
 
 #[cfg(test)]
@@ -169,6 +183,7 @@ mod tests {
             last_used: now - Duration::from_secs(used_ago),
             hidden_since: hidden_ago.map(|s| now - Duration::from_secs(s)),
             needed: false,
+            folded_since: None,
             family: id,
             bytes: 0,
         }

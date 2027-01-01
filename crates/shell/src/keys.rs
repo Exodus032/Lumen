@@ -79,6 +79,23 @@ pub enum Action {
     AppMenu,
     /// The developer tools.
     Tools(ToolsKey),
+    /// Ctrl+Shift+A: find a tab.
+    SearchTabs,
+    /// Alt+Shift+T: the keys go to the tab strip.
+    FocusTabs,
+    /// A group of tabs.
+    Group(GroupKey),
+}
+
+/// What to do with the group of the tab in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupKey {
+    /// Alt+Shift+P: put the tab into a new one.
+    New,
+    /// Alt+Shift+C: a new tab in it.
+    NewTab,
+    /// Alt+Shift+W
+    Close,
 }
 
 /// What to do with the developer tools.
@@ -127,6 +144,7 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
             'b' if shift => Some(Action::ToggleBookmarksBar),
             'o' if shift => Some(Action::BookmarkManager),
             'h' => Some(Action::History),
+            'a' if shift => Some(Action::SearchTabs),
             'i' if shift => Some(Action::Tools(ToolsKey::Toggle)),
             'c' if shift => Some(Action::Tools(ToolsKey::Pick)),
             'j' if shift => Some(Action::Tools(ToolsKey::Console)),
@@ -147,6 +165,13 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
         msg::Key::Character('f' | 'F' | 'e' | 'E') if alt && !ctrl && !shift => {
             Some(Action::AppMenu)
         }
+        msg::Key::Character(c) if alt && shift && !ctrl => match c.to_ascii_lowercase() {
+            't' => Some(Action::FocusTabs),
+            'p' => Some(Action::Group(GroupKey::New)),
+            'c' => Some(Action::Group(GroupKey::NewTab)),
+            'w' => Some(Action::Group(GroupKey::Close)),
+            _ => None,
+        },
         msg::Key::Named(DomKey::F(3)) if !ctrl && !alt && !m.meta => {
             Some(Action::Find(FindKey::Step { forward: !shift }))
         }
@@ -458,6 +483,14 @@ mod tests {
         let ctrl = mods(true, false, false);
         assert_eq!(route(&ch("t"), ctrl, ctx), Route::Shell(Action::NewTab));
         assert_eq!(route(&ch("W"), ctrl, ctx), Route::Shell(Action::CloseTab));
+        assert_eq!(
+            route(&ch("A"), mods(true, false, true), ctx),
+            Route::PageFirst(Action::SearchTabs)
+        );
+        assert_eq!(
+            route(&ch("P"), mods(false, true, true), ctx),
+            Route::PageFirst(Action::Group(GroupKey::New))
+        );
         assert_eq!(
             route(&ch("3"), ctrl, ctx),
             Route::PageFirst(Action::ActivateTab(2))

@@ -31,6 +31,7 @@ use lumen_common::style::{Color, ColorScheme};
 use lumen_common::{Result, Url};
 use lumen_import::{Bookmark, Kind, Profile, Report};
 
+use crate::backups::Backup;
 use crate::chrome::BarItem;
 use crate::history::HistoryEntry;
 use crate::icons::{IconSheet, Icons};
@@ -216,6 +217,8 @@ pub struct Pages {
     /// History as `about:history` renders it (copied by the shell when such
     /// a page loads).
     history: Mutex<Vec<HistoryEntry>>,
+    /// The sessions it offers.
+    sessions: Mutex<Vec<Backup>>,
     /// What `about:newtab` offers: names and addresses.
     top_sites: Mutex<Vec<(String, String)>>,
     /// The profile's site icons.
@@ -292,6 +295,7 @@ impl Pages {
             memory: Mutex::default(),
             script_unavailable: AtomicBool::new(false),
             history: Mutex::default(),
+            sessions: Mutex::default(),
             top_sites: Mutex::default(),
             icons: Arc::default(),
             downloads: Mutex::default(),
@@ -319,6 +323,7 @@ impl Pages {
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
             history: Mutex::default(),
+            sessions: Mutex::default(),
             top_sites: Mutex::default(),
             icons: Arc::new(Mutex::new(Icons::incognito(Arc::clone(&self.icons)))),
             downloads: Mutex::default(),
@@ -373,8 +378,9 @@ impl Pages {
         *lock(&self.top_sites) = sites;
     }
 
-    /// The history `about:history` shows (set right before it loads).
-    pub fn set_history(&self, entries: &[HistoryEntry]) {
+    /// The history and earlier sessions `about:history` shows (set right before it loads).
+    pub fn set_history(&self, entries: &[HistoryEntry], sessions: Vec<Backup>) {
+        *lock(&self.sessions) = sessions;
         let mut shown = lock(&self.history);
         shown.clear();
         shown.extend_from_slice(entries);
@@ -582,6 +588,7 @@ impl Fetcher for Pages {
                         .map_or(0, |d| d.as_secs());
                     let body = listing::history_body(
                         &lock(&self.history),
+                        &lock(&self.sessions),
                         &q,
                         now,
                         crate::sys::local_utc_offset(),
@@ -1238,6 +1245,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
          .field{{display:inline-block;width:10em}}.about input[type=text]{{width:20em}}\
          {icon}\
          .kind{{float:right;line-height:20px}}.about{{padding:0 0 8px 16px}}.about p{{margin:4px 0 8px}}\
+         summary .btn.kind{{margin:-4px 0}}\
          .license{{white-space:pre-wrap;overflow-wrap:break-word;font-size:12px;line-height:1.5;margin:14px 0}}</style></head>\n\
          <body><main{main_class}>{body}</main></body></html>\n"
     );
@@ -1590,7 +1598,7 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
     for (value, label, checked) in [
         (
             "history",
-            "Browsing history (also resets visited link colors)",
+            "Browsing history and earlier sessions (also resets visited link colors)",
             true,
         ),
         (
