@@ -274,7 +274,7 @@ d.close();
 log.push(d.documentElement.outerHTML.replace(/\s+/g, '').replace(/<script.*?<.script>/, ''), d.body.className);
 d.open();
 d.write('<title>t</title>');
-log.push(d.body);
+log.push(String(d.body));
 d.close();
 log.push(d.body.outerHTML);
 document.title = 'done ' + log.join(' ');

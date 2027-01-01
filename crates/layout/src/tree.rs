@@ -540,7 +540,20 @@ impl BoxTree {
                 BoxKind::Block | BoxKind::TablePart => {
                     compute_block_layout(tree, id, inputs, ctx.as_deref_mut())
                 }
-                BoxKind::Flex => fit_content(tree, id, inputs, compute_flexbox_layout),
+                BoxKind::Flex => {
+                    let mut out = fit_content(tree, id, inputs, compute_flexbox_layout);
+                    // (A slider the page draws; see `compute_replaced`.)
+                    let style = &tree.node(id).taffy;
+                    let width = style.size.width.into_raw().tag();
+                    if style.item_is_compressible_replaced
+                        && inputs.available_space.width == AvailableSpace::MinContent
+                        && inputs.known_dimensions.width.is_none()
+                        && width & taffy::style::CompactLength::PERCENTAGE_BIT != 0
+                    {
+                        out.size.width = 0.0;
+                    }
+                    out
+                }
                 BoxKind::Grid => compute_grid(tree, id, inputs),
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx.as_deref_mut()),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),

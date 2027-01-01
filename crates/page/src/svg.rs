@@ -1475,7 +1475,7 @@ mod tests {
             &files,
             &no_vars,
         );
-        assert_eq!(first.unstyled, [path, hidden]);
+        assert_eq!(first.unstyled, [path]);
         let gray = ComputedStyle {
             color: Color::rgb(9, 9, 9),
             ..Default::default()
@@ -1577,6 +1577,7 @@ mod tests {
             Color::rgb(0, 102, 204),
             None,
             &StyleMap::new(doc.len()),
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1600,6 +1601,7 @@ mod tests {
                 Color::rgb(0, 102, 204),
                 None,
                 &StyleMap::new(doc.len()),
+                &Undisplayed::new(),
                 &ImageMap::default(),
                 &SvgFiles::new(),
                 &no_vars
@@ -1614,6 +1616,7 @@ mod tests {
                 Color::BLACK,
                 None,
                 &StyleMap::new(doc.len()),
+                &Undisplayed::new(),
                 &ImageMap::default(),
                 &SvgFiles::new(),
                 &no_vars
@@ -1637,6 +1640,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1650,6 +1654,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1820,6 +1825,7 @@ mod tests {
             Color::BLACK,
             Some((2158.0, 2368.5)),
             &StyleMap::new(doc.len()),
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1901,6 +1907,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1933,6 +1940,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,

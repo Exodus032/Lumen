@@ -1026,6 +1026,8 @@ impl<'a> Builder<'a> {
         ts.flex_wrap = taffy::FlexWrap::NoWrap;
         ts.align_items = taffy::AlignItems::CENTER;
         ts.automatic_minimum = ControlKind::Range.automatic_minimum(style);
+        ts.item_is_replaced = false;
+        ts.item_is_compressible_replaced = !is_out_of_flow(style);
         if style.width.is_auto() {
             let sides = match style.box_sizing {
                 BoxSizing::ContentBox => 0.0,

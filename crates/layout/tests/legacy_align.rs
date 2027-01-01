@@ -404,14 +404,15 @@ fn controls_of_percentage_width_shrink_in_a_row() {
 #[test]
 fn styled_sliders_have_a_width_of_their_own() {
     let page = load(
-        "<!DOCTYPE html><style>input { width: 100%; appearance: none } .f { display: flex }</style>\
+        "<!DOCTYPE html><style>input { width: 100%; margin: 0; appearance: none } .f { display: flex }</style>\
          <div class=f><div><input type=range id=a></div></div>\
          <div class=f style='width: 110px'><div><input type=range id=b></div></div>\
+         <div class=f style='width: 90px'><div class=f><div><input type=range id=d></div></div></div>\
          <div class=f style='width: 60px'><input type=range id=c><b style='width: 40px; flex: none'></b></div>",
     );
     assert_eq!(
-        ["a", "b", "c"].map(|id| page.rect(id).width),
-        [129.0, 110.0, 20.0]
+        ["a", "b", "c", "d"].map(|id| page.rect(id).width),
+        [129.0, 110.0, 20.0, 90.0]
     );
 }
 
