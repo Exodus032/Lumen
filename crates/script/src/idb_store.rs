@@ -801,7 +801,10 @@ mod tests {
     #[test]
     fn opaque_origins_and_memory_mode_write_nothing() {
         let mut mem = IdbFiles::default();
-        assert_eq!(mem.append(O, "db", 0, 1, "x".into(), String::new()), (0, false, false));
+        assert_eq!(
+            mem.append(O, "db", 0, 1, "x".into(), String::new()),
+            (0, false, false)
+        );
         let dir = TempDir::new("idbnull");
         let mut a = files(&dir);
         a.append("null", "db", 0, 1, "x".into(), String::new());

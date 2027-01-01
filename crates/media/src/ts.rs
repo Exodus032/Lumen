@@ -149,7 +149,7 @@ impl StreamParser {
             self.packet(&data[at..at + PACKET], &mut out)?;
             at += PACKET;
         }
-        data.drain(..at);
+        crate::segment::consumed(&mut data, at);
         self.pending = data;
         self.announce(&mut out);
         Ok(out)

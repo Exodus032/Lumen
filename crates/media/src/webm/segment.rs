@@ -83,7 +83,7 @@ impl SegmentParser {
         let result = self.complete_elements(&pending, &mut at, &mut out, &mut frames);
         self.pending = pending;
         // (Once per append: a block may have a few bytes.)
-        self.pending.drain(..at);
+        crate::segment::consumed(&mut self.pending, at);
         result?;
         if let Some(header) = &self.header {
             self.push_samples(&frames, header, &mut out.samples)?;

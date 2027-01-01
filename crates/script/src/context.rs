@@ -2522,7 +2522,12 @@ impl ScriptContext for JsContext {
         let realms = &self.shared.realms;
         let due = realms.abandoned.get()? + ABANDONED_GC_DELAY;
         let rest = ABANDONED_GC_DELAY.max(realms.collecting.get() * ABANDONED_GC_REST);
-        Some(realms.collected.get().map_or(due, |(_, at)| due.max(at + rest)))
+        Some(
+            realms
+                .collected
+                .get()
+                .map_or(due, |(_, at)| due.max(at + rest)),
+        )
     }
 
     fn heap_grew(&self) -> bool {

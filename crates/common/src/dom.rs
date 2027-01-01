@@ -1617,8 +1617,7 @@ impl Document {
         let frame = |id: NodeId| self.element(id).is_some_and(ElementData::may_be_frame);
         let mut found: Vec<Vec<NodeId>> = Vec::new();
         for &id in self.frame_like.iter().filter(|&&id| frame(id)) {
-            let mut path: Vec<NodeId> =
-                std::iter::once(id).chain(self.ancestors(id)).collect();
+            let mut path: Vec<NodeId> = std::iter::once(id).chain(self.ancestors(id)).collect();
             if path.last() == Some(&NodeId::ROOT) {
                 path.reverse();
                 found.push(path);
