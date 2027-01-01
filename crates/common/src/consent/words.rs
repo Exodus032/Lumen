@@ -147,7 +147,7 @@ const WORDS: &[(u32, &str)] = &[
     ),
     (
         MORE,
-        "more details detail show see view open review change edit let me centre center panel \
+        "more advanced erweiterte avanzate avancees avanzadas zaawansowane details detail show see view open review change edit let me centre center panel \
          mehr anzeigen zeigen ansehen andern \
          plus d afficher voir modifier detail details \
          piu mostra dettagli vedi modifica mas mostrar ver detalles \
@@ -189,7 +189,7 @@ const WORDS: &[(u32, &str)] = &[
          il i gli lo e mie miei mia dei delle di tuoi consensi \
          las los el y mis mi sus su en con rastreo \
          os as e meus de het een mijn en pliki plikow cookie na i z \
-         jag och for jeg og evasteet evasteita soubory cookies",
+         jag och for jeg og sie ze evasteet evasteita soubory cookies",
     ),
     (
         USE,
@@ -305,12 +305,14 @@ pub(super) fn says(label: &str) -> Says {
         }
     }
     let (mut all, mut count, mut unknown) = (0, 0, false);
-    // (What a word can only be.)
-    let mut sure = 0;
+    // (What a word can only be, and whether one accepts that does not just
+    // name the thing: "Consent settings".)
+    let (mut sure, mut gives) = (0, false);
     for word in words(&folded) {
         let kind = meaning(word);
         unknown |= kind == 0;
         all |= kind;
+        gives |= kind & ACCEPT != 0 && kind & AGREEMENT == 0;
         if kind.is_power_of_two() {
             sure |= kind;
         }
@@ -339,6 +341,9 @@ pub(super) fn says(label: &str) -> Says {
         };
     }
     if has(OR) && has(SETTINGS) && (has(REFUSE) || has(ACCEPT)) {
+        return Says::Settings;
+    }
+    if has(AGREEMENT) && has(SETTINGS) && !gives && !has(REFUSE | NOT | WITHOUT) {
         return Says::Settings;
     }
     let accepts = has(ACCEPT);
@@ -479,6 +484,20 @@ pub(super) fn sells(folded: &str) -> bool {
         "abo", "pur", "pay", "paying", "bezahlen", "zahlen", "payer", "payant", "pagare", "pagar",
         "pago", "premium", "betalen", "betala", "betal", "zaplac", "freepass",
     ];
+    // ("Already subscribed? Sign in" sells nothing.)
+    const HAVE: &[&str] = &[
+        "already subscribed",
+        "already a subscriber",
+        "deja abonne",
+        "bereits abonnent",
+        "schon abonnent",
+        "gia abbonat",
+        "ya eres suscriptor",
+        "eres suscriptor",
+    ];
+    if let Some(have) = HAVE.iter().find(|have| folded.contains(**have)) {
+        return sells(&folded.replace(have, " "));
+    }
     if words(folded).any(|w| WORDS.contains(&w) || STEMS.iter().any(|s| w.starts_with(s))) {
         return true;
     }
@@ -633,6 +652,7 @@ mod tests {
                 "Alles weigeren",
                 "Alleen noodzakelijke cookies",
                 "Odrzuć wszystkie",
+                "Nie zgadzam się",
                 "Avvisa alla",
                 "Endast nödvändiga",
                 "Kun nødvendige",
@@ -754,6 +774,9 @@ mod tests {
                 "Configurar cookies",
                 "Más opciones",
                 "Instellingen aanpassen",
+                "Consent settings",
+                "Manage consent",
+                "Ustawienia zaawansowane",
             ],
         );
         all(
@@ -806,6 +829,7 @@ mod tests {
             "Accept or subscribe",
             "nur 4,99 EUR im Monat",
             "Reject and pay",
+            "Already subscribed? Sign in, or subscribe",
         ] {
             assert!(sells(&fold(text)), "{text}");
         }
@@ -813,6 +837,7 @@ mod tests {
             "We and our 842 partners use cookies to process your personal data",
             "Wir und unsere 203 Partner verwenden Cookies für die Zwecke",
             "Your purpose, our purposes: pursue",
+            "We use cookies. Already subscribed? Sign in",
         ] {
             assert!(!sells(&fold(text)), "{text}");
         }

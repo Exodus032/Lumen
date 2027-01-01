@@ -201,6 +201,14 @@ impl Look<'_> {
         { around }.find_map(families::of)
     }
 
+    /// What `window` says, as a number: another one when that changed.
+    pub fn words_in(&self, window: NodeId) -> u64 {
+        let read = self.read(window);
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&read.text, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    }
+
     /// Whether `window` may be about cookies: a quick look at its text, which
     /// is all that headers and menus cost.
     fn may_ask(&self, window: NodeId) -> bool {

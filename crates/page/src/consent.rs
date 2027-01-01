@@ -31,6 +31,10 @@ const AFTER_CLICK: Duration = Duration::from_secs(5);
 /// Between two looks at a page that keeps changing, at first and later.
 const PAUSE: Duration = Duration::from_millis(200);
 const LONG_PAUSE: Duration = Duration::from_secs(2);
+/// A window without a button that refuses has said the same for so long before
+/// anything else is done: some begin with a tool's own text, and the site's,
+/// which may ask to pay, comes later.
+const STEADY: Duration = Duration::from_millis(1200);
 /// What a press does shows after so long.
 const SETTLES: Duration = Duration::from_millis(350);
 /// A refusal that did nothing is pressed again then (the page's scripts may
@@ -125,6 +129,8 @@ pub(crate) struct CookieWindows {
     /// The last look: at which frame, when, and the pause after it.
     looked: Option<(u64, Instant)>,
     pause: Duration,
+    /// What a window said, and since when.
+    steady: Option<(NodeId, u64, Instant)>,
     work: Option<Work>,
     /// Nothing more in this document.
     over: bool,
@@ -169,9 +175,10 @@ impl Engine {
             _ => false,
         };
         // (A refusal that leads on to the page, or loads it again.)
-        let led_here = old.work.as_ref().is_some_and(|w| {
-            !w.frame && w.progress.refused && w.pressed.elapsed() < ANSWERS_WITHIN
-        });
+        let led_here = old
+            .work
+            .as_ref()
+            .is_some_and(|w| w.progress.refused && w.pressed.elapsed() < ANSWERS_WITHIN);
         let answered = old.answered.filter(|site| same(&Some(site.clone())));
         let new = &mut self.cookie_windows;
         new.told = old.told.filter(|until| Instant::now() < *until);
@@ -351,6 +358,7 @@ impl Engine {
         let counted = lumen_common::tally::start();
         let verdict = {
             let mut st = state.borrow_mut();
+            st.update_style();
             st.flush_layout();
             let whole =
                 self.cookie_windows.told.is_some() || st.doc.url.host_str().is_some_and(whole_page);
@@ -373,6 +381,19 @@ impl Engine {
                 return self.cookie_windows_end();
             }
             if let Verdict::Do { window, act } = verdict {
+                if !matches!(act, Act::Refuse(_)) {
+                    let says = state.borrow().look(|l| l.words_in(window));
+                    let steady = &mut self.cookie_windows.steady;
+                    let since = match *steady {
+                        Some((node, said, since)) if (node, said) == (window, says) => since,
+                        _ => now,
+                    };
+                    *steady = Some((window, says, since));
+                    if now < since + STEADY {
+                        self.cookie_windows.due = Some(since + STEADY);
+                        return;
+                    }
+                }
                 self.cookie_windows.work = Some(Work {
                     windows: vec![window],
                     progress: Progress::default(),
