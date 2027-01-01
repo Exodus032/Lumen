@@ -86,9 +86,10 @@ record!(Damage { all, areas });
 record!(Area {
     rect,
     fixed,
-    sharp,
+    edge,
     item
 });
+plain!(Edge { Soft, Cut, Sharp });
 
 /// Memory for pixels: its name in the page's process, and its size in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -740,7 +741,7 @@ impl View {
         let area = |rect| Area {
             rect,
             fixed,
-            sharp: true,
+            edge: Edge::Sharp,
             item: 0,
         };
         let areas = match parts {
@@ -1782,7 +1783,7 @@ mod tests {
                 &mut Changed::default(),
             );
             assert_eq!(areas.areas.len(), 1);
-            assert!(areas.areas[0].sharp && !areas.all);
+            assert!(areas.areas[0].edge == Edge::Sharp && !areas.all);
             let drawn = red.0.load(Ordering::Relaxed);
             paint(&[Rect::new(48.0, 188.0, 13.0, 13.0)]);
             assert_eq!(lock(&table.orders).len(), orders);
@@ -1848,7 +1849,7 @@ mod tests {
                 .map(|&rect| Area {
                     rect,
                     fixed: false,
-                    sharp: false,
+                    edge: Edge::Soft,
                     item: 0,
                 })
                 .collect(),

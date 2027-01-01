@@ -272,3 +272,29 @@ fn svg_animations_take_frames_in_sight() {
     let (_tx, rx) = open(&format!("<div style='display:none'>{}</div>", svg(turning)));
     assert!(still(&rx));
 }
+
+/// What script changes in every frame far outside of the view is painted
+/// twice a second, and at once when it comes into view.
+#[test]
+fn changes_that_nobody_sees_are_painted_together() {
+    for change in ["opacity=n%2?'.5':'.6'", "transform=`translateX(${n%90}px)`"] {
+        let (tx, rx) = open(&format!(
+            "<div style='height:3000px'></div><div id=x></div><div style='height:3000px'></div>\
+             <script>let n=0;(function f(){{n++;x.style.{change};requestAnimationFrame(f)}})()</script>"
+        ));
+        let frames = |from: Duration| {
+            rx.try_iter().for_each(drop);
+            std::thread::sleep(from);
+            let frame = |(_, e): &(TabId, EngineEvent)| matches!(e, EngineEvent::FrameReady(_));
+            rx.try_iter().filter(frame).count()
+        };
+        let far = frames(Duration::from_secs(2));
+        assert!((1..=6).contains(&far), "{change}: {far} frames out of view");
+        scroll_to(&tx, 2900.0);
+        assert!(moving(&rx), "{change}: in view");
+        scroll_to(&tx, 0.0);
+        std::thread::sleep(Duration::from_millis(600));
+        let far = frames(Duration::from_secs(2));
+        assert!((1..=6).contains(&far), "{change}: {far} frames out again");
+    }
+}

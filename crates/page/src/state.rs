@@ -48,7 +48,7 @@ use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
 use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, InsertedBy, Loader, Payload, Target, Work};
-use crate::motion::Asked;
+use crate::motion::{Asked, UNSEEN};
 use crate::pictures::Place;
 use crate::scripts::{self, FragmentMarks};
 use crate::session::FramePoints;
@@ -364,6 +364,9 @@ pub(crate) struct DocState {
     dirty_controls: Vec<NodeId>,
     /// The shell's frame is outdated (display list must be rebuilt).
     pub paint_dirty: bool,
+    /// It is, but nobody sees where: the display list is brought up to date
+    /// then, or with the next change that shows.
+    pub(crate) unseen_until: Option<std::time::Instant>,
     /// A layout pass ran since the engine last told script (observers).
     pub layout_ran: bool,
     /// Elements whose `scroll` event is owed at the next animation frame
@@ -843,6 +846,7 @@ impl DocState {
             inserted_elements: Vec::new(),
             dirty_controls: Vec::new(),
             paint_dirty: true,
+            unseen_until: None,
             layout_ran: false,
             scroll_events: Vec::new(),
             scroll_ended: Vec::new(),
@@ -1398,6 +1402,7 @@ impl DocState {
         if self.needs_full_layout() {
             return;
         }
+        let unseen = !self.paint_dirty && self.changes_unseen(&changes);
         self.refresh_fragments(&changes);
         if changes.iter().any(|c| c.damage != StyleDamage::None) {
             // (What flattens a 3D scene, too, takes no layout.)
@@ -1460,6 +1465,13 @@ impl DocState {
             }
             // Timelines follow boxes where they are painted.
             self.layout_ran = true;
+        }
+        // (Nor where they are now.)
+        if unseen && self.paint_dirty && self.patch_roots.is_some() && self.changes_unseen(&changes)
+        {
+            self.paint_dirty = false;
+            let then = || std::time::Instant::now() + UNSEEN;
+            self.unseen_until.get_or_insert_with(then);
         }
         if damage == StyleDamage::Relayout {
             let (roots, changed) = style_roots(&self.doc, &changes, &self.styles);
