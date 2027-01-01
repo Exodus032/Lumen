@@ -10,7 +10,8 @@ use lumen_common::msg::TabMemory;
 use lumen_common::net::{Destination, Fetcher, Request as NetRequest};
 use lumen_shell::internal::{Bookmarks, MemoryRow, Pages};
 use lumen_shell::settings::{
-    ClearData, DnsChoice, ProxyChoice, Request, SearchEngine, Settings, Startup, is_stale_form,
+    ClearData, DarkPages, DnsChoice, ProxyChoice, Request, SearchEngine, Settings, Startup,
+    is_stale_form,
 };
 use lumen_shell::theme::ThemeId;
 
@@ -99,6 +100,7 @@ fn custom() -> Settings {
         theme: ThemeId::Forest,
         page_zoom: 175,
         show_bookmarks_bar: true,
+        dark_pages: DarkPages::Theme,
         startup: Startup::Continue,
         startup_pages: vec!["https://a.test/x?y=1&z=2".into(), "about:bookmarks".into()],
         search: SearchEngine::Custom,
@@ -197,6 +199,7 @@ fn each_section_applies_only_its_fields() {
             "appearance" => {
                 expected.page_zoom = target.page_zoom;
                 expected.show_bookmarks_bar = target.show_bookmarks_bar;
+                expected.dark_pages = target.dark_pages;
             }
             "startup" => {
                 expected.startup = target.startup;

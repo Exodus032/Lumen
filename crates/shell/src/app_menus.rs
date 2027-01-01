@@ -125,11 +125,15 @@ impl App {
             .filter(|&(name, _, automatic)| !automatic && !name.is_switch())
             .map(|(name, setting, _)| (name, setting))
             .collect();
-        let usual = self.settings.engine_prefs();
+        let usual = self.prefs.get();
         let store = self.script.as_ref().filter(|_| origin.is_some());
         let switches: Vec<_> = store
             .into_iter()
-            .flat_map(|script| PermissionName::SWITCHES.iter().map(move |&name| (script, name)))
+            .flat_map(|script| {
+                PermissionName::SWITCHES
+                    .iter()
+                    .map(move |&name| (script, name))
+            })
             .map(|(script, name)| {
                 let usual = match name {
                     PermissionName::Ads => usual.block_ads,
@@ -198,11 +202,13 @@ impl App {
                 if let Some(script) = &self.script {
                     script.permissions().set(&origin, name, setting);
                 }
+                self.switches_changed = true;
             }
             MenuAction::ResetPermissions(origin) => {
                 if let Some(script) = &self.script {
                     script.permissions().reset_origin(&origin);
                 }
+                self.switches_changed = true;
             }
             MenuAction::OpenInWindow {
                 url,

@@ -646,7 +646,11 @@ impl NetFetcher {
         let with_cookies = walk.with_credentials() && !third_party;
         let mut headers = request_headers(prefs, request, walk, None);
         if request.destination == Destination::Document && self.hints().asked(&walk.url) {
-            let scheme = if prefs.dark { "dark" } else { "light" };
+            let scheme = if prefs.dark || prefs.dark_pages {
+                "dark"
+            } else {
+                "light"
+            };
             headers.push((hints::COLOR_SCHEME.to_owned(), scheme.to_owned()));
         }
         if with_cookies {
@@ -762,7 +766,7 @@ impl NetFetcher {
                 && cookie::trustworthy(&walk.url)
                 && let Some(accept) = hop.header("accept-ch")
                 && self.hints().learn(&walk.url, accept)
-                && prefs.dark
+                && (prefs.dark || prefs.dark_pages)
                 && walk.method == Method::Get
                 && (200..300).contains(&hop.status)
             {

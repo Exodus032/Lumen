@@ -65,7 +65,8 @@ impl PermissionName {
     ];
 
     /// The switches the settings and the page information show.
-    pub const SWITCHES: &[PermissionName] = &[PermissionName::CookieWindows];
+    pub const SWITCHES: &[PermissionName] =
+        &[PermissionName::CookieWindows, PermissionName::DarkPages];
 
     /// What Lumen does by itself on a site, not what the site may do.
     pub fn is_switch(self) -> bool {

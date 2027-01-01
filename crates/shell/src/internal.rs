@@ -36,8 +36,8 @@ use crate::history::HistoryEntry;
 use crate::icons::{IconSheet, Icons};
 use crate::listing::{self, DownloadRow};
 use crate::settings::{
-    DnsChoice, LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice, REVISION_FIELD,
-    SearchEngine, Settings, Startup, ZOOM_LEVELS,
+    DarkPages, DnsChoice, LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice,
+    REVISION_FIELD, SearchEngine, Settings, Startup, ZOOM_LEVELS,
 };
 use crate::theme::{Theme, ThemeId};
 
@@ -802,6 +802,14 @@ impl Pages {
             s.show_bookmarks_bar,
             "Show bookmarks bar",
             "Bookmarks from another browser's bookmarks bar, else the first saved ones.",
+        );
+        let options = DarkPages::ALL.map(|v| (v.as_str().to_owned(), v.label().to_owned()));
+        html.push_str("<p class=\"row\"><label>Dark pages ");
+        select(html, "dark_pages", &options, s.dark_pages.as_str());
+        html.push_str(
+            "</label><br><span class=\"muted small\">Sites with a dark version show it. Lumen \
+             darkens the others, except for pictures and videos. You can change this for a site \
+             in its page information.</span></p>",
         );
         form_end(html);
     }

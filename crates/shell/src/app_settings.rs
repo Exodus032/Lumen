@@ -253,6 +253,8 @@ impl App {
         // No script engine (`--disable-javascript`): JavaScript stays off.
         prefs.javascript &= self.js_enabled;
         prefs.dark = self.prefs.get().dark;
+        prefs.dark_pages = new.dark_pages.on(prefs.dark);
+        let turned = prefs.dark_pages != self.prefs.get().dark_pages;
         self.prefs.set(prefs);
         self.tabs.spawner().prefs_changed();
         if new.check_spelling != self.settings.check_spelling
@@ -270,7 +272,7 @@ impl App {
         self.settings = new;
         // The default zoom applies to hosts without their own level.
         self.sync_zoom();
-        if theme_changed {
+        if theme_changed || turned {
             self.apply_theme();
         }
         if bar_changed || self.settings.show_bookmarks_bar {
@@ -367,6 +369,7 @@ impl App {
                     self.sessions_cleared = true;
                 }
                 if what.sites {
+                    self.switches_changed = true;
                     self.zoom_map.borrow_mut().clear();
                 }
                 if what.downloads {
@@ -394,12 +397,14 @@ impl App {
                         }
                     }
                 }
+                self.switches_changed = true;
                 None
             }
             Request::SiteReset(origin) => {
                 if let Some(store) = self.pages.permissions() {
                     store.reset_origin(&origin);
                 }
+                self.switches_changed = true;
                 Some(format!("Reset the permissions of {origin}."))
             }
             Request::PasswordRemove { origin, username } => {

@@ -984,6 +984,7 @@ impl Engine {
         } = page;
         let media = MediaContext {
             scripting,
+            color_scheme: self.scheme(&doc.url),
             ..self.media()
         };
         // Declarative shadow roots' sheets apply to their trees only.
