@@ -303,7 +303,7 @@ impl Engine {
             }
             let mut new = std::mem::take(&mut notes.new);
             if std::mem::take(&mut notes.all) {
-                new = st.look(Look::windows_now);
+                new = st.look(|l| l.windows_now());
                 if whole || st.doc.url.host_str().is_some_and(whole_page) {
                     new.extend(st.doc.body());
                 }
