@@ -1699,8 +1699,6 @@ fn run_decode(
     // From opening a decoder to its first picture.
     let mut permit: Option<Permit> = None;
     let mut waits = false;
-    // It looked at the clock in the middle of its work.
-    let mut hurries = false;
     let mut clock = shared.clock();
     let mut anchor_clock = clock;
     let mut anchor_wall = Instant::now();
@@ -1804,7 +1802,8 @@ fn run_decode(
         }
 
         let now = Instant::now();
-        hurries = false;
+        // It looks at the clock in the middle of its work.
+        let mut hurries = false;
         let mut reach = f64::INFINITY;
         let was_locked = locked.is_some();
         let waiting = shared.locked(&tracks, clock);
