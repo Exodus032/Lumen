@@ -84,7 +84,7 @@ fn luminance_of([r, g, b]: [f32; 3]) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-fn rgb(c: Color) -> [u8; 3] {
+pub fn rgb(c: Color) -> [u8; 3] {
     [c.r, c.g, c.b]
 }
 

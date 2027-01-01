@@ -18,9 +18,8 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use lumen_common::dark::{
     DARK, Ground, Grounds, LIGHT, LOW, Look, Mode, NARROW, Pixels, VIVID, Way, among_ancestors,
-    apply, change, chroma, ink, line, look, luminance, surface,
+    apply, change, chroma, ink, line, look, luminance, rgb, surface,
 };
-
 use lumen_common::display::DisplayItem;
 use lumen_common::geom::{Point, Rect};
 use lumen_common::image::{DecodedImage, ImageRef, VectorImage};
@@ -382,20 +381,17 @@ thread_local! {
 
 fn known<T>(image: &ImageRef, f: impl FnOnce(&mut Known) -> T) -> T {
     IMAGES.with_borrow_mut(|all| {
-        if all.len() % 64 == 63 {
+        // (The weak reference keeps the address from being used again.)
+        let at = Arc::as_ptr(image) as usize;
+        if !all.contains_key(&at) && all.len() % 64 == 63 {
             all.retain(|_, k| k.of.strong_count() > 0);
         }
-        let new = || Known {
+        let k = all.entry(at).or_insert_with(|| Known {
             of: Arc::downgrade(image),
             look: None,
             light: None,
             flip: None,
-        };
-        let k = all.entry(Arc::as_ptr(image) as usize).or_insert_with(new);
-        // (Another one may have taken the place of one that is gone.)
-        if k.of.as_ptr() != Arc::as_ptr(image) || k.of.strong_count() == 0 {
-            *k = new();
-        }
+        });
         f(k)
     })
 }

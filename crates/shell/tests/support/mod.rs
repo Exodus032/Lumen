@@ -24,6 +24,7 @@ pub struct Page {
     engines: std::sync::Weak<dyn lumen_common::msg::TabSpawner>,
     tx: std::sync::mpsc::Sender<EngineCommand>,
     rx: Receiver<(TabId, EngineEvent)>,
+    pub prefs: Arc<lumen_common::prefs::EnginePrefs>,
 }
 
 impl Page {
@@ -75,6 +76,7 @@ impl Page {
             fetcher,
             script.service_workers(),
         ));
+        let prefs: Arc<lumen_common::prefs::EnginePrefs> = Arc::default();
         let services = EngineServices {
             fetcher,
             html: Arc::new(lumen_html::Html5everParser::new()),
@@ -87,7 +89,7 @@ impl Page {
             media,
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
             visited: Arc::new(Never),
-            prefs: Arc::default(),
+            prefs: Arc::clone(&prefs),
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
         let program = env!("CARGO_BIN_EXE_lumen");
@@ -104,7 +106,12 @@ impl Page {
             Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
         );
         let engines = Arc::downgrade(&engines);
-        let page = Page { engines, tx, rx };
+        let page = Page {
+            engines,
+            tx,
+            rx,
+            prefs,
+        };
         page.send(EngineCommand::Resize {
             viewport: Size::new(1280.0, 724.0),
             scale: 1.0,
@@ -124,6 +131,13 @@ impl Page {
 
     pub fn send(&self, command: EngineCommand) {
         self.tx.send(command).unwrap();
+    }
+
+    /// The processes of sites hear of new preferences as well.
+    pub fn prefs_changed(&self) {
+        if let Some(engines) = self.engines.upgrade() {
+            engines.prefs_changed();
+        }
     }
 
     /// The processes of sites, and what each of them shows.
