@@ -121,3 +121,54 @@ fn the_program_file_is_marked() {
     let config = offset(directory);
     assert_eq!(u16_at(config + DEPENDENT_LOAD_FLAGS), 0x800);
 }
+
+/// The libraries `file` cannot start without.
+#[cfg(target_arch = "x86_64")]
+fn libraries(file: &[u8]) -> Vec<String> {
+    let at = |offset: usize, bytes: usize| {
+        let bytes = file[offset..offset + bytes].iter().rev();
+        bytes.fold(0, |number, &byte| number << 8 | usize::from(byte))
+    };
+    let header = at(0x3c, 4) + 4;
+    let optional = header + 20;
+    let sections = optional + at(header + 16, 2);
+    let place = |address: usize| {
+        let mut all = (0..at(header + 2, 2)).map(|n| sections + n * 40);
+        let of = |section: &usize| {
+            (at(section + 12, 4)..at(section + 12, 4) + at(section + 16, 4)).contains(&address)
+        };
+        let section = all.find(of).expect("a section");
+        address - at(section + 12, 4) + at(section + 20, 4)
+    };
+    let list = place(at(optional + 120, 4));
+    let names = (0..).map(|n| at(list + n * 20 + 12, 4));
+    let names = names.take_while(|&name| name != 0).map(|name| {
+        let name = &file[place(name)..];
+        let end = name.iter().position(|&byte| byte == 0).unwrap();
+        String::from_utf8_lossy(&name[..end]).to_lowercase()
+    });
+    names.collect()
+}
+
+/// A page with adverts has twenty processes; libraries they never use are a
+/// third of each. (A new function of one of them belongs into `src/late.rs`.)
+#[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
+#[test]
+fn the_program_starts_with_few_libraries() {
+    let mut all = libraries(&std::fs::read(env!("CARGO_BIN_EXE_lumen")).unwrap());
+    all.retain(|name| !name.starts_with("api-ms-win-core-synch"));
+    all.sort();
+    all.dedup();
+    let few = [
+        "advapi32.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "kernel32.dll",
+        "msvcrt.dll",
+        "ntdll.dll",
+        "rpcrt4.dll",
+        "ws2_32.dll",
+    ];
+    all.retain(|name| !few.contains(&name.as_str()));
+    assert!(all.is_empty(), "{all:?}");
+}
