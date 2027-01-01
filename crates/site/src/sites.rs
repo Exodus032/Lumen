@@ -524,6 +524,9 @@ struct Trip {
     entry: Option<SessionEntry>,
     /// The document, for the engine that shows it.
     document: Option<Document>,
+    /// A load of this address has come to nothing: this one, or the one
+    /// before it, which a page ends that loads itself again.
+    failed: bool,
 }
 
 #[derive(Default)]
@@ -1028,6 +1031,7 @@ impl Route {
             initiator: initiator.clone(),
             entry: entry.clone(),
             document: None,
+            failed: false,
         };
         let own_page = Site::of(&url).is_none() && !is_wrapped(&url);
         let foreign = is_blank(&url) && maker(&initiator).is_some();
@@ -1349,7 +1353,9 @@ impl Route {
             // (A page that sends its tab elsewhere while it still loads ends
             // that load first.)
             EngineEvent::LoadFailed { url, .. } => {
-                state.trip.take_if(|trip| trip.url == *url);
+                if let Some(trip) = &mut state.trip {
+                    trip.failed |= trip.url == *url;
+                }
             }
             EngineEvent::Stayed => state.trip = None,
             EngineEvent::EvalResult(_) => drop(state.asks.pop_front()),
@@ -1658,7 +1664,8 @@ impl Tenant for Route {
             return;
         }
         // An error page in its place, whose button loads it again.
-        let url = state.trip.take().map(|t| t.url).or(state.address.clone());
+        let trip = state.trip.take().filter(|t| !t.failed);
+        let url = trip.map(|t| t.url).or(state.address.clone());
         let url = url.unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));
         state.trips += 1;
         let why = match loss {
@@ -1676,6 +1683,7 @@ impl Tenant for Route {
                 response: Err(Error::Other(why)),
                 timing: None,
             }),
+            failed: false,
         };
         route.sit(&mut state, Seat::Empty, Some(trip));
     }

@@ -188,6 +188,28 @@ fn questions_outlive_a_change_of_processes() {
     page.close();
 }
 
+/// A page that has not loaded yet is loaded again: the end of the first load
+/// is not that of the second. (Pages do that themselves when they have set
+/// their first cookies.)
+#[test]
+fn pages_load_again_while_they_load() {
+    let html = "<!doctype html><img src=https://b.test/>";
+    let web = MapFetcher::new().with("https://a.test/", "text/html", html);
+    let page = Page::visit_apart(Arc::new(Slow(web)), "https://a.test/");
+    for _ in 0..2 {
+        page.send(EngineCommand::Navigate {
+            url: Url::parse("https://a.test/").unwrap(),
+            kind: LoadKind::Normal,
+            post: None,
+            initiator: Initiator::Browser,
+        });
+        page.until(|e| matches!(e, EngineEvent::NavigationCommitted { .. }));
+    }
+    page.until(|e| matches!(e, EngineEvent::LoadFinished));
+    assert_eq!(page.eval("document.images.length"), "1");
+    page.close();
+}
+
 /// Without that a page moves half as often, and dates are American.
 #[test]
 fn time_is_as_fine_there() {
