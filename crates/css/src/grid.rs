@@ -431,11 +431,14 @@ pub(crate) struct GridNames {
     /// only the layout finds: other names say nothing.
     pub open_rows: bool,
     pub open_cols: bool,
+    /// How many tracks a subgrid has of its parent's (rows, columns), as far
+    /// as its place says.
+    pub spans: (Option<u16>, Option<u16>),
 }
 
 impl GridNames {
     /// Add the lines a subgrid at `place` has of its parent's: `parent` and
-    /// the number of tracks it states.
+    /// the number of tracks it states (none if it is a subgrid itself).
     pub fn inherit(
         own: Option<GridNames>,
         parent: Option<&GridNames>,
@@ -443,9 +446,12 @@ impl GridNames {
         tracks: usize,
         row: bool,
     ) -> Option<GridNames> {
-        let count = tracks as i16 + 1;
+        let of_parent = parent.and_then(|g| if row { g.spans.0 } else { g.spans.1 });
+        let open = parent.is_some_and(|g| if row { g.open_rows } else { g.open_cols });
+        let count = of_parent.map_or(tracks as i16, |n| n as i16) + 1;
         let line = |l: i16| if l < 0 { count + 1 + l } else { l };
         let span = match place {
+            _ if open => None,
             (GridLine::Line(a), GridLine::Line(b)) => {
                 let (a, b) = (line(a), line(b));
                 Some((a.min(b), a.max(b)))
@@ -459,6 +465,12 @@ impl GridNames {
         let mut names = own.unwrap_or_default();
         match span {
             Some((first, last)) => {
+                let tracks = u16::try_from(last - first).ok();
+                *(if row {
+                    &mut names.spans.0
+                } else {
+                    &mut names.spans.1
+                }) = tracks;
                 let of = parent.map_or(&[][..], |g| if row { &g.rows } else { &g.cols });
                 let of = of.iter().filter(|(_, l)| (first..=last).contains(l));
                 let list = if row {

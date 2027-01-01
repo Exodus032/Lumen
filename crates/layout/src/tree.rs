@@ -44,6 +44,11 @@ pub(crate) struct Replaced {
 }
 
 impl Replaced {
+    /// By the element's `zoom`.
+    pub fn grow(&mut self, zoom: f32) {
+        self.natural = self.natural.map(|(w, h)| (w * zoom, h * zoom));
+    }
+
     /// Natural aspect ratio (width / height), if there is one.
     pub fn natural_ratio(&self) -> Option<f32> {
         self.ratio
@@ -318,14 +323,19 @@ pub(crate) fn calc_handle(calcs: &mut Vec<CalcLength>, c: CalcLength) -> CalcHan
     CalcHandle::from_bits((calcs.len() as u64) << 3)
 }
 
+/// A size that is that of the content.
+fn keyword(v: LengthPercentageAuto) -> bool {
+    matches!(
+        v,
+        LengthPercentageAuto::MinContent
+            | LengthPercentageAuto::MaxContent
+            | LengthPercentageAuto::FitContent
+    )
+}
+
 impl BoxTree {
     pub fn push(&mut self, node: BoxNode) -> NodeId {
-        let limited = matches!(
-            node.style.max_width,
-            LengthPercentageAuto::MinContent
-                | LengthPercentageAuto::MaxContent
-                | LengthPercentageAuto::FitContent
-        );
+        let limited = keyword(node.style.max_width) || Self::least_is_measured(&node);
         self.nodes.push(node);
         let id = NodeId::from(self.nodes.len() - 1);
         if limited {
@@ -334,47 +344,87 @@ impl BoxTree {
         id
     }
 
-    /// `max-width: max-content` and the like, which taffy does not have:
-    /// measured before anything is laid out.
+    /// Whether `min-width` is a keyword that is no `width` of taffy's already
+    /// ([`crate::convert`]).
+    fn least_is_measured(node: &BoxNode) -> bool {
+        keyword(node.style.min_width)
+            && (!node.style.width.is_auto() || node.taffy.size.width.is_auto())
+    }
+
+    /// `min-width: fit-content`, `max-width: max-content` and the like, which
+    /// taffy does not have: measured before anything is laid out.
     fn measure_limits(&mut self) {
         // (Those inside first.)
         for id in std::mem::take(&mut self.limited).into_iter().rev() {
             let node = self.node_mut(id);
-            let least = node.style.max_width == LengthPercentageAuto::MinContent;
             let width = std::mem::replace(&mut node.taffy.size.width, taffy::Dimension::auto());
-            let space = if least {
-                AvailableSpace::MinContent
-            } else {
-                AvailableSpace::MaxContent
-            };
-            let inputs = TaffyInput {
-                run_mode: RunMode::ComputeSize,
-                sizing_mode: taffy::SizingMode::InherentSize,
-                axis: taffy::RequestedAxis::Horizontal,
-                known_dimensions: taffy::Size::NONE,
-                parent_size: taffy::Size::NONE,
-                available_space: taffy::Size {
-                    width: space,
-                    height: AvailableSpace::MaxContent,
-                },
-                ..TaffyInput::HIDDEN
-            };
-            let mut max = self.compute_node(id, inputs, None).size.width;
+            let wanted = [
+                (node.style.min_width, Self::least_is_measured(node)),
+                (node.style.max_width, keyword(node.style.max_width)),
+            ];
             let calc = |v, b| self.resolve_calc_value(v, b);
-            let node = self.node(id);
-            if node.taffy.box_sizing == taffy::BoxSizing::ContentBox {
-                max -= node
-                    .taffy
-                    .padding
-                    .resolve_or_zero(None, calc)
-                    .horizontal_axis_sum()
-                    + (node.taffy.border)
-                        .resolve_or_zero(None, calc)
-                        .horizontal_axis_sum();
-            }
+            let t = &self.node(id).taffy;
+            let sides = t.padding.resolve_or_zero(None, calc).horizontal_axis_sum()
+                + t.border.resolve_or_zero(None, calc).horizontal_axis_sum();
+            let margins = t.margin.resolve_or_zero(None, calc).horizontal_axis_sum();
+            let less = match t.box_sizing {
+                taffy::BoxSizing::ContentBox => sides,
+                taffy::BoxSizing::BorderBox => 0.0,
+            };
+            // (Each size once.)
+            let mut sizes: [Option<f32>; 2] = [None; 2];
+            let mut size = |tree: &mut BoxTree, least: bool| {
+                if let Some(size) = sizes[usize::from(least)] {
+                    return size;
+                }
+                let inputs = TaffyInput {
+                    run_mode: RunMode::ComputeSize,
+                    sizing_mode: taffy::SizingMode::InherentSize,
+                    axis: taffy::RequestedAxis::Horizontal,
+                    known_dimensions: taffy::Size::NONE,
+                    parent_size: taffy::Size::NONE,
+                    available_space: taffy::Size {
+                        width: if least {
+                            AvailableSpace::MinContent
+                        } else {
+                            AvailableSpace::MaxContent
+                        },
+                        height: AvailableSpace::MaxContent,
+                    },
+                    ..TaffyInput::HIDDEN
+                };
+                let width = tree.compute_node(id, inputs, None).size.width;
+                let width = (width - less).max(0.0);
+                sizes[usize::from(least)] = Some(width);
+                width
+            };
+            let found = wanted.map(|(keyword, wanted)| {
+                use LengthPercentageAuto as L;
+                wanted.then(|| match keyword {
+                    L::MinContent => taffy::LengthPercentageAuto::length(size(self, true)),
+                    L::MaxContent => taffy::LengthPercentageAuto::length(size(self, false)),
+                    // As much as there is, between the two.
+                    _ => {
+                        let least = size(self, true);
+                        let fit = CalcLength {
+                            px: -(margins + less),
+                            percent: 1.0,
+                            min_px: least,
+                            max_px: size(self, false).max(least),
+                        };
+                        taffy::LengthPercentageAuto::calc(calc_handle(&mut self.calcs, fit))
+                    }
+                })
+            });
             let node = self.node_mut(id);
             node.taffy.size.width = width;
-            node.taffy.max_size.width = taffy::LengthPercentageAuto::length(max.max(0.0));
+            let [min, max] = found;
+            if let Some(min) = min {
+                node.taffy.min_size.width = min;
+            }
+            if let Some(max) = max {
+                node.taffy.max_size.width = max;
+            }
             self.clear_layout_cache(id);
         }
     }

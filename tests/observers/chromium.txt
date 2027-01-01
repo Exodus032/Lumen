@@ -88,3 +88,5 @@ io root margin in a frame of the cross origin: [t -0 t0,0,100,150 i0,0,0,0 rnull
 io document root in a frame of the cross origin: [t +1 t0,0,100,150 i0,0,100,150 r0,0,300,200]
 io scaled frame of the cross origin: [t +0.33 t0,0,100,150 i0,0,100,50 rnull]
 io clipped frame of the cross origin: [t +0.21 t0,0,100,150 i0,0,80,40 rnull]
+ro zoom: [t 3,3,100,50 c100x50 b108x58 d200x100] | |
+io zoom: [t +1 t0,0,200,80 i0,0,200,80 r-10,-20,220,140; t +1 t0,80,200,20 i0,80,200,20 r-10,-20,220,140]

@@ -1078,16 +1078,22 @@ impl<'a> Emitter<'a> {
             };
             let style = Arc::new(style);
             // (Chrome's places: a little before the middle of the thumb.)
-            const THUMB: f32 = 16.0;
+            let zoom = style.zoom();
+            let thumb = control::SLIDER_THUMB * zoom;
             for &at in &cb.ticks {
                 let at = if cb.rtl { 1.0 - at } else { at };
-                let x = cx + THUMB / 2.0 - 3.0 + (content_w - THUMB).max(0.0) * at;
+                let x = cx + thumb / 2.0 - 3.0 * zoom + (content_w - thumb).max(0.0) * at;
                 self.push(
                     Some(frag),
                     Fragment {
                         node: None,
                         style: style.clone(),
-                        rect: Rect::new(x.floor(), (cy + content_h / 2.0).floor() + 7.0, 1.0, 4.0),
+                        rect: Rect::new(
+                            x.floor(),
+                            (cy + content_h / 2.0).floor() + 7.0 * zoom,
+                            zoom,
+                            4.0 * zoom,
+                        ),
                         border: EdgeSizes::ZERO,
                         padding: EdgeSizes::ZERO,
                         kind: FragmentKind::Box,
@@ -2030,9 +2036,10 @@ impl<'a> Emitter<'a> {
         grids.sort_unstable_by_key(|(id, _)| usize::from(**id));
         for (id, info) in grids {
             if let (Some(el), taffy::DetailedLayoutInfo::Grid(g)) = (tree.node(*id).dom, info) {
+                let zoom = tree.node(*id).style.zoom();
                 grid_tracks.entry(el).or_insert_with(|| GridTracks {
-                    columns: g.grid_template_columns(1.0),
-                    rows: g.grid_template_rows(1.0),
+                    columns: g.grid_template_columns(zoom),
+                    rows: g.grid_template_rows(zoom),
                 });
             }
         }

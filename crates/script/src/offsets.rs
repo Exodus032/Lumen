@@ -1,6 +1,8 @@
 //! `offsetParent`, `offsetLeft`/`Top`, `offsetWidth`/`Height` (CSSOM View
 //! §7) and the origin of a mouse event's `offsetX`/`Y`: layout geometry,
-//! before transforms and scrolling.
+//! before transforms and scrolling, in px of the element itself ([`zoom`]).
+//!
+//! [`zoom`]: lumen_common::zoom
 
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
@@ -22,6 +24,14 @@ pub(crate) struct Offsets {
 
 /// `None`: not rendered.
 pub(crate) fn offsets(sh: &Shared, id: NodeId) -> Option<Offsets> {
+    let mut found = shown_offsets(sh, id)?;
+    let zoom = sh.host.borrow_mut().zoom(id, None);
+    found.rect = over(found.rect, zoom);
+    Some(found)
+}
+
+/// [`offsets`] before they are divided by the zoom.
+fn shown_offsets(sh: &Shared, id: NodeId) -> Option<Offsets> {
     let (rect, _) = sh.host.borrow_mut().offset_box(id)?;
     let style = |n: NodeId| sh.host.borrow_mut().computed_style(n, None);
     let (body, root) = sh.with_doc(|d| (d.body(), d.document_element()));
@@ -64,4 +74,9 @@ pub(crate) fn offsets(sh: &Shared, id: NodeId) -> Option<Offsets> {
         at = sh.with_doc(|d| d.node(n).parent());
     }
     Some(Offsets { parent: None, rect })
+}
+
+/// What is shown as `r` in px of an element zoomed by `zoom`.
+pub(crate) fn over(r: Rect, zoom: f32) -> Rect {
+    Rect::new(r.x / zoom, r.y / zoom, r.width / zoom, r.height / zoom)
 }

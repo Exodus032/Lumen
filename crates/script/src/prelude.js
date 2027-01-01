@@ -1809,7 +1809,7 @@ const viewportProp = i => () => N.viewport()[i];
 // What the parent's realm knows of this frame, if both share a runtime
 // (`undefined` otherwise).
 I.frameKept = id => N.connected(id);
-I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
+I.frameShown = id => N.connected(id) && !N.concealed(id) && N.rects(id).length > 0;
 const windowAt = i => { loadChunk('win'); return I.windowPlace()[i]; };
 const moveWindow = (how, a, b) => { loadChunk('win'); I.moveWindow(how, a, b); };
 const frameGone = () => (N.frameIsFrame() && N.fromParent('frameKept') === false) || (N.contextClosed(N.context()) && N.contextLink(N.context(), 1) < 0);
