@@ -571,9 +571,12 @@ pub(super) fn turning_filter(
         .then(|| ops.iter().cloned().chain(TURN).collect())
 }
 
-/// Whether `ops` ends with what [`turning_filter`] added.
-pub(super) fn turns(ops: &[FilterOp]) -> bool {
-    ops.windows(2).any(|w| *w == TURN)
+/// Whether the things in a layer with these `ops` keep their colors: the
+/// layer turns them itself ([`turning_filter`]), or they blend and were made
+/// for the colors below them (a white sheet multiplied with pictures does
+/// nothing).
+pub(super) fn keeps(ops: &[FilterOp]) -> bool {
+    ops.windows(2).any(|w| *w == TURN) || ops.iter().any(|op| matches!(op, FilterOp::Blend(_)))
 }
 
 /// Whether the element `i` does not blend with a page that was turned under

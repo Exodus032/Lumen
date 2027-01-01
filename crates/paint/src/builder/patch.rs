@@ -44,7 +44,7 @@ use lumen_common::layout::{Fragment, FragmentKind, GeometryTables, LayoutTree};
 use lumen_common::planes::Planes;
 use lumen_common::style::{BackgroundClip, BlendMode, Color, Float, Position};
 
-use super::dark::Turner;
+use super::dark::{self, Turner};
 use super::{
     Builder, ClipKind, ClipNode, NONE, SLOT_ABS_FILTER, SLOT_FILTER, SLOT_FIXED_FILTER, SLOTS,
     Unit, UnitKind, push_item, subtree_end,
@@ -657,7 +657,16 @@ fn layers_now(
             continue;
         }
         let new = push_item(layers.get(&(u64::from(frag) * SLOTS + key % SLOTS))?);
-        if *list.items.get(at as usize)? != new {
+        let old = list.items.get(at as usize)?;
+        let keeps = |item: &DisplayItem| match item {
+            DisplayItem::PushFilter { ops, .. } => dark::keeps(ops),
+            _ => false,
+        };
+        if b.dark.is_some() && keeps(old) != keeps(&new) {
+            // Everything in it has other colors.
+            return None;
+        }
+        if *old != new {
             changed.push((at, new));
         }
         unseen.remove(&u64::from(frag));

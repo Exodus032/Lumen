@@ -2844,12 +2844,7 @@ fn place(clips: &[ClipNode], mut clip: u32) -> dark::Place {
             ClipKind::Masks { layers } => {
                 place.stencil |= layers.iter().all(|l| icon(&l.tiling.area));
             }
-            // (What blends was made for the colors below it: a white sheet
-            // multiplied with pictures does nothing.)
-            ClipKind::Filter { ops, .. } => {
-                let blends = ops.iter().any(|op| matches!(op, FilterOp::Blend(_)));
-                place.filtered |= blends || dark::turns(ops);
-            }
+            ClipKind::Filter { ops, .. } => place.filtered |= dark::keeps(ops),
             ClipKind::Polygon { .. } => {}
         }
         clip = node.parent;
