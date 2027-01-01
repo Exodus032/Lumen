@@ -213,7 +213,8 @@ fn websocket_mixed_content_is_refused() {
             waker: None,
         })
         .unwrap();
-    assert!(matches!(next(&conn), WebSocketEvent::Error(_)));
+    // (Not for want of such a server.)
+    assert!(matches!(next(&conn), WebSocketEvent::Error(why) if why.contains("Mixed Content")));
     assert!(matches!(
         next(&conn),
         WebSocketEvent::Close {
