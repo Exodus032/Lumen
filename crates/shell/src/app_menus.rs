@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use lumen_common::msg::{self, DownloadRequest, TabId};
 use lumen_common::net::{Client, Initiator};
-use lumen_common::permissions::origin_key;
+use lumen_common::permissions::{PermissionName, switch_key};
 use lumen_common::{Point, Rect, Url};
 use winit::window::CursorIcon;
 
@@ -110,7 +110,7 @@ impl App {
             self.focus_omnibox();
             return;
         }
-        let origin = origin_key(&url);
+        let origin = switch_key(&url);
         let decisions: Vec<_> = self
             .script
             .as_ref()
@@ -122,10 +122,25 @@ impl App {
             .map(|row| row.permissions)
             .unwrap_or_default()
             .into_iter()
-            .filter(|&(_, _, automatic)| !automatic)
+            .filter(|&(name, _, automatic)| !automatic && !name.is_switch())
             .map(|(name, setting, _)| (name, setting))
             .collect();
-        let entries = menus::site(&url, connection, origin.as_deref(), &decisions);
+        let usual = self.settings.engine_prefs();
+        let store = self.script.as_ref().filter(|_| origin.is_some());
+        let switches: Vec<_> = store
+            .into_iter()
+            .flat_map(|script| PermissionName::SWITCHES.iter().map(move |&name| (script, name)))
+            .map(|(script, name)| {
+                let usual = match name {
+                    PermissionName::Ads => usual.block_ads,
+                    PermissionName::DarkPages => usual.dark_pages,
+                    _ => usual.answer_cookie_windows,
+                };
+                let on = script.permissions().switched(&url, name, usual);
+                menus::Switch::new(name, on, usual)
+            })
+            .collect();
+        let entries = menus::site(&url, connection, origin.as_deref(), &decisions, &switches);
         self.open_menu_below(entries, self.layout().site_icon(), false);
     }
 
