@@ -163,6 +163,9 @@ pub enum Widget {
     /// Nothing beyond CSS boxes: text fields, textareas, push buttons, file
     /// inputs, list boxes, `appearance: none` controls.
     Plain,
+    /// A `<textarea>`, which scrolls by itself: the height of all its lines
+    /// and the scroll offset layout used.
+    Lines { height: f32, scroll: f32 },
     /// Paint draws a check mark (or a dash when `indeterminate`) when
     /// checked, filling the box with the accent color.
     Checkbox { checked: bool, indeterminate: bool },
@@ -1212,10 +1215,7 @@ impl LayoutTree {
             }
             let clips_children =
                 af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
-            if clips_children
-                && route.clips(&af.style)
-                && !touches_contents(af, ancestor_point)
-            {
+            if clips_children && route.clips(&af.style) && !touches_contents(af, ancestor_point) {
                 return None;
             }
             route = route.above(&af.style);
@@ -1511,7 +1511,9 @@ impl LayoutTree {
         let i = self
             .fragments
             .iter()
-            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
+            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))
+            // (Chrome: an inline box has none.)
+            .filter(|&i| self.fragments[i].style.display != Display::Inline)?;
         let areas = geometry.overflow.get_or_init(|| {
             let fixed = geometry.fixed(self);
             overflow_areas(&self.fragments, fixed, self.root)
@@ -2957,7 +2959,8 @@ pub trait LayoutEngine: Send + Sync {
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree;
 
     /// Lay out the box of `root` (`::view-transition`, which the document's
-    /// own layout leaves out) in a tree of its own over the viewport.
+    /// own layout leaves out, or a `<details>` as if it were open) in a tree
+    /// of its own over the viewport.
     fn layout_overlay(&self, input: &LayoutInput<'_>, root: NodeId) -> LayoutTree {
         let _ = (input, root);
         LayoutTree::default()

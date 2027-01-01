@@ -2749,6 +2749,22 @@ fn video_without_surface_or_poster_is_300x150() {
     assert_eq!(f.rect.size(), Size::new(300.0, 150.0));
 }
 
+/// loom.com: round films whose sources come later.
+#[test]
+fn a_video_without_a_picture_has_the_ratio_of_its_attributes() {
+    let doc = doc_of(|b| {
+        b.open("video", &[("id", "v"), ("width", "648"), ("height", "324")])
+            .close()
+    });
+    let styles = styles(&doc, |id, _, s| {
+        if id == "v" {
+            s.width = px(80.0);
+        }
+    });
+    let tree = layout(&doc, &styles);
+    assert_eq!(frag(&tree, &doc, "v").rect.size(), Size::new(80.0, 40.0));
+}
+
 #[test]
 fn audio_with_controls_is_300x54_and_without_is_hidden() {
     let doc = doc_of(|b| {

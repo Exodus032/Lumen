@@ -494,12 +494,21 @@ pub trait ScriptHost {
 
     /// Apply pending DOM changes to styles and return the computed style of
     /// `element` (or of its pseudo-element). `None` for nodes without a style
-    /// (detached, inside `display: none`, no such pseudo-element).
+    /// (detached, inside `display: none`, no such pseudo-element). Its
+    /// lengths are the ones before zooming ([`crate::zoom`]).
     fn computed_style(
         &mut self,
         element: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> Option<Arc<ComputedStyle>>;
+
+    /// The `zoom` of `element` (or of its pseudo-element) and its ancestors:
+    /// the methods here give places and sizes as shown, script gets them
+    /// divided by this. Of the styles there are, 1 without a box.
+    fn zoom(&mut self, element: NodeId, pseudo: Option<PseudoElement>) -> f32 {
+        let _ = (element, pseudo);
+        1.0
+    }
 
     /// Where a scroll of `scroller` (`None`: the document) to `to` ends by
     /// scroll snapping; `None` when it does not snap. `relative`: it is a
@@ -533,6 +542,13 @@ pub trait ScriptHost {
     /// not rendered). `getBoundingClientRect` = union − scroll;
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
+
+    /// Whether `node` has boxes for script only: a closed `<details>` or
+    /// `content-visibility: hidden` hides it.
+    fn concealed(&mut self, node: NodeId) -> bool {
+        let _ = node;
+        false
+    }
 
     /// [`Self::layout_rects`] of the bytes `bytes` of a text node.
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
@@ -1085,8 +1101,9 @@ pub trait ScriptHost {
         let _ = name;
     }
 
-    /// The user acted in the document before this one, of the same site:
-    /// media may play as if they had in this one.
+    /// The user acted in the document before this one, of the same site, or
+    /// in one around this frame that lets it play (`allow="autoplay"`): media
+    /// may play as if they had in this one.
     fn activated_before(&self) -> bool {
         false
     }
@@ -2159,6 +2176,12 @@ pub trait ScriptContext {
     /// a heap is half as large again.
     fn heap_grew(&self) -> bool {
         false
+    }
+
+    /// When the documents that are gone and had their realm in this heap are
+    /// worth a collection; `None`: there are none.
+    fn collection_due(&self) -> Option<std::time::Instant> {
+        None
     }
 
     /// Collect what loading the page left behind, unless the heap is so

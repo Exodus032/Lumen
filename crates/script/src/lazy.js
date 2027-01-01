@@ -961,10 +961,12 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const bytes = k.bytes || new Uint8Array(0);
     switch (k.responseType) {
       case 'json': try { k.cache = JSON.parse(N.utf8Decode(toLatin1(bytes), false, false)); } catch (_) { k.cache = null; } break;
-      case 'arraybuffer': k.cache = bytes.slice().buffer; break;
+      case 'arraybuffer': k.cache = bytes.buffer; break;
       case 'blob': k.cache = new Blob([bytes], { type: k.mime || (k.res && headersFrom(k.res.headers).get('content-type')) || 'text/xml' }); break;
       default: k.cache = responseDocument(k);
     }
+    // (Nothing else reads it: pages keep requests with files of 20 MB.)
+    k.bytes = null;
     return k.cache;
   }
   open(method, url, async = true, user = null, password = null) {
@@ -2504,24 +2506,25 @@ function clientSize(el, at, from, to, tables) {
   if (tables && /table$/.test(display)) return Math.round(o[at]);
   return Math.round(o[at] - px(css(`border-${from}-width`)) - px(css(`border-${to}-width`)));
 }
+const shownSize = el => { const [, , , w, h] = N.offsets(el[ID]), zoom = N.zoom(el[ID]); return [w * zoom, h * zoom]; };
 // `offsetX`/`Y`: from the border box of the nearest box at or above the
 // target (an SVG image counts as one, an inline element not), less the
-// target's own border, in that box's units.
+// target's own border, as shown but for transforms.
 I.offsetIn = (target, x, y) => {
   let el = target;
   for (let p; (p = el.parentElement); el = p) {
     if (N.ns(el[ID]) === 1 ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || isReplaced(el)) break;
   }
-  const r = el.getBoundingClientRect(), [, , , w, h] = N.offsets(el[ID]);
-  const own = N.ns(target[ID]) === 1 ? el : target;
-  const edge = side => px(N.cs(own[ID], null, `border-${side}-width`));
+  const r = el.getBoundingClientRect(), [w, h] = shownSize(el);
+  const own = N.ns(target[ID]) === 1 ? el : target, zoom = N.zoom(own[ID]);
+  const edge = side => px(N.cs(own[ID], null, `border-${side}-width`)) * zoom;
   return [(x - r.left) / (w ? r.width / w : 1) - edge('left'), (y - r.top) / (h ? r.height / h : 1) - edge('top')];
 };
 // `layerX`/`Y`: from the nearest positioned or transformed box.
 I.layerIn = (target, x, y) => {
   for (let el = target; el; el = el.parentElement) {
     if (N.cs(el[ID], null, 'position') === 'static' && N.cs(el[ID], null, 'transform') === 'none') continue;
-    const r = el.getBoundingClientRect(), [, , , w, h] = N.offsets(el[ID]);
+    const r = el.getBoundingClientRect(), [w, h] = shownSize(el);
     return [(x - r.left) / (w ? r.width / w : 1), (y - r.top) / (h ? r.height / h : 1)];
   }
   const s = scrollPos();
@@ -2712,7 +2715,7 @@ getters(Element.prototype, {
   scrollTop: [function () {
     if (isRootish(this)) return scrollPos()[1];
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[1]) : 0;
+    return s ? (s[6] === 1 ? Math.round(s[1]) : s[1]) : 0;
   }, function (v) {
     const box = isRootish(this) ? null : this, s = offsetsOf(box);
     if (s) scrollBox(box, s[0], +v || 0);
@@ -2720,7 +2723,7 @@ getters(Element.prototype, {
   scrollLeft: [function () {
     if (isRootish(this)) return scrollPos()[0];
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[0]) : 0;
+    return s ? (s[6] === 1 ? Math.round(s[0]) : s[0]) : 0;
   }, function (v) {
     const box = isRootish(this) ? null : this, s = offsetsOf(box);
     if (s) scrollBox(box, +v || 0, s[1]);
@@ -2757,7 +2760,7 @@ defineProps(Element.prototype, {
   checkVisibility(o = undefined) {
     o = o && typeof o === 'object' ? o : {};
     const id = nid(this);
-    if (!this.isConnected || !rectsOf(id).length) return false;
+    if (!this.isConnected || N.concealed(id) || !rectsOf(id).length) return false;
     if ((o.checkVisibilityCSS || o.visibilityProperty) && N.cs(id, null, 'visibility') !== 'visible') return false;
     if (o.checkOpacity || o.opacityProperty) {
       for (let p = id; p != null && N.kind(p) === 1; p = N.parent(p)) if (N.cs(p, null, 'opacity') === '0') return false;
@@ -3166,8 +3169,8 @@ htmlClass('HTMLImageElement', ['img'], p => {
   getters(p, {
     // Rendered size; an image without a box reports its attribute or
     // natural size.
-    width: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[2]); const v = parseInt(N.getAttr(nid(this), 'width'), 10); return isNaN(v) ? N.imgState(nid(this))[0] : v; }, function (v) { setAttr(nid(this), 'width', String(v | 0)); }],
-    height: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[3]); const v = parseInt(N.getAttr(nid(this), 'height'), 10); return isNaN(v) ? N.imgState(nid(this))[1] : v; }, function (v) { setAttr(nid(this), 'height', String(v | 0)); }],
+    width: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[2] / N.zoom(this[ID])); const v = parseInt(N.getAttr(nid(this), 'width'), 10); return isNaN(v) ? N.imgState(nid(this))[0] : v; }, function (v) { setAttr(nid(this), 'width', String(v | 0)); }],
+    height: [function () { const r = rectsOf(nid(this))[0]; if (r) return Math.round(r[3] / N.zoom(this[ID])); const v = parseInt(N.getAttr(nid(this), 'height'), 10); return isNaN(v) ? N.imgState(nid(this))[1] : v; }, function (v) { setAttr(nid(this), 'height', String(v | 0)); }],
     naturalWidth() { return N.imgState(nid(this))[0]; },
     naturalHeight() { return N.imgState(nid(this))[1]; },
     complete() { return N.imgState(nid(this))[2] !== 1; },
@@ -3711,13 +3714,7 @@ function moveNode(parent, node, child, iface) {
 }
 defineProps(Element.prototype, { moveBefore(node, child) { moveNode(this, node, child, 'Element'); } });
 defineProps(DocumentFragment.prototype, { moveBefore(node, child) { moveNode(this, node, child, 'DocumentFragment'); } });
-// The product of the zooms from the root to here; 1 without a box.
-getters(Element.prototype, { currentCSSZoom() {
-  if (!rectsOf(nid(this)).length) return 1;
-  let z = 1;
-  for (let e = this; e; e = e.parentElement || (I.WC && e.getRootNode().host) || null) z *= +N.cs(e[ID], null, 'zoom') || 1;
-  return z;
-} });
+getters(Element.prototype, { currentCSSZoom() { return N.zoom(nid(this)); } });
 // Hit testing from a document or shadow root (`DocumentOrShadowRoot`): the
 // hit is retargeted to the tree of `base` (0 = the document; shadow
 // internals show as their host from outside).
@@ -4689,6 +4686,7 @@ function stateOf(el) {
   return s;
 }
 const isMuted = el => stateOf(el).muted ?? has(el, 'muted');
+const isSilent = el => isMuted(el) || stateOf(el).volume === 0;
 // An element outside the document lives as long as script can reach it, or as
 // long as it has something to do: play, or report how loading goes.
 const busy = new Map();
@@ -5110,8 +5108,7 @@ function setReady(el, s, r) {
     if (!s.paused) fire(el, 'waiting');
   }
   maybePlaying(el, s);
-  if (r >= HAVE_ENOUGH_DATA && old < HAVE_ENOUGH_DATA) fire(el, 'canplaythrough');
-  if (r > old) autoplay(el, s);
+  if (r >= HAVE_ENOUGH_DATA && old < HAVE_ENOUGH_DATA) { fire(el, 'canplaythrough'); autoplay(el, s); }
 }
 function onEnded(el, s) {
   // (Moved there while paused: nothing played to its end.)
@@ -5131,8 +5128,9 @@ function onEnded(el, s) {
   fire(el, 'pause');
   fire(el, 'ended');
 }
-// Videos on screen (Chrome): a muted one that `autoplay` started plays only
-// there, and a player nobody sees lets its decoded frames go.
+// Videos on screen (Chrome): a silent one that `autoplay` started plays only
+// there, whatever the user did, until it gets a voice. And a player nobody
+// sees lets its decoded frames go.
 let seenWatch = null;
 function track(el, s) {
   if (!s.player || !isVideoNode(s.node)) return;
@@ -5159,10 +5157,11 @@ function onSeen(el, s, seen) {
 const autoStart = el => { play(el).then(undefined, () => {}); };
 function autoplay(el, s) {
   if (!s.paused || s.decided || s.networkState === NET_EMPTY || !has(el, 'autoplay')) return;
-  if (M.activated() || !isVideoNode(s.node)) { if (isMuted(el) || M.activated()) play(el).then(undefined, report); return; }
-  if (!isMuted(el)) return;
-  s.auto = true;
-  if (s.seen) autoStart(el);
+  const quiet = isSilent(el);
+  if (quiet && isVideoNode(s.node)) {
+    s.auto = true;
+    if (s.seen) autoStart(el);
+  } else if (quiet || M.activated()) play(el).then(undefined, report);
 }
 // `play()` and `pause()` of script or the user.
 function decide(el) {
@@ -5232,7 +5231,7 @@ function play(el) {
     if (s.playing) return Promise.resolve();
     return new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
   }
-  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
+  if (!isSilent(el) && !M.activated()) {
     return Promise.reject(domErr('NotAllowedError', "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD"));
   }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
@@ -5918,11 +5917,18 @@ for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList
 function setVolume(el, volume, muted) {
   const s = stateOf(el);
   if (volume === s.volume && muted === isMuted(el)) return;
+  const quiet = isSilent(el), unmutes = isMuted(el);
   s.volume = volume;
   s.muted = muted;
   if (s.player) M.volume(s.player, volume, muted);
   keep(el, s);
   setTimeout(() => fire(el, 'volumechange'), 0);
+  // What could start only because it was silent stops when it gets a voice,
+  // unless the user has done something here. (At volume 0 it has none.)
+  const loud = quiet && !isSilent(el);
+  if (s.paused || !loud && !(unmutes && !muted)) return;
+  decide(el);
+  if (loud && !M.activated()) pause(el);
 }
 const playable = rate => rate === 0 || rate >= 0.0625 && rate <= 16;
 // What `M.state` counts, of the current player.

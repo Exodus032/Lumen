@@ -152,6 +152,9 @@ struct Node {
     url: Url,
     origin: Origin,
     policy: OpenerPolicy,
+    /// The user did something in its document, or in the one of the same site
+    /// before it.
+    used: bool,
     /// Reaches its engine, which runs on `host`.
     engine: Waker,
     host: HostLink,
@@ -224,6 +227,7 @@ fn outline(n: &Node) -> Window {
         name: n.name.clone(),
         origin: n.origin.clone(),
         policy: POLICIES.iter().position(|p| *p == n.policy).unwrap_or(0) as u8,
+        used: n.used,
         corner: n.corner,
         history: n.tab.length.load(Ordering::Relaxed),
     }
@@ -304,6 +308,7 @@ fn enter(nodes: &mut Nodes, window: Window) {
             node.origin = window.origin;
             node.name = window.name;
             node.policy = policy;
+            node.used = window.used;
             node.opener = window.opener;
             if node.parent.is_none() {
                 node.tab.length.store(window.history, Ordering::Relaxed);
@@ -330,6 +335,7 @@ fn enter(nodes: &mut Nodes, window: Window) {
         url: address(&window.origin),
         origin: window.origin,
         policy,
+        used: window.used,
         engine: Waker::abroad(window.id),
         host: HostLink::nowhere(),
         corner: window.corner,
@@ -430,6 +436,7 @@ impl Place {
             url: blank(),
             origin: Origin::new_opaque(),
             policy: OpenerPolicy::UnsafeNone,
+            used: false,
             engine,
             host,
             corner: Point::ZERO,
@@ -476,6 +483,7 @@ impl Place {
             seated: Some(origin.clone()),
             origin,
             policy,
+            used: false,
             engine,
             host,
             corner: Point::ZERO,
@@ -501,6 +509,7 @@ impl Place {
             url: blank(),
             origin,
             policy: OpenerPolicy::UnsafeNone,
+            used: false,
             engine,
             host,
             corner: Point::ZERO,
@@ -640,6 +649,18 @@ impl Place {
             n.url = url.clone();
             n.origin = origin.clone();
         });
+    }
+
+    /// Whether the user did something in its document ([`Node::used`]).
+    pub fn set_used(&self, used: bool) {
+        if self.read(|n| n.used) != Some(used) {
+            self.update(|n| n.used = used);
+        }
+    }
+
+    /// The user did something in a document around this one.
+    pub fn used_around(&self) -> bool {
+        line(&self.group.lock(), self.id).skip(1).any(|n| n.used)
     }
 
     /// The tab goes to a document of `origin` with the policy `policy`: if

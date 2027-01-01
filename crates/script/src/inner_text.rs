@@ -18,6 +18,8 @@ struct Style {
     transform: TextTransform,
     space: WhiteSpace,
     out_of_flow: bool,
+    /// `content-visibility: hidden`.
+    empty: bool,
 }
 
 pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
@@ -38,12 +40,15 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
             return sh.with_doc(|d| d.text_content(id));
         }
     }
+    if sh.host.borrow_mut().concealed(id) {
+        return String::new();
+    }
     // Nothing below an undisplayed element is styled: those styles would be
     // computed one by one on demand (CNN reads large hidden menus).
     let mut styles = HashMap::new();
     let mut stack = vec![id];
     while let Some(n) = stack.pop() {
-        if unscripted(n) {
+        if unscripted(n) || sh.with_doc(|d| d.in_closed_details(n)) {
             continue;
         }
         let Some(s) = style(n).filter(|s| s.display != Display::None) else {
@@ -58,8 +63,12 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
                 space: s.white_space,
                 out_of_flow: s.float != Float::None
                     || matches!(s.position, Position::Absolute | Position::Fixed),
+                empty: s.containment.skips_contents,
             },
         );
+        if s.containment.skips_contents {
+            continue;
+        }
         sh.with_doc(|d| {
             if d.element(n)
                 .is_some_and(|e| !hides_content(e) && !is_select(e))
@@ -148,7 +157,7 @@ impl Collector<'_> {
         if is_select(element) {
             return self.options(id);
         }
-        if hides_content(element) {
+        if hides_content(element) || style.empty {
             return;
         }
         // Only `<text>` and `<foreignObject>` show the text in an SVG image.
@@ -171,6 +180,9 @@ impl Collector<'_> {
                 | Display::InlineGrid
         );
         for child in rendered_children(doc, id) {
+            if doc.in_closed_details(child) {
+                continue;
+            }
             match &doc.node(child).data {
                 NodeData::Text(t) => {
                     if text_shows && !(structural && t.chars().all(is_space)) {

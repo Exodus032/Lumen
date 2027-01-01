@@ -1691,7 +1691,7 @@ impl<'a> Builder<'a> {
         let FragmentKind::Control(widget, state) = f.kind else {
             return;
         };
-        if widget == Widget::Plain {
+        if matches!(widget, Widget::Plain | Widget::Lines { .. }) {
             return;
         }
         let Some(op) = self.visible_opacity(i) else {
@@ -1708,7 +1708,7 @@ impl<'a> Builder<'a> {
         // The shape the focus ring surrounds (checkbox, radio, range).
         let mut focus_shape = None;
         match widget {
-            Widget::Plain => {}
+            Widget::Plain | Widget::Lines { .. } => {}
             Widget::Checkbox {
                 checked,
                 indeterminate,
@@ -1758,7 +1758,7 @@ impl<'a> Builder<'a> {
                 // Layout keeps `ARROW_AREA` px at the inline end of the
                 // content box free of text: the chevron is centred there.
                 let c = f.content_box();
-                let area = ARROW_AREA.min(c.width);
+                let area = (ARROW_AREA * f.style.zoom()).min(c.width);
                 let side = if c.height > 0.0 { area } else { 0.0 };
                 if side > 0.0 {
                     let start = if rtl { c.x } else { c.max_x() - area };
@@ -1776,7 +1776,7 @@ impl<'a> Builder<'a> {
             }
             Widget::Range { fraction } => {
                 let c = f.content_box();
-                let d = c.height.min(c.width).min(RANGE_THUMB);
+                let d = c.height.min(c.width).min(RANGE_THUMB * f.style.zoom());
                 if c.is_empty() || d <= 0.0 {
                     return;
                 }
@@ -3192,7 +3192,7 @@ fn overlaps_itself(tree: &LayoutTree, i: usize) -> bool {
         let border = painted_border(f, 1.0).is_some();
         // (A widget has several parts.)
         let content = match f.kind {
-            FragmentKind::Box | FragmentKind::Control(Widget::Plain, _) => 0,
+            FragmentKind::Box | FragmentKind::Control(Widget::Plain | Widget::Lines { .. }, _) => 0,
             FragmentKind::Control(..) => 2,
             _ => 1,
         };
@@ -3309,10 +3309,16 @@ fn layer_tiling(
         return None;
     }
     let (aw, ah) = (positioning.width, positioning.height);
-    let (w, h) = match geometry.size {
+    // What has only a ratio is as large as fits (PayPal's logo).
+    let auto = LayerSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto);
+    let size = match geometry.size {
+        size if size == auto && !image.natural_size => LayerSize::Contain,
+        size => size,
+    };
+    let (w, h) = match size {
         LayerSize::Cover | LayerSize::Contain => {
             let (sx, sy) = (aw / iw, ah / ih);
-            let s = if geometry.size == LayerSize::Cover {
+            let s = if size == LayerSize::Cover {
                 sx.max(sy)
             } else {
                 sx.min(sy)

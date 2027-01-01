@@ -378,7 +378,6 @@ Session 10 ("keep going till the browser is running perfectly"; headless, Lumen 
 - **Videos:** seconds played of 60 match Chromium on nearly all sites, the rest is adverts, the site or the tool. MSE accepts only Chromium's 17 top-level MP4 boxes (BBC). Films from 1440p use the card at once. `RangeLoader` keeps looping files up to 16 MB. Open: seeking in a 1080p60 file takes 1.2-1.7 s (Chromium 0.2 s).
 - **Hand-over between threads:** `LUMEN_JITTER=<seed>` (debug builds) delays it. No lost wakeup found; site process pipes, `abroad.rs`, net, media and the shell's loop were not checked. If a compile or module-prefetch thread panics, the page waits for ever.
 - `import.meta.resolve` follows the import map (x.com). `navigator`, `performance` and `console` are proxies: fixed properties must be copied to the target.
-- **State (1 January, night, session 17):** rc55 (54e272ce) is shipped after speed, media and site checks. rc56 (5fa5f2ff, the five merges on top) passed the whole suite (3630) and is in its site check. Five agents work on idle processor use (IdleCpu), seeking and `innerHTML` (JsSpeed), site processes (Harden), wrong-looking sites (Popups) and memory (MemBig); their branches hold WIP commits.
 - **Never start a lumen program bare from a shell,** not even with `--version`: it opens visibly with the user's real profile. That happened on 1 January at 01:07 and overwrote his `session.tsv` (saved tabs; no copy exists). Use the class in `tests/sites/survey.py`.
 - **Visits:** no more than three per site and hour. After six in a row eBay and Forbes refused Lumen.
 - **`ship.sh`** now stops when the merge into master fails (before, `| tail` hid it).
@@ -386,6 +385,19 @@ Session 10 ("keep going till the browser is running perfectly"; headless, Lumen 
 - **Open:** espn.com (a hidden frame fought for the focus, 330 times a second: fixed in 965a7e33, not measured on the site), steam's page 160 %, spiegel's gliding blur 65 % (Chromium 40), figma and apple before the film reaches the card.
 - **Python:** a call with LOCALAPPDATA set to a test folder installed 3.15 there and registered it for the user (removed again). Set APPDATA/LOCALAPPDATA only for Lumen's process and call `pythoncore-3.14-64/python.exe` by its full path.
 - Unfinished: branch agent/MediaLeft (WebRTC media flow and a test relay, WIP), agent/WptDom (top layer script, WIP, probably overtaken), agent/IdleCpu (last commit WIP).
+
+### Session 17 (1 January, "work through the night", seven agents; rc55 and rc57 shipped)
+- **Shipped:** rc55 (54e272ce), then rc57 (62384612; suite 3680, all sites but eBay and Forbes visited, 232 sites: load time and processor time about 16 % below rc55, at rest 23 %, rough figures). rc56 was not shipped on its own.
+- **Seeking:** far targets use a decoder with several threads, the small one takes over at the next keyframe; unreferenced pictures are not decoded, a newer wish replaces the running one (`media/tests/seek.rs`). 1080p60 MSE 1140 -> 125 ms (Chromium 124). `totalVideoFrames` no longer counts pictures skipped on the way.
+- **`innerHTML`:** plain markup goes through `html/src/quick.rs`, the rest through html5ever; a test compares both on random fragments.
+- **Looks:** widths of text on the 1/64 px grid, clips of one axis, subgrid line names, collapsed borders, legends, `Sec-CH-Prefers-Color-Scheme` (google in dark mode).
+- **Preferences:** `common/prefs.rs` has 16 bits. Two batches had each taken bit 128; a test now checks each bit alone.
+- **Guard:** unknown `--switches` end Lumen; debug builds and programs below a cargo target folder refuse the user's real profile (`--default-profile` overrides).
+- **Site processes:** message ports, timers, films on the card and drops now work with the switch on; the browser's own scripts are compiled at build time (`script/build.rs`). Default still off, the table of all sites is pending.
+- **On agent/Main after rc57 (912bba41):** `lumen-wide` (pixel loops with AVX2, `LUMEN_NARROW=1` turns them off in debug builds), soft layers, films only play while on screen, zstd bodies of several frames (Spotify's search was empty), no compression for byte ranges, `revert-layer`, scrolling text areas, `fonts.googleapis.com` gets Chrome's name (smaller font files).
+- **Waiting:** agent/MemBig 787d577f (lazy functions of modules in the code cache: half the memory, next visit 12 times faster, first import 79 -> 94 ms), agent/CssZoom, agent/JsSpeed (DOM writes, events).
+- **Lessons:** a debugging variable exported in the shell (`LUMEN_INJECT`) made 68 page tests fail: `lc.py` drops `LUMEN_*` for Main's runs. eval's `browser.open({app: "auto"})` may be WebKit: use `app: "chromium"`. Two calls in one block start from the same shell state.
+- **Open:** a rare `Cannot read properties of null (reading 'location')` on theuselessweb and monkeytype (pages complete, also in rc54; callbacks of removed frames are NOT the cause), expedia's stack overflow in half of the visits, apple.com/iphone galleries, passkeys (LinkedIn's log-in shows an error without `PublicKeyCredential`), eBay about 495 MB against 449.
 
 ## Open issues (by priority)
 1. Security: a review of the parsers and decoders listed as "Not reviewed" above has not been done; robustness runs, process protection and the restricted helpers lower the risk, they do not replace it. Page engines still run in the browser's process. Cookies planted by a page before session 11 stay in old profiles (clear cookies once).

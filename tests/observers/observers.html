@@ -52,6 +52,8 @@ const box = (style, inner = '', id = 't') => `<div id="${id}" style="${style}">$
 const css = (s, style) => () => { $(s).style.cssText += ';' + style; };
 
 const cases = [
+  ['ro zoom', box('zoom:2;width:100px;height:50px;padding:3px;border:1px solid'), RO(), css('#t', 'zoom:1'), css('#t', 'zoom:1.5')],
+  ['io zoom', box('zoom:2;width:100px;height:50px;overflow:hidden', box('height:40px') + box('height:20px;zoom:.5'), 'root'), IO(() => ({ root: $('#root'), rootMargin: '10px 5%' }))],
   // --- ResizeObserver: what is measured ---
   ['ro content box', box('width:100px;height:50px;padding:3px 5px 7px 9px;border:2px solid'), RO(), css('#t', 'width:120px'), css('#t', 'padding:20px'), css('#t', 'border-width:9px')],
   ['ro border box', box('width:100px;height:50px;padding:3px 5px 7px 9px;border:2px solid'), RO({ box: 'border-box' }), css('#t', 'padding:20px'), css('#t', 'padding:0;width:134px;height:90px')],

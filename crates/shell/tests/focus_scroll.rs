@@ -97,6 +97,58 @@ fn only_containing_scrollers_move() {
     page.close();
 }
 
+/// A textarea is a scroller: fields that grow with their text ask for its
+/// `scrollHeight` (Chromium's numbers).
+#[test]
+fn textareas_scroll_their_text() {
+    use lumen_common::msg::{EngineCommand, InputEvent};
+    let page = Page::open(
+        "<!doctype html><style>body{margin:0;height:3000px}textarea{display:block;box-sizing:border-box;width:200px;padding:5px;border:1px solid;font:10px/20px sans-serif;resize:none;scrollbar-width:none}</style>
+         <textarea id=a rows=2></textarea><textarea id=b rows=2 style='overflow:hidden' placeholder='1&#10;2&#10;3'></textarea>
+         <script>const a = document.getElementById('a'), b = document.getElementById('b');
+         const at = e => [e.scrollHeight, e.clientHeight, e.scrollTop].join(' ');
+         let events = 0;
+         a.onscroll = () => events++;</script>",
+    );
+    for (run, want) in [
+        ("at(a)", "50 50 0"),
+        ("at(b)", "70 50 0"),
+        ("a.value = '1\\n2\\n3\\n4'; at(a)", "90 50 0"),
+        ("a.value += '\\n'; at(a)", "110 50 0"),
+        ("a.scrollTop = 33; at(a)", "110 50 33"),
+        ("a.scrollTop = 999; at(a)", "110 50 60"),
+        ("a.focus(); a.scrollTop = 30; at(a)", "110 50 30"),
+        (
+            "a.style.height = 'auto'; a.style.height = a.scrollHeight + 2 + 'px'; at(a)",
+            "110 110 0",
+        ),
+        ("a.value = 'x'; at(a)", "110 110 0"),
+        ("a.style.height = 'auto'; at(a)", "50 50 0"),
+        (
+            "b.value = '1\\n2\\n3\\n4\\n5'; b.scrollTop = 20; at(b)",
+            "110 50 20",
+        ),
+    ] {
+        assert_eq!(page.eval(run), want, "{run}");
+    }
+    assert_ne!(page.eval("events + ''"), "0");
+    let wheel = |y: f32, dy: f32| {
+        let pos = lumen_common::Point::new(50.0, y);
+        page.send(EngineCommand::Input(InputEvent::Wheel { pos, dx: 0.0, dy }));
+    };
+    // The wheel moves it, past its end the page; not one that hides the rest.
+    page.eval("a.blur(); a.value = '1\\n2\\n3\\n4\\n5'; 0");
+    wheel(20.0, 40.0);
+    assert_eq!(page.eval("at(a) + ' ' + scrollY"), "110 50 40 0");
+    wheel(20.0, 40.0);
+    wheel(20.0, 40.0);
+    assert_eq!(page.eval("at(a) + ' ' + scrollY"), "110 50 60 40");
+    page.eval("scrollTo(0, 0); 0");
+    wheel(80.0, 30.0);
+    assert_eq!(page.eval("at(b) + ' ' + scrollY"), "110 50 20 30");
+    page.close();
+}
+
 /// Script sees its own scroll in the same task, also where boxes hold still.
 #[test]
 fn rects_follow_a_script_scroll_at_once() {

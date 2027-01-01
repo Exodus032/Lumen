@@ -3106,6 +3106,10 @@ pub struct ComputedStyle {
     pub inline_list_item: bool,
     /// See [`PropertyText`]; sorted by name.
     pub texts: Option<Arc<[PropertyText]>>,
+    /// The lengths here are `zoom` times as large as the computed ones
+    /// ([`crate::zoom`]); `None`: they are the computed ones. Boxes without
+    /// an element have that of their parent.
+    pub zoomed: Option<Arc<crate::zoom::Zoomed>>,
 }
 
 impl Default for ComputedStyle {
@@ -3288,6 +3292,7 @@ impl Default for ComputedStyle {
             caret_color: None,
             text_fill_color: None,
             text_shadow: Arc::from([]),
+            zoomed: None,
         }
     }
 }
@@ -3375,6 +3380,7 @@ impl ComputedStyle {
             caret_color: parent.caret_color,
             text_fill_color: parent.text_fill_color,
             text_shadow: parent.text_shadow.clone(),
+            zoomed: parent.zoomed.clone(),
             ..ComputedStyle::default()
         }
     }
@@ -3468,8 +3474,7 @@ impl ComputedStyle {
     /// axis that does not.
     pub fn contents_clip(&self, border: &EdgeSizes, padding: &EdgeSizes) -> EdgeSizes {
         const OPEN: f32 = -1e7;
-        let scrolls =
-            |o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
+        let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
         let mut inset = *border;
         if scrolls(self.overflow_x) || scrolls(self.overflow_y) {
             return inset;

@@ -100,6 +100,10 @@ const MAX_WINDOW: i64 = (1 << 31) - 1;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(240);
 /// How often the reader wakes up on a silent connection to check idleness.
 const IDLE_POLL: Duration = Duration::from_secs(30);
+/// Bytes read at once from a connection that says little, and from one that
+/// fills this.
+const QUIET_READ: usize = 2 * 1024;
+const BUSY_READ: usize = 32 * 1024;
 /// Most bytes given to one blocking socket write, so that its timeout bounds
 /// how slowly a server may read.
 const WRITE_CHUNK: usize = 16 * 1024;
@@ -1170,9 +1174,22 @@ fn run_reader(inner: &Inner, sock: TcpStream) {
     let _ = sock.shutdown(Shutdown::Both);
 }
 
+/// The buffers for the next read, after one of `fresh` bytes that left `plain`.
+/// (Pages leave two hundred connections behind that say nothing more.)
+fn fit_read(raw: &mut Vec<u8>, plain: &mut Vec<u8>, fresh: usize) {
+    if fresh == raw.len() && fresh < BUSY_READ {
+        *raw = vec![0; BUSY_READ];
+    } else if fresh <= QUIET_READ && raw.len() > QUIET_READ {
+        *raw = vec![0; QUIET_READ];
+    }
+    if raw.len() == QUIET_READ && plain.is_empty() {
+        *plain = Vec::new();
+    }
+}
+
 fn read_frames(inner: &Inner, mut sock: &TcpStream) -> Stop {
-    let mut raw = vec![0u8; 32 * 1024];
-    let mut plain = Vec::with_capacity(32 * 1024);
+    let mut raw = vec![0u8; QUIET_READ];
+    let mut plain = Vec::new();
     let mut reader = Reader {
         decoder: hpack::Decoder::new(HEADER_TABLE_SIZE),
         pending: None,
@@ -1224,6 +1241,7 @@ fn read_frames(inner: &Inner, mut sock: &TcpStream) -> Stop {
                 break Stop::Done;
             }
         }
+        fit_read(&mut raw, &mut plain, fresh);
         fresh = loop {
             match sock.read(&mut raw) {
                 Ok(0) => break 'conn Stop::Closed,
@@ -1671,6 +1689,25 @@ fn response_head(fields: Vec<(String, String)>) -> Option<(u16, Vec<(String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_connections_have_small_buffers() {
+        let (mut raw, mut plain) = (vec![0; QUIET_READ], Vec::new());
+        let mut after = |fresh, left: &[u8]| {
+            plain.reserve(BUSY_READ);
+            plain.extend_from_slice(left);
+            fit_read(&mut raw, &mut plain, fresh);
+            let sizes = (raw.len(), plain.capacity() > 0);
+            plain.clear();
+            sizes
+        };
+        assert_eq!(after(QUIET_READ, b""), (BUSY_READ, true));
+        assert_eq!(after(BUSY_READ, b""), (BUSY_READ, true));
+        assert_eq!(after(BUSY_READ / 2, b""), (BUSY_READ, true));
+        // (Half a frame is not lost.)
+        assert_eq!(after(9, b"half"), (QUIET_READ, true));
+        assert_eq!(after(17, b""), (QUIET_READ, false));
+    }
 
     #[test]
     fn frames_round_trip() {

@@ -652,6 +652,11 @@ pub(crate) struct RealmRegistry {
     /// The realm that last collected the runtime's heap, and when that
     /// collection ended.
     pub collected: Cell<Option<(u32, Instant)>>,
+    /// How long that took.
+    pub collecting: Cell<Duration>,
+    /// Since when the realm of a document that is gone (a frame taken out of
+    /// its page) waits for a collection.
+    pub abandoned: Cell<Option<Instant>>,
     /// The windows script here can have, by browsing context.
     windows: RefCell<HashMap<u32, Window>>,
     /// Compiled code for all of them.
@@ -693,6 +698,8 @@ impl RealmRegistry {
             depth: Cell::new(0),
             entries: RefCell::new(Vec::new()),
             collected: Cell::new(None),
+            collecting: Cell::default(),
+            abandoned: Cell::default(),
             windows: RefCell::default(),
             code: crate::code::CodeCache::default(),
         }
@@ -1662,8 +1669,8 @@ impl Shared {
         self.host.borrow_mut().consume_activation();
     }
 
-    /// The autoplay policy: the user did something here, or in the document
-    /// of this site before.
+    /// The autoplay policy: the user did something here, or where it counts
+    /// for this document.
     pub fn may_play_sound(&self) -> bool {
         self.sticky_activation.get() || self.host.borrow().activated_before()
     }

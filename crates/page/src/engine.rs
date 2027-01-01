@@ -1158,7 +1158,7 @@ impl Engine {
                     if ctx.has_sights() {
                         next.at(now);
                     }
-                    if let Some(t) = self.gc_at {
+                    if let Some(t) = self.gc_at.or_else(|| ctx.collection_due()) {
                         next.at(t);
                     }
                     if let Some(t) = ctx.next_wakeup() {
@@ -1320,6 +1320,7 @@ impl Engine {
     /// script context).
     pub fn install(&mut self, mut state: DocState, marks: Arc<Mutex<FragmentMarks>>) {
         state.activated_before = std::mem::take(&mut self.activated_before);
+        self.place.set_used(state.activated_before);
         self.last_list = None;
         self.gc_at = None;
         self.gc_cost = Duration::ZERO;
@@ -1917,6 +1918,7 @@ impl Engine {
             st.user_activated = true;
             let origin = st.doc.origin();
             drop(st);
+            self.place.set_used(true);
             self.activate_frames(&origin);
             for id in self.place.beyond_foreign(&origin) {
                 let there = self.host.engine(id);
@@ -2121,6 +2123,13 @@ impl Engine {
     }
 
     fn scheduled_collection(&mut self, now: Instant) {
+        if self.gc_at.is_none()
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+            && script.borrow().collection_due().is_some_and(|at| at <= now)
+        {
+            self.gc_at = Some(now);
+        }
         if self.gc_at.is_none()
             && self.gc_look.is_none_or(|at| at <= now)
             && let Content::Page(page) = &self.content

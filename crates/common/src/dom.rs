@@ -2998,6 +2998,21 @@ impl Document {
         })
     }
 
+    /// Whether `id` is a child of a closed `<details>` that only an open one
+    /// shows (those in a `::details-content` have that hidden instead).
+    pub fn in_closed_details(&self, id: NodeId) -> bool {
+        let Some(parent) = self.node(id).parent() else {
+            return false;
+        };
+        let closed = self.element(parent).is_some_and(|e| {
+            e.namespace == Namespace::Html && e.is("details") && !e.has_attr("open")
+        });
+        closed && !self.element_state(parent).contains(ElementState::WRAPPED) && {
+            let summary = |c: &NodeId| self.element(*c).is_some_and(|e| e.is("summary"));
+            self.children(parent).find(summary) != Some(id)
+        }
+    }
+
     /// Parent of `id` in the flat tree: a shadow root's child → the host;
     /// a host's child → its assigned slot (`None` if unassigned); a filled
     /// slot's own children → `None`; a shadow root → `None`; else the parent.

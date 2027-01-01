@@ -1183,6 +1183,7 @@ impl Deps {
             | Simple::Scope
             | Simple::HasAnchor
             | Simple::Never
+            | Simple::Concealed
             | Simple::Cue => {}
         }
     }
