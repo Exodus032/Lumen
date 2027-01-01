@@ -23,7 +23,7 @@ use crate::engine::Engine;
 use crate::state::DocState;
 
 /// Windows that come later after the load are not answered.
-const FIRST: Duration = Duration::from_secs(12);
+const FIRST: Duration = Duration::from_secs(20);
 /// A page that loads for ever has an end, too.
 const LONGEST: Duration = Duration::from_secs(60);
 /// So long after a click.

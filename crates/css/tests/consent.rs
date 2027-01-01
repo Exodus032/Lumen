@@ -240,7 +240,7 @@ fn windows_of_the_common_tools() {
     // Google's consent page is nothing but one.
     let whole = page(
         "<h1>Before you continue</h1>We use cookies and data<form action='https://consent.google.com/save' method=POST>
-         <button id=g1>Reject all</button></form><form action='https://consent.google.com/save' method=POST><button id=g2>Accept all</button></form>",
+         <button id=g1 data-far>Reject all</button></form><form action='https://consent.google.com/save' method=POST><button id=g2>Accept all</button></form>",
     );
     assert_eq!(whole.judged(Progress::default(), true), "refuse g1");
 }
@@ -367,6 +367,16 @@ fn choices_are_turned_off_and_kept() {
         ..Progress::default()
     };
     assert_eq!(page(lists).judged(done, false), "save s");
+    // After a refusal that left the window there: it is pressed again before
+    // anything that closes.
+    let refused = Progress {
+        refused: true,
+        ..Progress::default()
+    };
+    let both = bar("<button id=r>Reject all</button><button id=x>Close</button>");
+    assert_eq!(page(&both).judged(refused, false), "nothing");
+    let heard = bar("<p>Thank you, all rejected</p><button id=x>Close</button>");
+    assert_eq!(page(&heard).judged(refused, false), "close x");
     // What the switches mean is not known: nothing is kept.
     choices(
         "<div role=dialog class=fixed>Cookies<label><input type=radio name=a checked id=x>All</label><label><input type=radio name=a>None</label>
@@ -375,4 +385,15 @@ fn choices_are_turned_off_and_kept() {
     );
     choices("<div role=dialog class=fixed>Cookies, our purposes<button>Save</button></div>", "leave");
     choices("<div role=dialog class=fixed>Cookies<input type=checkbox checked id=m><button>Save and accept all</button></div>", "nothing");
+}
+
+#[test]
+fn a_window_that_says_it_heard_asks_no_more() {
+    let asks = |html: &str| {
+        let page = page(html);
+        page.look(|l| l.asks_still(l.windows_now()[0]))
+    };
+    assert!(asks(&bar("<button>Accept</button><button>Reject</button>")));
+    assert!(!asks("<div class=fixed>You have rejected additional cookies. <a href='/help/cookies'>Change your cookie settings</a>
+                   <button>Hide cookie message</button></div>"));
 }

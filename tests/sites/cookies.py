@@ -8,15 +8,20 @@ buttons are listed). Whether the right thing was pressed is for the eye: `did` h
 labels, the pictures show what came of it. --off visits with the setting off.
 Results: <out>/cookies.jsonl, <out>/<site>.png.
 """
-import argparse, asyncio, json, os, re, shutil, time
+import argparse, asyncio, ctypes, json, os, re, shutil, time
 from pathlib import Path
-import psutil
 from survey import ALL, ROOT, Lumen, look, sites
 
 LEFT = "(()=>{" + ALL + """const R=/^(accept|allow|agree|i agree|ok|got it|reject|decline|deny|refuse|only necessary|manage|settings|preferences|customi|cookie|akzeptieren|alle|zustimmen|einverstanden|ablehnen|nur|einstellungen|tout|accepter|refuser|continuer sans|param|accetta|rifiuta|aceptar|rechazar|configurar)/i;
 const shown=e=>{const r=e.getBoundingClientRect();if(r.width<16||r.height<10||r.bottom<1||r.top>innerHeight-1||r.right<1||r.left>innerWidth)return false;for(let n=e;n&&n.nodeType==1||n&&n.host;n=n.assignedSlot||n.parentNode||n.host){if(n.nodeType!=1)continue;const s=getComputedStyle(n);if(s.opacity<.05||s.visibility=='hidden'||s.display=='none')return false}return true};
 const about=e=>{let t='',n=e;for(let i=0;i<9&&n;i++){n=n.parentNode||n.host;if(!n||n==document.body)break;t=n.textContent||'';if(t.length>6000)return false;if(/cookie|consent|einwillig|traceur|privacy|datenschutz|personal data/i.test(t))return true}return false};
 return JSON.stringify(all().filter(e=>(/^(BUTTON|A|INPUT)$/.test(e.tagName)||e.getAttribute('role')=='button')&&R.test(String(e.textContent||e.value||'').trim())&&shown(e)&&about(e)).map(e=>String(e.textContent||e.value).trim().slice(0,50)).slice(0,8))})()"""
+
+
+def room():
+    """GB that Windows can still hand out."""
+    m = (ctypes.c_uint64 * 8)(); ctypes.cast(m, ctypes.POINTER(ctypes.c_uint32))[0] = 64
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(m); return m[4] / 2**30
 
 
 async def visit(name, url, a):
@@ -45,14 +50,14 @@ async def visit(name, url, a):
 
 async def main():
     q = argparse.ArgumentParser(); q.add_argument("--lumen", required=True); q.add_argument("--out", required=True); q.add_argument("--sites", nargs="+", default=[str(Path(__file__).with_name("survey-sites.txt"))])
-    q.add_argument("--only", default=""); q.add_argument("--off", action="store_true"); q.add_argument("--nopic", action="store_true"); q.add_argument("--jobs", type=int, default=1); q.add_argument("--settle", type=float, default=12); q.add_argument("--floor-gb", type=float, default=3)
+    q.add_argument("--only", default=""); q.add_argument("--off", action="store_true"); q.add_argument("--nopic", action="store_true"); q.add_argument("--jobs", type=int, default=1); q.add_argument("--settle", type=float, default=12); q.add_argument("--floor-gb", type=float, default=4)
     a = q.parse_args(); os.makedirs(a.out, exist_ok=True); os.environ["LUMEN_TRACE_ENGINE"] = "100000"
     only = [x for x in a.only.split(",") if x]; todo = asyncio.Queue(); [todo.put_nowait(x) for x in sites(a.sites).items() if not only or x[0] in only]
     log = open(Path(a.out) / "cookies.jsonl", "a", encoding="utf8")
     async def work():
         while not todo.empty():
             n, u = todo.get_nowait()
-            while psutil.virtual_memory().available < a.floor_gb * 2**30: await asyncio.sleep(5)
+            while room() < a.floor_gb: await asyncio.sleep(5)
             r = await visit(n, u, a); log.write(json.dumps(r, ensure_ascii=False) + "\n"); log.flush()
             print(f"{n:16} {'rejected' if r['rejected'] else 'WINDOW' if r.get('window') else '-':8} load {r.get('load_s')} cpu {r.get('cpu')} {r['did'][:5]} {r.get('window', [])[:4]} {r.get('fault', '')} {r['errors'] or ''}", flush=True)
     await asyncio.gather(*[work() for _ in range(a.jobs)])

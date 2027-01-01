@@ -178,12 +178,10 @@ impl Look<'_> {
             return false;
         }
         let read = self.read(window);
-        if read.controls.is_empty() && read.frames.is_empty() {
-            return false;
-        }
-        // (A wrapper without a size has its windows somewhere in it.)
-        let parts = read.controls.iter().map(|c| c.node).chain(read.frames);
-        parts.take(40).any(|n| self.in_sight(n).is_some())
+        // (Some say in the same place that they heard.)
+        let asks = |c: &&Control| matches!(c.says, Says::Refuse | Says::No | Says::Accept | Says::Save) || c.refuses;
+        let asking = read.controls.iter().filter(asks).map(|c| c.node);
+        asking.chain(read.frames).take(40).any(|n| self.in_sight(n).is_some())
     }
 
     /// What `window` shows.
@@ -490,7 +488,14 @@ impl Look<'_> {
             return Verdict::Nothing;
         }
         let found = |act| Verdict::Do { window, act };
-        let in_sight = |c: &&Control| self.in_sight(c.node).is_some() && self.can_press(c.node);
+        // (A page that is nothing but the window may be longer than what shows.)
+        let in_sight = |c: &&Control| {
+            let there = match whole {
+                true => (self.place)(c.node).is_some(),
+                false => self.in_sight(c.node).is_some(),
+            };
+            there && self.can_press(c.node)
+        };
         let has = |say: Says| read.controls.iter().any(|c| c.says == say);
 
         if !done.choices && !done.refused {
@@ -570,7 +575,7 @@ impl Look<'_> {
                 false => Verdict::Leave("choices unknown here"),
             };
         }
-        if done.refused {
+        if done.refused && !read.controls.iter().any(|c| refuses(&c)) {
             let mut close = read.controls.iter().filter(|c| c.says == Says::Close).filter(in_sight);
             if let Some(c) = close.next() {
                 return found(Act::Close(c.node));
