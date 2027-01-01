@@ -519,6 +519,10 @@ back when no function waits for it any more. For that the format (`BC_VERSION`
 its length. Functions with a tagged template are read at once: the collector
 and `JS_IsShareableCode()` have to know the template's object.
 
+`JS_MakeModuleLazy()` does this to a module that was just compiled. Only its
+function goes through bytecode: `JS_ReadObject()` of a whole module would load
+its imports at once.
+
 ## The wrappers of a document's nodes
 
 `node-table.h` has a class of its own for the objects script sees for nodes, by

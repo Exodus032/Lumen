@@ -47289,6 +47289,55 @@ JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     return obj;
 }
 
+typedef struct JSOwnCode {
+    JSRuntime *rt;
+    uint8_t *buf;
+} JSOwnCode;
+
+static void js_free_own_code(void *opaque)
+{
+    JSOwnCode *own = opaque;
+    js_free_rt(own->rt, own->buf);
+    js_free_rt(own->rt, own);
+}
+
+/* Lumen patch: `m` was just compiled and is not linked yet. From now on it
+   has its functions as bytecode until they are called, as scripts have
+   (JS_ReadObjectLazy()); its imports and exports stay as they are. Without
+   memory for that it stays as a whole. */
+JS_EXTERN void JS_MakeModuleLazy(JSContext *ctx, JSModuleDef *m);
+void JS_MakeModuleLazy(JSContext *ctx, JSModuleDef *m)
+{
+    JSOwnCode *own;
+    JSValue code;
+    uint8_t *buf;
+    size_t size;
+
+    if (JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_FUNCTION_BYTECODE)
+        return;
+    own = js_malloc(ctx, sizeof(*own));
+    if (!own)
+        goto fail;
+    own->rt = ctx->rt;
+    own->buf = JS_WriteObject(ctx, &size, m->func_obj, JS_WRITE_OBJ_BYTECODE);
+    if (!own->buf) {
+        js_free(ctx, own);
+        goto fail;
+    }
+    /* (It grew by half each time.) */
+    buf = js_realloc_rt(ctx->rt, own->buf, size);
+    if (buf)
+        own->buf = buf;
+    code = JS_ReadObjectLazy(ctx, own->buf, size, own, js_free_own_code);
+    if (JS_IsException(code))
+        goto fail;
+    JS_FreeValue(ctx, m->func_obj);
+    m->func_obj = code;
+    return;
+ fail:
+    JS_FreeValue(ctx, JS_GetException(ctx));
+}
+
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                       int flags)
 {

@@ -30,8 +30,17 @@ unsafe extern "C" {
         ctx: *mut qjs::JSContext,
         m: *mut qjs::JSModuleDef,
     ) -> *mut qjs::JSModuleDef;
+    fn JS_MakeModuleLazy(ctx: *mut qjs::JSContext, m: *mut qjs::JSModuleDef);
     fn JS_FreeModuleCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef);
     fn JS_NewModuleOfCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef) -> qjs::JSValue;
+}
+
+/// The functions of `module`, which was just compiled, are bytecode until they
+/// are called: most never are.
+pub(crate) fn make_lazy(ctx: &Ctx<'_>, module: &Module<'_, Declared>) {
+    // SAFETY: a live module of this context that is not linked yet; the call
+    // replaces its code by an equal one or leaves it alone.
+    unsafe { JS_MakeModuleLazy(ctx.as_raw().as_ptr(), module.as_raw()) };
 }
 
 /// Code only one document used is let go of after this long: what it runs

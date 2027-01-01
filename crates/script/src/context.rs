@@ -2797,7 +2797,8 @@ fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
 }
 
 /// Compile the module script `source` of `url`. The functions of a large one
-/// do not keep their text, as in [`eval_stripped`].
+/// do not keep their text and wait as bytecode for their first call, as in
+/// [`eval_stripped`].
 fn declare_external<'js>(
     ctx: &Ctx<'js>,
     s: &Shared,
@@ -2818,6 +2819,7 @@ fn declare_external<'js>(
         return module;
     }
     let module = Module::declare_without_source(ctx.clone(), url, source)?;
+    crate::code::make_lazy(ctx, &module);
     if let Some((code, doc)) = code {
         code.keep_module(ctx, key, doc, &module);
     }

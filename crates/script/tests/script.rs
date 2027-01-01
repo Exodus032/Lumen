@@ -611,6 +611,68 @@ fn import_meta_resolves_as_imports_do() {
     );
 }
 
+/// Most functions of a large module are never called: those are kept as
+/// bytecode, as those of scripts are.
+#[test]
+fn functions_of_modules_wait_for_their_first_call() {
+    let mut library = String::from(
+        "import { base } from './base.js';
+         export let count = 0;
+         export const bump = () => { count += base; return count; };
+         export const tag = () => (s => s)`a${1}b`;
+         export function where() { return new Error('x').stack.split('\\n')[1].replace(/^.*lib/, 'lib'); }
+         export class K { #p = 3; static s = 4; get p() { return this.#p + K.s; } }
+         export const later = await Promise.resolve(7);\n",
+    );
+    for i in 0..300 {
+        let inner: String = (0..10)
+            .map(|k| format!("function g{k}(o, p) {{ if (o.a > p) return [o.a, o.b, o.n].map(x => x + {k}); for (const q in o) p += o[q]; return p; }}\n"))
+            .collect();
+        library.push_str(&format!(
+            "export function f{i}(a, b) {{ {inner} const o = {{ a, b, n: {i} }}; return [g3(o, b), g9(o, b)]; }}\n"
+        ));
+    }
+    let length = library.len();
+    let fetcher = MapFetcher::new()
+        .with(
+            "https://example.com/lib.js",
+            "text/javascript",
+            library.as_str(),
+        )
+        .with(
+            "https://example.com/base.js",
+            "text/javascript",
+            "export const base = 5;",
+        );
+    let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
+    let url = Url::parse(DOC_URL).unwrap();
+    f.ctx.collect_garbage();
+    let before = f.ctx.heap_bytes();
+    f.ctx.run_module("import './lib.js';", &url, None);
+    f.ctx.collect_garbage();
+    let grown = f.ctx.heap_bytes() - before;
+    f.ctx.run_module(
+        "import * as m from './lib.js';
+         m.bump();
+         console.log([m.count, m.bump(), m.count, m.tag() === m.tag(), m.tag().raw[1], new m.K().p, m.later].join());
+         console.log(m.where());
+         console.log(m.f7(2, 1).join(), m.f299(1, 2).join(), m.f8.name, m.f8.length, m.f9 === m.f9);
+         console.log(m.f8.toString().slice(0, 22));",
+        &url,
+        None,
+    );
+    assert_eq!(
+        f.host.borrow().logs(),
+        [
+            "5,10,10,true,b,7,7",
+            "lib.js:5:43)",
+            "5,4,10,11,10,16 304,304 f8 2 true",
+            "function f8(a, b) { fu",
+        ]
+    );
+    assert!(grown < length * 3, "{grown} bytes for {length} of text");
+}
+
 #[test]
 fn module_with_static_import() {
     let fetcher = MapFetcher::new()
