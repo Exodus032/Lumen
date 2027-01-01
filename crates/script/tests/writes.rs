@@ -170,6 +170,11 @@ fn styles_of_elements_are_their_own() {
             "color: red !important; --x: y;,color: red; --x: y;",
         ),
         (
+            "b.style.setProperty('left', '1px'); b.style.setProperty('left', '2px', 'wrong'); \
+             const s = b.style.left; b.style.setProperty('left', '', 'wrong'); return [s, b.style.left]",
+            "1px,",
+        ),
+        (
             "b.style.foo = 1; return [b.style.foo, b.style.cssText]",
             "1,color: red; --x: y;",
         ),

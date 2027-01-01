@@ -4376,6 +4376,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             });
         }
         clear_children(&sh, NodeId::ROOT);
+        // (Until the parser says otherwise: an `about:blank` is in quirks mode.)
+        sh.with_doc_mut(|d| d.quirks_mode = lumen_common::dom::QuirksMode::NoQuirks);
         *sh.script_parser.borrow_mut() = Some(crate::docwrite::ScriptParser::default());
         sh.ready_state.set(ReadyState::Loading);
     });

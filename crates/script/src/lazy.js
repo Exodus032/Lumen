@@ -2062,7 +2062,13 @@ defineProps(CSSStyleDeclaration.prototype, {
     const k = this[KEY];
     if (k.computed) throw domErr('NoModificationAllowedError', `These styles are computed, and therefore the '${name}' property is read-only.`);
     value = value == null ? '' : String(value).trim();
-    if (value === '' && k.onChange) { const list = declOps.list(this); if (cssBlock.remove(list, name)[1]) declOps.write(this, list); return; }
+    // (That removes the property, whatever the priority says.)
+    if (value === '') {
+      if (!k.onChange) { setStyle(k.id, name, '', false); return; }
+      const list = declOps.list(this);
+      if (cssBlock.remove(list, name)[1]) declOps.write(this, list);
+      return;
+    }
     priority = String(priority ?? '').toLowerCase();
     if (priority !== '' && priority !== 'important') return;
     if (k.onChange) {
