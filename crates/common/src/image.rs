@@ -176,6 +176,17 @@ pub fn turn(pixels: Vec<u8>, width: u32, height: u32, to: u8) -> (Vec<u8>, u32, 
 }
 
 impl DecodedImage {
+    /// `naturalWidth` and `naturalHeight` (without a density): what has only
+    /// a ratio is as large as fits into 300×150 (CSS Images §5.2).
+    pub fn natural(&self) -> (u32, u32) {
+        if self.natural_size {
+            return (self.width, self.height);
+        }
+        let (w, h) = (self.width as f32, self.height as f32);
+        let scale = (300.0 / w).min(150.0 / h);
+        ((w * scale).round() as u32, (h * scale).round() as u32)
+    }
+
     /// A picture stored with the Exif `orientation`, upright.
     pub fn upright(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> DecodedImage {
         let (pixels, width, height) = turn(pixels, width, height, orientation);

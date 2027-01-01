@@ -295,6 +295,8 @@ pub(crate) struct TextEdit {
     pub newlines: Vec<u32>,
     /// The inner text is the placeholder (the value is empty).
     pub placeholder: bool,
+    /// `ControlState::scrolled_at` holds: the caret may be out of sight.
+    pub scrolled: bool,
     /// Present for the focused control only.
     pub focus: Option<Focus>,
 }
@@ -1209,6 +1211,7 @@ fn build_text(
         value_len: value.len() as u32,
         newlines: Vec::new(),
         placeholder: shows_placeholder || suggested.is_some(),
+        scrolled: cs.is_some_and(|s| s.scrolled_at == Some((s.selection, value.len() as u32))),
         focus: None,
     };
     let mut selected_style = None;

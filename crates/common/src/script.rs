@@ -1101,8 +1101,9 @@ pub trait ScriptHost {
         let _ = name;
     }
 
-    /// The user acted in the document before this one, of the same site:
-    /// media may play as if they had in this one.
+    /// The user acted in the document before this one, of the same site, or
+    /// in one around this frame that lets it play (`allow="autoplay"`): media
+    /// may play as if they had in this one.
     fn activated_before(&self) -> bool {
         false
     }

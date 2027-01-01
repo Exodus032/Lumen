@@ -1144,6 +1144,71 @@ fn layer_order_for_normal_and_important() {
     assert_eq!(p.z_index, Some(1), "earlier layer wins important");
 }
 
+/// A mask keeps its second picture whatever the lengths in it are made of
+/// (youtube.com fades a description out beside "more").
+#[test]
+fn masks_keep_every_layer() {
+    let doc = page(|b| b.open("p", &[("id", "p")]).text("x").close());
+    for end in ["50px", "calc(100% - 50px)", "2em", "currentcolor 50px"] {
+        let css = format!(
+            "p{{mask-image:linear-gradient(to top,transparent 20px,#000 20px),linear-gradient(to right,#000 0%,{end},transparent 100%)}}"
+        );
+        let s = style(doc.clone(), &[&css]);
+        let layers = s.get("p").mask_layers.clone().expect(end);
+        assert_eq!(layers.len(), 2, "{end}");
+        let second = match &layers[1].image {
+            lumen_common::style::MaskImage::Gradient(g) => format!("{g:?}"),
+            image => panic!("{end}: {image:?}"),
+        };
+        assert_ne!(second, format!("{:?}", layers[0].image), "{end}");
+    }
+}
+
+/// `revert-layer` takes back what its own layer says, nothing else (Chromium's
+/// results; linkedin.com shows boxes again with it that it hid in the same
+/// layer).
+#[test]
+fn revert_layer_rolls_back_one_layer() {
+    let cases = [
+        ("x n", "", "none", 0.3),
+        ("x n r", "", "grid", 0.1),
+        ("x r", "", "grid", 0.1),
+        ("n r", "", "block", 1.0),
+        ("x n r u", "", "grid", 0.5),
+        ("x n r u v", "", "grid", 0.1),
+        ("x n r", "display:flex;opacity:revert-layer", "flex", 0.1),
+        ("x n", "display:revert-layer", "none", 0.3),
+        ("x i", "", "grid", 0.1),
+    ];
+    let doc = page(|b| {
+        cases
+            .iter()
+            .enumerate()
+            .fold(b, |b, (i, (class, inline, ..))| {
+                let id = format!("e{i}");
+                b.open("div", &[("id", &id), ("class", class), ("style", inline)])
+                    .close()
+            })
+    });
+    let s = style(
+        doc,
+        &["@layer a, c;
+            @layer a {.x{display:grid;opacity:.1}}
+            @layer c {.n{display:none;opacity:.3} .r{display:revert-layer;opacity:revert-layer}
+              .i{display:none!important;opacity:.3;display:revert-layer!important;opacity:revert-layer!important}}
+            .u{opacity:.5} .v{opacity:revert-layer}"],
+    );
+    for (i, (class, inline, display, opacity)) in cases.into_iter().enumerate() {
+        let e = s.get(&format!("e{i}"));
+        let shown = format!("{:?}", e.display).to_lowercase();
+        assert_eq!(
+            (shown.as_str(), e.opacity),
+            (display, opacity),
+            "{class:?} {inline:?}"
+        );
+    }
+}
+
 /// `getComputedStyle(el).getPropertyValue('--x')`: inherited and own
 /// custom properties, unset ones are `None`.
 #[test]

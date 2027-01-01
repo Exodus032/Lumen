@@ -62,8 +62,8 @@ mod h2;
 #[cfg(test)]
 mod h2_loopback;
 mod h3;
-mod hpack;
 mod hints;
+mod hpack;
 mod hsts;
 mod huffman;
 mod local;
@@ -1366,7 +1366,11 @@ fn content_decoder<'a, R: Read + Send + 'a>(coding: &str, body: R) -> Box<dyn Re
             32 * 1024,
         )),
         "deflate" => Box::new(flate2::read::ZlibDecoder::new(body)),
-        _ => Box::new(ZstdReader::Pending(Some(body))),
+        _ => Box::new(ZstdReader {
+            source: body,
+            decoder: ruzstd::FrameDecoder::new(),
+            inside: false,
+        }),
     }
 }
 
@@ -1388,25 +1392,68 @@ impl<R: Read> Read for NoLargeWindow<R> {
     }
 }
 
-/// A zstd decoder (`ruzstd`, one frame) that reads the frame header on its
-/// first read, so building it cannot fail.
-enum ZstdReader<R: Read> {
-    Pending(Option<R>),
-    Frame(Box<ruzstd::StreamingDecoder<R, ruzstd::FrameDecoder>>),
+/// Decodes the zstd frames of a body one after the other: a server that
+/// compresses while it sends may begin a new one at any time (Spotify does
+/// every 64 KiB).
+struct ZstdReader<R> {
+    source: R,
+    decoder: ruzstd::FrameDecoder,
+    /// A frame has begun and not everything in it was read.
+    inside: bool,
+}
+
+impl<R: Read> ZstdReader<R> {
+    /// Begin the next frame; `false`: the body ends here.
+    fn open(&mut self) -> std::io::Result<bool> {
+        use ruzstd::frame::ReadFrameHeaderError::SkipFrame;
+        use ruzstd::frame_decoder::FrameDecoderError::ReadFrameHeaderError;
+        let mut first = [0];
+        loop {
+            match self.source.read(&mut first) {
+                Ok(0) => return Ok(false),
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match self.decoder.init((&first[..]).chain(&mut self.source)) {
+            Ok(()) => self.inside = true,
+            Err(ReadFrameHeaderError(SkipFrame { length, .. })) => {
+                let length = u64::from(length);
+                let mut content = self.source.by_ref().take(length);
+                if std::io::copy(&mut content, &mut std::io::sink())? < length {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            Err(error) => return Err(std::io::Error::other(error)),
+        }
+        Ok(true)
+    }
 }
 
 impl<R: Read> Read for ZstdReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let ZstdReader::Pending(source) = self {
-            let Some(source) = source.take() else {
-                return Err(std::io::Error::other("invalid zstd frame"));
-            };
-            let decoder = ruzstd::StreamingDecoder::new(source).map_err(std::io::Error::other)?;
-            *self = ZstdReader::Frame(Box::new(decoder));
+        if buf.is_empty() {
+            return Ok(0);
         }
-        match self {
-            ZstdReader::Frame(decoder) => decoder.read(buf),
-            ZstdReader::Pending(_) => unreachable!("started above"),
+        loop {
+            while self.inside {
+                let missing = buf.len().saturating_sub(self.decoder.can_collect());
+                if missing > 0 && !self.decoder.is_finished() {
+                    let some = ruzstd::BlockDecodingStrategy::UptoBytes(missing);
+                    let decoded = self.decoder.decode_blocks(&mut self.source, some);
+                    decoded.map_err(std::io::Error::other)?;
+                    continue;
+                }
+                let n = self.decoder.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.inside = false;
+            }
+            if !self.open()? {
+                return Ok(0);
+            }
         }
     }
 }
@@ -1847,8 +1894,17 @@ fn request_headers(
         .unwrap_or_else(|| lumen_common::net::accept_for(destination, url).to_owned());
     let accept_language =
         take_header(&mut own, "accept-language").unwrap_or_else(|| ACCEPT_LANGUAGE.to_owned());
-    let encoding =
-        take_header(&mut own, "accept-encoding").unwrap_or_else(|| accept_encoding(url).to_owned());
+    // (A part of a compressed file is of no use: Fetch, "HTTP-network-or-cache
+    // fetch".)
+    let part = own.iter().any(|(name, _)| name == "range");
+    let encoding = take_header(&mut own, "accept-encoding").unwrap_or_else(|| {
+        let encoding = if part {
+            "identity"
+        } else {
+            accept_encoding(url)
+        };
+        encoding.to_owned()
+    });
     let referer = take_header(&mut own, "referer").or_else(|| {
         request
             .referrer
@@ -2338,6 +2394,13 @@ mod tests {
             ["sec-fetch-mode: cors", "sec-fetch-dest: empty"]
         );
 
+        // A part of a file comes as it is: jwplayer's server else counts the
+        // bytes of the compressed one.
+        post.method = Method::Get;
+        post.headers = vec![("Range".into(), "bytes=0-1023".into())];
+        let got = lines(&post, &api);
+        assert!(got.contains(&"accept-encoding: identity".to_owned()));
+
         // Fonts are CORS requests with `Origin` first, even same-origin.
         let font = url("https://www.google.com/f.woff2");
         let woff = Request::from_client(font.clone(), Destination::Font, &page);
@@ -2409,6 +2472,18 @@ mod tests {
         // One last RLE block of 100 bytes.
         let rle: &[u8] = &[0x23, 0x03, 0, b'a'];
         assert_eq!(zstd(&[0, 13 << 3], &[rle]), Ok(vec![b'a'; 100]));
+        // Frames follow each other, also ones to skip (Spotify's search
+        // results come so). What is no frame is an error.
+        let mut body = [0x28, 0xb5, 0x2f, 0xfd, 0, 13 << 3, 0x23, 0x03, 0, b'a'].to_vec();
+        body.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 7, 7]);
+        body.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0, 13 << 3, 0x23, 0x03, 0, b'b']);
+        let both = [[b'a'; 100], [b'b'; 100]].concat();
+        assert_eq!(decoded("zstd", body.clone()), Ok(both));
+        for rest in [&body[10..15], b"junk"] {
+            let body = [&body[..10], rest].concat();
+            let read = content_decoder("zstd", &body[..]).read_to_end(&mut Vec::new());
+            assert!(read.is_err());
+        }
         // 8 MiB is the limit; the largest one, and a single segment that
         // says it holds 2^40 bytes.
         for window in [

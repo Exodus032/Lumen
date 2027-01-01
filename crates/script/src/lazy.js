@@ -4684,6 +4684,7 @@ function stateOf(el) {
   return s;
 }
 const isMuted = el => stateOf(el).muted ?? has(el, 'muted');
+const isSilent = el => isMuted(el) || stateOf(el).volume === 0;
 // An element outside the document lives as long as script can reach it, or as
 // long as it has something to do: play, or report how loading goes.
 const busy = new Map();
@@ -5105,8 +5106,7 @@ function setReady(el, s, r) {
     if (!s.paused) fire(el, 'waiting');
   }
   maybePlaying(el, s);
-  if (r >= HAVE_ENOUGH_DATA && old < HAVE_ENOUGH_DATA) fire(el, 'canplaythrough');
-  if (r > old) autoplay(el, s);
+  if (r >= HAVE_ENOUGH_DATA && old < HAVE_ENOUGH_DATA) { fire(el, 'canplaythrough'); autoplay(el, s); }
 }
 function onEnded(el, s) {
   // (Moved there while paused: nothing played to its end.)
@@ -5126,8 +5126,9 @@ function onEnded(el, s) {
   fire(el, 'pause');
   fire(el, 'ended');
 }
-// Videos on screen (Chrome): a muted one that `autoplay` started plays only
-// there, and a player nobody sees lets its decoded frames go.
+// Videos on screen (Chrome): a silent one that `autoplay` started plays only
+// there, whatever the user did, until it gets a voice. And a player nobody
+// sees lets its decoded frames go.
 let seenWatch = null;
 function track(el, s) {
   if (!s.player || !isVideoNode(s.node)) return;
@@ -5154,10 +5155,11 @@ function onSeen(el, s, seen) {
 const autoStart = el => { play(el).then(undefined, () => {}); };
 function autoplay(el, s) {
   if (!s.paused || s.decided || s.networkState === NET_EMPTY || !has(el, 'autoplay')) return;
-  if (M.activated() || !isVideoNode(s.node)) { if (isMuted(el) || M.activated()) play(el).then(undefined, report); return; }
-  if (!isMuted(el)) return;
-  s.auto = true;
-  if (s.seen) autoStart(el);
+  const quiet = isSilent(el);
+  if (quiet && isVideoNode(s.node)) {
+    s.auto = true;
+    if (s.seen) autoStart(el);
+  } else if (quiet || M.activated()) play(el).then(undefined, report);
 }
 // `play()` and `pause()` of script or the user.
 function decide(el) {
@@ -5227,7 +5229,7 @@ function play(el) {
     if (s.playing) return Promise.resolve();
     return new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
   }
-  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
+  if (!isSilent(el) && !M.activated()) {
     return Promise.reject(domErr('NotAllowedError', "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD"));
   }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
@@ -5913,11 +5915,18 @@ for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList
 function setVolume(el, volume, muted) {
   const s = stateOf(el);
   if (volume === s.volume && muted === isMuted(el)) return;
+  const quiet = isSilent(el), unmutes = isMuted(el);
   s.volume = volume;
   s.muted = muted;
   if (s.player) M.volume(s.player, volume, muted);
   keep(el, s);
   setTimeout(() => fire(el, 'volumechange'), 0);
+  // What could start only because it was silent stops when it gets a voice,
+  // unless the user has done something here. (At volume 0 it has none.)
+  const loud = quiet && !isSilent(el);
+  if (s.paused || !loud && !(unmutes && !muted)) return;
+  decide(el);
+  if (loud && !M.activated()) pause(el);
 }
 const playable = rate => rate === 0 || rate >= 0.0625 && rate <= 16;
 // What `M.state` counts, of the current player.

@@ -61,6 +61,25 @@ pub enum Shader<'a> {
 }
 
 impl Shader<'_> {
+    /// Lumen patch: the colors of a gradient's stops are premultiplied, and
+    /// are mixed like that (as those of CSS are).
+    #[must_use]
+    pub fn with_premultiplied_stops(mut self) -> Self {
+        match &mut self {
+            Shader::LinearGradient(g) => g.base.premultiplied = true,
+            Shader::RadialGradient(g) => g.base.premultiplied = true,
+            Shader::SweepGradient(g) => g.base.premultiplied = true,
+            // (What is left of a gradient without length.)
+            Shader::SolidColor(c) if c.alpha() > 0.0 => {
+                let of = |v: f32| (v / c.alpha()).min(1.0);
+                let (r, g, b) = (of(c.red()), of(c.green()), of(c.blue()));
+                *c = Color::from_rgba(r, g, b, c.alpha()).unwrap_or(*c);
+            }
+            Shader::SolidColor(_) | Shader::Pattern(_) => {}
+        }
+        self
+    }
+
     /// Checks if the shader is guaranteed to produce only opaque colors.
     pub fn is_opaque(&self) -> bool {
         match self {

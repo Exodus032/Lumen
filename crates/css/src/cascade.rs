@@ -126,7 +126,7 @@ const PSEUDOS: [PseudoElement; 20] = [
 struct RuleRef<'a> {
     rule: &'a StyleRule,
     origin: u8,
-    /// Author-origin cascade layer rank: 0 = unlayered, 1..n = layers in
+    /// Author-origin cascade layer rank: 0 = unlayered, 2..n = layers in
     /// first-appearance order (see [`layer_ranks`]).
     rank: u32,
 }
@@ -223,7 +223,8 @@ impl RuleFacts {
     }
 }
 
-/// Document-wide author-origin layer ranks (`0` = unlayered, `1..n`), from
+/// Document-wide author-origin layer ranks (`0` = unlayered, `2..n`; `1` is
+/// the `style` attribute's), from
 /// the sheets in cascade order. The layers within one follow each other as
 /// they first appear, declared names (`@layer a, b;` and block layers) before
 /// those only rules use; a layer's own rules come after all layers in it.
@@ -262,7 +263,7 @@ fn layer_ranks(sheets: &[&Sheet]) -> HashMap<Box<str>, u32> {
     while let Some(i) = open.pop() {
         rank -= 1;
         if i != 0 {
-            ranks.insert(layers[i].name.into(), rank + 1);
+            ranks.insert(layers[i].name.into(), rank + 2);
         }
         open.extend_from_slice(&layers[i].inner);
     }
@@ -3820,7 +3821,7 @@ impl<'a> Ctx<'a> {
         if let Some(b) = inline {
             // The `style` attribute wins normal declarations by position;
             // for `!important` it must also beat every layered important
-            // rule, so it sits last in the first (rank 1) layer group.
+            // rule, so it has the lowest rank of the layered ones.
             matched.push(Matched {
                 block: b,
                 origin: AUTHOR,
@@ -5627,8 +5628,11 @@ fn cascade<'m>(matched: &[Matched<'m>], origin_limit: u8, flow: Option<Flow>) ->
         Some(flow) if d.flow => d.prop.in_flow(flow) as usize,
         _ => d.prop as usize,
     };
+    let goes_back = |v: &Value| matches!(v, Value::Wide(Wide::RevertLayer));
+    let mut any_back = false;
     for m in matched.iter().filter(|m| m.origin < origin_limit) {
         for d in m.block.decls.iter().filter(|d| !d.important) {
+            any_back |= goes_back(&d.value);
             w[slot(d)] = Some((&d.value, m.origin, d));
         }
     }
@@ -5643,10 +5647,42 @@ fn cascade<'m>(matched: &[Matched<'m>], origin_limit: u8, flow: Option<Flow>) ->
         for origin in (0..origin_limit).rev() {
             for m in important_order(matched, origin) {
                 for d in m.block.decls.iter().filter(|d| d.important) {
+                    any_back |= goes_back(&d.value);
                     w[slot(d)] = Some((&d.value, m.origin, d));
                 }
             }
         }
+    }
+    if !any_back {
+        return w;
+    }
+    // `revert-layer`: what wins without the layer that says so (each is
+    // looked at once).
+    let mut without: Vec<((u8, u32), Winners<'m>)> = Vec::new();
+    for (at, winner) in w.iter_mut().enumerate() {
+        let Some((value, _, decl)) = *winner else {
+            continue;
+        };
+        if !goes_back(value) {
+            continue;
+        }
+        let holds = |m: &&Matched<'m>| {
+            m.block
+                .decls
+                .as_ptr_range()
+                .contains(&std::ptr::from_ref(decl))
+        };
+        *winner = matched.iter().find(holds).and_then(|m| {
+            let layer = (m.origin, m.rank);
+            if let Some((_, below)) = without.iter().find(|(l, _)| *l == layer) {
+                return below[at];
+            }
+            let others = matched.iter().filter(|m| (m.origin, m.rank) != layer);
+            let others: Vec<Matched<'m>> = others.copied().collect();
+            let below = cascade(&others, origin_limit, flow);
+            without.push((layer, below));
+            below[at]
+        });
     }
     w
 }
@@ -6090,7 +6126,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             let v = owned.as_ref().unwrap_or(value);
             match v {
                 Value::Wide(w) => {
-                    let w = if *w == Wide::Revert { Wide::Unset } else { *w };
+                    let w = match *w {
+                        Wide::Revert | Wide::RevertLayer => Wide::Unset,
+                        w => w,
+                    };
                     self.apply_wide(prop, w);
                 }
                 v => self.apply(prop, v),
@@ -7388,7 +7427,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let inherit = match w {
             Wide::Inherit => true,
             Wide::Initial => false,
-            Wide::Unset | Wide::Revert => prop.inherited(),
+            Wide::Unset | Wide::Revert | Wide::RevertLayer => prop.inherited(),
         };
         let src = if inherit {
             self.parent

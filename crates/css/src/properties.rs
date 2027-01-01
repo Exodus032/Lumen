@@ -747,6 +747,9 @@ pub(crate) enum Wide {
     Initial,
     Unset,
     Revert,
+    /// Like [`Wide::Revert`], but to the cascade without the layer it is in;
+    /// [`crate::cascade`] replaces it by what wins there.
+    RevertLayer,
 }
 
 pub(crate) fn parse_wide(input: &mut Parser<'_>) -> PResult<Wide> {
@@ -754,7 +757,8 @@ pub(crate) fn parse_wide(input: &mut Parser<'_>) -> PResult<Wide> {
         "inherit" => Wide::Inherit,
         "initial" => Wide::Initial,
         "unset" => Wide::Unset,
-        "revert" | "revert-layer" => Wide::Revert,
+        "revert" => Wide::Revert,
+        "revert-layer" => Wide::RevertLayer,
         _ => return fail(),
     };
     input.expect_exhausted()?;
@@ -2812,17 +2816,18 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
                         crate::cssom_value::split_top(args.trim_end_matches(')'), ',').len() == 1
                     })
             };
-            (fixed_images(raw))
-                && ((layers.len() > 1 && layers.iter().any(|l| l.eq_ignore_ascii_case("none")))
-                    || (prop == P::MaskImage && layers.len() > 1)
-                    || has("image-set(")
-                    || has("-webkit-linear-gradient(")
-                    || has("url()")
-                    || layers.iter().any(alone)
-                    || (has("linear-gradient(")
-                        && (has("(90deg") || has("(0deg") || has("(270deg")))
-                    || has("url(#")
-                    || has("url(\"#"))
+            // (Further layers of a mask live in the text alone.)
+            (prop == P::MaskImage && layers.len() > 1)
+                || fixed_images(raw)
+                    && ((layers.len() > 1 && layers.iter().any(|l| l.eq_ignore_ascii_case("none")))
+                        || has("image-set(")
+                        || has("-webkit-linear-gradient(")
+                        || has("url()")
+                        || layers.iter().any(alone)
+                        || (has("linear-gradient(")
+                            && (has("(90deg") || has("(0deg") || has("(270deg")))
+                        || has("url(#")
+                        || has("url(\"#"))
         }
         P::Content => has("/ ") || has("/\"") || has("gradient(") || has("image-set("),
         P::BreakBefore | P::BreakAfter => !one(&["auto", "avoid", "page"]),

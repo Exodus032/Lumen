@@ -8,7 +8,7 @@ use lumen_common::dom::NodeId as DomId;
 use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size, round};
 use lumen_common::layout::{
     Backdrop, Fragment, FragmentId, FragmentKind, GridTracks, LayoutTree, PositionedGlyph,
-    TextControlGeometry, TextFragment, VideoFragment, each_overflow_area, layout_unit,
+    TextControlGeometry, TextFragment, VideoFragment, Widget, each_overflow_area, layout_unit,
     overflow_scope,
 };
 use lumen_common::style::{
@@ -1136,6 +1136,15 @@ impl<'a> Emitter<'a> {
         };
         let (mut sx, mut sy) = (0.0f32, 0.0f32);
         let mut lines = Vec::new();
+        // (An empty line at the end is none of the inline layout's.)
+        let mut height = text_h;
+        if edit
+            .newlines
+            .last()
+            .is_some_and(|n| n + 1 == edit.value_len)
+        {
+            height += cb.strut.line_height;
+        }
         if edit.focus.is_some() || cb.scroll != Point::ZERO {
             lines = control::caret_lines(ic, edit, cb, w);
             let (lo, hi) = control::extent_x(&lines);
@@ -1145,9 +1154,10 @@ impl<'a> Emitter<'a> {
                 .clamp(lo.min(0.0), (hi + CARET_WIDTH - w).max(0.0));
             if edit.multiline {
                 let bottom = lines.last().map_or(0.0, |l| l.top + l.height);
-                sy = cb.scroll.y.clamp(0.0, (bottom - content_h).max(0.0));
+                height = bottom.max(text_h);
+                sy = cb.scroll.y.clamp(0.0, (height - content_h).max(0.0));
             }
-            if let Some(focus) = &edit.focus {
+            if let Some(focus) = edit.focus.as_ref().filter(|_| !edit.scrolled) {
                 let offset = focus.selection.focus();
                 let line = &lines[control::caret_line(&lines, offset)];
                 let x = control::caret_x(line, offset);
@@ -1166,6 +1176,10 @@ impl<'a> Emitter<'a> {
                     sy = sy.max(0.0);
                 }
             }
+        }
+        if edit.multiline {
+            self.frags.get_mut(frag).kind =
+                FragmentKind::Control(Widget::Lines { height, scroll: sy }, cb.state);
         }
         // Whole-px text origin keeps glyphs and caret stops aligned after snapping.
         let fx = (ox - sx).round();

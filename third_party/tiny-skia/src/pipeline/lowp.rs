@@ -38,29 +38,35 @@ pub const STAGE_WIDTH: usize = 16;
 
 pub type StageFn = fn(p: &mut Pipeline);
 
+#[cfg(test)]
+std::thread_local! {
+    /// Lumen patch: gradients go through their stages (for a comparison).
+    pub static SINGLE_STAGES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 pub struct Pipeline<'a, 'b: 'a> {
     index: usize,
     functions: &'a [StageFn],
     pixmap: &'a mut SubPixmapMut<'b>,
     mask_ctx: super::MaskCtx<'a>,
     aa_mask_ctx: super::AAMaskCtx,
-    ctx: &'a mut super::Context,
-    r: u16x16,
-    g: u16x16,
-    b: u16x16,
-    a: u16x16,
+    pub(super) ctx: &'a mut super::Context,
+    pub(super) r: u16x16,
+    pub(super) g: u16x16,
+    pub(super) b: u16x16,
+    pub(super) a: u16x16,
     dr: u16x16,
     dg: u16x16,
     db: u16x16,
     da: u16x16,
     tail: usize,
-    dx: usize,
-    dy: usize,
+    pub(super) dx: usize,
+    pub(super) dy: usize,
 }
 
 impl Pipeline<'_, '_> {
     #[inline(always)]
-    fn next_stage(&mut self) {
+    pub(super) fn next_stage(&mut self) {
         let next: fn(&mut Self) = self.functions[self.index];
         self.index += 1;
         next(self);
@@ -531,16 +537,38 @@ blend_fn2!(overlay, |s: u16x16, d: u16x16, sa, da| {
     )
 });
 
+// Lumen patch: in one loop over whole pixels, which compilers vectorize.
 pub fn source_over_rgba(p: &mut Pipeline) {
     let pixels = p.pixmap.slice16_at_xy(p.dx, p.dy);
-    load_8888(pixels, &mut p.dr, &mut p.dg, &mut p.db, &mut p.da);
-    p.r = p.r + div255(p.dr * inv(p.a));
-    p.g = p.g + div255(p.dg * inv(p.a));
-    p.b = p.b + div255(p.db * inv(p.a));
-    p.a = p.a + div255(p.da * inv(p.a));
-    store_8888(&p.r, &p.g, &p.b, &p.a, pixels);
+    put_over(pixels, [&p.r.0, &p.g.0, &p.b.0, &p.a.0]);
 
     p.next_stage();
+}
+
+lumen_wide::wide! {
+    /// Premultiplied colors over the pixels.
+    fn put_over = put_over_plain(
+        pixels: &mut [PremultipliedColorU8; STAGE_WIDTH],
+        color: [&[u16; STAGE_WIDTH]; 4],
+    ) {
+        let [r, g, b, a] = color;
+        let pixels: &mut [u32; STAGE_WIDTH] = bytemuck::cast_mut(pixels);
+        let mut colors = [0u32; STAGE_WIDTH];
+        for i in 0..STAGE_WIDTH {
+            // (None is above the alpha, or it would reach into the next.)
+            let of = |v: u16| u32::from(v.min(a[i]));
+            colors[i] = of(r[i]) | of(g[i]) << 8 | of(b[i]) << 16 | of(a[i]) << 24;
+        }
+        // Two channels of 16 bits at a time.
+        const TWO: u32 = 0x00FF_00FF;
+        for i in 0..STAGE_WIDTH {
+            let under = u32::from_le(pixels[i]);
+            let rest = 255 - (colors[i] >> 24);
+            let even = (((under & TWO) * rest + TWO) >> 8) & TWO;
+            let odd = ((under >> 8 & TWO) * rest + TWO) & !TWO;
+            pixels[i] = (colors[i] + (even | odd)).to_le();
+        }
+    }
 }
 
 pub fn source_over_rgba_tail(p: &mut Pipeline) {

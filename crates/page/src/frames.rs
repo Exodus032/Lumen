@@ -1538,6 +1538,7 @@ impl Engine {
     fn used_within(&self) {
         if let Some(state) = self.state() {
             state.borrow_mut().user_activated = true;
+            self.place.set_used(true);
         }
     }
 

@@ -27,6 +27,7 @@ members = [
     "crates/shell",
     "crates/site",
     "crates/wasm",
+    "crates/wide",
 ]
 
 [workspace.package]
@@ -57,6 +58,7 @@ lumen-import = { path = "crates/import" }
 lumen-sandbox = { path = "crates/sandbox" }
 lumen-site = { path = "crates/site" }
 lumen-wasm = { path = "crates/wasm" }
+lumen-wide = { path = "crates/wide" }
 
 # --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
 url = "2.5.9"

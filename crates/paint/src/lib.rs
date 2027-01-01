@@ -27,6 +27,7 @@ mod raster;
 pub mod remote;
 mod scale;
 mod svg_filter;
+mod turned;
 
 use std::fmt;
 use std::sync::{Mutex, PoisonError};

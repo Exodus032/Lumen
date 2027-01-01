@@ -13,6 +13,7 @@ lumen-common.workspace = true
 lumen-memory.workspace = true
 lumen-gpu.workspace = true
 lumen-sandbox.workspace = true
+lumen-wide.workspace = true
 rquickjs.workspace = true
 flate2.workspace = true
 lumen-wasm.workspace = true
