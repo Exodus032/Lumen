@@ -229,8 +229,11 @@ pub enum Way {
     Flip,
 }
 
+/// What colors became.
+type Changed = HashMap<([u8; 3], Way), [u8; 3]>;
+
 thread_local! {
-    static COLORS: RefCell<HashMap<([u8; 3], Way), [u8; 3]>> = RefCell::default();
+    static COLORS: RefCell<Changed> = RefCell::default();
 }
 
 pub fn change(c: Color, way: Way) -> Color {
