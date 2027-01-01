@@ -8,7 +8,7 @@
 //! that is left never learns where its tab went; the process that shows the
 //! new one gets the answer to its own request for it ([`Route::wants`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -524,6 +524,9 @@ struct Trip {
     entry: Option<SessionEntry>,
     /// The document, for the engine that shows it.
     document: Option<Document>,
+    /// A load of this address has come to nothing: this one, or the one
+    /// before it, which a page ends that loads itself again.
+    failed: bool,
 }
 
 #[derive(Default)]
@@ -561,8 +564,10 @@ struct State {
     scroll: Point,
     /// Automation has asked a frame in it so often.
     asked: u32,
-    /// … and waits for so many answers of its page's process.
-    answers: u32,
+    /// What it has asked the page and got no answer to yet, …
+    asks: VecDeque<String>,
+    /// … and what the next page is asked, since the last one is gone.
+    again: Vec<String>,
     /// The last address the user himself sent it to.
     typed: Option<Url>,
     /// For the first engine, before there was one.
@@ -731,6 +736,11 @@ impl Route {
             }
         }
         self.emit(event);
+    }
+
+    /// A frame has answered what the page was asked.
+    pub(crate) fn answered(&self) {
+        lock(&self.state).asks.pop_front();
     }
 
     pub(crate) fn emit(&self, event: EngineEvent) {
@@ -929,10 +939,11 @@ impl Route {
                 if let EngineCommand::Input(InputEvent::MouseDown { .. }) = &command {
                     state.pressed = state.focus.is_some();
                 }
-                if let EngineCommand::Eval { source } = &command
-                    && source.starts_with("@frame")
-                {
-                    state.asked += 1;
+                if let EngineCommand::Eval { source } = &command {
+                    // (Each of them may be in another process.)
+                    let frames = source.split(' ').step_by(2);
+                    let depth = frames.take_while(|word| *word == "@frame").count();
+                    state.asked = state.asked.saturating_add(depth as u32);
                 }
                 if let EngineCommand::ScrollPosition(to) = &command {
                     state.scroll = *to;
@@ -953,10 +964,8 @@ impl Route {
                         return true;
                     }
                 }
-                if matches!(command, EngineCommand::Eval { .. })
-                    && matches!(state.seat, Seat::There(..))
-                {
-                    state.answers += 1;
+                if let EngineCommand::Eval { source } = &command {
+                    state.asks.push_back(source.clone());
                 }
                 state.seat.command(command);
             }
@@ -1028,6 +1037,7 @@ impl Route {
             initiator: initiator.clone(),
             entry: entry.clone(),
             document: None,
+            failed: false,
         };
         let own_page = Site::of(&url).is_none() && !is_wrapped(&url);
         let foreign = is_blank(&url) && maker(&initiator).is_some();
@@ -1258,6 +1268,8 @@ impl Route {
                 process.tell(&ToSite::Forget { tab: engine });
             }
         }
+        let asks = std::mem::take(&mut state.asks);
+        state.again.extend(asks);
         state.view = None;
         state.focus = None;
         state.scroll = Point::ZERO;
@@ -1339,14 +1351,20 @@ impl Route {
                 if matches!(state.seat, Seat::Here(_)) {
                     state.trip = None;
                 }
+                for source in std::mem::take(&mut state.again) {
+                    state.asks.push_back(source.clone());
+                    state.seat.command(EngineCommand::Eval { source });
+                }
             }
             // (A page that sends its tab elsewhere while it still loads ends
             // that load first.)
             EngineEvent::LoadFailed { url, .. } => {
-                state.trip.take_if(|trip| trip.url == *url);
+                if let Some(trip) = &mut state.trip {
+                    trip.failed |= trip.url == *url;
+                }
             }
             EngineEvent::Stayed => state.trip = None,
-            EngineEvent::EvalResult(_) => state.answers = state.answers.saturating_sub(1),
+            EngineEvent::EvalResult(_) => drop(state.asks.pop_front()),
             EngineEvent::Exited => {
                 self.leave(&mut state);
                 let mut leaving = lock(&self.sites.leaving);
@@ -1630,7 +1648,7 @@ impl Tenant for Route {
         if !state.seat.is(from, engine) {
             return;
         }
-        for _ in 0..std::mem::take(&mut state.answers) {
+        for _ in std::mem::take(&mut state.asks) {
             let why = "the page's process has ended".to_owned();
             self.emit(EngineEvent::EvalResult(Err(why)));
         }
@@ -1652,7 +1670,8 @@ impl Tenant for Route {
             return;
         }
         // An error page in its place, whose button loads it again.
-        let url = state.trip.take().map(|t| t.url).or(state.address.clone());
+        let trip = state.trip.take().filter(|t| !t.failed);
+        let url = trip.map(|t| t.url).or(state.address.clone());
         let url = url.unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));
         state.trips += 1;
         let why = match loss {
@@ -1670,6 +1689,7 @@ impl Tenant for Route {
                 response: Err(Error::Other(why)),
                 timing: None,
             }),
+            failed: false,
         };
         route.sit(&mut state, Seat::Empty, Some(trip));
     }
