@@ -85,7 +85,7 @@ fn what_came_stays_until_something_better_comes() {
     assert!(blocks(&blocker, "first.test") && blocks(&blocker, "a.spy.test"));
     assert!(!blocks(&blocker, "second.test"));
     let status = blocker.status();
-    assert!(status.updated.is_some() && status.rules == 37_003 && status.problem.is_none());
+    assert!(status.updated.is_some() && status.rules == 37_006 && status.problem.is_none());
 
     // The next start has them at once.
     drop(blocker);
@@ -102,7 +102,7 @@ fn what_came_stays_until_something_better_comes() {
         let list = blocker.list().unwrap();
         assert_eq!(list.check(&url, kind::XHR, &page, &page), verdict, "{page}");
     }
-    assert_eq!(blocker.status().rules, 37_003);
+    assert_eq!(blocker.status().rules, 37_006);
 
     // Nothing new.
     server.asked.lock().unwrap().clear();

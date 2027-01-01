@@ -47,8 +47,14 @@ pub const SOURCES: [Source; 2] = [
 /// is made again.
 ///
 /// Google's question about cookies takes an answer only when its log did.
-const CORRECTIONS: &str = "\
-    @@||play.google.com/log?$domain=consent.google.*|consent.youtube.com\n";
+/// Target asks for a proof of being human if its check for that is missing,
+/// and the proof needs it too.
+const CORRECTIONS: &str = concat!(
+    "@@||play.google.com/log?$domain=consent.google.*|consent.youtube.com\n",
+    "@@||px-cloud.net^$domain=target.com\n",
+    "@@||px-cdn.net^$domain=target.com\n",
+    "@@||pxchk.net^$domain=target.com\n",
+);
 
 const LARGEST: usize = 24 << 20;
 const DAY: u64 = 24 * 3600;
