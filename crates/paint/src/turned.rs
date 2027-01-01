@@ -89,19 +89,35 @@ fn some<const N: usize>(
         ty[i] = (y[i] - iy[i] as i32 as f32) * 256.0;
     }
     let (tx, ty) = (whole(&tx), whole(&ty));
-    let (mut top, mut below) = ([[0u8; 8]; N], [[0u8; 8]; N]);
+    // The pixels left and right of the place, in the row above and below it.
+    let mut near = [[[0u8; 4]; N]; 4];
     for i in 0..N {
         let at = iy[i] as usize * w + ix[i] as usize;
-        top[i].copy_from_slice(src[at..at + 2].as_flattened());
-        below[i].copy_from_slice(src[at + w..at + w + 2].as_flattened());
+        let (top, below) = (&src[at..at + 2], &src[at + w..at + w + 2]);
+        near[0][i] = top[0];
+        near[1][i] = top[1];
+        near[2][i] = below[0];
+        near[3][i] = below[1];
     }
+    let (mut wx, mut wy) = ([[0u16; 4]; N], [[0u32; 4]; N]);
     for i in 0..N {
-        let (tx, ty) = (tx[i], ty[i]);
-        for c in 0..4 {
-            let across = |p: &[u8; 8]| u32::from(p[c]) * (256 - tx) + u32::from(p[c + 4]) * tx;
-            let v = across(&top[i]) * (256 - ty) + across(&below[i]) * ty;
-            out[i][c] = ((v + (1 << 15)) >> 16) as u8;
+        wx[i] = [tx[i] as u16; 4];
+        wy[i] = [ty[i]; 4];
+    }
+    let mix = |a: &[[u8; 4]; N], b: &[[u8; 4]; N]| {
+        let mut mixed = [[0u16; 4]; N];
+        let pairs = a.as_flattened().iter().zip(b.as_flattened());
+        let to = mixed.as_flattened_mut().iter_mut();
+        for ((v, (&a, &b)), &t) in to.zip(pairs).zip(wx.as_flattened()) {
+            *v = u16::from(a) * (256 - t) + u16::from(b) * t;
         }
+        mixed
+    };
+    let (top, below) = (mix(&near[0], &near[1]), mix(&near[2], &near[3]));
+    let pairs = top.as_flattened().iter().zip(below.as_flattened());
+    let to = out.as_flattened_mut().iter_mut();
+    for ((v, (&a, &b)), &t) in to.zip(pairs).zip(wy.as_flattened()) {
+        *v = ((u32::from(a) * (256 - t) + u32::from(b) * t + (1 << 15)) >> 16) as u8;
     }
 }
 

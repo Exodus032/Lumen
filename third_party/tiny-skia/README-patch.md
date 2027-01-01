@@ -19,3 +19,4 @@ with far away points wrote beside the row; everything else draws as before.
 - `src/pipeline/whole_gradient.rs`: linear and radial gradients with up to
   eight parts compute their colors in one loop that compilers vectorize
   (`lumen-wide`) instead of in up to six stages.
+- `Shader::with_premultiplied_stops`: gradients mix premultiplied colors.

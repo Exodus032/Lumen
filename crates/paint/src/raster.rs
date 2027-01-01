@@ -4975,7 +4975,7 @@ fn gradient_shader(
             r.y0 + scaled(*y, scale).resolve(h),
         )
     };
-    match &g.kind {
+    let shader = match &g.kind {
         GradientKind::Linear(dir) => {
             let angle = linear_angle(dir, w, h).to_radians();
             let len = (w * angle.sin().abs() + h * angle.cos().abs()).max(1e-3);
@@ -5041,7 +5041,8 @@ fn gradient_shader(
                     .post_concat(outer),
             )
         }
-    }
+    }?;
+    Some(shader.with_premultiplied_stops())
 }
 
 /// `l` with its lengths times `scale`.
@@ -5056,11 +5057,14 @@ fn scaled(l: LengthPercentage, scale: f32) -> LengthPercentage {
 /// A resolved stop: position along the line (1 = its end), color.
 type Stop = (f32, Color);
 
+/// (Premultiplied, as CSS mixes them: [`gradient_shader`] says so.)
 fn sk_stops(stops: &[Stop]) -> Vec<GradientStop> {
-    stops
-        .iter()
-        .map(|&(p, c)| GradientStop::new(p, tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)))
-        .collect()
+    let premultiplied = |c: Color| {
+        let c = tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a).premultiply();
+        tiny_skia::Color::from_rgba(c.red(), c.green(), c.blue(), c.alpha())
+    };
+    let stop = |&(p, c)| Some(GradientStop::new(p, premultiplied(c)?));
+    stops.iter().filter_map(stop).collect()
 }
 
 /// `a` and `b` mixed at `t`, premultiplied.
@@ -5275,8 +5279,8 @@ fn radial_radii(
 
 /// The stops of `g` with resolved positions: an omitted first/last is 0/1,
 /// runs of omitted interior positions are spread evenly between their
-/// positioned neighbours, positions never decrease, hints become stops, and
-/// alpha changes are premultiplied. `basis` is the gradient line (linear),
+/// positioned neighbours, positions never decrease, and hints become stops.
+/// `basis` is the gradient line (linear),
 /// ray (radial) or turn (conic, degrees) length in the unit of the stops'
 /// lengths.
 fn gradient_stops(g: &Gradient, basis: f32, opacity: f32) -> Vec<Stop> {
@@ -5333,22 +5337,6 @@ fn gradient_stops(g: &Gradient, basis: f32, opacity: f32) -> Vec<Stop> {
             }
             continue;
         };
-        if let Some(&(a, from)) = out.last()
-            && from.a != c.a
-        {
-            // The rasterizer mixes straight alpha: a transparent end takes
-            // the other's color, other pairs get intermediate stops.
-            if from.a == 0 {
-                out.push((a, Color { a: 0, ..c }));
-            } else if c.a == 0 {
-                out.push((p, Color { a: 0, ..from }));
-            } else if (from.r, from.g, from.b) != (c.r, c.g, c.b) && p > a {
-                for k in 1..8 {
-                    let t = k as f32 / 8.0;
-                    out.push((a + (p - a) * t, mix(from, c, t)));
-                }
-            }
-        }
         out.push((p, c));
     }
     out
