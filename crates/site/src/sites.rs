@@ -738,6 +738,11 @@ impl Route {
         self.emit(event);
     }
 
+    /// A frame has answered what the page was asked.
+    pub(crate) fn answered(&self) {
+        lock(&self.state).asks.pop_front();
+    }
+
     pub(crate) fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
     }
