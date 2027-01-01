@@ -94,3 +94,11 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   a grid with a single `auto` row while its columns are sized, as after the
   re-run, which a request for the size alone does not get to (the logo in
   bbc.com's news heading made its box 0 px wide).
+- `Style::ratio_of_content`, `src/compute/flexbox.rs` (`ratio_inset`): sizes
+  transfer through the ratio of a flex item in the box the ratio is about: the
+  content box with `box-sizing: content-box` and for the natural ratio of a
+  replaced element (a padded logo with `max-height` was too small, Shaka
+  Player's demo).
+- `Style::automatic_minimum`, `src/compute/flexbox.rs`: a form control with a
+  percentage width shrinks in a row like in Chromium (Nike's search field with
+  `width: 100%` covered the icon behind it).

@@ -3411,6 +3411,10 @@ impl App {
         // Pages keep the user's scheme; an incognito window's chrome (and
         // its internal pages) is always the dark incognito palette.
         self.tabs.set_color_scheme(resolved.scheme);
+        let mut prefs = self.prefs.get();
+        prefs.dark = resolved.scheme == ColorScheme::Dark;
+        self.prefs.set(prefs);
+        self.tabs.spawner().prefs_changed();
         let canvas = match resolved.scheme {
             ColorScheme::Dark => lumen_paint::DARK_CANVAS,
             ColorScheme::Light => Color::WHITE,

@@ -269,6 +269,11 @@ impl Fragment {
         self.padding_box().deflate(&self.padding)
     }
 
+    /// [`ComputedStyle::contents_clip`] of this box.
+    pub fn contents_clip(&self) -> EdgeSizes {
+        self.style.contents_clip(&self.border, &self.padding)
+    }
+
     /// The border box before snapping, on Chrome's 1/64 px grid.
     pub fn exact_rect(&self) -> Rect {
         let [x0, y0, x1, y1] = self.sub.map(|v| f32::from(v) / 64.0);
@@ -285,6 +290,13 @@ impl Fragment {
 /// error of `f32` sums.
 pub fn layout_unit(v: f32) -> f32 {
     crate::geom::floor(v * 64.0 + 0.05) / 64.0
+}
+
+/// The narrowest width on the 1/64 px grid that holds `v` of text, as Chrome
+/// measures it: a box as wide as its text must not break it when its own
+/// width is cut to the grid ([`layout_unit`]).
+pub fn layout_unit_ceil(v: f32) -> f32 {
+    -crate::geom::floor(0.05 - v * 64.0) / 64.0
 }
 
 /// Width of the classic scrollbar Lumen paints (Chrome on Windows reserves
@@ -1202,7 +1214,7 @@ impl LayoutTree {
                 af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
             if clips_children
                 && route.clips(&af.style)
-                && !touches_box(af, &af.border, ancestor_point)
+                && !touches_contents(af, ancestor_point)
             {
                 return None;
             }
@@ -1402,7 +1414,11 @@ impl LayoutTree {
         let Some(f) = self.fragments.get(i) else {
             return false;
         };
-        if !matches!(f.kind, FragmentKind::Box) || f.node.is_none() {
+        // (`overflow` does not apply to inline boxes.)
+        if !matches!(f.kind, FragmentKind::Box)
+            || f.node.is_none()
+            || f.style.display == Display::Inline
+        {
             return false;
         }
         let scrollable = |o: crate::style::Overflow| {
@@ -2392,6 +2408,15 @@ fn clip_shape_contains(shape: &crate::style::ClipShape, p: Point) -> bool {
         ClipShape::Rounded(rect, radii) => rounded_rect_contains(*rect, *radii, p),
         ClipShape::Polygon(points) => polygon_contains(points, p),
     }
+}
+
+/// Whether the pixel at `p` touches where `f` shows its contents.
+fn touches_contents(f: &Fragment, p: Point) -> bool {
+    let inset = f.contents_clip();
+    if f.style.clips_one_axis() {
+        return rounded_rect_touches(f.rect.deflate(&inset), Default::default(), p);
+    }
+    touches_box(f, &inset, p)
 }
 
 /// Whether the pixel at `p` touches what is `inset` in the border box of

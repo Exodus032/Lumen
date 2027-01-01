@@ -1506,11 +1506,10 @@ impl<'a> Builder<'a> {
                 replaced: true,
             };
             let mut ts = self.taffy_style(style, Inner::Flow, role);
-            // A positioned control is as tall and wide as its insets say
-            // (since Chromium 150).
-            if matches!(style.position, Position::Absolute | Position::Fixed) {
-                ts.item_is_replaced = false;
-            }
+            // A positioned control is as tall and wide as its insets say, one
+            // in a grid fills its area (since Chromium 150).
+            ts.item_is_replaced = false;
+            ts.item_is_compressible_replaced = !is_out_of_flow(style);
             // It does not take its own width from an aspect ratio.
             if !is_out_of_flow(style)
                 && style.width == LengthPercentageAuto::Auto
@@ -1518,6 +1517,7 @@ impl<'a> Builder<'a> {
             {
                 ts.aspect_ratio = None;
             }
+            ts.automatic_minimum = kind.automatic_minimum(style);
             let mut cx = control::Ctx {
                 doc: self.doc,
                 styles: self.styles,
@@ -1571,6 +1571,7 @@ impl<'a> Builder<'a> {
             ts.item_fills_available = rep.natural.is_none() && rep.ratio.is_some();
             // A limited height limits the width of a flex item too.
             if !style.min_height.is_auto() || !style.max_height.is_auto() {
+                ts.ratio_of_content = ts.aspect_ratio.is_none();
                 ts.aspect_ratio = ts.aspect_ratio.or(rep.natural_ratio());
             }
             let (font, root_font) = self.svg_fonts(id);
@@ -2356,9 +2357,11 @@ impl<'a> Builder<'a> {
             self.tree.node_mut(node).children = flow.blocks;
             return;
         };
-        if flow.blocks.is_empty() && run.significant {
+        if flow.blocks.is_empty() && run.has_place() {
             // The container itself establishes the inline formatting context.
-            self.attach_first_line(&mut run);
+            if run.significant {
+                self.attach_first_line(&mut run);
+            }
             let content = self.finish_run(run);
             let children = inline_children(&content);
             let n = self.tree.node_mut(node);
@@ -2379,7 +2382,7 @@ impl<'a> Builder<'a> {
 
     /// Wrap a finished run in an anonymous block (or drop it if it has no line content).
     fn close_run(&mut self, flow: &mut Flow<'_>, mut run: RunBuilder<'_>) {
-        if !run.significant {
+        if !run.has_place() {
             // Where `text-align` puts the start of the empty line.
             let rtl = flow.container.direction == Direction::Rtl;
             let part = match flow.container.text_align {
@@ -2399,7 +2402,9 @@ impl<'a> Builder<'a> {
             return;
         }
         run.set_indent_applies(flow.blocks.is_empty());
-        self.attach_first_line(&mut run);
+        if run.significant {
+            self.attach_first_line(&mut run);
+        }
         let content = self.finish_run(run);
         let children = inline_children(&content);
         let anon = flow

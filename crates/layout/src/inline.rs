@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
+use lumen_common::layout::layout_unit_ceil;
 use lumen_common::style::{
     BorderStyle, Clear, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
     TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
@@ -893,7 +894,7 @@ fn min_content(tree: &mut BoxTree, ic: &InlineContent, height: Option<f32>) -> f
             }
         }
     }
-    best.max(cur - trail)
+    layout_unit_ceil(best.max(cur - trail))
 }
 
 /// Max-content inline size: the widest forced line.
@@ -916,7 +917,7 @@ fn max_content(tree: &mut BoxTree, ic: &InlineContent, height: Option<f32>) -> f
             }
         }
     }
-    best.max(cur - trail)
+    layout_unit_ceil(best.max(cur - trail))
 }
 
 /// Layout entry point for IFC nodes (mirrors taffy's leaf sizing rules).

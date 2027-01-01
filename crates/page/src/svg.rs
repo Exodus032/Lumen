@@ -927,8 +927,14 @@ fn presentation(
         }
     }
     // (A shape or outline that is not painted but takes the pointer has to be
-    // there.)
-    let unpainted = !matches!(
+    // there. Only the shape itself: its groups would hand the opacity on to
+    // the painted ones, web.dev's search icon.)
+    let shape = matches!(
+        el.name.as_str(),
+        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
+    );
+    let unpainted = shape
+        && !matches!(
         s.pointer_events,
         PointerEvents::Auto
             | PointerEvents::None
@@ -1568,6 +1574,46 @@ mod tests {
         );
         assert_eq!(hit_target(&doc, svg, &[]), None);
         assert_eq!(hit_target(&doc, svg, &ids(&["lumen-hit-99"])), None);
+    }
+
+    /// A group that paints nothing itself and takes the pointer does not make
+    /// what is in it transparent (web.dev's search icon).
+    #[test]
+    fn groups_that_take_the_pointer_hide_nothing() {
+        let mut doc = Document::new(lumen_common::Url::parse("https://a.test/").unwrap());
+        let svg = el(&mut doc, "svg", Namespace::Svg, vec![]);
+        doc.append_child(NodeId::ROOT, svg);
+        let g = el(&mut doc, "g", Namespace::Svg, vec![]);
+        doc.append_child(svg, g);
+        let path = el(&mut doc, "path", Namespace::Svg, vec![]);
+        doc.append_child(g, path);
+        let mut styles = StyleMap::new(doc.len());
+        for (id, fill) in [
+            (svg, SvgPaint::None),
+            (g, SvgPaint::None),
+            (path, SvgPaint::Color(Color::rgb(1, 2, 3))),
+        ] {
+            styles.set(
+                id,
+                std::sync::Arc::new(lumen_common::style::ComputedStyle {
+                    fill,
+                    pointer_events: PointerEvents::All,
+                    ..Default::default()
+                }),
+            );
+        }
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &SvgFiles::new(),
+            &no_vars,
+        );
+        assert!(m.text.contains("fill:rgb(1,2,3)"), "{}", m.text);
+        assert!(!m.text.contains("fill-opacity"), "{}", m.text);
     }
 
     #[test]

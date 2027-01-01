@@ -62,6 +62,9 @@ pub(crate) struct RunBuilder<'t> {
     tabs: bool,
     /// Whether the run holds anything that generates a line box.
     pub significant: bool,
+    /// An inline box begins and ends in the run: without a line box it still
+    /// has a place ([`Self::has_place`]).
+    whole_box: bool,
     /// Out-of-flow boxes in this run (moved to the parent if the run is dropped).
     pub out_of_flow: Vec<NodeId>,
     /// `::first-line` style of the block whose first formatted line this is.
@@ -87,6 +90,7 @@ impl<'t> RunBuilder<'t> {
             prev_space: true,
             tabs: false,
             significant: false,
+            whole_box: false,
             out_of_flow: Vec::new(),
             first_line: None,
             transient: false,
@@ -117,6 +121,13 @@ impl<'t> RunBuilder<'t> {
     /// Whether nothing that produces line content was added yet.
     pub fn is_empty(&self) -> bool {
         !self.significant
+    }
+
+    /// The run needs a box of its own: it makes a line, or an empty inline
+    /// element in it has a position (the sentinels pages watch to know whether
+    /// they are scrolled, `<a name>`).
+    pub fn has_place(&self) -> bool {
+        self.significant || self.whole_box
     }
 
     /// Open an inline box. `start_edge` is false for continuations after a
@@ -176,6 +187,7 @@ impl<'t> RunBuilder<'t> {
     /// Close the innermost inline box.
     pub fn close_box(&mut self) {
         if let Some(b) = self.open.pop() {
+            self.whole_box |= self.content.boxes[b as usize].start_edge;
             self.content.items.push(Item::End(b));
         }
     }

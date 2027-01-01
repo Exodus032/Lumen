@@ -3207,6 +3207,13 @@ pub trait HtmlParser: Send + Sync {
         scripting: bool,
     ) -> Document;
 
+    /// What the parser has made of `html`, the beginning of a document, when
+    /// more may come: nothing that only its end implies (a `<body>` after
+    /// `</head>`).
+    fn parse_beginning(&self, html: &str, url: &Url) -> Document {
+        self.parse(html.as_bytes(), Some("utf-8"), url, true)
+    }
+
     /// HTML fragment parsing algorithm (`innerHTML`, `insertAdjacentHTML`,
     /// `document.write` approximation) with `context` as the context element
     /// and scripting enabled. Creates the nodes **unattached** in `doc`

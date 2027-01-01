@@ -461,7 +461,7 @@ impl GridNames {
     }
 
     /// Resolve a placement against the container's names; unknown names
-    /// become `auto` (they would refer to implicit lines).
+    /// refer to implicit lines.
     pub fn resolve(
         names: Option<&GridNames>,
         spec: &GridLineSpec,
@@ -469,10 +469,7 @@ impl GridNames {
         start: bool,
     ) -> GridLine {
         let named = |name: &str, nth: i16| -> GridLine {
-            let Some(g) = names else {
-                return GridLine::Auto;
-            };
-            let list = if row { &g.rows } else { &g.cols };
+            let list = names.map_or(&[][..], |g| if row { &g.rows } else { &g.cols });
             let lines: Vec<i16> = list
                 .iter()
                 .filter(|(n, _)| &**n == name)
@@ -483,8 +480,10 @@ impl GridNames {
             } else {
                 lines.len().checked_sub(nth.unsigned_abs() as usize)
             };
+            // (All implicit lines have the name; they count on.)
+            let known = (lines.len().min(i16::MAX as usize) as i16) * nth.signum();
             idx.and_then(|i| lines.get(i))
-                .map_or(GridLine::Auto, |&l| GridLine::Line(l))
+                .map_or(GridLine::Implicit(nth - known), |&l| GridLine::Line(l))
         };
         match spec {
             GridLineSpec::Auto => GridLine::Auto,
@@ -494,7 +493,7 @@ impl GridNames {
             GridLineSpec::Named { name, nth: None } => {
                 let suffix = if start { "-start" } else { "-end" };
                 match named(&format!("{name}{suffix}"), 1) {
-                    GridLine::Auto => named(name, 1),
+                    GridLine::Implicit(_) => named(name, 1),
                     found => found,
                 }
             }
@@ -548,6 +547,8 @@ mod tests {
         };
         assert_eq!(line("b", false, true), GridLine::Line(3));
         assert_eq!(line("b", true, false), GridLine::Line(4));
-        assert_eq!(line("zzz", true, true), GridLine::Auto);
+        assert_eq!(line("zzz", true, true), GridLine::Implicit(1));
+        assert_eq!(line("2 b-start", true, true), GridLine::Implicit(1));
+        assert_eq!(line("-3 b-start", true, true), GridLine::Implicit(-2));
     }
 }

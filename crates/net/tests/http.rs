@@ -1402,6 +1402,42 @@ fn privacy_headers_follow_prefs() {
     assert_eq!(server.last("/p").header("sec-gpc"), None);
 }
 
+/// A site that asks for the colour scheme gets it, the first page at once when
+/// the user wants dark ones (google.com is dark only then); only the documents
+/// of tabs say it, and only to who asked.
+#[test]
+fn sites_that_ask_are_told_the_color_scheme() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/plain" => reply(200, &[("Content-Type", "text/html")], b"-"),
+        _ => {
+            let said = req.header("sec-ch-prefers-color-scheme").unwrap_or("none");
+            let asks = ("Accept-CH", "Sec-CH-Prefers-Color-Scheme, Width");
+            reply(200, &[("Content-Type", "text/html"), asks], said.as_bytes())
+        }
+    });
+    let dark = lumen_common::prefs::Prefs {
+        dark: true,
+        ..Default::default()
+    };
+    let (fetcher, prefs) = fetcher_with(dark);
+    let document = |path: &str| {
+        let mut request = get(server.url(path));
+        request.destination = Destination::Document;
+        request.cache = CacheMode::Reload;
+        String::from_utf8(fetcher.fetch(&request).unwrap().body.to_vec()).unwrap()
+    };
+    document("/plain");
+    assert_eq!(server.hits("/") + server.hits("/plain"), 1);
+    assert_eq!(document("/"), "dark");
+    assert_eq!(server.hits("/") + server.hits("/plain"), 3);
+    assert_eq!(document("/"), "dark");
+    assert_eq!(server.hits("/") + server.hits("/plain"), 4);
+    let image = Request::from_browser(server.url("/image"), Destination::Image);
+    assert_eq!(&fetcher.fetch(&image).unwrap().body[..], b"none");
+    prefs.set(Default::default());
+    assert_eq!(document("/"), "light");
+}
+
 #[test]
 fn redirects_to_local_schemes_are_refused() {
     let server = cookie_server();

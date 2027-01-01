@@ -727,7 +727,7 @@ impl<'a> Builder<'a> {
         let child_scroll = own_shift;
         self.child_clip[i] = if is_box && clips_children {
             self.clips.push(ClipNode {
-                kind: inner_clip(&xf, f, &f.border),
+                kind: contents_clip(&xf, f),
                 parent: own,
                 key: clip_key(frag, SLOT_CHILDREN),
                 scroll: child_scroll,
@@ -2747,6 +2747,18 @@ fn push_item(node: &ClipNode) -> DisplayItem {
         translate_item(&mut pushed, node.scroll.x, node.scroll.y);
     }
     pushed
+}
+
+/// The clip of the contents of `f`.
+fn contents_clip(xf: &AxisTransform, f: &Fragment) -> ClipKind {
+    let inset = f.contents_clip();
+    if f.style.clips_one_axis() {
+        return ClipKind::Rect {
+            rect: xf.apply_rect(&f.rect.deflate(&inset)),
+            radii: CornerRadii::default(),
+        };
+    }
+    inner_clip(xf, f, &inset)
 }
 
 /// The clip to what is `inset` in the border box of `f`, along its corners.

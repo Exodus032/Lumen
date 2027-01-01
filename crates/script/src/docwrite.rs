@@ -28,6 +28,8 @@ pub(crate) struct ScriptParser {
     nodes: HashMap<Vec<u32>, NodeId>,
     /// `document.close()` was called: the input ends after `pending`.
     pub closed: bool,
+    /// The parser has seen the end.
+    ended: bool,
     /// The external script the parser waits for.
     pub blocker: Option<NodeId>,
     /// Inline scripts the parser is running (their writes are nested).
@@ -58,9 +60,9 @@ impl ScriptParser {
         }
     }
 
-    /// Nothing written is left to parse.
-    pub fn drained(&self) -> bool {
-        self.pending.is_empty()
+    /// The whole document is parsed.
+    pub fn ended(&self) -> bool {
+        self.ended
     }
 
     /// Parse the next complete segment within the first `limit` pending
@@ -79,14 +81,20 @@ impl ScriptParser {
         let end_of_input = self.closed && limit == self.pending.len();
         let (len, ends_script) = match segment(&self.pending[..limit], end_of_input) {
             Some(next) => next,
-            // (Nothing was written: the end alone makes `<html>`, `<head>` and
-            // `<body>`.)
-            None if end_of_input && self.nodes.is_empty() => (0, false),
+            // (The end itself makes the `<html>`, `<head>` and `<body>` that
+            // are missing.)
+            None if end_of_input && !self.ended => (0, false),
             None => return None,
         };
         let seg: String = self.pending.drain(..len).collect();
         self.input.push_str(&seg);
-        let parsed = html.parse(self.input.as_bytes(), Some("utf-8"), url, true);
+        // (After a last script, which may write more.)
+        self.ended = end_of_input && self.pending.is_empty() && !ends_script;
+        let parsed = if self.ended {
+            html.parse(self.input.as_bytes(), Some("utf-8"), url, true)
+        } else {
+            html.parse_beginning(&self.input, url)
+        };
         let mut created = Vec::new();
         let mut path = Vec::new();
         self.merge(

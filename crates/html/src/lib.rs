@@ -29,7 +29,7 @@ use html5ever::driver::parse_fragment_for_element;
 use html5ever::interface::QuirksMode;
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tokenizer::TokenizerOpts;
-use html5ever::tree_builder::TreeBuilderOpts;
+use html5ever::tree_builder::{TreeBuilderOpts, TreeSink};
 use html5ever::{ParseOpts, parse_document};
 use lumen_common::Url;
 use lumen_common::dom::{self, Document, HtmlParser, NodeId};
@@ -49,15 +49,14 @@ impl Html5everParser {
     pub fn new() -> Html5everParser {
         Html5everParser
     }
-}
 
-impl HtmlParser for Html5everParser {
-    fn parse(
-        &self,
+    /// `end`: the document ends after `bytes`.
+    fn document(
         bytes: &[u8],
         charset_hint: Option<&str>,
         url: &Url,
         scripting: bool,
+        end: bool,
     ) -> Document {
         let (encoding, bom_len) = encoding::sniff(bytes, charset_hint);
         let opts = ParseOpts {
@@ -93,7 +92,27 @@ impl HtmlParser for Html5everParser {
                 break;
             }
         }
-        parser.finish()
+        if end {
+            parser.finish()
+        } else {
+            parser.tokenizer.sink.sink.finish()
+        }
+    }
+}
+
+impl HtmlParser for Html5everParser {
+    fn parse(
+        &self,
+        bytes: &[u8],
+        charset_hint: Option<&str>,
+        url: &Url,
+        scripting: bool,
+    ) -> Document {
+        Self::document(bytes, charset_hint, url, scripting, true)
+    }
+
+    fn parse_beginning(&self, html: &str, url: &Url) -> Document {
+        Self::document(html.as_bytes(), Some("utf-8"), url, true, false)
     }
 
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {

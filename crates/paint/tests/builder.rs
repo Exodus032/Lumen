@@ -573,6 +573,7 @@ fn absolute_inside_positioned_clipper_is_clipped() {
     let clipper = ComputedStyle {
         position: Position::Relative,
         overflow_x: Overflow::Clip,
+        overflow_y: Overflow::Clip,
         ..bg(YELLOW)
     };
     let outer = tb.block(Some(html), clipper, r(0.0, 0.0, 50.0, 50.0));
@@ -977,6 +978,47 @@ fn elliptical_and_percentage_radii_resolve_against_the_border_box() {
     let radii = first_rect_radii(&tb.build());
     assert_eq!(radii.0[0], Size::new(8.0, 8.0));
     assert_eq!(radii.0[1], Size::ZERO);
+}
+
+/// `overflow` does nothing to an inline box, which is no taller than its text
+/// (the pictures in Bing's news cards).
+#[test]
+fn inline_boxes_do_not_clip() {
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let inline = ComputedStyle {
+        display: Display::Inline,
+        overflow_x: Overflow::Hidden,
+        overflow_y: Overflow::Hidden,
+        ..Default::default()
+    };
+    let outer = tb.block(Some(html), inline, r(0.0, 60.0, 50.0, 20.0));
+    tb.block(Some(outer), bg(BLUE), r(0.0, 0.0, 50.0, 80.0));
+    assert_eq!(ops(&tb.build()), [Op::Fill(BLUE)]);
+}
+
+/// `overflow-x: clip` beside `overflow-y: visible` cuts nothing above and
+/// below, and not along round corners (Canva's header is on the picture of
+/// the section under it).
+#[test]
+fn overflow_clip_of_one_axis_leaves_the_other_open() {
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let clipper = ComputedStyle {
+        overflow_x: Overflow::Clip,
+        border_radius: radius(LengthPercentage::Px(9.0), LengthPercentage::Px(9.0)),
+        ..bg(YELLOW)
+    };
+    let outer = tb.block(Some(html), clipper, r(10.0, 80.0, 50.0, 50.0));
+    tb.block(Some(outer), bg(BLUE), r(0.0, 0.0, 90.0, 130.0));
+    let list = tb.build();
+    let clip = list.items.iter().find_map(|i| match i {
+        DisplayItem::PushClip { rect, radii } => Some((*rect, *radii)),
+        _ => None,
+    });
+    let (clip, radii) = clip.expect("a clip");
+    assert_eq!((clip.x, clip.max_x(), radii), (10.0, 60.0, CornerRadii::default()));
+    assert!(clip.y <= 0.0 && clip.max_y() >= 1e6, "{clip:?}");
 }
 
 #[test]
