@@ -321,9 +321,14 @@ impl App {
                     self.ask_passwords_file(tab, epoch, export);
                     return true;
                 }
+                // (Its news is in its section.)
+                let place = match *request {
+                    Request::AdsUpdate => "#ads",
+                    _ => "",
+                };
                 let url = match self.apply_request(*request) {
                     Some(notice) => self.pages.notice_url(notice),
-                    None => Url::parse(SETTINGS_URL).expect("static URL"),
+                    None => Url::parse(&format!("{SETTINGS_URL}{place}")).expect("static URL"),
                 };
                 rerender_settings(&mut self.tabs, tab, epoch, url, true)
             }
