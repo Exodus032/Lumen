@@ -59,6 +59,20 @@ fn text_content_replaces_the_children() {
     ]);
 }
 
+/// A node before itself: nothing where it is a child, an error where it is not
+/// (that ended the page), on the short way and on the long one.
+#[test]
+fn nodes_go_before_themselves() {
+    let code = "a.innerHTML = '<i></i><b></b>'; const said = []; \
+                for (const p of [a, b]) { \
+                try { p.insertBefore(a.firstChild, a.firstChild); said.push('ok'); } catch (e) { said.push(e.name); } } \
+                return said.concat(a.innerHTML)";
+    let watched =
+        format!("new MutationObserver(() => {{}}).observe(b, {{ childList: true }}); {code}");
+    let want = "ok,NotFoundError,<i></i><b></b>";
+    check(&[(code, want), (&watched, want)]);
+}
+
 #[test]
 fn text_content_tells_those_who_watch() {
     check(&[

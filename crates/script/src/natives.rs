@@ -468,6 +468,12 @@ fn is_kept(doc: &Document, id: NodeId) -> bool {
     doc.owning_root(id) == NodeId::ROOT
 }
 
+/// `parent.insertBefore(child, child)`, which leaves it where it is. (It is an
+/// error if it is somewhere else.)
+fn stays(doc: &Document, parent: NodeId, child: NodeId, reference: NodeId) -> bool {
+    reference == child && doc.node(child).parent() == Some(parent)
+}
+
 /// Pre-insertion validity (DOM §4.2.3): `HierarchyRequestError` / `NotFoundError`.
 fn check_insert(
     ctx: &Ctx<'_>,
@@ -624,7 +630,7 @@ fn insert_at_once<'js>(
     let (parent, added, steps) = sh.with_doc_mut(|d| {
         let (p, c) = (node(ctx, d, parent)?, node(ctx, d, child)?);
         let r = reference.map(|r| node(ctx, d, r)).transpose()?;
-        check_insert(ctx, d, p, c, r.filter(|&r| r != c), false)?;
+        check_insert(ctx, d, p, c, r.filter(|&r| !stays(d, p, c, r)), false)?;
         let added = insert(d, p, c, r, move_children && is_fragment(d, c));
         settle_policies(d, &added);
         let steps = if hooks.report.is_some() {
@@ -2726,7 +2732,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
             let replace = replace.0 == Some(true);
-            check_insert(&ctx, d, p, c, r.filter(|&r| replace || r != c), replace)
+            check_insert(&ctx, d, p, c, r.filter(|&r| replace || !stays(d, p, c, r)), replace)
         })
     });
     // Inline classic `<script>`s the insertion connected run before it
