@@ -167,12 +167,26 @@ where
     where
         T: IntoIterator<Item = A>,
     {
-        let array = Array::new(ctx.clone())?;
-        for (idx, item) in iter.into_iter().enumerate() {
-            let item = item.into_js(ctx)?;
-            array.set(idx as _, item)?;
+        // Lumen patch: the array is made of all items at once. (`set` looks
+        // the property up for each.)
+        let iter = iter.into_iter();
+        let mut items = alloc::vec::Vec::with_capacity(iter.size_hint().0);
+        for item in iter {
+            match item.into_js(ctx) {
+                Ok(item) => items.push(item.into_js_value()),
+                Err(e) => {
+                    for item in items {
+                        unsafe { qjs::JS_FreeValue(ctx.as_ptr(), item) };
+                    }
+                    return Err(e);
+                }
+            }
         }
-        Ok(array)
+        unsafe {
+            let array = qjs::JS_NewArrayFrom(ctx.as_ptr(), items.len() as _, items.as_ptr());
+            let array = ctx.handle_exception(array)?;
+            Ok(Array::from_js_value(ctx.clone(), array))
+        }
     }
 }
 

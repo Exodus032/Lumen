@@ -19,6 +19,8 @@
 #![cfg_attr(alloc_error_hook, feature(alloc_error_hook))]
 
 mod alloc;
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), path = "no_pocket.rs")]
+mod pocket;
 #[cfg(windows)]
 mod sys;
 #[cfg(windows)]
@@ -80,11 +82,18 @@ pub fn straits() -> Straits {
 /// thread while memory is short, up to five times a second (it must not
 /// block). Call it once.
 pub fn start(low: impl Fn() + Send + 'static) {
+    pocket::start();
     #[cfg(windows)]
     watch::start(Box::new(low));
     #[cfg(not(windows))]
     drop(low);
     alloc::set_hook();
+}
+
+/// Threads that are [`expendable`] get pockets, as in the browser, but nobody
+/// waits for memory: for tests. (Nothing without [`Allocator`].)
+pub fn start_pockets() {
+    pocket::start();
 }
 
 /// A process that can be replaced: allocations wait a moment.
@@ -191,7 +200,8 @@ pub fn give_up() -> ! {
 }
 
 /// This thread works for one page, and whoever runs it catches a panic: until
-/// the answer is dropped it gives up after a few seconds without memory.
+/// the answer is dropped it gives up after a few seconds without memory, and
+/// keeps small blocks for itself (`pocket`).
 #[must_use]
 pub fn expendable() -> Expendable {
     let me = thread();
@@ -204,15 +214,32 @@ pub fn expendable() -> Expendable {
         slot.grace.store(0, Ordering::Relaxed);
         slot.spent.store(0, Ordering::Relaxed);
     }
-    Expendable(free, std::marker::PhantomData)
+    Expendable {
+        slot: free,
+        pocket: pocket::open(),
+        here: std::marker::PhantomData,
+    }
+}
+
+/// This thread waits for work: nothing of its pocket is needed soon.
+pub fn rest() {
+    pocket::empty();
 }
 
 /// See [`expendable`]. (Without a free place the thread waits like others.)
-pub struct Expendable(Option<&'static Slot>, std::marker::PhantomData<*const ()>);
+pub struct Expendable {
+    slot: Option<&'static Slot>,
+    /// The thread's pocket is from here.
+    pocket: bool,
+    here: std::marker::PhantomData<*const ()>,
+}
 
 impl Drop for Expendable {
     fn drop(&mut self) {
-        if let Some(slot) = self.0 {
+        if self.pocket {
+            pocket::close();
+        }
+        if let Some(slot) = self.slot {
             slot.thread.store(0, Ordering::Relaxed);
         }
     }

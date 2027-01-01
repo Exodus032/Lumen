@@ -102,6 +102,21 @@ f.remove();
 document.title = ['done', before, length, 0 in window].join(' ');
 </script>"#;
 
+/// What is written decides the mode of the document, not that the frame began
+/// as `about:blank`, which is in quirks mode (advertising frames).
+const WRITTEN_MODE: &str = r#"<!doctype html><body><script>
+const f = document.createElement('iframe');
+document.body.appendChild(f);
+const d = f.contentDocument, modes = [d.compatMode];
+for (const markup of ['<!doctype html><p>', '<p>']) {
+  d.open(); d.write(markup); d.close();
+  const p = d.querySelector('p');
+  p.style.width = '5';
+  modes.push(d.compatMode, p.style.width);
+}
+document.title = ['done', ...modes].join('|');
+</script>"#;
+
 /// A blank frame's realm has every built-in of the page's: `DOMException`
 /// too (IMDb's ad-frame player threw without it).
 const REALM: &str = r#"<body><script>
@@ -394,6 +409,14 @@ fn child_frames_are_indexed_window_properties() {
     assert_eq!(
         run_page(INDEXED).as_deref(),
         Some("done true:1:true:true 0 false")
+    );
+}
+
+#[test]
+fn written_documents_have_the_mode_of_what_is_written() {
+    assert_eq!(
+        run_page(WRITTEN_MODE).as_deref(),
+        Some("done|BackCompat|CSS1Compat||BackCompat|5px")
     );
 }
 

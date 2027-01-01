@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- The page of seek.py: what seeks in a film take. ?src= its address, ?mse= its type
+     to append it by script, ?play=1 while it plays. The answer is in `window.R`. -->
+<title>seek</title>
+<body>
+<script>
+const q = new URLSearchParams(location.search), type = q.get('mse'), N = 20, PIECE = 1 << 20;
+const v = document.createElement('video');
+window.R = { state: 'load' };
+v.muted = true;
+v.width = 1280;
+v.onerror = () => { R.error = v.error.message; };
+document.body.append(v);
+const sleep = t => new Promise(r => setTimeout(r, t));
+const on = (target, event, limit = 20000) => new Promise((done, failed) => {
+  const timer = setTimeout(() => failed(event + ' never came'), limit);
+  target.addEventListener(event, () => { clearTimeout(timer); done(); }, { once: true });
+});
+const median = a => { a = [...a].sort((x, y) => x - y); return +((a[a.length >> 1] + a[a.length - 1 >> 1]) / 2).toFixed(1); };
+async function seek(t) {
+  const start = performance.now();
+  v.currentTime = t;
+  await on(v, 'seeked');
+  return performance.now() - start;
+}
+// (The same places in every browser.)
+let state = 7;
+const random = () => (state = state * 48271 % 2147483647) / 2147483647;
+// The position is dragged for two seconds: pictures on the way, and how long
+// the last place takes.
+async function drag(from, to) {
+  let pictures = 0, wanted = true;
+  const count = () => { pictures++; if (wanted) v.requestVideoFrameCallback(count); };
+  v.requestVideoFrameCallback(count);
+  const start = performance.now();
+  for (let p; (p = (performance.now() - start) / 2000) < 1;) { v.currentTime = from + (to - from) * p; await sleep(16); }
+  const shown = pictures, end = performance.now();
+  v.currentTime = to;
+  while (v.seeking && performance.now() - end < 20000) await sleep(1);
+  wanted = false;
+  return [shown, +(performance.now() - end).toFixed(1)];
+}
+async function append(src) {
+  const source = new MediaSource;
+  v.src = URL.createObjectURL(source);
+  await on(source, 'sourceopen');
+  const buffer = source.addSourceBuffer(type), data = await (await fetch(src)).arrayBuffer();
+  for (let i = 0; i < data.byteLength; i += PIECE) { buffer.appendBuffer(data.slice(i, i + PIECE)); await on(buffer, 'updateend'); }
+  source.endOfStream();
+}
+(async () => {
+  const ready = on(v, 'canplay');
+  if (type) await append(q.get('src')); else v.src = q.get('src');
+  await ready;
+  if (q.get('play')) await v.play();
+  R.state = 'seek';
+  await sleep(500);
+  const D = v.duration, out = {};
+  const run = async (name, place) => {
+    const all = [];
+    for (let i = 0; i < N; i++) { all.push(await seek(place(i))); await sleep(60); }
+    out[name] = [median(all), Math.round(Math.max(...all))];
+  };
+  await run('random', () => random() * (D - .1));
+  await run('forward', i => i * (D - .1) / N);
+  await run('backward', i => D - .1 - i * (D - .1) / N);
+  await seek(0);
+  await run('near', i => i * Math.min(.1, D / 2 / N));
+  out['drag forward'] = await drag(0, D - .1);
+  out['drag back'] = await drag(D - .1, 0);
+  R.out = out;
+  R.state = 'done';
+})().catch(error => { R.error = R.error || String(error); R.state = 'done'; });
+</script>

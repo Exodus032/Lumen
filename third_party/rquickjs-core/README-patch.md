@@ -22,6 +22,11 @@ Changes are marked `Lumen patch`.
   engine's own characters, without a C string between.
 - `src/allocator/rust.rs`: a request whose size overflows gets null; the panic
   could not leave the C code and ended the process.
+- `src/context/ctx.rs`, `src/value.rs`, `src/class/ffi.rs`: cheaper calls of
+  natives. Contexts and values are counted in place (`JS_DupValueInline` & co.
+  in `rquickjs-sys/src/inlines/common.rs`), and a call does not look its class
+  up. A small native took 120 ns, most of it in those calls into C.
+- `src/value/array.rs`: an array of a `Vec` is made at once (`JS_NewArrayFrom`).
 - `src/value/module.rs`: `Module::declare_without_source`, which passes the
   engine's `JS_EVAL_FLAG_STRIP_SOURCE`.
 - `src/value/module.rs`: `Module::from_value` and `Module::as_raw`, for modules

@@ -267,6 +267,10 @@ fn no_memory_for_the_parser_is_an_error() {
     };
     let parsing = count(&|| parse(&context).unwrap());
     drop(context);
+    // (A stress build asks no allocator of ours.)
+    if std::env::var_os("LUMEN_JS_STRESS").is_some() && contexts == 0 {
+        return;
+    }
     assert!(contexts > 20 && parsing > 20, "{contexts} {parsing}");
 
     for end in (1..contexts).step_by(contexts as usize / 12) {

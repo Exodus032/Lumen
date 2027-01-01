@@ -782,27 +782,52 @@ fn known(name: &str) -> bool {
     name.starts_with("--") || name.starts_with("-webkit-") || is_property(name)
 }
 
-/// The longhands a property name stands for.
-struct Longhands {
-    first: String,
-    several: bool,
+/// An attribute and its declarations.
+struct Block {
+    text: String,
+    list: Rc<Vec<CssDecl>>,
+    /// Another element has the same attribute, or was about to get it.
+    shared: bool,
+}
+
+/// What a write made of an attribute.
+#[derive(Default)]
+struct Written {
+    from: String,
+    name: String,
+    value: String,
+    important: bool,
+    to: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct InlineStyles {
-    /// The attributes met last and their declarations, the latest first.
-    blocks: Vec<(String, Rc<Vec<CssDecl>>)>,
-    names: HashMap<String, Rc<Longhands>>,
+    /// The attributes met last, the latest first.
+    blocks: Vec<Block>,
+    /// The longhands a property name stands for.
+    names: HashMap<String, Rc<Vec<String>>>,
+    /// The last write: pages do the same to many elements.
+    last: Written,
+    /// What `blocks` and `last` are right for: `document.open()` can change it.
+    quirks: bool,
 }
 
 impl InlineStyles {
     const BLOCKS: usize = 32;
     const NAMES: usize = 512;
 
+    fn in_mode(&mut self, quirks: bool) {
+        if self.quirks != quirks {
+            self.quirks = quirks;
+            self.blocks.clear();
+            self.last = Written::default();
+        }
+    }
+
     fn parsed(&mut self, style: &dyn StyleEngine, quirks: bool, text: &str) -> Rc<Vec<CssDecl>> {
-        if let Some(i) = self.blocks.iter().position(|(t, _)| t == text) {
+        if let Some(i) = self.blocks.iter().position(|b| b.text == text) {
             self.blocks[..=i].rotate_right(1);
-            return self.blocks[0].1.clone();
+            return self.blocks[0].list.clone();
         }
         let mut list = style.cssom_parse(text, quirks, false);
         list.retain(|d| known(&d.name));
@@ -816,20 +841,38 @@ impl InlineStyles {
         if text.len() > 4096 {
             return;
         }
+        let shared = match self.blocks.iter().position(|b| b.text == text) {
+            Some(i) => {
+                self.blocks.remove(i);
+                true
+            }
+            None => false,
+        };
         self.blocks.truncate(Self::BLOCKS - 1);
-        self.blocks.insert(0, (text, list));
+        self.blocks.insert(0, Block { text, list, shared });
     }
 
-    fn longhands(&mut self, style: &dyn StyleEngine, name: &str) -> Rc<Longhands> {
+    /// The declarations of `text`, to be changed. An attribute that only the
+    /// element had that is written to is not met again: they are its own.
+    fn taken(&mut self, style: &dyn StyleEngine, quirks: bool, text: &str) -> Vec<CssDecl> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if let Some(i) = self.blocks.iter().position(|b| b.text == text && !b.shared) {
+            let list = self.blocks.remove(i).list;
+            return Rc::try_unwrap(list).unwrap_or_else(|list| list.as_ref().clone());
+        }
+        self.parsed(style, quirks, text).as_ref().clone()
+    }
+
+    fn longhands(&mut self, style: &dyn StyleEngine, name: &str) -> Rc<Vec<String>> {
         if let Some(l) = self.names.get(name) {
             return l.clone();
         }
         let set = style.cssom_expand(name, "initial", false, false);
-        let several = set.as_ref().is_some_and(|s| s.len() > 1);
-        let first = set.and_then(|s| s.into_iter().next()).map(|(n, _)| n);
-        let l = Rc::new(Longhands {
-            first: first.unwrap_or_else(|| name.to_owned()),
-            several,
+        let l = Rc::new(match set {
+            Some(set) => set.into_iter().map(|(name, _)| name).collect(),
+            None => vec![name.to_owned()],
         });
         if self.names.len() >= Self::NAMES {
             self.names.clear();
@@ -840,18 +883,19 @@ impl InlineStyles {
 
     /// `getPropertyValue(name)` of the attribute `text`.
     pub fn get(&mut self, style: &dyn StyleEngine, quirks: bool, text: &str, name: &str) -> String {
+        self.in_mode(quirks);
         let longhands = self.longhands(style, name);
         let list = self.parsed(style, quirks, text);
-        if longhands.several {
+        let [name] = &longhands[..] else {
             return style.cssom_value(&list, name).0;
-        }
-        let found = list.iter().find(|d| d.name == longhands.first);
+        };
+        let found = list.iter().find(|d| d.name == *name);
         found.map_or(String::new(), |d| shown(&d.value))
     }
 
     /// The attribute `text` after `setProperty(name, value)`; `None`: nothing
     /// is to change. Longhands that are there are replaced in place, new ones
-    /// come last.
+    /// come last; an empty value removes them.
     pub fn set(
         &mut self,
         style: &dyn StyleEngine,
@@ -859,9 +903,52 @@ impl InlineStyles {
         text: &str,
         (name, value, important): (&str, &str, bool),
     ) -> Option<String> {
+        self.in_mode(quirks);
+        let last = &self.last;
+        if last.from == text
+            && last.name == name
+            && last.value == value
+            && last.important == important
+        {
+            let to = last.to.clone();
+            if let Some(block) = self.blocks.first_mut()
+                && Some(&block.text) == to.as_ref()
+            {
+                block.shared = true;
+            }
+            return to;
+        }
+        let to = self.write(style, quirks, text, (name, value, important));
+        let last = &mut self.last;
+        last.important = important;
+        // (Into the buffers that are there.)
+        text.clone_into(&mut last.from);
+        name.clone_into(&mut last.name);
+        value.clone_into(&mut last.value);
+        last.to.clone_from(&to);
+        to
+    }
+
+    fn write(
+        &mut self,
+        style: &dyn StyleEngine,
+        quirks: bool,
+        text: &str,
+        (name, value, important): (&str, &str, bool),
+    ) -> Option<String> {
+        if value.is_empty() {
+            let names = self.longhands(style, name);
+            let has = |list: &[CssDecl]| list.iter().any(|d| names.contains(&d.name));
+            if text.is_empty() || !has(&self.parsed(style, quirks, text)) {
+                return None;
+            }
+            let mut list = self.taken(style, quirks, text);
+            list.retain(|d| !names.contains(&d.name));
+            return Some(self.made(style, list));
+        }
         let value = whole(value, name.starts_with("--"))?;
         let set = style.cssom_expand(name, &value, quirks, false)?;
-        let mut list = self.parsed(style, quirks, text).as_ref().clone();
+        let mut list = self.taken(style, quirks, text);
         for (name, value) in set {
             let decl = CssDecl {
                 name,
@@ -873,9 +960,13 @@ impl InlineStyles {
                 None => list.push(decl),
             }
         }
+        Some(self.made(style, list))
+    }
+
+    fn made(&mut self, style: &dyn StyleEngine, list: Vec<CssDecl>) -> String {
         let text = style.cssom_serialize(&list);
         self.keep(text.clone(), Rc::new(list));
-        Some(text)
+        text
     }
 }
 

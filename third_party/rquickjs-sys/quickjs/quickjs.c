@@ -343,6 +343,10 @@ typedef struct JSMallocBlockHeader {
     int      ref_count;
     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
 } JSMallocBlockHeader;
+/* Lumen patch: JS_DupValueInline() & co. of rquickjs-sys count there. */
+_Static_assert(offsetof(JSMallocBlockHeader, user_data)
+               - offsetof(JSMallocBlockHeader, ref_count) == sizeof(int32_t),
+               "the reference count comes right before the block");
 
 #ifdef LUMEN_STRESS
 #include "quickjs-stress.h"
@@ -15274,6 +15278,14 @@ bool JS_IsUncatchableError(JSValueConst val)
     return p->class_id == JS_CLASS_ERROR && p->is_uncatchable_error;
 }
 
+/* Lumen patch: whether script stops at the current exception. The one of a
+   script without memory ends it even if there was none for the error itself,
+   which then has nothing to be marked. */
+static bool js_cannot_be_caught(JSRuntime *rt)
+{
+    return rt->out_of_memory || JS_IsUncatchableError(rt->current_exception);
+}
+
 static void js_set_uncatchable_error(JSValueConst val, bool flag)
 {
     JSObject *p;
@@ -22883,14 +22895,55 @@ static no_inline JSValue lumen_adopted_twin(JSContext *realm, JSValueConst func_
     return JS_CallRealmHook(realm, JS_VALUE_GET_INT(pr->u.value), 2, args);
 }
 
+/* Lumen patch: the property 'atom' that 'p', which has none of its own, gets
+   from its prototypes. NULL with 'nowhere' set if they have none; NULL alone
+   if more than plain objects has to be asked. Goes through links as
+   lumen_through_link() does, but what it finds behind them it has found: a
+   DOM attribute of an element was looked up twice. */
+static JSShapeProperty *find_inherited_at(JSContext *ctx, const uint8_t *pc, JSProperty **ppr,
+                                          JSObject *p, JSAtom atom, bool *nowhere)
+{
+    JSShapeProperty *prs;
+    bool sure = true; /* what is not found is not there */
+
+    for(;;) {
+        if (unlikely(p->is_link)) {
+            JSProxyData *s = p->u.proxy_data;
+            if (s->link_kind == 0 || s->is_revoked)
+                return NULL;
+            if (s->link_kind == 1) {
+                if (!lumen_through_link(ctx, p, atom))
+                    return NULL;
+            } else {
+                sure = false;
+            }
+            p = JS_VALUE_GET_OBJ(s->target);
+        } else {
+            if (unlikely(p->is_exotic && !is_plain_array_miss(p, atom)))
+                return NULL;
+            p = p->shape->proto;
+            if (!p) {
+                *nowhere = sure;
+                return NULL;
+            }
+        }
+        /* (a link has no properties of its own) */
+        if (unlikely(p->is_link))
+            continue;
+        prs = find_own_property_at(ctx->rt, pc, ppr, p, atom);
+        if (prs)
+            return prs;
+    }
+}
+
 /* Lumen patch: the value of `obj[atom]` when it is not a plain property of the
    object itself: those of its prototypes, then everything else. `sf->cur_pc`
    is set. */
 static no_inline JS_CALL_ABI JSValue js_get_field_slow(JSContext *ctx, JSValueConst obj, JSAtom atom,
                                                        const uint8_t *pc)
 {
-    JSValueConst holder;
     JSShapeProperty *prs;
+    bool nowhere = false;
     JSProperty *pr;
     JSObject *p;
     int tag = JS_VALUE_GET_TAG(obj);
@@ -22904,28 +22957,46 @@ static no_inline JS_CALL_ABI JSValue js_get_field_slow(JSContext *ctx, JSValueCo
     } else {
         return JS_GetPropertyInternal(ctx, obj, atom, obj, false);
     }
-    for(;;) {
-        if (prs) {
-            if (likely(!(prs->flags & JS_PROP_TMASK)))
-                return js_dup(pr->u.value);
-            if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                if (!pr->u.getset.getter)
-                    return JS_UNDEFINED;
-                /* (the getter can remove itself) */
-                return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)),
-                                   obj, 0, NULL);
-            }
-            break;
-        }
-        if (unlikely(p->is_exotic && !is_plain_array_miss(p, atom)))
-            break;
-        p = p->shape->proto;
-        if (!p)
+    if (!prs) {
+        prs = find_inherited_at(ctx, pc, &pr, p, atom, &nowhere);
+        if (nowhere)
             return JS_UNDEFINED;
-        prs = find_own_property_at(ctx->rt, pc, &pr, p, atom);
     }
-    holder = JS_MKPTR(JS_TAG_OBJECT, p);
-    return JS_GetPropertyInternal(ctx, holder, atom, obj, false);
+    if (prs) {
+        if (likely(!(prs->flags & JS_PROP_TMASK)))
+            return js_dup(pr->u.value);
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+            if (!pr->u.getset.getter)
+                return JS_UNDEFINED;
+            /* (the getter can remove itself) */
+            return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)),
+                               obj, 0, NULL);
+        }
+    }
+    return JS_GetPropertyInternal(ctx, obj, atom, obj, false);
+}
+
+/* Lumen patch: `obj[atom] = val` where the object has no such property of its
+   own, or one that cannot simply be written: the setter of a prototype, then
+   everything else. Takes the reference to 'val'. */
+static no_inline JS_CALL_ABI int js_put_field_slow(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                                                   JSValue val, const uint8_t *pc)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+    bool nowhere = false;
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(obj);
+        if (!find_own_property_inline(&pr, p, atom)) {
+            prs = find_inherited_at(ctx, pc, &pr, p, atom, &nowhere);
+            if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+                return call_setter(ctx, pr->u.getset.setter, obj, atom, val,
+                                   JS_PROP_THROW_STRICT);
+        }
+    }
+    return JS_SetPropertyInternal2(ctx, obj, atom, val, obj, JS_PROP_THROW_STRICT);
 }
 
 /* Lumen patch: `obj[atom] = val` adds the property (constructors). Returns 0 if
@@ -24798,8 +24869,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
                 } else {
                 put_field_slow_path:
                     sf->cur_pc = pc;
-                    ret = JS_SetPropertyInternal2(ctx, obj, atom, sp[-1], obj,
-                                                  JS_PROP_THROW_STRICT);
+                    ret = js_put_field_slow(ctx, obj, atom, js_regs(sp[-1]), pc);
                     JS_FreeValue(ctx, obj);
                     sp -= 2;
                     if (unlikely(ret < 0))
@@ -26163,7 +26233,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
-    if (!JS_IsUncatchableError(rt->current_exception)) {
+    if (!js_cannot_be_caught(rt)) {
         while (sp > stack_buf) {
             JSValue val = *--sp;
             JS_FreeValue(ctx, val);
@@ -26781,7 +26851,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
     func_ret = async_func_resume(ctx, &s->func_state);
     if (JS_IsException(func_ret)) {
     fail:
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception))) {
+        if (unlikely(js_cannot_be_caught(ctx->rt))) {
             is_success = false;
         } else {
             JSValue error = JS_GetException(ctx);
@@ -26790,7 +26860,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             JS_FreeValue(ctx, error);
         resolved:
             if (unlikely(JS_IsException(ret2))) {
-                if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+                if (js_cannot_be_caught(ctx->rt)) {
                     is_success = false;
                 } else {
                     abort(); /* BUG */
@@ -46617,8 +46687,10 @@ static JSValue JS_ReadModule(BCReaderState *s)
     if (m->req_module_entries_count != 0) {
         m->req_module_entries_size = m->req_module_entries_count;
         m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);
-        if (!m->req_module_entries)
+        if (!m->req_module_entries) {
+            m->req_module_entries_count = 0; /* Lumen patch: js_free_module_def() */
             goto fail;
+        }
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
             JSModuleDef **pm = &rme->module;
@@ -46649,8 +46721,10 @@ static JSValue JS_ReadModule(BCReaderState *s)
     if (m->export_entries_count != 0) {
         m->export_entries_size = m->export_entries_count;
         m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * m->export_entries_size);
-        if (!m->export_entries)
+        if (!m->export_entries) {
+            m->export_entries_count = 0; /* Lumen patch: js_free_module_def() */
             goto fail;
+        }
         for(i = 0; i < m->export_entries_count; i++) {
             JSExportEntry *me = &m->export_entries[i];
             if (bc_get_u8(s, &v8))
@@ -46675,8 +46749,10 @@ static JSValue JS_ReadModule(BCReaderState *s)
     if (m->star_export_entries_count != 0) {
         m->star_export_entries_size = m->star_export_entries_count;
         m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * m->star_export_entries_size);
-        if (!m->star_export_entries)
+        if (!m->star_export_entries) {
+            m->star_export_entries_count = 0; /* Lumen patch: js_free_module_def() */
             goto fail;
+        }
         for(i = 0; i < m->star_export_entries_count; i++) {
             JSStarExportEntry *se = &m->star_export_entries[i];
             if (bc_get_leb128_int(s, &se->req_module_idx))
@@ -46689,8 +46765,10 @@ static JSValue JS_ReadModule(BCReaderState *s)
     if (m->import_entries_count != 0) {
         m->import_entries_size = m->import_entries_count;
         m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * m->import_entries_size);
-        if (!m->import_entries)
+        if (!m->import_entries) {
+            m->import_entries_count = 0; /* Lumen patch: js_free_module_def() */
             goto fail;
+        }
         for(i = 0; i < m->import_entries_count; i++) {
             JSImportEntry *mi = &m->import_entries[i];
             if (bc_get_leb128_int(s, &mi->var_idx))
@@ -55261,6 +55339,24 @@ exception:
     return ret;
 }
 
+/* Lumen patch: whether toLowerCase() or toUpperCase() leaves 'p' as it is,
+   as it does most names; ASCII only. */
+static bool js_string_has_case(JSString *p, int to_lower)
+{
+    const uint8_t *s;
+    uint8_t from = to_lower ? 'A' : 'a';
+    uint32_t i, n = p->len;
+
+    if (p->is_wide_char)
+        return false;
+    s = str8(p);
+    for (i = 0; i < n; i++) {
+        if (s[i] >= 0x80 || (uint8_t)(s[i] - from) < 26)
+            return false;
+    }
+    return true;
+}
+
 static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv, int to_lower)
 {
@@ -55274,7 +55370,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(val))
         return val;
     p = JS_VALUE_GET_STRING(val);
-    if (p->len == 0)
+    if (p->len == 0 || js_string_has_case(p, to_lower))
         return val;
     if (string_buffer_init(ctx, b, p->len))
         goto fail;
@@ -63068,7 +63164,7 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
     }
     is_reject = JS_IsException(res);
     if (is_reject) {
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+        if (unlikely(js_cannot_be_caught(ctx->rt)))
             return JS_EXCEPTION;
         res = JS_GetException(ctx);
     }

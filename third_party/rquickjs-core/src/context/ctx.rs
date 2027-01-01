@@ -87,8 +87,9 @@ pub struct Ctx<'js> {
 }
 
 impl<'js> Clone for Ctx<'js> {
+    #[inline]
     fn clone(&self) -> Self {
-        unsafe { qjs::JS_DupContext(self.ctx.as_ptr()) };
+        unsafe { qjs::JS_DupContextInline(self.ctx.as_ptr()) };
         Ctx {
             ctx: self.ctx,
             _marker: self._marker,
@@ -97,8 +98,9 @@ impl<'js> Clone for Ctx<'js> {
 }
 
 impl<'js> Drop for Ctx<'js> {
+    #[inline]
     fn drop(&mut self) {
-        unsafe { qjs::JS_FreeContext(self.ctx.as_ptr()) };
+        unsafe { qjs::JS_FreeContextInline(self.ctx.as_ptr()) };
     }
 }
 
@@ -109,8 +111,9 @@ impl<'js> Ctx<'js> {
         self.ctx.as_ptr()
     }
 
+    #[inline]
     pub(crate) unsafe fn from_ptr(ctx: *mut qjs::JSContext) -> Self {
-        unsafe { qjs::JS_DupContext(ctx) };
+        unsafe { qjs::JS_DupContextInline(ctx) };
         let ctx = NonNull::new_unchecked(ctx);
         Ctx {
             ctx,

@@ -86,6 +86,64 @@ pub unsafe fn JS_ToCString(ctx: *mut JSContext, val: JSValue) -> *const c_char {
     #[allow(clippy::useless_conversion)]
     JS_ToCStringLen2(ctx, ptr::null_mut(), val, (false).into())
 }
+/// Lumen patch: the reference count of a live value or context. It is the last
+/// four bytes of the block header before it (`JSMallocBlockHeader`, which
+/// asserts that). Natives count up and down several times per argument; a call
+/// into C for each was a third of a small native.
+#[inline(always)]
+unsafe fn ref_count(live: *mut c_void) -> *mut i32 {
+    live.cast::<i32>().sub(1)
+}
+
+/// Stress builds count in C, which looks whether the block is a live one.
+const IN_PLACE: bool = !cfg!(lumen_stress);
+
+/// `JS_DupValue`, without a call.
+#[inline(always)]
+pub unsafe fn JS_DupValueInline(v: JSValue) -> JSValue {
+    if !IN_PLACE {
+        return JS_DupValue(ptr::null_mut(), v);
+    }
+    if JS_VALUE_HAS_REF_COUNT(v) {
+        *ref_count(JS_VALUE_GET_PTR(v)) += 1;
+    }
+    v
+}
+
+/// `JS_FreeValue`, without a call unless it was the last reference.
+#[inline(always)]
+pub unsafe fn JS_FreeValueInline(ctx: *mut JSContext, v: JSValue) {
+    if JS_VALUE_HAS_REF_COUNT(v) {
+        let count = ref_count(JS_VALUE_GET_PTR(v));
+        if IN_PLACE && *count > 1 {
+            *count -= 1;
+        } else {
+            JS_FreeValue(ctx, v);
+        }
+    }
+}
+
+/// `JS_DupContext`, without a call.
+#[inline(always)]
+pub unsafe fn JS_DupContextInline(ctx: *mut JSContext) {
+    if !IN_PLACE {
+        JS_DupContext(ctx);
+        return;
+    }
+    *ref_count(ctx.cast()) += 1;
+}
+
+/// `JS_FreeContext`, without a call unless it was the last reference.
+#[inline(always)]
+pub unsafe fn JS_FreeContextInline(ctx: *mut JSContext) {
+    let count = ref_count(ctx.cast());
+    if IN_PLACE && *count > 1 {
+        *count -= 1;
+    } else {
+        JS_FreeContext(ctx);
+    }
+}
+
 #[inline]
 pub unsafe fn JS_ToCStringLen(
     ctx: *mut JSContext,

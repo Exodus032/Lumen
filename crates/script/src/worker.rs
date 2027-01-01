@@ -1161,6 +1161,7 @@ impl WorkerThread {
                 None if idle => Some(crate::sw::IDLE),
                 other => other,
             };
+            lumen_memory::rest();
             let received = match wait {
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(d) => self.rx.recv_timeout(d),

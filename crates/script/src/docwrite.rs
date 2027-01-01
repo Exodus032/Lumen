@@ -95,6 +95,7 @@ impl ScriptParser {
         } else {
             html.parse_beginning(&self.input, url)
         };
+        doc.quirks_mode = parsed.quirks_mode;
         let mut created = Vec::new();
         let mut path = Vec::new();
         self.merge(

@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::{MODE, Mode, Slot, now, slot};
+use crate::{MODE, Mode, Slot, now, pocket, slot};
 
 /// Script asks for this much at once, and again when it is refused.
 const BLOCK: usize = 1 << 20;
@@ -30,14 +30,24 @@ const AGAIN: u64 = 2_000;
 /// What a thread that gave up may need until its page is gone.
 pub(crate) const GRACE: u64 = 20_000;
 
-/// The system's allocator. When it has nothing, see the crate.
+/// The system's allocator. When it has nothing, see the crate; small blocks
+/// see `pocket`.
 pub struct Allocator;
 
-// SAFETY: every pointer and layout goes to and comes from `System` unchanged;
-// `retry` returns what its closure got from `System`, or null.
+// SAFETY: every pointer comes from `System` and goes back to it, with a layout
+// it was made with: the caller's, or for small blocks the whole one of their
+// class, which has room for the caller's. Between two owners a small block may
+// be in a pocket. `retry` returns what its closure got from `System`, or null.
 unsafe impl GlobalAlloc for Allocator {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let layout = match pocket::class(layout.size(), layout.align()) {
+            Some(class) => match pocket::take(class) {
+                Some(p) => return p,
+                None => pocket::whole(class),
+            },
+            None => layout,
+        };
         // SAFETY: the caller's promises, handed on.
         let p = unsafe { System.alloc(layout) };
         if p.is_null() {
@@ -49,6 +59,17 @@ unsafe impl GlobalAlloc for Allocator {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let layout = match pocket::class(layout.size(), layout.align()) {
+            Some(class) => match pocket::take(class) {
+                Some(p) => {
+                    // SAFETY: a block of the class has room for them.
+                    unsafe { p.write_bytes(0, layout.size()) };
+                    return p;
+                }
+                None => pocket::whole(class),
+            },
+            None => layout,
+        };
         // SAFETY: the caller's promises, handed on.
         let p = unsafe { System.alloc_zeroed(layout) };
         if p.is_null() {
@@ -60,12 +81,38 @@ unsafe impl GlobalAlloc for Allocator {
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        let layout = match pocket::class(layout.size(), layout.align()) {
+            Some(class) if pocket::put(class, p) => return,
+            Some(class) => pocket::whole(class),
+            None => layout,
+        };
         // SAFETY: the caller's promises, handed on.
         unsafe { System.dealloc(p, layout) }
     }
 
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let (old, new) = (
+            pocket::class(layout.size(), layout.align()),
+            pocket::class(size, layout.align()),
+        );
+        if let (Some(old), Some(new)) = (old, new) {
+            if old == new {
+                return p;
+            }
+            // SAFETY: the caller's promises; the new block is another one, and
+            // both have room for the smaller size.
+            unsafe {
+                let to = self.alloc(Layout::from_size_align_unchecked(size, layout.align()));
+                if !to.is_null() {
+                    to.copy_from_nonoverlapping(p, size.min(layout.size()));
+                    self.dealloc(p, layout);
+                }
+                return to;
+            }
+        }
+        let layout = old.map_or(layout, pocket::whole);
+        let size = new.map_or(size, |class| pocket::whole(class).size());
         // SAFETY: the caller's promises, handed on.
         let new = unsafe { System.realloc(p, layout, size) };
         if new.is_null() {

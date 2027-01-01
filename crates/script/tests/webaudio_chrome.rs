@@ -59,6 +59,7 @@ fn fixture() -> Fixture {
         fetcher,
         canvas,
         services,
+        pocket: pocket(),
     }
 }
 
