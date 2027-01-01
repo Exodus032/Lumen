@@ -102,6 +102,10 @@ fn shown(style: Option<&ComputedStyle>) -> bool {
     style.is_some_and(|s| s.display != Display::None && s.opacity > 0.01 && !s.inert)
 }
 
+fn is_dialog(el: &ElementData) -> bool {
+    el.is("dialog") || matches!(el.attr("role"), Some("dialog" | "alertdialog"))
+}
+
 /// An element that may be a window by what it is, before anyone looks at what
 /// is in it. `style` is its own.
 pub fn may_be_window(el: &ElementData, style: &ComputedStyle) -> bool {
@@ -113,7 +117,7 @@ pub fn may_be_window(el: &ElementData, style: &ComputedStyle) -> bool {
         Position::Absolute if style.z_index.is_some_and(|z| z >= 100) => return true,
         _ => {}
     }
-    if el.is("dialog") || matches!(el.attr("role"), Some("dialog" | "alertdialog")) {
+    if is_dialog(el) {
         return true;
     }
     let about = |name: &str| {
@@ -546,11 +550,47 @@ impl Look<'_> {
             }
             match self.judge_one(window, whole, done) {
                 Verdict::Nothing => {}
+                // (What sells may stand beside the part with the buttons.)
+                Verdict::Do { window, .. }
+                    if done == Progress::default()
+                        && self.lies_in_a_wall(window, windows, whole) =>
+                {
+                    verdict = Verdict::Leave("what it lies in sells something");
+                }
                 found @ Verdict::Do { .. } => return found,
                 leave => verdict = leave,
             }
         }
         verdict
+    }
+
+    /// `window` is a part of one that sells something. (One that lies over the
+    /// page by itself stands for itself.)
+    fn lies_in_a_wall(&self, window: NodeId, windows: &[NodeId], whole: bool) -> bool {
+        let over = |n: &NodeId| {
+            let el = self.doc.element(*n).zip(self.style_of(*n));
+            el.is_some_and(|(el, style)| {
+                matches!(style.position, Position::Fixed | Position::Absolute)
+                    || is_dialog(el)
+                    || el.is("body")
+            })
+        };
+        if over(&window) {
+            return false;
+        }
+        for n in path(self.doc, window)
+            .skip(1)
+            .filter(|n| windows.contains(n))
+        {
+            let text = self.read(n).text;
+            if (whole || text.len() <= PAGE) && words::sells(&fold(&text)) {
+                return true;
+            }
+            if over(&n) {
+                break;
+            }
+        }
+        false
     }
 
     fn judge_one(&self, window: NodeId, whole: bool, done: Progress) -> Verdict {

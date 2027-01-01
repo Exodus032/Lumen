@@ -399,6 +399,24 @@ fn a_refusal_that_is_none_is_left_alone() {
         ),
         "refuse accept",
     );
+    // The part with the buttons has a name of its own, the price stands beside
+    // it, as on bild.de and aftonbladet.se.
+    first(
+        "<div class=fixed><p>Mit Tracking und Cookies nutzen, oder Pur-Abo für 3,99 EUR/Monat</p>
+         <div class=consent-buttons>Cookies<button>Alle akzeptieren</button><button>Einstellungen</button><button>Ablehnen</button></div></div>",
+        "leave",
+    );
+    first(
+        "<div class=fixed>Would you like some cookies? Here you can accept or reject all of them.<button>OK for me</button>
+         <button id=n>No, thanks</button></div>",
+        "refuse n",
+    );
+    // But a window over a page that sells is one of its own.
+    first(
+        "<div class=fixed id=app><a href='/premium'>Subscribe</a><input type=email><div role=dialog>We use cookies
+         <button>Allow all</button><button id=d>Decline optional cookies</button></div></div>",
+        "refuse d",
+    );
     // "No" to refusing.
     first(
         "<div class=fixed>Do you want to reject cookies?<button>No</button><button>Accept</button></div>",

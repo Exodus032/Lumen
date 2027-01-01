@@ -547,7 +547,13 @@ pub(super) fn is_foreign(label: &str) -> bool {
 
 /// `text`, folded, asks whether to refuse: "no" would accept.
 pub(super) fn asks_to_refuse(folded: &str) -> bool {
-    words(folded).any(|w| meaning(w) & (REFUSE | OPT) != 0)
+    let mut questions = folded
+        .split_inclusive(['?', '.', '!'])
+        .filter(|s| s.ends_with('?'));
+    questions.any(|question| {
+        let all = words(question).fold(0, |all, w| all | meaning(w));
+        all & (REFUSE | OPT) != 0 && all & ACCEPT == 0
+    })
 }
 
 #[cfg(test)]
