@@ -54,6 +54,7 @@ use crate::omnibox::{self, Edit, NEW_TAB_URL, Omnibox};
 use crate::popup::{PopupGeometry, PopupInput};
 use crate::print::{self as printing, ActiveJob, PrintEvent, Printing, Status, Target};
 use crate::settings::Settings;
+use crate::start::Options;
 use crate::suggest;
 use crate::sys;
 use crate::tabs::{OpenMode, Tab, TabManager};
@@ -240,46 +241,7 @@ pub enum ServiceWorkerRequest {
     Focus(TabId),
 }
 
-/// Command-line options: `lumen [--size=WxH] [--position=X,Y] [--headless]
-/// [url…]`.
-#[derive(Debug, Default, PartialEq)]
-pub struct Options {
-    pub size: Option<(u32, u32)>,
-    /// Outer window position in physical desktop pixels (e.g. to open on
-    /// a secondary monitor).
-    pub position: Option<(i32, i32)>,
-    /// `--headless`: the window exists (rendering, automation and captures
-    /// work as usual) but is never shown: DWM-cloaked, no taskbar button,
-    /// never activated.
-    pub headless: bool,
-    pub urls: Vec<String>,
-}
-
-impl Options {
-    pub fn parse(args: Vec<String>) -> Options {
-        let mut opts = Options::default();
-        for arg in args {
-            if let Some(size) = arg.strip_prefix("--size=") {
-                opts.size = size
-                    .split_once(['x', 'X'])
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                    .filter(|&(w, h): &(u32, u32)| w > 0 && h > 0);
-            } else if let Some(pos) = arg.strip_prefix("--position=") {
-                opts.position = pos
-                    .split_once(',')
-                    .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
-            } else if arg == "--headless" {
-                opts.headless = true;
-            } else {
-                opts.urls.push(arg);
-            }
-        }
-        opts
-    }
-}
-
-pub fn run(deps: ShellDeps, args: Vec<String>) -> lumen_common::Result<()> {
-    let options = Options::parse(args);
+pub fn run(deps: ShellDeps, options: Options) -> lumen_common::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| Error::Other(format!("event loop: {e}")))?;
@@ -5479,28 +5441,6 @@ fn sb_rect(r: PxRect) -> Option<softbuffer::Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn options() {
-        let o = Options::parse(vec![
-            "--size=1920x1080".into(),
-            "--position=1950,-20".into(),
-            "--headless".into(),
-            "example.com".into(),
-            "foo bar".into(),
-        ]);
-        assert_eq!(
-            o,
-            Options {
-                size: Some((1920, 1080)),
-                position: Some((1950, -20)),
-                headless: true,
-                urls: vec!["example.com".into(), "foo bar".into()]
-            }
-        );
-        assert_eq!(Options::parse(vec!["--size=0x5".into()]).size, None);
-        assert_eq!(Options::parse(vec!["--position=1,x".into()]).position, None);
-    }
 
     #[test]
     fn viewport_requests_coalesce_to_one_per_frame() {
