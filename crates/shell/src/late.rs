@@ -190,7 +190,7 @@ late! {
         VariantToUInt16 VariantToUInt32 VariantToUInt64;
     c"shell32.dll":
         DragFinish DragQueryFileW SHCreateItemFromParsingName SHQueryUserNotificationState
-        ShellExecuteW;
+        ShellExecuteW SHGetKnownFolderPath;
     c"shlwapi.dll":
         AssocQueryStringW SHCreateMemStream;
     c"user32.dll":

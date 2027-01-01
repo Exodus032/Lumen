@@ -1021,12 +1021,15 @@ pub struct Painter(Sender<Job>);
 
 struct Page {
     list: Arc<DisplayList>,
-    live: Live,
+    live: Arc<Live>,
     visible: bool,
     serial: u64,
     /// The part of it that the window shows.
     viewport: Rect,
-    /// What has changed since it was painted last.
+    /// It and what it showed when it was painted last.
+    painted: Option<(Arc<DisplayList>, Arc<Live>)>,
+    /// How often it has changed since, and what at the first time.
+    later: u32,
     changed: Changed,
     /// The items with frames of other processes in them.
     gaps: Vec<u32>,
@@ -1034,14 +1037,29 @@ struct Page {
 
 impl Page {
     fn change(&mut self, changed: Changed) {
-        /// So many are no longer single items.
-        const MANY: usize = 4096;
-        if changed.moved_on || self.changed.items.len() > MANY {
+        self.later = self.later.saturating_add(1);
+        if self.later == 1 {
             self.changed = changed;
-            self.changed.moved_on = true;
-        } else {
-            self.changed.items.extend(changed.items);
         }
+    }
+
+    /// It is painted `now`: what is different from the last time. (What came
+    /// and went in between is not: it would count as moving for seconds, and
+    /// nothing around it could be kept.)
+    fn paint(&mut self, now: Instant) -> Changed {
+        let mut changed = std::mem::take(&mut self.changed);
+        let painted = (Arc::clone(&self.list), Arc::clone(&self.live));
+        match self.painted.replace(painted) {
+            None => changed.moved_on = true,
+            Some((list, live)) if self.later > 1 => {
+                changed = Changed::default();
+                live.damage(&self.list, now, &mut changed);
+                changes(&list, &self.list, &mut changed);
+            }
+            Some(_) => {}
+        }
+        self.later = 0;
+        changed
     }
 
     /// Videos and moving pictures show others at `now`.
@@ -1225,6 +1243,9 @@ impl Workshop {
     fn rest(&mut self) {
         self.memory = None;
         self.last = None;
+        for page in self.pages.values_mut() {
+            page.painted = None;
+        }
         self.movers.clear();
         self.rasterizer.rest();
     }
@@ -1232,10 +1253,12 @@ impl Workshop {
     fn page(&mut self, tab: TabId) -> &mut Page {
         self.pages.entry(tab).or_insert_with(|| Page {
             list: Arc::default(),
-            live: Live::default(),
+            live: Arc::default(),
             visible: true,
             serial: 0,
             viewport: Rect::ZERO,
+            painted: None,
+            later: 0,
             changed: Changed::default(),
             gaps: Vec::new(),
         })
@@ -1299,14 +1322,14 @@ impl Workshop {
             pixels,
         };
         let parts: Vec<Rect> = paint.parts.iter().map(Part::rect).collect();
-        let (place, list) = (paint.page, &page.list);
+        let (place, list) = (paint.page, &Arc::clone(&page.list));
         if list.background.a == 255 {
             let last = (TabId(paint.tab), place, paint.width, paint.height);
             if self.last.replace(last) != Some(last) {
                 self.movers.clear();
                 self.rasterizer.rest();
             }
-            let mut changed = std::mem::take(&mut page.changed);
+            let mut changed = page.paint(Instant::now());
             // (Those have to be found where they are, each time.)
             changed.items.extend(&page.gaps);
             // (The parts reach over all panes that show a change.)
@@ -1360,7 +1383,7 @@ impl Workshop {
 
 /// Tell the browser that `page` looks different.
 fn look(send: &Send<News>, tab: TabId, page: &mut Page, damage: Damage, now: Instant) {
-    page.live = Live::of(&page.list, now);
+    page.live = Arc::new(Live::of(&page.list, now));
     page.serial += 1;
     send(News::Look {
         tab: tab.0,
@@ -1624,6 +1647,46 @@ mod tests {
         assert_eq!(orders.len(), 3);
         let made: Vec<bool> = orders.iter().map(|o| o.memory.is_some()).collect();
         assert_eq!(made, [true, false, true]);
+    }
+
+    /// A list that is there between two paintings is never seen.
+    #[test]
+    fn what_came_and_went_between_two_paintings_did_not_move() {
+        let (send, sheet) = (Arc::new(|_| true), Arc::default());
+        let mut shop = Workshop {
+            rasterizer: Arc::new(Flat),
+            text: Arc::new(FixedWidthText),
+            send,
+            pages: HashMap::new(),
+            memory: None,
+            sheet,
+            movers: Movers::default(),
+            last: None,
+        };
+        let list = |reds: &[u8]| {
+            let mut list = DisplayList::new(Size::new(900.0, 900.0), Color::WHITE);
+            for (i, &red) in reds.iter().enumerate() {
+                list.push(DisplayItem::Rect {
+                    rect: Rect::new(0.0, i as f32 * 50.0, 40.0, 40.0),
+                    color: Color::rgb(red, 0, 0),
+                    radii: CornerRadii::default(),
+                });
+            }
+            Arc::new(list)
+        };
+        let mut paint = |lists: &[&[u8]]| {
+            for reds in lists {
+                shop.show(TabId(1), list(reds));
+            }
+            let changed = shop.page(TabId(1)).paint(Instant::now());
+            (changed.moved_on, changed.items)
+        };
+        assert!(paint(&[&[1, 2, 3]]).0);
+        assert_eq!(paint(&[]), (false, vec![]));
+        assert_eq!(paint(&[&[1, 9, 3]]), (false, vec![1]));
+        assert_eq!(paint(&[&[7, 7, 7], &[1, 9, 4]]), (false, vec![2]));
+        assert_eq!(paint(&[&[1, 2, 3, 4, 5], &[1, 9, 4]]), (false, vec![]));
+        assert!(paint(&[&[1, 9, 4], &[1, 2, 3, 4, 5]]).0);
     }
 
     /// A frame that is red.
