@@ -17,13 +17,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use lumen_common::dark::{
-    DARK, Ground, Grounds, LIGHT, LOW, Look, Mode, NARROW, Pixels, VIVID, Way, among_ancestors,
-    apply, change, chroma, ink, line, look, luminance, rgb, surface,
+    Cover, DARK, Ground, Grounds, LIGHT, LOW, Look, Mode, NARROW, Pixels, VIVID, Way,
+    among_ancestors, apply, change, chroma, ink, line, look, luminance, part_at, rgb, surface,
 };
-use lumen_common::display::DisplayItem;
+use lumen_common::display::{DisplayItem, ImageTiling};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::image::{DecodedImage, ImageRef, VectorImage};
-use lumen_common::layout::{FragmentId, LayoutTree};
+use lumen_common::layout::{Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph};
 use lumen_common::stored::StoredImage;
 use lumen_common::style::{Color, ComputedStyle, FilterOp, GradientLayer};
 
@@ -42,7 +42,8 @@ pub(super) struct Place {
     pub shown: Rect,
     /// Clipped to glyphs or to the shape of an icon: its color is ink.
     pub stencil: bool,
-    /// In a filter that turns it ([`turning_filter`]).
+    /// In a layer whose filter turns it ([`turning_filter`]) or which blends
+    /// with what is below.
     pub filtered: bool,
 }
 
@@ -59,6 +60,19 @@ pub(super) struct Turner {
     pub photo: bool,
     /// Every surface and the item it belongs to, for the next patch.
     pub log: Vec<(u32, Ground)>,
+}
+
+/// Where the tiles of a background layer are (they may reach out of its area).
+fn drawn(t: &ImageTiling) -> Rect {
+    let (x, width) = match t.repeat_x {
+        true => (t.area.x, t.area.width),
+        false => (t.tile.x, t.tile.width),
+    };
+    let (y, height) = match t.repeat_y {
+        true => (t.area.y, t.area.height),
+        false => (t.tile.y, t.tile.height),
+    };
+    Rect::new(x, y, width, height)
 }
 
 fn middle(r: &Rect) -> Point {
@@ -87,7 +101,7 @@ impl Turner {
 
     pub fn at(&self, p: Point) -> Mode {
         self.grounds
-            .at(p, |g| g.image.as_ref().is_none_or(covers))
+            .at(p, |g| covers(&g.cover, p))
             .unwrap_or(self.mode)
     }
 
@@ -108,6 +122,36 @@ impl Turner {
             DisplayItem::PopFixed => self.grounds.end_fixed(),
             _ => {}
         }
+    }
+
+    /// The glyphs of `item` by what they lie on, when that is not the same
+    /// for all: a headline half over a picture.
+    pub fn split(&self, item: &DisplayItem, place: &Place) -> Vec<DisplayItem> {
+        let DisplayItem::Glyphs {
+            color,
+            font_size,
+            glyphs,
+        } = item
+        else {
+            return Vec::new();
+        };
+        if self.raw || place.filtered || glyphs.len() < 2 {
+            return Vec::new();
+        }
+        let mode = |g: &PositionedGlyph| {
+            self.at(Point::new(g.x + font_size * 0.25, g.y - font_size * 0.3))
+        };
+        let (first, last) = (mode(&glyphs[0]), mode(&glyphs[glyphs.len() - 1]));
+        if first == last && first == mode(&glyphs[glyphs.len() / 2]) {
+            return Vec::new();
+        }
+        let same = |a: &PositionedGlyph, b: &PositionedGlyph| mode(a) == mode(b);
+        let part = |glyphs: &[PositionedGlyph]| DisplayItem::Glyphs {
+            color: ink(*color, mode(&glyphs[0])),
+            font_size: *font_size,
+            glyphs: glyphs.into(),
+        };
+        glyphs.chunk_by(same).map(part).collect()
     }
 
     /// Turn `item`, the next one of the list (`at`).
@@ -135,7 +179,7 @@ impl Turner {
                         to,
                         mode,
                     });
-                    ground = Some((*rect, mode, None));
+                    ground = Some((*rect, mode, Cover::All));
                 }
             }
             DisplayItem::Border { rect, colors, .. } => {
@@ -207,46 +251,35 @@ impl Turner {
                 }
             }
             DisplayItem::Gradient { tiling, layer, .. } => {
-                let area = &tiling.area;
-                let under = self.under(area);
+                // (An underline is one with a low tile.)
+                let Some(area) = drawn(tiling).intersection(&tiling.area) else {
+                    return;
+                };
+                let under = self.under(&area);
                 ground = self
-                    .gradient(layer, area, under, place.stencil)
-                    .map(|mode| (*area, mode, None));
+                    .gradient(layer, &area, under, place.stencil)
+                    .map(|mode| (area, mode, Cover::All));
             }
             DisplayItem::TiledImage { image, tiling, .. } => {
-                let t = &tiling.tile;
-                let drawn = Rect::new(
-                    if tiling.repeat_x { tiling.area.x } else { t.x },
-                    if tiling.repeat_y { tiling.area.y } else { t.y },
-                    if tiling.repeat_x {
-                        tiling.area.width
-                    } else {
-                        t.width
-                    },
-                    if tiling.repeat_y {
-                        tiling.area.height
-                    } else {
-                        t.height
-                    },
-                );
+                let drawn = drawn(tiling);
                 let under = self.under(&tiling.area);
                 let seen = picture(image, &drawn, under);
                 if let Some(rect) = drawn.intersection(&tiling.area) {
-                    ground = seen.map(|image| (rect, Mode::Keep, image));
+                    ground = seen.map(|cover| (rect, Mode::Keep, cover));
                 }
             }
             DisplayItem::Image { rect, image, .. } => {
                 let under = self.under(rect);
-                ground = picture(image, rect, under).map(|image| (*rect, Mode::Keep, image));
+                ground = picture(image, rect, under).map(|cover| (*rect, Mode::Keep, cover));
             }
-            DisplayItem::Video { rect, .. } => ground = Some((*rect, Mode::Keep, None)),
+            DisplayItem::Video { rect, .. } => ground = Some((*rect, Mode::Keep, Cover::All)),
             _ => {}
         }
-        if let Some((rect, mode, image)) = ground
+        if let Some((rect, mode, cover)) = ground
             && !place.stencil
             && let Some(rect) = rect.intersection(&place.shown)
         {
-            self.record(at, Ground { rect, mode, image });
+            self.record(at, Ground { rect, mode, cover });
         }
     }
 
@@ -281,25 +314,27 @@ impl Turner {
             return None;
         }
         let solid = alpha >= 0.6;
+        // (Less hides so little that what is below counts.)
+        let ground = |mode| (alpha >= 0.3).then_some(mode);
         // (With a photograph in the same box it belongs to that.)
         if self.photo {
-            return solid.then_some(Mode::Keep);
+            return ground(Mode::Keep);
         }
         let low = area.height <= LOW;
         let light = y >= LIGHT && (strong < VIVID || !low && y > 0.5);
         match under {
             Mode::Flip => {
                 all(&|c| change(c, Way::Flip));
-                solid.then_some(Mode::Flip)
+                ground(Mode::Flip)
             }
             Mode::Keep if light && !low && alpha >= 0.85 && area.width > 200.0 => {
                 all(&|c| change(c, Way::Turn));
                 Some(Mode::Light)
             }
-            Mode::Keep => solid.then_some(Mode::Keep),
+            Mode::Keep => ground(Mode::Keep),
             Mode::Light if !solid || light => {
                 all(&|c| change(c, Way::Turn));
-                solid.then_some(Mode::Light)
+                ground(Mode::Light)
             }
             Mode::Light if y < DARK && low && area.width <= NARROW => {
                 all(&|c| change(c, Way::Flip));
@@ -322,14 +357,14 @@ struct TurnedVector {
 const GLANCE: u32 = 48;
 
 fn glance(image: &dyn VectorImage) -> Option<Look> {
-    Some(look(&image.render(GLANCE, GLANCE)?))
+    Some(look(&image.render(GLANCE, GLANCE)?, GLANCE as usize))
 }
 
 impl TurnedVector {
     fn how(&self) -> Pixels {
         *self
             .how
-            .get_or_init(|| glance(&*self.of).map_or(Pixels::Leave, |l| l.pixels()))
+            .get_or_init(|| glance(&*self.of).map_or(Pixels::Leave, |l| l.pixels(false)))
     }
 }
 
@@ -406,7 +441,7 @@ fn on(image: &ImageRef, mode: Mode) -> ImageRef {
             _ => &mut k.light,
         };
         slot.get_or_insert_with(|| {
-            let forced = (mode == Mode::Flip).then_some(Pixels::Turn);
+            let forced = (mode == Mode::Flip).then_some(Pixels::All);
             let mut turned = DecodedImage {
                 pixels: Vec::new(),
                 ..DecodedImage::clone(image)
@@ -418,8 +453,10 @@ fn on(image: &ImageRef, mode: Mode) -> ImageRef {
                 }));
             } else if let Some(stored) = &image.stored {
                 let how = OnceLock::new();
-                turned.stored = Some(Arc::new(StoredImage::derived(stored, move |pixels| {
-                    let l = || forced.unwrap_or_else(|| look(pixels).pixels());
+                let (w, h) = stored.size();
+                let large = w * h > 300_000;
+                turned.stored = Some(Arc::new(StoredImage::derived(stored, move |pixels, w| {
+                    let l = || forced.unwrap_or_else(|| look(pixels, w).pixels(large));
                     let how = *how.get_or_init(l);
                     apply(pixels, how);
                 })));
@@ -430,48 +467,73 @@ fn on(image: &ImageRef, mode: Mode) -> ImageRef {
     })
 }
 
-/// Turn the picture `image`, drawn over `rect`, if it is an icon. `Some`: it
-/// is a ground for what lies on it, if it is an image only as far as that
-/// covers its box.
-fn picture(image: &mut ImageRef, rect: &Rect, under: Mode) -> Option<Option<ImageRef>> {
+/// Turn the picture `image`, drawn over `rect`, if it is an icon; how far it is
+/// a ground for what lies on it.
+fn picture(image: &mut ImageRef, rect: &Rect, under: Mode) -> Option<Cover> {
     if image.animation.is_some() {
         return None;
     }
     // (Pages of a PDF file have a limit.)
     let paper = |v: &Arc<dyn VectorImage>| v.pixel_limit().is_some();
-    if image.vector.as_ref().is_some_and(paper) || image.stored.as_ref().is_some_and(|s| s.opaque())
-    {
-        return Some(None);
+    if image.vector.as_ref().is_some_and(paper) {
+        return Some(Cover::All);
+    }
+    if image.stored.as_ref().is_some_and(|s| s.opaque()) {
+        // (A logo on white may be turned.)
+        if under == Mode::Keep || rect.width > 200.0 || rect.height > 120.0 {
+            return Some(Cover::All);
+        }
+        *image = on(image, under);
+        return None;
     }
     if image.vector.is_some() || image.stored.is_some() {
         // (Nothing is written on small ones.)
         let ground = rect.width >= 60.0 && rect.height >= 20.0;
-        let ground = ground.then(|| Some(Arc::clone(image)));
+        let ground = ground.then(|| Cover::Picture(*rect, Arc::clone(image)));
         if under != Mode::Keep {
             *image = on(image, under);
         }
         return ground;
     }
-    // A canvas: clear ones lie over other things.
-    let pixels = image.pixels.as_chunks::<4>().0;
-    let step = (pixels.len() / 97).max(1);
-    let solid = pixels.iter().step_by(step).filter(|p| p[3] > 200).count();
-    (solid * step * 2 > pixels.len()).then_some(None)
+    // A canvas: a clear one lies over other things.
+    let (w, h) = (image.width as usize, image.height as usize);
+    if image.pixels.len() < w * h * 4 || w * h == 0 {
+        return None;
+    }
+    let solid = |i: usize| {
+        let (x, y) = ((i % 8 * 2 + 1) * w / 16, (i / 8 * 2 + 1) * h / 16);
+        image.pixels[(y * w + x) * 4 + 3] > 128
+    };
+    let parts = (0..64).fold(0, |m, i| m | u64::from(solid(i)) << i);
+    (parts != 0).then_some(Cover::Parts(*rect, parts))
 }
 
-/// Whether the picture, which may have clear parts, has few of them. Only
-/// asked when something lies on it: it may have to be decoded for that.
-fn covers(image: &ImageRef) -> bool {
-    let seen = known(image, |k| {
-        *k.look.get_or_insert_with(|| match &image.vector {
-            Some(vector) => glance(&**vector),
-            None => image.stored.as_ref().and_then(|stored| {
-                let side = GLANCE as f32;
-                Some(look(&stored.pixels(stored.level_for(side, side))?.pixels))
-            }),
-        })
-    });
-    seen.is_some_and(|l| l.clear < 0.3)
+/// Whether there is something at `p`. Pictures that may have clear parts are
+/// asked only when something lies on them: they may have to be decoded.
+fn covers(cover: &Cover, p: Point) -> bool {
+    let (rect, parts) = match cover {
+        Cover::All => return true,
+        Cover::Parts(rect, parts) => (rect, *parts),
+        Cover::Picture(rect, image) => {
+            let seen = known(image, |k| {
+                *k.look.get_or_insert_with(|| match &image.vector {
+                    Some(vector) => glance(&**vector),
+                    None => image.stored.as_ref().and_then(|stored| {
+                        let side = GLANCE as f32;
+                        let mip = stored.pixels(stored.level_for(side, side))?;
+                        Some(look(&mip.pixels, mip.width as usize))
+                    }),
+                })
+            });
+            // (One on white is turned with its ground.)
+            let turned = |l: &Look| l.clear < 0.05 && l.pixels(false) == Pixels::Turn;
+            match seen.filter(|l| !turned(l)) {
+                Some(look) => (rect, look.parts),
+                None => return false,
+            }
+        }
+    };
+    parts >> part_at(rect, p) & 1 == 1
 }
 
 /// Whether a photograph is among the backgrounds of a box.
@@ -514,20 +576,23 @@ pub(super) fn turns(ops: &[FilterOp]) -> bool {
     ops.windows(2).any(|w| *w == TURN)
 }
 
-/// Whether the blending element `i` would vanish on a dark page: pictures on
-/// white are multiplied with the page so that the white does not show.
+/// Whether the element `i` does not blend with a page that was turned under
+/// it. Pictures on white are multiplied with a light page so that the white
+/// does not show, and would be black on a dark one; words lose their contrast.
 pub(super) fn drops_blend(tree: &LayoutTree, i: u32, mode: Mode) -> bool {
-    use lumen_common::layout::FragmentKind;
     use lumen_common::style::BlendMode;
-    let f = &tree.fragments[i as usize];
-    let darkens = matches!(
-        f.style.mix_blend_mode,
-        BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn
-    );
-    darkens
-        && tree.fragments[i as usize..super::subtree_end(tree, i) as usize]
-            .iter()
-            .take(8)
-            .any(|f| matches!(f.kind, FragmentKind::Image(_)) || f.style.background_image.is_some())
+    let darkens = match tree.fragments[i as usize].style.mix_blend_mode {
+        // (These look for a contrast to what is there.)
+        BlendMode::Normal | BlendMode::Difference | BlendMode::Exclusion => return false,
+        BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn => true,
+        _ => false,
+    };
+    let end = super::subtree_end(tree, i) as usize;
+    let has = |f: &Fragment| match f.kind {
+        FragmentKind::Text(_) => true,
+        FragmentKind::Image(_) => darkens,
+        _ => darkens && f.style.background_image.is_some(),
+    };
+    tree.fragments[i as usize..end].iter().take(16).any(has)
         && among_ancestors(tree, FragmentId(i), mode) == Mode::Light
 }

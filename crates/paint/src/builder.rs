@@ -2809,6 +2809,11 @@ impl<'a> Builder<'a> {
         }
         if let Some(d) = &mut self.dark {
             let place = place(&self.clips, clip);
+            let parts = d.split(&item, &place);
+            if !parts.is_empty() {
+                self.list.items.extend(parts);
+                return;
+            }
             d.turn(&mut item, self.list.items.len() as u32, &place);
         }
         self.list.push(item);
@@ -2839,7 +2844,12 @@ fn place(clips: &[ClipNode], mut clip: u32) -> dark::Place {
             ClipKind::Masks { layers } => {
                 place.stencil |= layers.iter().all(|l| icon(&l.tiling.area));
             }
-            ClipKind::Filter { ops, .. } => place.filtered |= dark::turns(ops),
+            // (What blends was made for the colors below it: a white sheet
+            // multiplied with pictures does nothing.)
+            ClipKind::Filter { ops, .. } => {
+                let blends = ops.iter().any(|op| matches!(op, FilterOp::Blend(_)));
+                place.filtered |= blends || dark::turns(ops);
+            }
             ClipKind::Polygon { .. } => {}
         }
         clip = node.parent;

@@ -27,11 +27,16 @@ const FLARE: f32 = 0.05;
 /// and between them lie the colored buttons, bars and badges.
 pub const LIGHT: f32 = 0.4;
 pub const DARK: f32 = 0.09;
+/// Large surfaces below this are as dark as they get.
+const KNEE: f32 = 0.8;
 /// OKLCH chroma of a strong color.
 pub const VIVID: f32 = 0.13;
 /// Boxes up to this height are parts of the interface (buttons, fields, rows
 /// of a table), larger ones are areas.
 pub const LOW: f32 = 72.0;
+/// Colored boxes up to this height and twice this width are large buttons and
+/// tiles.
+const TILE: f32 = 240.0;
 /// A dark box this narrow as well is a button.
 pub const NARROW: f32 = 360.0;
 
@@ -51,8 +56,24 @@ pub enum Mode {
 pub struct Ground {
     pub rect: Rect,
     pub mode: Mode,
-    /// A picture that is one only where it is not clear.
-    pub image: Option<ImageRef>,
+    pub cover: Cover,
+}
+
+/// Where in its box a surface is one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cover {
+    All,
+    /// In those of 8 × 8 parts of this box (rows of bits).
+    Parts(Rect, u64),
+    /// Where the picture drawn over this box is not clear.
+    Picture(Rect, ImageRef),
+}
+
+/// The part of `rect` with `p` in it, as [`Cover::Parts`] and [`Look::parts`]
+/// number them.
+pub fn part_at(rect: &Rect, p: Point) -> u32 {
+    let at = |v: f32, size: f32| (v / size.max(1.0) * 8.0).clamp(0.0, 7.0) as u32;
+    at(p.y - rect.y, rect.height) * 8 + at(p.x - rect.x, rect.width)
 }
 
 // --- colors -----------------------------------------------------------------
@@ -182,7 +203,6 @@ fn flipped(y: f32) -> f32 {
 /// than a darker one, with the contrast they had to each other as long as
 /// there is room for it above black.
 fn sunk(y: f32) -> f32 {
-    const KNEE: f32 = 0.8;
     const AT_KNEE: f32 = (KNEE + FLARE) / (1.0 + FLARE) * (PAGE_Y + FLARE) - FLARE;
     if y >= KNEE {
         (y + FLARE) / (1.0 + FLARE) * (PAGE_Y + FLARE) - FLARE
@@ -256,34 +276,49 @@ pub fn line(c: Color, mode: Mode) -> Color {
 /// in) on one of mode `under`, and what it makes of the things on it.
 pub fn surface(c: Color, alpha: u8, rect: &Rect, under: Mode) -> (Color, Option<Mode>) {
     let (w, h) = (rect.width, rect.height);
-    if w <= 4.0 || h <= 4.0 {
+    if w <= 4.0 || h <= 4.0 || w <= 12.0 && h >= 40.0 {
         return (line(c, under), None);
     }
     let y = luminance(c);
     let low = h <= LOW;
+    // (Less hides so little that what is below counts.)
+    let ground = |mode| (alpha >= 77).then_some(mode);
     let solid = alpha >= 153;
+    // Sunk, yellow and sky blue would be black.
+    let sink = |c: Color| match low || chroma(c) >= if y < KNEE { 0.04 } else { VIVID } {
+        true => change(c, Way::Turn),
+        false => change(c, Way::Sink),
+    };
     match under {
         Mode::Keep => {
-            let area = alpha >= 217 && !low && w > 200.0;
-            if area && y >= LIGHT && chroma(c) < VIVID {
-                return (change(c, Way::Sink), Some(Mode::Light));
+            // (A white veil over a picture is a surface as well, and so is a
+            // bar across the window; small light things are buttons, fields.)
+            let area = match low {
+                true => w >= 800.0,
+                false => w > 100.0 || h >= 400.0,
+            };
+            if area && alpha >= 166 && y >= LIGHT && chroma(c) < VIVID {
+                return (sink(c), Some(Mode::Light));
             }
-            (c, solid.then_some(Mode::Keep))
+            (c, ground(Mode::Keep))
         }
-        Mode::Flip => (change(c, Way::Flip), solid.then_some(Mode::Flip)),
+        Mode::Flip => (change(c, Way::Flip), ground(Mode::Flip)),
         Mode::Light if !solid => {
             // What darkens the page under a dialog stays dark.
             if y < DARK && alpha >= 64 && w > 600.0 && h > 300.0 {
                 return (c, Some(Mode::Keep));
             }
-            (change(c, Way::Turn), None)
+            let mode = match y < DARK && alpha >= 115 {
+                true => Mode::Flip,
+                false => Mode::Light,
+            };
+            (change(c, Way::Turn), ground(mode))
         }
         Mode::Light if y >= LIGHT => {
-            if low && chroma(c) >= VIVID {
+            if chroma(c) >= VIVID && h <= TILE && (low || w <= 2.0 * TILE) {
                 return (c, Some(Mode::Keep));
             }
-            let way = if low { Way::Turn } else { Way::Sink };
-            (change(c, way), Some(Mode::Light))
+            (sink(c), Some(Mode::Light))
         }
         Mode::Light if y < DARK && low && w <= NARROW => (change(c, Way::Flip), Some(Mode::Flip)),
         Mode::Light => (c, Some(Mode::Keep)),
@@ -430,8 +465,10 @@ pub enum Pixels {
     Leave,
     /// What is too dark for a dark page becomes light, the rest stays.
     Lift,
-    /// All of it is turned.
+    /// All of it is turned but strong colors.
     Turn,
+    /// All of it is turned.
+    All,
 }
 
 /// What a picture consists of, in shares of its drawn pixels (`clear`: of all
@@ -441,9 +478,15 @@ pub struct Look {
     pub clear: f32,
     pub dark: f32,
     pub light: f32,
+    /// Light grey, hardly seen on white.
+    pub pale: f32,
     pub vivid: f32,
     /// Different colors, 16 steps per channel.
     pub colors: usize,
+    /// Its edge is white: a white ground belongs to it.
+    pub plate: bool,
+    /// Those of 8 × 8 parts that are not clear (rows of bits).
+    pub parts: u64,
 }
 
 fn plain([r, g, b, a]: [u8; 4]) -> [u8; 3] {
@@ -451,46 +494,83 @@ fn plain([r, g, b, a]: [u8; 4]) -> [u8; 3] {
     [r, g, b].map(|v| ((u32::from(v) * 255 + a / 2) / a).min(255) as u8)
 }
 
-pub fn look(pixels: &[u8]) -> Look {
+/// Looks at up to 96 × 96 of the pixels, `width` per row.
+pub fn look(pixels: &[u8], width: usize) -> Look {
     let pixels = pixels.as_chunks::<4>().0;
-    let step = (pixels.len() / 8192).max(1);
+    let height = pixels.len() / width.max(1);
+    let (sx, sy) = (width.div_ceil(96).max(1), height.div_ceil(96).max(1));
     let (mut all, mut clear, mut drawn) = (0u32, 0u32, 0u32);
-    let (mut dark, mut light, mut vivid) = (0u32, 0u32, 0u32);
+    let (mut dark, mut light, mut pale, mut vivid) = (0u32, 0u32, 0u32, 0u32);
+    let (mut edge, mut white) = (0u32, 0u32);
     let mut seen = [0u64; 64];
-    for &p in pixels.iter().step_by(step) {
-        all += 1;
-        if p[3] < 32 {
-            clear += 1;
-            continue;
+    let mut parts = [[0u16; 2]; 64];
+    for y in (0..height).step_by(sy) {
+        for x in (0..width).step_by(sx) {
+            let p = pixels[y * width + x];
+            let part = &mut parts[y * 8 / height * 8 + x * 8 / width];
+            all += 1;
+            part[0] += 1;
+            let at_edge = x == 0 || y == 0 || x + sx >= width || y + sy >= height;
+            edge += u32::from(at_edge);
+            if p[3] < 24 {
+                clear += 1;
+                continue;
+            }
+            part[1] += u16::from(p[3] >= 128);
+            drawn += 1;
+            let c = plain(p);
+            let y = luminance_of(linear(c));
+            let spread = c.iter().max().unwrap_or(&0) - c.iter().min().unwrap_or(&0);
+            white += u32::from(at_edge && p[3] > 250 && y > 0.9);
+            // (Grey words beside a colored mark are as dark as the mark.)
+            dark += u32::from(y < if spread < 24 { 0.19 } else { 0.14 });
+            light += u32::from(y > 0.6);
+            pale += u32::from(y > 0.6 && y < 0.97 && spread < 24);
+            vivid += u32::from(y >= 0.05 && spread > 64);
+            let key = c.iter().fold(0usize, |k, v| k << 4 | usize::from(*v >> 4));
+            seen[key / 64] |= 1 << (key % 64);
         }
-        if p[3] < 128 {
-            continue;
-        }
-        drawn += 1;
-        let c = plain(p);
-        let y = luminance_of(linear(c));
-        dark += u32::from(y < 0.12);
-        light += u32::from(y > 0.6);
-        let spread = c.iter().max().unwrap_or(&0) - c.iter().min().unwrap_or(&0);
-        vivid += u32::from(y >= 0.05 && spread > 64);
-        let key = c.iter().fold(0usize, |k, v| k << 4 | usize::from(*v >> 4));
-        seen[key / 64] |= 1 << (key % 64);
     }
     let of = |n: u32| n as f32 / drawn.max(1) as f32;
+    let covered = |(i, [all, drawn]): (usize, &[u16; 2])| {
+        u64::from(u32::from(*drawn) * 2 > u32::from(*all)) << i
+    };
     Look {
         clear: clear as f32 / all.max(1) as f32,
         dark: of(dark),
         light: of(light),
+        pale: of(pale),
         vivid: of(vivid),
         colors: seen.iter().map(|b| b.count_ones() as usize).sum(),
+        plate: white * 10 >= edge * 9 && edge > 0,
+        parts: parts.iter().enumerate().map(covered).sum(),
     }
 }
 
 impl Look {
-    pub fn pixels(&self) -> Pixels {
-        // Without clear parts it is a picture with a ground of its own, with
-        // many colors a photograph cut out.
-        if self.clear < 0.05 || self.dark < 0.04 || self.colors > 220 {
+    /// What to do with it on a light surface that became dark; `large`: too
+    /// large for an icon.
+    pub fn pixels(&self, large: bool) -> Pixels {
+        // With many colors it is a photograph, perhaps cut out.
+        if self.colors > if large { 60 } else { 220 } {
+            return Pixels::Leave;
+        }
+        // Without clear parts it is a picture with a ground of its own;
+        // drawn on white, it was made for white pages.
+        if self.clear < 0.05 {
+            return match self.plate && self.colors <= 64 && !large {
+                true => Pixels::Turn,
+                false => Pixels::Leave,
+            };
+        }
+        if self.dark < 0.04 {
+            return match self.pale > 0.3 && self.vivid < 0.5 {
+                true => Pixels::Turn,
+                false => Pixels::Leave,
+            };
+        }
+        // A tile with something light on it.
+        if self.clear < 0.25 && self.light > 0.02 {
             Pixels::Leave
         } else if self.light < 0.08 {
             Pixels::Lift
@@ -542,7 +622,14 @@ pub fn apply(pixels: &mut [u8], how: Pixels) {
         }
         last.0 = *p;
         let c = plain(*p);
-        if how == Pixels::Turn || luminance_of(linear(c)) < 0.21 {
+        let y = luminance_of(linear(c));
+        let spread = c.iter().max().unwrap_or(&0) - c.iter().min().unwrap_or(&0);
+        let turns = match how {
+            Pixels::Lift => y < 0.21,
+            Pixels::Turn => y < 0.21 || spread <= 96,
+            _ => true,
+        };
+        if turns {
             let a = u32::from(p[3]);
             let to = turn_pixel(c);
             for (v, to) in p.iter_mut().zip(to) {
@@ -639,7 +726,7 @@ mod tests {
     fn pictures_are_told_from_icons() {
         let image = |f: &dyn Fn(u32, u32) -> [u8; 4]| {
             let px = (0..64u32 * 64).flat_map(|i| f(i % 64, i / 64));
-            look(&px.collect::<Vec<u8>>()).pixels()
+            look(&px.collect::<Vec<u8>>(), 64).pixels(false)
         };
         let clear = [0u8; 4];
         let disc = |x: u32, y: u32| (x as i32 - 32).pow(2) + (y as i32 - 32).pow(2) < 600;
@@ -664,6 +751,22 @@ mod tests {
             image(&|x, _| if x < 32 { black } else { [255; 4] }),
             Pixels::Leave
         );
+        // Hardly seen on white, and translucent black.
+        let bar = |c: [u8; 4]| image(&move |x, _| if x % 16 < 8 { c } else { clear });
+        assert_eq!(bar([0xEE, 0xEE, 0xEE, 255]), Pixels::Turn);
+        assert_eq!(bar([0, 0, 0, 97]), Pixels::Lift);
+        // A logo on a white ground of its own, and a dark tile with one.
+        let on = |ground: [u8; 4], ink: [u8; 4]| {
+            image(&move |x, y| if disc(x, y) { ink } else { ground })
+        };
+        assert_eq!(on([255; 4], black), Pixels::Turn);
+        assert_eq!(on([0x10, 0x10, 0x10, 255], [255; 4]), Pixels::Leave);
+        let tile = |x: u32, y: u32| match (x.min(y), disc(x, y)) {
+            (0..4, _) => clear,
+            (_, true) => [255; 4],
+            _ => [0, 0x30, 0x90, 255],
+        };
+        assert_eq!(image(&tile), Pixels::Leave);
         // A photograph cut out.
         let noise = |x: u32, y: u32| {
             let n = (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
@@ -685,7 +788,7 @@ mod tests {
             g.push(Ground {
                 rect,
                 mode,
-                image: None,
+                cover: Cover::All,
             })
         };
         put(&mut g, r(0.0, 0.0, 100.0, 5000.0), Mode::Light);

@@ -46,8 +46,8 @@ enum Source {
     },
 }
 
-/// Changes premultiplied RGBA8 pixels in place.
-type Change = Box<dyn Fn(&mut [u8]) + Send + Sync>;
+/// Changes premultiplied RGBA8 pixels, so many per row, in place.
+type Change = Box<dyn Fn(&mut [u8], usize) + Send + Sync>;
 
 impl Source {
     fn file(&self) -> &[u8] {
@@ -142,7 +142,7 @@ impl StoredImage {
     /// `of` with its pixels changed by `change` whenever they are decoded.
     pub fn derived(
         of: &Arc<StoredImage>,
-        change: impl Fn(&mut [u8]) + Send + Sync + 'static,
+        change: impl Fn(&mut [u8], usize) + Send + Sync + 'static,
     ) -> StoredImage {
         StoredImage {
             width: of.width,
@@ -266,10 +266,11 @@ impl StoredImage {
         let (file, decoder) = match self.source.as_ref()? {
             Source::File { file, decoder } => (file, decoder),
             Source::Image { of, change } => {
-                let mut pixels = of.pixels(level)?.pixels.to_vec();
+                let mip = of.pixels(level)?;
+                let mut pixels = mip.pixels.to_vec();
                 // (Nobody else draws it, or soon wants it again.)
                 of.trim(None, Instant::now(), Duration::ZERO);
-                change(&mut pixels);
+                change(&mut pixels, mip.width as usize);
                 return Some(pixels);
             }
         };
@@ -576,7 +577,7 @@ mod tests {
     fn derived_images_change_every_level() {
         let (fake, image) = open(&[100, 50, 7]);
         let image = Arc::new(image);
-        let brighter = StoredImage::derived(&image, |px| px.iter_mut().for_each(|v| *v += 1));
+        let brighter = StoredImage::derived(&image, |px, _| px.iter_mut().for_each(|v| *v += 1));
         assert_eq!(brighter.size(), image.size());
         let mip = brighter.pixels(1).unwrap();
         assert_eq!((mip.width, mip.height), (200, 100));
