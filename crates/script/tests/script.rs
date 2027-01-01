@@ -2871,6 +2871,45 @@ fn offset_parent_chain_terminates() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// A page that asks for its fonts all the time has the rules listed only when
+/// something about them changed.
+#[test]
+fn font_rules_are_listed_when_they_change() {
+    use lumen_common::style::{FontFace, FontStatus, FontStyle};
+    let mut f = fixture();
+    let face = |family: &str| FontFace {
+        family: family.into(),
+        sources: [].into(),
+        weight: None,
+        style: FontStyle::Normal,
+        unicode_range: [].into(),
+        display: Default::default(),
+        overrides: Default::default(),
+        settings: None,
+        order: 0,
+    };
+    f.host.borrow_mut().fonts = vec![
+        (face("A"), FontStatus::Loading),
+        (face("B"), FontStatus::Unloaded),
+    ];
+    let ask = "{ const s = new Set();
+        for (let i = 0; i < 50; i++) s.add(document.fonts.status + [...document.fonts].map(f => f.family + f.status) + document.fonts.size);
+        console.log([...s].join('|')); }";
+    f.run(ask);
+    assert_eq!(f.host.borrow().fonts_listed, 1);
+    {
+        let mut host = f.host.borrow_mut();
+        host.fonts[0].1 = FontStatus::Loaded;
+        host.fonts_version += 1;
+    }
+    f.run(ask);
+    assert_eq!(f.host.borrow().fonts_listed, 2);
+    assert_eq!(
+        f.host.borrow().logs(),
+        ["loadingAloading,Bunloaded2", "loadedAloaded,Bunloaded2"]
+    );
+}
+
 /// `FontFace` construction and status, a failed load, and the set's
 /// bookkeeping.
 #[test]

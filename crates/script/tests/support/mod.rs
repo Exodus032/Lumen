@@ -135,6 +135,14 @@ pub struct TestHost {
     /// requests settle as dismissed at once.
     pub prompts: bool,
     pub tab: Option<TabId>,
+    /// What `document.fonts` has from style sheets, the number of its state,
+    /// and how often script had it listed.
+    pub fonts: Vec<(
+        lumen_common::style::FontFace,
+        lumen_common::style::FontStatus,
+    )>,
+    pub fonts_version: u64,
+    pub fonts_listed: usize,
 }
 
 /// A small stand-in for the page's form semantics behind the `ScriptHost`
@@ -255,6 +263,9 @@ impl TestHost {
             scrolled_into_view: Vec::new(),
             prompts: false,
             tab: None,
+            fonts: Vec::new(),
+            fonts_version: 0,
+            fonts_listed: 0,
         }
     }
 
@@ -291,6 +302,20 @@ impl TestHost {
 }
 
 impl ScriptHost for TestHost {
+    fn css_fonts_version(&mut self) -> u64 {
+        self.fonts_version
+    }
+
+    fn css_font_faces(
+        &mut self,
+    ) -> Vec<(
+        lumen_common::style::FontFace,
+        lumen_common::style::FontStatus,
+    )> {
+        self.fonts_listed += 1;
+        self.fonts.clone()
+    }
+
     fn ask_fullscreen(&mut self, _: Option<NodeId>) -> bool {
         self.fullscreen_waits
     }

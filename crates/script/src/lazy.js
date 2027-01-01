@@ -4296,7 +4296,17 @@ getters(FontFace.prototype, {
 // The document's `@font-face` rules as (CSS-connected) faces, one object
 // per rule, before the script-added ones.
 const cssFaces = new Map();
+// Their list, until something about them changes.
+let cssList = [], cssVersion = -1;
 const allFaces = () => {
+  const version = N.cssFontsVersion();
+  if (version !== cssVersion) {
+    cssVersion = version;
+    cssList = listCssFaces();
+  }
+  return [...cssList, ...fontFaces];
+};
+const listCssFaces = () => {
   const out = [], seen = new Map();
   for (const [family, style, weight, unicodeRange, status] of N.cssFontFaces()) {
     let key = family + '|' + style + '|' + weight + '|' + unicodeRange;
@@ -4321,7 +4331,6 @@ const allFaces = () => {
     }
     out.push(f);
   }
-  for (const f of fontFaces) out.push(f);
   return out;
 };
 const FontFaceSetLoadEvent = I.evClass(Event, 'FontFaceSetLoadEvent', { fontfaces: [] });
@@ -4349,7 +4358,7 @@ const noteFonts = () => {
 I.fontsChanged = noteFonts;
 getters(FontFaceSet.prototype, {
   status() { return anyLoading() ? 'loading' : 'loaded'; },
-  size() { return N.cssFontFaces().length + fontFaces.size; },
+  size() { return allFaces().length; },
   ready() {
     const busy = anyLoading();
     if (!fontsReady || (fontsReady.done && busy)) {

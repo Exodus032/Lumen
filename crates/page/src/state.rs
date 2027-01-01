@@ -280,6 +280,8 @@ pub(crate) struct DocState {
     svg_restyled: bool,
     /// `@font-face` rules fetched or being fetched ([`face_key`]).
     fonts_requested: HashMap<u64, FontStatus>,
+    /// Changes of `fonts_requested`.
+    fonts_epoch: u64,
     /// The faces registered for this document.
     fonts_loaded: Vec<FontFace>,
     /// Look for newly used `@font-face` rules at the next style update.
@@ -815,6 +817,7 @@ impl DocState {
             svg_files: HashMap::new(),
             svg_restyled: false,
             fonts_requested: HashMap::new(),
+            fonts_epoch: 0,
             fonts_loaded: Vec::new(),
             fonts_scan: true,
             fonts_skipped: false,
@@ -3788,7 +3791,7 @@ impl DocState {
             .map(|((key, face), _)| (*key, (*face).clone()))
             .collect();
         for (key, face) in jobs {
-            self.fonts_requested.insert(key, FontStatus::Loading);
+            self.set_font_status(key, FontStatus::Loading);
             self.load_font(face, 0);
         }
     }
@@ -3817,8 +3820,13 @@ impl DocState {
         self.font_settled(&face, FontStatus::Failed);
     }
 
+    fn set_font_status(&mut self, key: u64, status: FontStatus) {
+        self.fonts_requested.insert(key, status);
+        self.fonts_epoch += 1;
+    }
+
     fn font_settled(&mut self, face: &FontFace, status: FontStatus) {
-        self.fonts_requested.insert(face_key(face), status);
+        self.set_font_status(face_key(face), status);
         if self.scripting {
             self.tasks.push_back(Task::FontsChanged);
         }
@@ -5026,6 +5034,13 @@ impl ScriptHost for DocState {
         true
     }
 
+    fn css_fonts_version(&mut self) -> u64 {
+        self.update_style_query();
+        self.check_fonts();
+        // (Neither ever gets smaller.)
+        self.sheets_epoch + self.fonts_epoch
+    }
+
     fn css_font_faces(&mut self) -> Vec<(FontFace, FontStatus)> {
         self.update_style_query();
         self.check_fonts();
@@ -5070,7 +5085,7 @@ impl ScriptHost for DocState {
                 .collect();
             for face in jobs {
                 let key = face_key(&face);
-                self.fonts_requested.insert(key, FontStatus::Loading);
+                self.set_font_status(key, FontStatus::Loading);
                 self.load_font(face, 0);
             }
         }

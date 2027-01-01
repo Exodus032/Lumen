@@ -2167,6 +2167,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         for name in ["cssFontFaces", "matchFontFaces"] {
             n.set(name, Function::new(ctx.clone(), Vec::<u32>::new)?)?;
         }
+        n.set("cssFontsVersion", Function::new(ctx.clone(), || 0)?)?;
     }
     // WebCodecs (the `codecs` chunk).
     {
