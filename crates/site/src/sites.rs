@@ -8,7 +8,7 @@
 //! that is left never learns where its tab went; the process that shows the
 //! new one gets the answer to its own request for it ([`Route::wants`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -561,8 +561,10 @@ struct State {
     scroll: Point,
     /// Automation has asked a frame in it so often.
     asked: u32,
-    /// … and waits for so many answers of its page's process.
-    answers: u32,
+    /// What it has asked the page and got no answer to yet, …
+    asks: VecDeque<String>,
+    /// … and what the next page is asked, since the last one is gone.
+    again: Vec<String>,
     /// The last address the user himself sent it to.
     typed: Option<Url>,
     /// For the first engine, before there was one.
@@ -953,10 +955,8 @@ impl Route {
                         return true;
                     }
                 }
-                if matches!(command, EngineCommand::Eval { .. })
-                    && matches!(state.seat, Seat::There(..))
-                {
-                    state.answers += 1;
+                if let EngineCommand::Eval { source } = &command {
+                    state.asks.push_back(source.clone());
                 }
                 state.seat.command(command);
             }
@@ -1258,6 +1258,8 @@ impl Route {
                 process.tell(&ToSite::Forget { tab: engine });
             }
         }
+        let asks = std::mem::take(&mut state.asks);
+        state.again.extend(asks);
         state.view = None;
         state.focus = None;
         state.scroll = Point::ZERO;
@@ -1339,6 +1341,10 @@ impl Route {
                 if matches!(state.seat, Seat::Here(_)) {
                     state.trip = None;
                 }
+                for source in std::mem::take(&mut state.again) {
+                    state.asks.push_back(source.clone());
+                    state.seat.command(EngineCommand::Eval { source });
+                }
             }
             // (A page that sends its tab elsewhere while it still loads ends
             // that load first.)
@@ -1346,7 +1352,7 @@ impl Route {
                 state.trip.take_if(|trip| trip.url == *url);
             }
             EngineEvent::Stayed => state.trip = None,
-            EngineEvent::EvalResult(_) => state.answers = state.answers.saturating_sub(1),
+            EngineEvent::EvalResult(_) => drop(state.asks.pop_front()),
             EngineEvent::Exited => {
                 self.leave(&mut state);
                 let mut leaving = lock(&self.sites.leaving);
@@ -1630,7 +1636,7 @@ impl Tenant for Route {
         if !state.seat.is(from, engine) {
             return;
         }
-        for _ in 0..std::mem::take(&mut state.answers) {
+        for _ in std::mem::take(&mut state.asks) {
             let why = "the page's process has ended".to_owned();
             self.emit(EngineEvent::EvalResult(Err(why)));
         }

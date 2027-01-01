@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use lumen_common::fakes::MapFetcher;
 use lumen_common::forms::SelectedFile;
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, FileDragPhase, InputEvent, Modifiers, MouseButton,
+    EngineCommand, EngineEvent, FileDragPhase, InputEvent, LoadKind, Modifiers, MouseButton,
     PictureInPictureNews, PrintSettings,
 };
-use lumen_common::{Point, rtc};
+use lumen_common::net::{Fetcher, Initiator, Request, Response};
+use lumen_common::{Point, Url, rtc};
 use support::Page;
 
 #[test]
@@ -154,6 +155,36 @@ fn frames_go_on_to_nothing_elsewhere() {
             .any(|(_, s)| s.contains("empty.test\"): https")),
         "{sites:?}"
     );
+    page.close();
+}
+
+/// The server of `b.test` takes its time.
+struct Slow(MapFetcher);
+
+impl Fetcher for Slow {
+    fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        if request.url.host_str() == Some("b.test") {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.0.fetch(request)
+    }
+}
+
+/// What is asked while the tab is on its way to another site, the page there
+/// answers: the one that leaves no longer does.
+#[test]
+fn questions_outlive_a_change_of_processes() {
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", "<!doctype html>")
+        .with("https://b.test/", "text/html", "<!doctype html>");
+    let page = Page::visit_apart(Arc::new(Slow(web)), "https://a.test/");
+    page.send(EngineCommand::Navigate {
+        url: Url::parse("https://b.test/").unwrap(),
+        kind: LoadKind::Normal,
+        post: None,
+        initiator: Initiator::Browser,
+    });
+    assert_eq!(page.eval("location.host"), "b.test");
     page.close();
 }
 
