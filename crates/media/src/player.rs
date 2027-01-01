@@ -97,6 +97,8 @@ const HASTE: f64 = 3.0;
 const FINISH: Duration = Duration::from_millis(300);
 /// The same as long as nothing of the position has arrived.
 const ARRIVE: Duration = Duration::from_millis(150);
+/// A playing film decodes ahead for so long before it looks at the clock again.
+const AT_A_TIME: Duration = Duration::from_millis(8);
 /// No wish, no seek.
 const NONE: u64 = u64::MAX;
 
@@ -1697,6 +1699,8 @@ fn run_decode(
     // From opening a decoder to its first picture.
     let mut permit: Option<Permit> = None;
     let mut waits = false;
+    // It looked at the clock in the middle of its work.
+    let mut hurries = false;
     let mut clock = shared.clock();
     let mut anchor_clock = clock;
     let mut anchor_wall = Instant::now();
@@ -1707,6 +1711,9 @@ fn run_decode(
     // The last frame in front of `drop_until`: shown when the next one is
     // later than the position.
     let mut skipped: Option<Decoded> = None;
+    // A hasty decoder that gets nothing more, with the pictures it still has,
+    // dozens of them. The next one starts when they are in the queue.
+    let mut leaving: Option<VideoDecoder> = None;
     // A seek is done when there is something to show or hear.
     let mut seeking: Option<u64> = None;
     // When it began, and whether the decoder got something for it.
@@ -1776,6 +1783,7 @@ fn run_decode(
                     decoder_codec = None;
                 }
                 queue.clear();
+                leaving = None;
                 skipped = None;
                 reached = f64::NEG_INFINITY;
             }
@@ -1796,6 +1804,7 @@ fn run_decode(
         }
 
         let now = Instant::now();
+        hurries = false;
         let mut reach = f64::INFINITY;
         let was_locked = locked.is_some();
         let waiting = shared.locked(&tracks, clock);
@@ -1910,6 +1919,7 @@ fn run_decode(
             decoder = None;
             decoder_codec = None;
             queue.clear();
+            leaving = None;
             skipped = None;
             eos_sent = false;
             drained = false;
@@ -1942,7 +1952,8 @@ fn run_decode(
                         playing,
                         ended,
                         wanted: Permit::wanted(now),
-                        hasty: decoder.as_ref().is_some_and(VideoDecoder::is_hasty),
+                        hasty: leaving.is_some()
+                            || decoder.as_ref().is_some_and(VideoDecoder::is_hasty),
                         visible: shared.visible.load(Ordering::Acquire),
                         read: shared.surface.0.read_recently(READ_MS)
                             || shared.captured(|c| &c.video).is_some(),
@@ -1969,6 +1980,7 @@ fn run_decode(
                     decoder = None;
                     decoder_codec = None;
                     queue.clear();
+                    leaving = None;
                     skipped = None;
                     eos_sent = false;
                     drained = false;
@@ -2080,11 +2092,12 @@ fn run_decode(
                 decoder_codec = None;
             }
             waits = false;
-            if decoder.is_none() && permit.is_none() && track_codec.is_some() {
+            if decoder.is_none() && leaving.is_none() && permit.is_none() && track_codec.is_some() {
                 permit = Permit::take(now, pixels, shared.surface.shared().awaited());
                 waits = permit.is_none();
             }
             if decoder.is_none()
+                && leaving.is_none()
                 && permit.is_some()
                 && let Some(codec) = &track_codec
             {
@@ -2120,13 +2133,13 @@ fn run_decode(
                     .as_ref()
                     .zip(track_codec.as_ref())
                     .is_some_and(|(decoder, codec)| card.moves(&shared, decoder, codec));
-            queue.bridges = moves;
             // The hasty one takes more memory than playing needs.
-            let moves = moves
-                || !eos_sent
-                    && playing
-                    && drop_until == 0.0
-                    && decoder.as_ref().is_some_and(VideoDecoder::is_hasty);
+            let hurried = !eos_sent
+                && playing
+                && drop_until == 0.0
+                && decoder.as_ref().is_some_and(VideoDecoder::is_hasty);
+            queue.bridges = moves || leaving.is_some();
+            let moves = moves || hurried;
             passed_key &= moves;
             // Too few pictures to bridge the change: at the next keyframe,
             // then in any case.
@@ -2142,8 +2155,12 @@ fn run_decode(
                 // first.
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
-                    while let Ok(Some(frame)) = old.pull() {
-                        decoded(&shared, &mut queue, frame, stated.or(old.colour()), turn);
+                    if old.is_hasty() && playing {
+                        leaving = Some(old);
+                    } else {
+                        while let Ok(Some(frame)) = old.pull() {
+                            decoded(&shared, &mut queue, frame, stated.or(old.colour()), turn);
+                        }
                     }
                 }
                 decoder_codec = None;
@@ -2167,6 +2184,7 @@ fn run_decode(
                         decoder = None;
                         decoder_codec = None;
                         queue.clear();
+                        leaving = None;
                         skipped = None;
                         eos_sent = false;
                         drained = false;
@@ -2174,12 +2192,25 @@ fn run_decode(
                 }
             }
 
+            // (The pictures that wait already have their times.)
+            let has_time =
+                |queue: &FrameQueue| !playing || queue.is_empty() || now.elapsed() < AT_A_TIME;
+            if let Some(old) = &mut leaving {
+                while !queue.full() && has_time(&queue) {
+                    if let Ok(Some(frame)) = old.pull() {
+                        decoded(&shared, &mut queue, frame, stated.or(old.colour()), turn);
+                    } else {
+                        leaving = None;
+                        break;
+                    }
+                }
+            }
             // Drain decoder output into the frame queue.
             if let Some(decoder) = decoder.as_mut() {
                 decoder.show_at(shrink_wanted(&shared));
                 decoder.skip_to(drop_until);
                 reached = reached.max(drop_until);
-                while !queue.full() {
+                while !queue.full() && has_time(&queue) {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
                             decoded(
@@ -2211,7 +2242,7 @@ fn run_decode(
                 };
                 let mut fed = 0;
                 let keys = shared.keys();
-                while !queue.full() && fed < 16 && decoder.takes_more() {
+                while !queue.full() && has_time(&queue) && fed < 16 && decoder.takes_more() {
                     if shared.wish().is_some() && began.elapsed() >= FINISH {
                         break;
                     }
@@ -2270,7 +2301,7 @@ fn run_decode(
                         shared.fail(MediaErrorCode::Decode, error.to_string());
                         return;
                     }
-                    while !queue.full() {
+                    while !queue.full() && has_time(&queue) {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
                                 decoded(
@@ -2291,6 +2322,8 @@ fn run_decode(
                     }
                 }
             }
+
+            hurries = !queue.full() && !has_time(&queue);
 
             // End of stream, then drain the reorder buffer.
             if finished && !eos_sent && !waits {
@@ -2533,6 +2566,8 @@ fn run_decode(
             RESTING_WAIT
         } else if waits {
             TURN_WAIT
+        } else if hurries {
+            Duration::from_millis(1)
         } else if playing
             && shared.started.load(Ordering::Acquire)
             && queue.full()
