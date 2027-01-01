@@ -577,8 +577,8 @@ A failed allocation does one of these (`crates/memory` waits before one fails):
   text: "Array buffer allocation failed", "Invalid string length" (from 1 MB),
   "Invalid array length" (other requests from 64 MB).
 - Anything else is `out of memory`. After `JS_EndOnOutOfMemory(rt)` no `catch`
-  sees it, script stops, and `JS_TakeOutOfMemory(rt)` tells the embedder, who
-  ends the page, as V8 does.
+  sees it (not even if there was no memory for the error object), script stops,
+  and `JS_TakeOutOfMemory(rt)` tells the embedder, who ends the page, as V8 does.
 - The parser and `JS_NewContext()` cannot deal with it (`rt->no_fail`; upstream
   aborts). They are left by a jump (`js_escape_begin()`); what they had made
   is lost and unlinked from the collector's lists. Sources from 256 KB are

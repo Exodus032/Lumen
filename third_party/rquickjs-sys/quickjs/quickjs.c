@@ -15181,6 +15181,14 @@ bool JS_IsUncatchableError(JSValueConst val)
     return p->class_id == JS_CLASS_ERROR && p->is_uncatchable_error;
 }
 
+/* Lumen patch: whether script stops at the current exception. The one of a
+   script without memory ends it even if there was none for the error itself,
+   which then has nothing to be marked. */
+static bool js_cannot_be_caught(JSRuntime *rt)
+{
+    return rt->out_of_memory || JS_IsUncatchableError(rt->current_exception);
+}
+
 static void js_set_uncatchable_error(JSValueConst val, bool flag)
 {
     JSObject *p;
@@ -26134,7 +26142,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
-    if (!JS_IsUncatchableError(rt->current_exception)) {
+    if (!js_cannot_be_caught(rt)) {
         while (sp > stack_buf) {
             JSValue val = *--sp;
             JS_FreeValue(ctx, val);
@@ -26752,7 +26760,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
     func_ret = async_func_resume(ctx, &s->func_state);
     if (JS_IsException(func_ret)) {
     fail:
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception))) {
+        if (unlikely(js_cannot_be_caught(ctx->rt))) {
             is_success = false;
         } else {
             JSValue error = JS_GetException(ctx);
@@ -26761,7 +26769,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             JS_FreeValue(ctx, error);
         resolved:
             if (unlikely(JS_IsException(ret2))) {
-                if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+                if (js_cannot_be_caught(ctx->rt)) {
                     is_success = false;
                 } else {
                     abort(); /* BUG */
@@ -63002,7 +63010,7 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
     }
     is_reject = JS_IsException(res);
     if (is_reject) {
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+        if (unlikely(js_cannot_be_caught(ctx->rt)))
             return JS_EXCEPTION;
         res = JS_GetException(ctx);
     }
