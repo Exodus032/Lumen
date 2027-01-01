@@ -939,6 +939,15 @@ impl CoreStyle for ContainerStyle<'_> {
     fn is_replaced(&self) -> bool {
         self.style.is_replaced()
     }
+    fn fills_available(&self) -> bool {
+        self.style.fills_available()
+    }
+    fn ratio_of_content(&self) -> bool {
+        self.style.ratio_of_content()
+    }
+    fn automatic_minimum(&self) -> taffy::Size<Option<f32>> {
+        self.style.automatic_minimum()
+    }
     fn box_sizing(&self) -> taffy::BoxSizing {
         self.style.box_sizing()
     }

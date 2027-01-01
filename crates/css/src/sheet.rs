@@ -617,10 +617,17 @@ pub(crate) fn parse_declaration(
     {
         parse_partly_modelled(name, text, important, has_var, block, base)?;
     }
-    if has_var {
+    let expanded = if has_var {
         if text.is_empty() {
             return fail();
         }
+        None
+    } else {
+        let parse = || parse_value_text(prop, text, &ValueCtx { base });
+        let (expanded, relative) = crate::values::relative_numbers(parse);
+        Some(expanded?).filter(|_| relative.is_none())
+    };
+    let Some(expanded) = expanded else {
         let (shorthand, longhands) = match prop {
             PropName::Long(p) => (None, vec![p]),
             PropName::Short(s) => (Some(s), s.longhands().to_vec()),
@@ -639,8 +646,7 @@ pub(crate) fn parse_declaration(
             });
         }
         return Ok(());
-    }
-    let expanded = parse_value_text(prop, text, &ValueCtx { base })?;
+    };
     for (p, value) in expanded {
         block.decls.push(Decl {
             prop: p,

@@ -3256,7 +3256,7 @@ pub trait HtmlParser: Send + Sync {
 /// global history (a shared set of URL hashes); `fakes::NoVisitedLinks` for
 /// tests. Called from tab threads, so it must be cheap and non-blocking.
 pub trait VisitedLinks: Send + Sync {
-    /// Whether `url` (fragment ignored) was visited.
+    /// Whether `url` (with its fragment) was visited.
     fn is_visited(&self, url: &Url) -> bool;
 }
 

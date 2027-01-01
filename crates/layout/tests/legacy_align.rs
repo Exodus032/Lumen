@@ -185,6 +185,38 @@ fn legends_and_frames() {
     );
 }
 
+/// The legend of a fieldset that lays out its children as items is none of
+/// them (the colours to choose from in IKEA's lists).
+#[test]
+fn legends_are_no_items() {
+    let page = load(
+        "<!doctype html><style>body,fieldset{margin:0;line-height:20px}i{flex:none;width:40px;height:30px}\
+         fieldset{border:0;padding:5px;gap:10px;width:300px}legend{padding:0;flex-basis:100%}</style>\
+         <fieldset style='display:flex;flex-wrap:wrap'><legend id=l>abc</legend><i id=a></i><i id=b></i></fieldset>\
+         <fieldset style='display:grid;grid-template-columns:100px 100px'><legend id=m>abc</legend>\
+         <i id=c></i><i id=d></i></fieldset>",
+    );
+    for (legend, first, second, step) in [("l", "a", "b", 50.0), ("m", "c", "d", 110.0)] {
+        let (legend, first, second) = (page.rect(legend), page.rect(first), page.rect(second));
+        assert!(legend.width < 100.0, "as wide as its text");
+        assert_eq!((first.x, first.y), (legend.x, legend.max_y() + 5.0));
+        assert_eq!((second.x, second.y), (first.x + step, first.y));
+    }
+}
+
+/// An item over several rows makes those higher that no item of fewer rows
+/// has given a height (IKEA's gallery).
+#[test]
+fn rows_with_a_height_grow_last() {
+    let page = load(
+        "<!doctype html><style>div{display:grid;grid-template-columns:50px 50px}</style>\
+         <div><i id=a style='grid-area:1/1/3/2;height:100px'></i>\
+         <i id=b style='grid-area:1/2/4/3;height:200px'></i>\
+         <i id=c style='grid-area:3/1/6/2;height:30px'></i></div>",
+    );
+    assert_eq!(page.rect("c").y - page.rect("a").y, 100.0);
+}
+
 /// In quirks mode the browser's own margins are none at the edges of a cell
 /// (below only a paragraph's), and the height of a cell counts its padding.
 #[test]
@@ -216,7 +248,10 @@ fn quirky_percentage_heights() {
     assert_eq!(quirks.rect("a").height, room / 2.0);
     assert_eq!(quirks.rect("b").height, 100.0);
     assert_eq!(quirks.rect("c").height, 0.0);
-    assert_eq!(load("<body id=o style='margin: 10px'>").rect("o").height, room);
+    assert_eq!(
+        load("<body id=o style='margin: 10px'>").rect("o").height,
+        room
+    );
     let standard = load(&format!("<!DOCTYPE html>{body}"));
     assert_eq!(standard.rect("a").height, 0.0);
     assert_eq!(standard.rect("b").height, 0.0);
@@ -253,7 +288,11 @@ fn positioned_boxes_lay_out_their_contents_in_their_own_size() {
         "<!DOCTYPE html><div style='position: absolute; left: 0.25px; top: 56.75px; \
          width: 100.5px; height: 46.5px; padding: 0.5px'><p id=i style='margin: 0; height: 100%'>x</p></div>",
     );
-    let i = page.tree.fragments.iter().find(|f| f.node == Some(page.el("i")));
+    let i = page
+        .tree
+        .fragments
+        .iter()
+        .find(|f| f.node == Some(page.el("i")));
     let r = i.expect("a box").exact_rect();
     assert_eq!((r.x, r.y, r.width, r.height), (0.75, 57.25, 100.5, 46.5));
 }
@@ -270,7 +309,11 @@ fn text_fits_the_box_it_gave_its_width() {
              <div id=b style='line-height: 20px'><span style='display: inline-block'>or log in</span></div></div>",
             i as f32 * 0.0037
         ));
-        assert_eq!((page.rect("a").height, page.rect("b").height), (20.0, 20.0), "{i}");
+        assert_eq!(
+            (page.rect("a").height, page.rect("b").height),
+            (20.0, 20.0),
+            "{i}"
+        );
     }
 }
 
@@ -287,10 +330,17 @@ fn padded_pictures_keep_their_ratio_as_flex_items() {
         &[("a", 200, 80), ("b", 200, 80), ("c", 200, 80)],
     );
     let size = |id| {
-        let r = page.tree.first_fragment_for(page.el(id)).unwrap().exact_rect();
+        let r = page
+            .tree
+            .first_fragment_for(page.el(id))
+            .unwrap()
+            .exact_rect();
         (r.width.round(), r.height.round())
     };
-    assert_eq!([size("a"), size("b"), size("c")], [(156.0, 50.0), (156.0, 50.0), (84.0, 50.0)]);
+    assert_eq!(
+        [size("a"), size("b"), size("c")],
+        [(156.0, 50.0), (156.0, 50.0), (84.0, 50.0)]
+    );
 }
 
 /// An empty inline element between blocks has a place and no size (spiegel.de
@@ -318,6 +368,20 @@ fn empty_inline_boxes_between_blocks_have_a_place() {
     assert_eq!(at("f"), (8.0, 158.0, 0.0, 0.0));
 }
 
+/// An inline box that ends right after a `<br>` ends on the line of that
+/// (sizes from Chromium).
+#[test]
+fn inline_boxes_end_on_the_line_of_their_last_break() {
+    let page = load(
+        "<!DOCTYPE html><p><span id=a>abc</span></p>\
+         <p><span id=b style='padding-right: 10px'>abc<br></span>de<i id=c></i></p>\
+         <p><span id=d>de</span></p>",
+    );
+    let (a, b) = (page.rect("a"), page.rect("b"));
+    assert_eq!((b.width, b.height), (a.width + 10.0, a.height));
+    assert_eq!(page.rect("c").x, page.rect("d").max_x());
+}
+
 /// Form controls with a percentage width make room for their neighbours in a
 /// row, buttons do not (sizes from Chromium; Nike's search field covered the
 /// icon after it).
@@ -333,6 +397,36 @@ fn controls_of_percentage_width_shrink_in_a_row() {
     );
     let widths = ["a", "b", "c", "d", "e"].map(|id| page.rect(id).width);
     assert_eq!(widths, [40.0, 50.0, 40.0, 40.0, 100.0]);
+}
+
+/// A slider drawn by the page is as wide as Chromium's own while its parent
+/// is sized (Twitch's volume).
+#[test]
+fn styled_sliders_have_a_width_of_their_own() {
+    let page = load(
+        "<!DOCTYPE html><style>input { width: 100%; appearance: none } .f { display: flex }</style>\
+         <div class=f><div><input type=range id=a></div></div>\
+         <div class=f style='width: 110px'><div><input type=range id=b></div></div>\
+         <div class=f style='width: 60px'><input type=range id=c><b style='width: 40px; flex: none'></b></div>",
+    );
+    assert_eq!(
+        ["a", "b", "c"].map(|id| page.rect(id).width),
+        [129.0, 110.0, 20.0]
+    );
+}
+
+/// `line-clamp` counts the lines of a block alone in the box (IMDb's reviews
+/// were shown in full).
+#[test]
+fn line_clamp_counts_the_lines_of_its_only_block() {
+    let text = "word ".repeat(60);
+    let clamp = "display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; \
+                 overflow: hidden; width: 200px; line-height: 20px";
+    let page = load(&format!(
+        "<!DOCTYPE html><div id=a style='{clamp}'>{text}</div>\
+         <div id=b style='{clamp}'><div><div>{text}</div></div></div>"
+    ));
+    assert_eq!((page.rect("a").height, page.rect("b").height), (60.0, 60.0));
 }
 
 /// Form controls fill their grid areas (sizes from Chromium).

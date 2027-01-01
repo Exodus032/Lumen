@@ -154,7 +154,13 @@ pub(crate) struct Markup {
     pub sources: Vec<Arc<DecodedImage>>,
     /// The files its `<use>`s name that are not there (yet).
     pub wanted: Vec<Url>,
+    /// Copied elements, and what they are in, that have no style because
+    /// they are not displayed where they stand.
+    pub unstyled: Vec<NodeId>,
 }
+
+/// The styles of elements that are not displayed.
+pub(crate) type Undisplayed = HashMap<NodeId, Arc<ComputedStyle>>;
 
 /// The SVG files `<use>` elements name, by address: `None` while one is on
 /// its way or when it could not be had.
@@ -184,6 +190,7 @@ pub(crate) fn markup(
     color: Color,
     size: Option<(f32, f32)>,
     styles: &StyleMap,
+    undisplayed: &Undisplayed,
     images: &ImageMap,
     files: &SvgFiles,
     vars: &dyn Fn(NodeId, &str) -> Option<String>,
@@ -205,6 +212,7 @@ pub(crate) fn markup(
         .collect();
     let missing = Cell::new(false);
     let sources = RefCell::new(Vec::new());
+    let unstyled = RefCell::new(Vec::new());
     let elsewhere = RefCell::new(Vec::new());
     let w = Writer {
         doc,
@@ -213,6 +221,8 @@ pub(crate) fn markup(
         elsewhere: &elsewhere,
         prefixes: &prefixes,
         styles,
+        undisplayed,
+        unstyled: &unstyled,
         images,
         vars,
         missing: &missing,
@@ -269,6 +279,7 @@ pub(crate) fn markup(
         external_refs,
         sources: sources.into_inner(),
         wanted,
+        unstyled: unstyled.into_inner(),
     }
 }
 
@@ -345,6 +356,8 @@ struct Writer<'a> {
     elsewhere: &'a RefCell<Vec<FileUse>>,
     prefixes: &'a HashSet<&'a str>,
     styles: &'a StyleMap,
+    undisplayed: &'a Undisplayed,
+    unstyled: &'a RefCell<Vec<NodeId>>,
     /// What its `<image>` elements loaded.
     images: &'a ImageMap,
     vars: &'a dyn Fn(NodeId, &str) -> Option<String>,
@@ -381,11 +394,21 @@ fn write_subtree(
         elsewhere,
         prefixes,
         styles,
+        undisplayed,
+        unstyled,
         images,
         vars,
         missing,
         sources,
     } = *w;
+    // (Icons are often kept where nothing shows them: spiegel.de.)
+    let style_of = |id: NodeId| {
+        let style = styles.get(id).or_else(|| undisplayed.get(&id));
+        if style.is_none() && user.is_some() && file.is_empty() && doc.element(id).is_some() {
+            unstyled.borrow_mut().push(id);
+        }
+        style
+    };
     let root_color = root.map(|r| r.color);
     let numbers = root.map(|r| r.numbers);
     // Used size for a root without a `viewBox` (its user units are CSS px).
@@ -427,7 +450,7 @@ fn write_subtree(
         };
         match &doc.node(id).data {
             NodeData::Element(el) => {
-                let style = styles.get(id);
+                let style = style_of(id);
                 if !writable(el)
                     || (renders(&el.name) && style.is_some_and(|s| s.display == Display::None))
                 {
@@ -636,8 +659,7 @@ fn write_subtree(
                     write_attr(out, "width", &format!("{width}"));
                     write_attr(out, "height", &format!("{height}"));
                 }
-                if is_root && let Some(color) = root_color
-                {
+                if is_root && let Some(color) = root_color {
                     let alpha = f32::from(color.a) / 255.0;
                     let value = format!("rgba({},{},{},{alpha})", color.r, color.g, color.b);
                     write_attr(out, "color", &value);
@@ -649,7 +671,7 @@ fn write_subtree(
                 let parent = doc.node(id).parent().filter(|_| !is_root);
                 let computed = style
                     .map(|s| {
-                        let inherited = parent.and_then(|p| styles.get(p));
+                        let inherited = parent.and_then(style_of);
                         presentation(el, s, inherited.map(|p| &**p), is_root)
                     })
                     .unwrap_or_default();
@@ -687,9 +709,7 @@ fn write_subtree(
                         refer(id, target);
                     });
                 }
-                let own_style = own_style
-                    .as_deref()
-                    .map(|own| urls_of_file(own, file));
+                let own_style = own_style.as_deref().map(|own| urls_of_file(own, file));
                 // Declarations with variables, as they are where it is used.
                 if user.is_some()
                     && let Some(own) = own_style.as_deref().filter(|own| own.contains("var("))
@@ -935,12 +955,12 @@ fn presentation(
     );
     let unpainted = shape
         && !matches!(
-        s.pointer_events,
-        PointerEvents::Auto
-            | PointerEvents::None
-            | PointerEvents::VisiblePainted
-            | PointerEvents::Painted
-    );
+            s.pointer_events,
+            PointerEvents::Auto
+                | PointerEvents::None
+                | PointerEvents::VisiblePainted
+                | PointerEvents::Painted
+        );
     if unpainted && s.fill == SvgPaint::None && s.stroke == SvgPaint::None {
         put("fill", &"#000");
         put("fill-opacity", &"0");
@@ -1374,6 +1394,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1406,8 +1427,79 @@ mod tests {
         }
         let vars = |node: NodeId, _: &str| (node == icon).then(|| "blue".to_owned());
         let (images, files) = (ImageMap::default(), SvgFiles::new());
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &images, &files, &vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &Undisplayed::new(),
+            &images,
+            &files,
+            &vars,
+        );
         assert!(m.text.contains("fill:blue\""), "{}", m.text);
+    }
+
+    /// An icon kept where nothing is displayed is asked for its styles, and has
+    /// the colour of the place that shows it (spiegel.de).
+    #[test]
+    fn icons_kept_in_undisplayed_boxes_have_their_styles() {
+        let mut doc = Document::new(Url::parse("https://a.test/").unwrap());
+        let root = doc.root();
+        let hidden = el(&mut doc, "div", Namespace::Html, vec![]);
+        let path = vec![Attribute::new("id", "i")];
+        let path = el(&mut doc, "path", Namespace::Svg, path);
+        let svg = el(&mut doc, "svg", Namespace::Svg, vec![]);
+        let href = vec![Attribute::new("href", "#i")];
+        let icon = el(&mut doc, "use", Namespace::Svg, href);
+        doc.append_child(root, hidden);
+        doc.append_child(hidden, path);
+        doc.append_child(root, svg);
+        doc.append_child(svg, icon);
+        let mut styles = StyleMap::new(doc.len());
+        for node in [svg, icon] {
+            styles.set(node, Arc::default());
+        }
+        let (images, files) = (ImageMap::default(), SvgFiles::new());
+        let mut undisplayed = Undisplayed::new();
+        let red = Color::rgb(255, 0, 0);
+        let first = markup(
+            &doc,
+            svg,
+            red,
+            None,
+            &styles,
+            &undisplayed,
+            &images,
+            &files,
+            &no_vars,
+        );
+        assert_eq!(first.unstyled, [path, hidden]);
+        let gray = ComputedStyle {
+            color: Color::rgb(9, 9, 9),
+            ..Default::default()
+        };
+        undisplayed.insert(hidden, Arc::new(gray.clone()));
+        let stroke = SvgPaint::CurrentColor;
+        undisplayed.insert(path, Arc::new(ComputedStyle { stroke, ..gray }));
+        let m = markup(
+            &doc,
+            svg,
+            red,
+            None,
+            &styles,
+            &undisplayed,
+            &images,
+            &files,
+            &no_vars,
+        );
+        assert!(m.unstyled.is_empty());
+        assert!(
+            m.text.contains("style=\"stroke:currentColor\""),
+            "{}",
+            m.text
+        );
     }
 
     /// `<use href="icons.svg#id">` (ChatGPT, GitLab): the file is asked for,
@@ -1445,7 +1537,17 @@ mod tests {
         let styles = StyleMap::new(doc.len());
         let write = |files: &SvgFiles| {
             let images = ImageMap::default();
-            markup(&doc, svg, Color::BLACK, None, &styles, &images, files, &no_vars)
+            markup(
+                &doc,
+                svg,
+                Color::BLACK,
+                None,
+                &styles,
+                &Undisplayed::new(),
+                &images,
+                files,
+                &no_vars,
+            )
         };
         let m = write(&SvgFiles::new());
         assert_eq!(m.wanted, std::slice::from_ref(&url));
@@ -1608,6 +1710,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1644,6 +1747,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1688,6 +1792,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1761,6 +1866,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1849,7 +1955,10 @@ mod tests {
     /// `color="currentColor"`, which is the color around the SVG.
     #[test]
     fn own_color_gives_way_to_the_computed_color() {
-        for (name, value) in [("style", "color: var(--wordmark)"), ("color", "currentColor")] {
+        for (name, value) in [
+            ("style", "color: var(--wordmark)"),
+            ("color", "currentColor"),
+        ] {
             root_color(name, value);
         }
     }
@@ -1879,6 +1988,7 @@ mod tests {
             Color::rgb(255, 255, 255),
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1918,6 +2028,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,
@@ -1958,6 +2069,7 @@ mod tests {
             Color::BLACK,
             None,
             &styles,
+            &Undisplayed::new(),
             &ImageMap::default(),
             &SvgFiles::new(),
             &no_vars,

@@ -1464,14 +1464,19 @@ impl<'a> Emitter<'a> {
         let parent = line.stack.last().map_or(line.ifc, |o| o.frag);
         let shift = bx.shift + line.res.delta(ic, line.line, Some(b));
         let (dx, dy) = line.res.rel(Some(b));
-        let top = line.baseline - shift - bx.font.ascent;
+        let (top, height) = if line.res.lines[line.line].phantom {
+            (line.baseline, 0.0)
+        } else {
+            let top = line.baseline - shift - bx.font.ascent;
+            (top, bx.font.ascent + bx.font.descent)
+        };
         let pt = s.padding.top.resolve(line.basis);
         let pb = s.padding.bottom.resolve(line.basis);
         let rect = Rect::new(
             x + dx,
             top - pt - s.border_width.top + dy,
             0.0,
-            bx.font.ascent + bx.font.descent + pt + pb + s.border_width.top + s.border_width.bottom,
+            height + pt + pb + s.border_width.top + s.border_width.bottom,
         );
         let frag = self.push_inline(
             parent,

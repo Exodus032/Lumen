@@ -115,15 +115,9 @@ pub trait CoreStyle {
         false
     }
     /// Lumen patch: see [`Style::ratio_of_content`].
-    #[inline(always)]
-    fn ratio_of_content(&self) -> bool {
-        false
-    }
+    fn ratio_of_content(&self) -> bool;
     /// Lumen patch: see [`Style::automatic_minimum`].
-    #[inline(always)]
-    fn automatic_minimum(&self) -> Size<Option<f32>> {
-        Size::NONE
-    }
+    fn automatic_minimum(&self) -> Size<Option<f32>>;
     /// Which box do size styles apply to
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -1134,6 +1128,14 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn fills_available(&self) -> bool {
         (*self).fills_available()
+    }
+    #[inline(always)]
+    fn ratio_of_content(&self) -> bool {
+        (*self).ratio_of_content()
+    }
+    #[inline(always)]
+    fn automatic_minimum(&self) -> Size<Option<f32>> {
+        (*self).automatic_minimum()
     }
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {

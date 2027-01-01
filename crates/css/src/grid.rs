@@ -427,9 +427,54 @@ pub(crate) fn grid_line(input: &mut Parser<'_>) -> PResult<GridLineSpec> {
 pub(crate) struct GridNames {
     pub rows: Vec<(Arc<str>, i16)>,
     pub cols: Vec<(Arc<str>, i16)>,
+    /// A subgrid whose place in the parent, and so which of its lines it has,
+    /// only the layout finds: other names say nothing.
+    pub open_rows: bool,
+    pub open_cols: bool,
 }
 
 impl GridNames {
+    /// Add the lines a subgrid at `place` has of its parent's: `parent` and
+    /// the number of tracks it states.
+    pub fn inherit(
+        own: Option<GridNames>,
+        parent: Option<&GridNames>,
+        place: (GridLine, GridLine),
+        tracks: usize,
+        row: bool,
+    ) -> Option<GridNames> {
+        let count = tracks as i16 + 1;
+        let line = |l: i16| if l < 0 { count + 1 + l } else { l };
+        let span = match place {
+            (GridLine::Line(a), GridLine::Line(b)) => {
+                let (a, b) = (line(a), line(b));
+                Some((a.min(b), a.max(b)))
+            }
+            (GridLine::Line(a), GridLine::Span(n)) => Some((line(a), line(a) + n as i16)),
+            (GridLine::Span(n), GridLine::Line(b)) => Some((line(b) - n as i16, line(b))),
+            (GridLine::Line(a), GridLine::Auto) => Some((line(a), line(a) + 1)),
+            (GridLine::Auto, GridLine::Line(b)) => Some((line(b) - 1, line(b))),
+            _ => None,
+        };
+        let mut names = own.unwrap_or_default();
+        match span {
+            Some((first, last)) => {
+                let of = parent.map_or(&[][..], |g| if row { &g.rows } else { &g.cols });
+                let of = of.iter().filter(|(_, l)| (first..=last).contains(l));
+                let list = if row {
+                    &mut names.rows
+                } else {
+                    &mut names.cols
+                };
+                list.extend(of.map(|(name, l)| (name.clone(), l - first + 1)));
+                list.sort_by_key(|(_, l)| *l);
+            }
+            None if row => names.open_rows = true,
+            None => names.open_cols = true,
+        }
+        (names != GridNames::default()).then_some(names)
+    }
+
     pub fn build(
         rows: Option<&TrackList>,
         cols: Option<&TrackList>,
@@ -482,8 +527,12 @@ impl GridNames {
             };
             // (All implicit lines have the name; they count on.)
             let known = (lines.len().min(i16::MAX as usize) as i16) * nth.signum();
-            idx.and_then(|i| lines.get(i))
-                .map_or(GridLine::Implicit(nth - known), |&l| GridLine::Line(l))
+            let open = names.is_some_and(|g| if row { g.open_rows } else { g.open_cols });
+            match idx.and_then(|i| lines.get(i)) {
+                Some(&l) => GridLine::Line(l),
+                None if open => GridLine::Auto,
+                None => GridLine::Implicit(nth - known),
+            }
         };
         match spec {
             GridLineSpec::Auto => GridLine::Auto,
@@ -493,7 +542,7 @@ impl GridNames {
             GridLineSpec::Named { name, nth: None } => {
                 let suffix = if start { "-start" } else { "-end" };
                 match named(&format!("{name}{suffix}"), 1) {
-                    GridLine::Implicit(_) => named(name, 1),
+                    GridLine::Implicit(_) | GridLine::Auto => named(name, 1),
                     found => found,
                 }
             }

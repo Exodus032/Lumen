@@ -38,7 +38,7 @@ use lumen_common::text::{FontDescriptor, FontMetrics, ShapedText, TextSystem};
 use taffy::NodeId;
 
 use crate::anchor::Named;
-use crate::control::{self, AvgCharCache};
+use crate::control::{self, AvgCharCache, ControlKind};
 use crate::convert::{self, Conv, Inner, Role};
 use crate::fallback::{self, Fallback};
 use crate::generated::{Generated, marker_text};
@@ -1008,6 +1008,8 @@ impl<'a> Builder<'a> {
                 ts.flex_grow = 1.0;
                 ts.flex_basis = taffy::Dimension::length(0.0);
                 ts.min_size.width = taffy::LengthPercentageAuto::length(0.0);
+                // What a slider of a percentage width asks its parent for.
+                ts.size.width = taffy::Dimension::length(control::RANGE_SIZE.0);
                 // (Margins of the thumb stay inside.)
                 ts.contain = taffy::Contain::LAYOUT;
             }
@@ -1023,6 +1025,7 @@ impl<'a> Builder<'a> {
         ts.flex_direction = taffy::FlexDirection::Row;
         ts.flex_wrap = taffy::FlexWrap::NoWrap;
         ts.align_items = taffy::AlignItems::CENTER;
+        ts.automatic_minimum = ControlKind::Range.automatic_minimum(style);
         if style.width.is_auto() {
             let sides = match style.box_sizing {
                 BoxSizing::ContentBox => 0.0,
@@ -1720,14 +1723,16 @@ impl<'a> Builder<'a> {
             self.tree.node_mut(node).center_content = true;
         }
 
-        if e.is("fieldset") && e.namespace == Namespace::Html && inner == Inner::Flow {
-            self.legend = self.doc.flat_children(id).find(|&c| {
+        let mut legend = None;
+        if e.is("fieldset") && e.namespace == Namespace::Html && inner != Inner::Table {
+            legend = self.doc.flat_children(id).find(|&c| {
                 self.doc.element(c).is_some_and(|e| e.is("legend"))
                     && self
                         .style(c)
                         .is_some_and(|s| s.display != Display::None && !is_out_of_flow(&s))
             });
-            if self.legend.is_some() {
+            self.legend = legend;
+            if legend.is_some() {
                 // The legend takes the place of the upper border.
                 let n = self.tree.node_mut(node);
                 n.taffy.border.top = taffy::LengthPercentage::length(0.0);
@@ -1785,6 +1790,10 @@ impl<'a> Builder<'a> {
                     // (Its content decides how its parent sees it.)
                     n.flags |= flags::STUCK;
                 }
+                let lines = convert::line_clamp(style);
+                if lines > 0 {
+                    self.clamp_only_block(node, lines);
+                }
                 let trim = style.text_box_trim;
                 if trim != TextBoxTrim::None {
                     self.trim_text_box(node, trim.start(), trim.end());
@@ -1801,17 +1810,81 @@ impl<'a> Builder<'a> {
             Inner::Flex | Inner::Grid | Inner::Table => {
                 self.first_line = None;
                 self.first_letter = None;
-                let children = self.build_item_children(id, style);
-                let n = self.tree.node_mut(node);
-                n.kind = if inner == Inner::Grid {
+                let mut children = self.build_item_children(id, style);
+                let kind = if inner == Inner::Grid {
                     BoxKind::Grid
                 } else {
                     BoxKind::Flex
                 };
-                n.children = children;
+                let at = legend.and_then(|legend| {
+                    let is = |&c: &NodeId| self.tree.node(c).dom == Some(legend);
+                    children.iter().position(is)
+                });
+                let n = self.tree.node_mut(node);
+                if let Some(at) = at {
+                    // The legend is no item: those are in a box below it.
+                    let legend = children.remove(at);
+                    let items = taffy::Style {
+                        size: taffy::Size::auto(),
+                        min_size: taffy::Size::auto(),
+                        max_size: taffy::Size::auto(),
+                        aspect_ratio: None,
+                        margin: taffy::Rect::zero(),
+                        padding: taffy::Rect::zero(),
+                        border: taffy::Rect::zero(),
+                        position: taffy::Position::Relative,
+                        inset: taffy::Rect::auto(),
+                        float: taffy::Float::None,
+                        overflow: Default::default(),
+                        ..(*n.taffy).clone()
+                    };
+                    n.taffy.display = taffy::Display::Block;
+                    let below = anon_style(style, style.display);
+                    let below = self.tree.push(BoxNode::new(kind, None, below, items));
+                    self.tree.node_mut(below).children = children;
+                    self.tree.node_mut(node).children = vec![legend, below];
+                } else {
+                    n.kind = kind;
+                    n.children = children;
+                }
             }
         }
         node
+    }
+
+    /// The lines `line-clamp` counts in `node` are those of its only block
+    /// too, and of the only one in that (IMDb's reviews).
+    fn clamp_only_block(&mut self, node: NodeId, lines: u16) {
+        let mut at = node;
+        loop {
+            let n = self.tree.node(at);
+            let mut blocks = n
+                .children
+                .iter()
+                .filter(|c| !is_out_of_flow(&self.tree.node(**c).style));
+            let (Some(&only), None) = (blocks.next(), blocks.next()) else {
+                return;
+            };
+            let text = self.text;
+            let inner = self.tree.node_mut(only);
+            match &mut inner.kind {
+                BoxKind::Inline(ic) => {
+                    if ic.line_clamp == 0 {
+                        let font = FontDescriptor::from_style(&inner.style);
+                        ic.line_clamp = lines;
+                        ic.ellipsis = Some(text.shape("…", &font));
+                    }
+                    return;
+                }
+                BoxKind::Block => at = only,
+                BoxKind::Kept(k) => {
+                    let el = k.el;
+                    self.tree.faults.push(el);
+                    return;
+                }
+                _ => return,
+            }
+        }
     }
 
     /// Trim the first (`start`) and last (`end`) formatted line in block

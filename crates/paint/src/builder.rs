@@ -1266,9 +1266,7 @@ impl<'a> Builder<'a> {
         let thumb_shown = |o: Overflow, scroll: f32, client: f32| {
             matches!(o, Overflow::Auto | Overflow::Scroll) && scroll.round() > client.round()
         };
-        if thumb_shown(f.style.overflow_y, scroll.height, client.height)
-            && pad.height >= gutter_h
-        {
+        if thumb_shown(f.style.overflow_y, scroll.height, client.height) && pad.height >= gutter_h {
             let track_len = (pad.height - gutter_h).max(0.0);
             // At least 20 px, but never longer than a shorter track
             // (SoundCloud's 15 px scrollers panicked in `clamp`).
@@ -1597,9 +1595,25 @@ impl<'a> Builder<'a> {
                 && style.border_collapse == lumen_common::style::BorderCollapse::Collapse
             {
                 // A collapsed border lies on the edge: both cells draw all
-                // of it, at the same place.
-                rect = rect.inflate(&widths);
-                widths = widths.map(|w| w * 2.0);
+                // of it, at the same place. (Each has half of it: what whole
+                // pixels made of that counts neither for its width nor for
+                // its place.)
+                let [x0, y0, x1, y1] = f.sub.map(|part| f32::from(part) / 64.0);
+                rect = Rect::new(
+                    rect.x + x0,
+                    rect.y + y0,
+                    rect.width + x1 - x0,
+                    rect.height + y1 - y0,
+                )
+                .inflate(&style.border_width);
+                let half = style.border_width;
+                let whole = |shown: f32, half: f32| if shown > 0.0 { half * 2.0 } else { 0.0 };
+                widths = EdgeSizes::new(
+                    whole(widths.top, half.top),
+                    whole(widths.right, half.right),
+                    whole(widths.bottom, half.bottom),
+                    whole(widths.left, half.left),
+                );
             }
             match &shaped {
                 Some(b) => {

@@ -1017,8 +1017,37 @@ fn overflow_clip_of_one_axis_leaves_the_other_open() {
         _ => None,
     });
     let (clip, radii) = clip.expect("a clip");
-    assert_eq!((clip.x, clip.max_x(), radii), (10.0, 60.0, CornerRadii::default()));
+    assert_eq!(
+        (clip.x, clip.max_x(), radii),
+        (10.0, 60.0, CornerRadii::default())
+    );
     assert!(clip.y <= 0.0 && clip.max_y() >= 1e6, "{clip:?}");
+}
+
+/// Cells with collapsed borders have half of each, made whole pixels by the
+/// layout: what is drawn is as wide as the border and lies on the edge (lines
+/// of 1 px were 2 px wide in every table).
+#[test]
+fn collapsed_borders_are_as_wide_as_stated() {
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let cell = ComputedStyle {
+        display: Display::TableCell,
+        border_collapse: lumen_common::style::BorderCollapse::Collapse,
+        border_width: Edges::all(0.5),
+        border_style: Edges::all(BorderStyle::Solid),
+        ..ComputedStyle::default()
+    };
+    // (From 20.5 to 40.5 px.)
+    let cell = tb.block(Some(html), cell, r(21.0, 21.0, 20.0, 20.0));
+    tb.tree.fragments[cell.index()].border = Edges::all(1.0);
+    tb.tree.fragments[cell.index()].sub = [-32; 4];
+    let list = tb.build();
+    let border = list.items.iter().find_map(|i| match i {
+        DisplayItem::Border { rect, widths, .. } => Some((*rect, *widths)),
+        _ => None,
+    });
+    assert_eq!(border, Some((r(20.0, 20.0, 21.0, 21.0), Edges::all(1.0))));
 }
 
 #[test]

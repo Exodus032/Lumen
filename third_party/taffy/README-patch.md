@@ -102,3 +102,6 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
 - `Style::automatic_minimum`, `src/compute/flexbox.rs`: a form control with a
   percentage width shrinks in a row like in Chromium (Nike's search field with
   `width: 100%` covered the icon behind it).
+- `src/compute/grid/track_sizing.rs`: an infinite growth limit becomes the base
+  size also when an item over several tracks needs no more than they have
+  (IKEA's gallery).
