@@ -35,7 +35,7 @@ fn uses_of_free_blocks_are_found() {
             "write" => p.add(100).write(1),
             _ => dealloc(p, layout),
         }
-        alloc(layout);
+        let _ = alloc(layout);
     }
 }
 

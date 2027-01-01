@@ -34,7 +34,7 @@ fn run(seed: u32, slow: bool, steps: u32) -> Vec<String> {
     f.run(&format!(
         "document.documentElement.setAttribute('data-said', \
          randomWrites({seed}, {steps}, {{ slow: {slow}, custom: {} }}).join('\\x01'));",
-        seed % 3 == 0
+        seed.is_multiple_of(3)
     ));
     let errors = f.errors();
     assert!(errors.is_empty(), "seed {seed}, slow {slow}: {errors:?}");
