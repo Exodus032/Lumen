@@ -1127,6 +1127,9 @@ impl Engine {
                     if let Some(t) = st.motion_plan.deadline() {
                         next.at(t);
                     }
+                    if let Some(t) = st.unseen_until {
+                        next.at(t.max(frame_at));
+                    }
                 }
                 // (Out of view nothing is painted, whatever changes.)
                 let paints = self.renders() && (self.frame_dirty || st.needs_update());
@@ -1706,6 +1709,7 @@ impl Engine {
         // translates.
         if let Content::Page(page) = &self.content {
             let mut st = page.state.borrow_mut();
+            st.paint_dirty |= st.unseen_until.is_some();
             if st.layout.has_sticky()
                 || !st.layout.anchored.is_empty()
                 || st.scroll_driven
@@ -2545,6 +2549,7 @@ impl Engine {
             return;
         }
         st.plan_motion();
+        st.paint_dirty |= st.unseen_until.is_some_and(|t| t <= Instant::now());
         let paints = self.frame_dirty || st.needs_update();
         drop(st);
         let observes = self.visible
@@ -2674,6 +2679,7 @@ impl Engine {
         self.last_list_len = list.items.len();
         let size = st.layout.document_size;
         st.paint_dirty = false;
+        st.unseen_until = None;
         let (scroll, viewport) = (self.scroll, self.viewport);
         let vitals = {
             let st = &mut *st;

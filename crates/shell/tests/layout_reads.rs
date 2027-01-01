@@ -116,8 +116,9 @@ fn run(seed: u32, steps: u32) {
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
+    // (All of the page is in view: what nobody sees is painted later.)
     tx.send(EngineCommand::Resize {
-        viewport: Size::new(800.0, 600.0),
+        viewport: Size::new(800.0, 6000.0),
         scale: 1.0,
     })
     .unwrap();

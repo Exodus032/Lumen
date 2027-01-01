@@ -45,6 +45,8 @@ pub struct Gradient {
     points_to_unit: Transform,
     pub(crate) colors_are_opaque: bool,
     has_uniform_stops: bool,
+    /// Lumen patch: the colors of the stops are, and so what lies between.
+    pub(crate) premultiplied: bool,
 }
 
 impl Gradient {
@@ -100,6 +102,7 @@ impl Gradient {
             points_to_unit,
             colors_are_opaque,
             has_uniform_stops,
+            premultiplied: false,
         }
     }
 
@@ -249,7 +252,7 @@ impl Gradient {
             p.ctx.gradient = ctx;
         }
 
-        if !self.colors_are_opaque {
+        if !self.colors_are_opaque && !self.premultiplied {
             p.push(pipeline::Stage::Premultiply);
         }
 

@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::layout::FragmentKind;
-use lumen_common::style::{Display, MotionTarget, TransformReach, Visibility};
+use lumen_common::style::{
+    Display, MotionTarget, StyleChange, StyleDamage, TransformReach, Visibility,
+};
 
 use crate::engine::FRAME_INTERVAL;
 use crate::state::DocState;
@@ -35,6 +37,13 @@ const PER_SINGLE: usize = 16;
 /// How far outside the viewport an animation still runs, so that one
 /// scrolled into view shows no stale frame.
 const NEARBY: f32 = 200.0;
+/// How long a change that only shows outside of that may wait to be painted
+/// with others.
+pub(crate) const UNSEEN: Duration = Duration::from_millis(500);
+/// Changes of more elements, or with more fragments in them, are painted at
+/// once rather than looked for.
+const MAX_UNSEEN: usize = 16;
+const MAX_UNSEEN_FRAGMENTS: usize = 1000;
 /// How often animations that others move are looked at again.
 const REPLAN: Duration = Duration::from_millis(100);
 
@@ -325,6 +334,43 @@ impl DocState {
             && own
                 .iter()
                 .any(|&i| self.subtree_shows(i, t.transform.as_ref(), parents))
+    }
+
+    /// Whether nothing that `changes` paint differently, without moving any
+    /// boxes, lies near the viewport. (Says no where that takes long to find
+    /// out.)
+    pub(crate) fn changes_unseen(&self, changes: &[StyleChange]) -> bool {
+        let changed = |c: &&StyleChange| c.damage != StyleDamage::None;
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for c in changes.iter().filter(changed) {
+            if c.damage == StyleDamage::Relayout {
+                return false;
+            }
+            if !nodes.contains(&c.node) {
+                if nodes.len() == MAX_UNSEEN {
+                    return false;
+                }
+                nodes.push(c.node);
+            }
+        }
+        if nodes.is_empty() || self.transition.is_some() {
+            return false;
+        }
+        let mut found = vec![false; nodes.len()];
+        let mut work = MAX_UNSEEN_FRAGMENTS;
+        for (i, f) in self.layout.fragments.iter().enumerate() {
+            let Some(k) = f.node.and_then(|n| nodes.iter().position(|&of| of == n)) else {
+                continue;
+            };
+            found[k] = true;
+            let inside = self.layout.subtree_end(i) - i;
+            if inside > work || self.subtree_shows(i, None, &[]) {
+                return false;
+            }
+            work -= inside;
+        }
+        // (Without a box it may be drawn by something else.)
+        found.iter().all(|&f| f)
     }
 
     /// The inline `<svg>` images `node`'s style is drawn in; `None` when it
