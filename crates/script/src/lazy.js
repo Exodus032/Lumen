@@ -5920,17 +5920,18 @@ for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList
 function setVolume(el, volume, muted) {
   const s = stateOf(el);
   if (volume === s.volume && muted === isMuted(el)) return;
-  const quiet = isSilent(el);
+  const quiet = isSilent(el), unmutes = isMuted(el);
   s.volume = volume;
   s.muted = muted;
   if (s.player) M.volume(s.player, volume, muted);
   keep(el, s);
   setTimeout(() => fire(el, 'volumechange'), 0);
   // What could start only because it was silent stops when it gets a voice,
-  // unless the user has done something here.
-  if (!quiet || isSilent(el) || s.paused) return;
+  // unless the user has done something here. (At volume 0 it has none.)
+  const loud = quiet && !isSilent(el);
+  if (s.paused || !loud && !(unmutes && !muted)) return;
   decide(el);
-  if (!M.activated()) pause(el);
+  if (loud && !M.activated()) pause(el);
 }
 const playable = rate => rate === 0 || rate >= 0.0625 && rate <= 16;
 // What `M.state` counts, of the current player.

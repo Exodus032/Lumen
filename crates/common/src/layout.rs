@@ -1215,10 +1215,7 @@ impl LayoutTree {
             }
             let clips_children =
                 af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
-            if clips_children
-                && route.clips(&af.style)
-                && !touches_contents(af, ancestor_point)
-            {
+            if clips_children && route.clips(&af.style) && !touches_contents(af, ancestor_point) {
                 return None;
             }
             route = route.above(&af.style);

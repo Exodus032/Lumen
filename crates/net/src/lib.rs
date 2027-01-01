@@ -62,8 +62,8 @@ mod h2;
 #[cfg(test)]
 mod h2_loopback;
 mod h3;
-mod hpack;
 mod hints;
+mod hpack;
 mod hsts;
 mod huffman;
 mod local;
@@ -1407,10 +1407,16 @@ impl<R: Read> ZstdReader<R> {
     fn open(&mut self) -> std::io::Result<bool> {
         use ruzstd::frame::ReadFrameHeaderError::SkipFrame;
         use ruzstd::frame_decoder::FrameDecoderError::ReadFrameHeaderError;
-        let Some(first) = self.source.by_ref().bytes().next().transpose()? else {
-            return Ok(false);
-        };
-        match self.decoder.init((&[first][..]).chain(&mut self.source)) {
+        let mut first = [0];
+        loop {
+            match self.source.read(&mut first) {
+                Ok(0) => return Ok(false),
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match self.decoder.init((&first[..]).chain(&mut self.source)) {
             Ok(()) => self.inside = true,
             Err(ReadFrameHeaderError(SkipFrame { length, .. })) => {
                 let length = u64::from(length);

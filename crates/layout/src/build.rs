@@ -782,9 +782,7 @@ impl<'a> Builder<'a> {
                 return Some(Replaced {
                     image,
                     // (The 300×150 have no ratio.)
-                    ratio: natural
-                        .is_none()
-                        .then(|| stated_ratio(e).unwrap_or(0.0)),
+                    ratio: natural.is_none().then(|| stated_ratio(e).unwrap_or(0.0)),
                     natural: natural.or(Some((300.0, 150.0))),
                     video: video
                         .or_else(|| e.has_attr("controls").then(lumen_common::media::no_source)),

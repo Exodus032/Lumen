@@ -1161,11 +1161,14 @@ fn revert_layer_rolls_back_one_layer() {
         ("x i", "", "grid", 0.1),
     ];
     let doc = page(|b| {
-        cases.iter().enumerate().fold(b, |b, (i, (class, inline, ..))| {
-            let id = format!("e{i}");
-            b.open("div", &[("id", &id), ("class", class), ("style", inline)])
-                .close()
-        })
+        cases
+            .iter()
+            .enumerate()
+            .fold(b, |b, (i, (class, inline, ..))| {
+                let id = format!("e{i}");
+                b.open("div", &[("id", &id), ("class", class), ("style", inline)])
+                    .close()
+            })
     });
     let s = style(
         doc,
