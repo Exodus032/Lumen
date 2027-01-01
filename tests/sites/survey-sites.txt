@@ -234,3 +234,6 @@ tailwind https://tailwindcss.com/
 threejs https://threejs.org/examples/webgl_animation_keyframes.html
 shadertoy https://www.shadertoy.com/view/Ms2SD1
 webgl-aquarium https://webglsamples.org/aquarium/aquarium.html
+youtube https://www.youtube.com/
+yt-watch https://www.youtube.com/watch?v=aqz-KE-bpKQ
+yt-short https://www.youtube.com/watch?v=jNQXAC9IVRw
