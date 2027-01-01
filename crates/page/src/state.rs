@@ -2723,7 +2723,9 @@ impl DocState {
             },
             None => {
                 let source = self.doc.text_content(node);
-                if !scripts::inline_allowed(&self.doc, node, &source, by) {
+                if !scripts::inline_allowed(&self.doc, node, &source, by)
+                    || self.hiding.drops(&source)
+                {
                     return;
                 }
                 self.tasks.push_back(Task::Script(ReadyScript {

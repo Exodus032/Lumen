@@ -29,6 +29,16 @@ pub enum Text {
 }
 
 impl Text {
+    /// `/an expression/i`, or a part of the text.
+    pub fn parse(text: &str) -> Option<Text> {
+        if let Some((source, flags)) = text.strip_prefix('/').and_then(|t| t.rsplit_once('/'))
+            && flags.bytes().all(|b| matches!(b, b'i' | b'u' | b'm' | b's'))
+        {
+            return Regex::parse(source, flags.contains('i')).map(Text::Like);
+        }
+        (!text.is_empty()).then(|| Text::Part(text.to_owned()))
+    }
+
     pub fn is_in(&self, text: &str) -> bool {
         match self {
             Text::Part(part) => text.contains(&**part),
@@ -99,18 +109,14 @@ fn argument(text: &str) -> Option<(&str, &str)> {
 
 fn text_of(argument: &str) -> Option<Text> {
     let argument = argument.trim();
-    if let Some(rest) = argument.strip_prefix('/')
-        && let Some((source, flags)) = rest.rsplit_once('/')
-        && flags.bytes().all(|b| matches!(b, b'i' | b'u' | b'm' | b's'))
-    {
-        return Regex::parse(source, flags.contains('i')).map(Text::Like);
-    }
     let bare = ['"', '\''].iter().find_map(|&q| {
         let inner = argument.strip_prefix(q)?.strip_suffix(q)?;
         (!inner.is_empty()).then_some(inner)
     });
-    let part = bare.unwrap_or(argument);
-    (!part.is_empty()).then(|| Text::Part(part.to_owned()))
+    match bare {
+        Some(part) => Some(Text::Part(part.to_owned())),
+        None => Text::parse(argument),
+    }
 }
 
 /// `inner`: the selector of a `:has()`, relative to its element.

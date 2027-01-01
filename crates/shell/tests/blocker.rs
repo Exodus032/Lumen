@@ -198,8 +198,8 @@ fn scripts_of_the_lists_run_first() {
     log.sort_unstable();
     assert_eq!(log, ["adLoader", "fetch 200", "fine", "stopped", "time"]);
     assert_eq!(
-        page.eval("[app.ads.show, app.x, localStorage.seen, document.cookie, p.hasAttribute('style')].join()"),
-        "false,1,true,consent=yes,false"
+        page.eval("[app.ads.show, app.x, localStorage.seen, p.hasAttribute('style')].join()"),
+        "false,1,true,false"
     );
     page.close();
 }

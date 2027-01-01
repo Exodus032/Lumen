@@ -169,6 +169,7 @@ record!(Hidden {
     css,
     steps,
     script,
+    dropped,
     everywhere,
     lifted
 });

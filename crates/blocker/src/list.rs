@@ -420,7 +420,10 @@ impl List {
                 match kind {
                     HideKind::Selector | HideKind::Style => add_css(&mut out.css, kind, text),
                     HideKind::Procedural => out.steps.push(text.to_owned()),
-                    HideKind::Script => scripts.push(text),
+                    HideKind::Script => match crate::scriptlets::dropped(text) {
+                        Some(part) => out.dropped.push(part),
+                        None => scripts.push(text),
+                    },
                 }
             });
             // (An exception without a name lifts every script.)

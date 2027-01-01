@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lumen_blocker::names::{NameOf, host_of, may_have, number};
-use lumen_blocker::procedural::{self, Step};
+use lumen_blocker::procedural::{self, Step, Text};
 use lumen_common::Url;
 use lumen_common::blocking::Everywhere;
 use lumen_common::dom::{Document, NodeId};
@@ -39,6 +39,7 @@ struct On {
     stale: bool,
     marked: HashSet<NodeId>,
     script: String,
+    dropped: Vec<Text>,
 }
 
 /// The sheet of an [`Everywhere`], which all documents share.
@@ -105,6 +106,7 @@ impl Hiding {
             steps,
             marked: HashSet::new(),
             script: hidden.script,
+            dropped: hidden.dropped.iter().filter_map(|t| Text::parse(t)).collect(),
         });
         if on.everywhere.is_some() {
             for node in doc.shadow_including_descendants(NodeId::ROOT) {
@@ -138,6 +140,12 @@ impl Hiding {
         if let Some(on) = &mut self.0 {
             on.stale = true;
         }
+    }
+
+    /// Whether an inline script with this text is not to run.
+    pub fn drops(&self, text: &str) -> bool {
+        let on = self.0.as_ref();
+        on.is_some_and(|on| on.dropped.iter().any(|d| d.is_in(text)))
     }
 
     /// What runs before the document's own scripts.

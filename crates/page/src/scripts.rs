@@ -1045,6 +1045,9 @@ impl Engine {
             self.dispatch(target, DomEvent::simple("error", false, false));
             return Vec::new();
         };
+        if script.src.is_none() && state.borrow().hiding.drops(&source.text) {
+            return Vec::new();
+        }
         let marks = match &self.content {
             crate::engine::Content::Page(page) => page.marks.clone(),
             _ => return Vec::new(),

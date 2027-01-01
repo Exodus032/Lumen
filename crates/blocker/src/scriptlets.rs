@@ -43,6 +43,17 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// What an inline script `call` stops has in its text, if that is what it
+/// does: page script cannot, as the parser has its text already.
+pub(crate) fn dropped(call: &str) -> Option<String> {
+    let mut arguments = arguments(call);
+    let name = arguments[0].trim_end_matches(".js");
+    let of_scripts = arguments.len() == 3
+        && matches!(name, "rmnt" | "remove-node-text")
+        && arguments[1].eq_ignore_ascii_case("script");
+    of_scripts.then(|| arguments.remove(2))
+}
+
 /// The script that does all `calls`; empty for none.
 pub(crate) fn source(calls: &[&str]) -> String {
     let mut out = String::new();

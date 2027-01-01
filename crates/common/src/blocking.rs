@@ -16,6 +16,8 @@ pub struct Hidden {
     pub steps: Vec<String>,
     /// Runs before any script of the document.
     pub script: String,
+    /// Inline scripts with one of these texts (or `/expressions/`) do not run.
+    pub dropped: Vec<String>,
     /// The rules for every site, if they are for this one, too…
     pub everywhere: Option<Arc<Everywhere>>,
     /// …but for these selectors of theirs.
