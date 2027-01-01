@@ -32,7 +32,9 @@ impl Text {
     /// `/an expression/i`, or a part of the text.
     pub fn parse(text: &str) -> Option<Text> {
         if let Some((source, flags)) = text.strip_prefix('/').and_then(|t| t.rsplit_once('/'))
-            && flags.bytes().all(|b| matches!(b, b'i' | b'u' | b'm' | b's'))
+            && flags
+                .bytes()
+                .all(|b| matches!(b, b'i' | b'u' | b'm' | b's'))
         {
             return Regex::parse(source, flags.contains('i')).map(Text::Like);
         }

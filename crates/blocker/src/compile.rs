@@ -155,8 +155,21 @@ fn identity(rule: &Network<'_>) -> u64 {
     let mut domains = rule.domains.clone();
     domains.sort();
     let mut h = DefaultHasher::new();
-    (rule.exception, &rule.pattern, rule.begin as u8, rule.end, rule.regex).hash(&mut h);
-    (rule.match_case, rule.kinds, rule.third_party, rule.important).hash(&mut h);
+    (
+        rule.exception,
+        &rule.pattern,
+        rule.begin as u8,
+        rule.end,
+        rule.regex,
+    )
+        .hash(&mut h);
+    (
+        rule.match_case,
+        rule.kinds,
+        rule.third_party,
+        rule.important,
+    )
+        .hash(&mut h);
     domains.hash(&mut h);
     format!("{:?}", rule.action).hash(&mut h);
     h.finish()

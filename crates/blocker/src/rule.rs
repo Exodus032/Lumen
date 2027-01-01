@@ -146,8 +146,11 @@ fn split_hide(line: &str) -> Option<(&str, &str, &str)> {
     let rest = &line[first + 1..];
     let second = rest.find('#')?;
     let mark = &rest[..second];
-    matches!(mark, "" | "@" | "?" | "@?" | "$" | "@$" | "%" | "@%" | "$?" | "@$?")
-        .then(|| (domains, mark, rest[second + 1..].trim()))
+    matches!(
+        mark,
+        "" | "@" | "?" | "@?" | "$" | "@$" | "%" | "@%" | "$?" | "@$?"
+    )
+    .then(|| (domains, mark, rest[second + 1..].trim()))
 }
 
 impl<'a> Hide<'a> {
@@ -182,8 +185,13 @@ impl<'a> Hide<'a> {
             }
             let style = declarations(style, true)?;
             let plain = !selector.is_empty() && !crate::procedural::needed(selector);
-            return plain
-                .then(|| hide(domains, HideKind::Style, format!("{selector}{{{style}}}").into()))?;
+            return plain.then(|| {
+                hide(
+                    domains,
+                    HideKind::Style,
+                    format!("{selector}{{{style}}}").into(),
+                )
+            })?;
         }
         if text.contains(['{', '}']) {
             return None;
@@ -195,7 +203,11 @@ impl<'a> Hide<'a> {
             if selector.is_empty() || crate::procedural::needed(selector) {
                 return None;
             }
-            return hide(domains, HideKind::Style, format!("{selector}{{{style}}}").into());
+            return hide(
+                domains,
+                HideKind::Style,
+                format!("{selector}{{{style}}}").into(),
+            );
         }
         Hide::parse_selector(exception, domains, text)
     }
@@ -220,9 +232,7 @@ impl<'a> Hide<'a> {
         };
         if crate::procedural::needed(&text) {
             // (A rule for every site would be searched for on every page.)
-            if !exception
-                && (!sited || crate::procedural::parse(&text).is_none())
-            {
+            if !exception && (!sited || crate::procedural::parse(&text).is_none()) {
                 return None;
             }
             return hide(domains, HideKind::Procedural, text);

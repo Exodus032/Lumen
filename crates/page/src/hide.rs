@@ -106,7 +106,11 @@ impl Hiding {
             steps,
             marked: HashSet::new(),
             script: hidden.script,
-            dropped: hidden.dropped.iter().filter_map(|t| Text::parse(t)).collect(),
+            dropped: hidden
+                .dropped
+                .iter()
+                .filter_map(|t| Text::parse(t))
+                .collect(),
         });
         if on.everywhere.is_some() {
             for node in doc.shadow_including_descendants(NodeId::ROOT) {
@@ -194,7 +198,8 @@ impl On {
         if css.is_empty() {
             return false;
         }
-        self.sheets.push(style.parse_ua_stylesheet(&css, &self.page));
+        self.sheets
+            .push(style.parse_ua_stylesheet(&css, &self.page));
         true
     }
 

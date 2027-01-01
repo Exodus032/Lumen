@@ -228,7 +228,9 @@ impl Parser<'_> {
     /// The four digits after `\u`.
     fn code_point(&mut self) -> Option<char> {
         let digits = std::str::from_utf8(self.text.get(self.at..self.at + 4)?).ok()?;
-        let c = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32)?;
+        let c = u32::from_str_radix(digits, 16)
+            .ok()
+            .and_then(char::from_u32)?;
         self.at += 4;
         Some(c)
     }
@@ -258,9 +260,10 @@ impl Parser<'_> {
                 return None;
             }
             for c in first..=last {
-                let Ok(b) = u8::try_from(c).map_err(drop).and_then(|b| {
-                    if b.is_ascii() { Ok(b) } else { Err(()) }
-                }) else {
+                let Ok(b) = u8::try_from(c)
+                    .map_err(drop)
+                    .and_then(|b| if b.is_ascii() { Ok(b) } else { Err(()) })
+                else {
                     wide.push(literal(c));
                     continue;
                 };
@@ -516,7 +519,9 @@ impl Regex {
                 i += 1;
                 continue;
             }
-            let other = |p: Option<&Part>| matches!(p, Some(Part::Edge)) || matches!(p, Some(Part::Byte(b)) if !is_token(*b));
+            let other = |p: Option<&Part>| {
+                matches!(p, Some(Part::Edge)) || matches!(p, Some(Part::Byte(b)) if !is_token(*b))
+            };
             if other(begin.checked_sub(1).and_then(|i| flat.get(i))) && other(flat.get(i)) {
                 words.push(word);
             }

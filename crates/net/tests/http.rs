@@ -1973,7 +1973,9 @@ fn shielded(rules: &str) -> (NetFetcher, Arc<PermissionStore>) {
 #[test]
 fn blocked_requests_never_leave() {
     let server = Server::start(|seen| match seen.path.as_str() {
-        "/go" => b"HTTP/1.1 302 Found\r\nLocation: /ads/sent-on\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        "/go" => {
+            b"HTTP/1.1 302 Found\r\nLocation: /ads/sent-on\r\nContent-Length: 0\r\n\r\n".to_vec()
+        }
         _ => b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok".to_vec(),
     });
     let (fetcher, sites) = shielded(
@@ -1989,7 +1991,10 @@ fn blocked_requests_never_leave() {
     let document = fetcher
         .fetch(&Request::from_browser(top.clone(), Destination::Document))
         .unwrap();
-    assert_eq!(document.header("content-security-policy"), Some("frame-src 'none'"));
+    assert_eq!(
+        document.header("content-security-policy"),
+        Some("frame-src 'none'")
+    );
 
     assert_eq!(ask("/ads/a.js", Destination::Script), refused);
     assert_eq!(server.hits("/ads/a.js"), 0);

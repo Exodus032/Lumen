@@ -21,7 +21,11 @@ fn main() {
         ["easylist.txt", "easyprivacy.txt"].map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
     let start = Instant::now();
     let (bytes, counts) = compile(&[&texts[0], &texts[1]]);
-    println!("{counts:?}, {} bytes, compiled in {:?}", bytes.len(), start.elapsed());
+    println!(
+        "{counts:?}, {} bytes, compiled in {:?}",
+        bytes.len(),
+        start.elapsed()
+    );
     if std::env::var_os("UNKNOWN").is_some() {
         for line in texts.iter().flat_map(|t| t.lines()) {
             if !line.starts_with('!') && lumen_blocker::rule::Rule::parse(line).is_none() {

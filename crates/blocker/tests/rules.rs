@@ -78,7 +78,10 @@ fn addresses() {
     expect(
         "|http://example.com/|",
         &["http://example.com/"],
-        &["http://example.com/foo.gif", "http://example.info/?u=http://example.com/"],
+        &[
+            "http://example.com/foo.gif",
+            "http://example.info/?u=http://example.com/",
+        ],
     );
     expect(
         "swf|",
@@ -120,16 +123,34 @@ fn addresses() {
         &["http://a.test/banner123", "http://a.test/banner321"],
         &["http://a.test/banners"],
     );
-    expect("||online.*/promo?key=", &["https://x.online.test/promo?key=1"], &["https://online.test/promo"]);
-    expect("&rb=&uuid=", &["https://a.test/?a&rb=&uuid=3"], &["https://a.test/?rb=3"]);
-    expect("||домен.test^", &["http://xn--d1acufc.test/a"], &["http://a.test/"]);
+    expect(
+        "||online.*/promo?key=",
+        &["https://x.online.test/promo?key=1"],
+        &["https://online.test/promo"],
+    );
+    expect(
+        "&rb=&uuid=",
+        &["https://a.test/?a&rb=&uuid=3"],
+        &["https://a.test/?rb=3"],
+    );
+    expect(
+        "||домен.test^",
+        &["http://xn--d1acufc.test/a"],
+        &["http://a.test/"],
+    );
     expect("BannerAd.gif", &["http://a.test/bannerad.gif"], &[]);
-    expect("BannerAd.gif$match-case", &["http://a.test/BannerAd.gif"], &["http://a.test/bannerad.gif"]);
+    expect(
+        "BannerAd.gif$match-case",
+        &["http://a.test/BannerAd.gif"],
+        &["http://a.test/bannerad.gif"],
+    );
 }
 
 #[test]
 fn kinds_of_requests() {
-    let l = lists("||a.test^$script,stylesheet\n||b.test^$~image\n||c.test^$popup\n||d.test^\n||e.test^$object-subrequest\n||f.test^$all");
+    let l = lists(
+        "||a.test^$script,stylesheet\n||b.test^$~image\n||c.test^$popup\n||d.test^\n||e.test^$object-subrequest\n||f.test^$all",
+    );
     let page = "https://page.test/";
     let goes = |to: &str, kinds| l.check(to, kinds, page) == Verdict::Goes;
     assert!(!goes("http://a.test/", kind::SCRIPT) && !goes("http://a.test/", kind::STYLE));
@@ -137,9 +158,14 @@ fn kinds_of_requests() {
     assert!(goes("http://b.test/", kind::IMAGE) && !goes("http://b.test/", kind::XHR));
     assert!(goes("http://c.test/", kind::REQUESTS));
     assert!(l.0.blocks_popup(&url("http://c.test/"), &url(page)));
-    assert!(!goes("http://d.test/", kind::FRAME) && !l.0.blocks_popup(&url("http://d.test/"), &url(page)));
+    assert!(
+        !goes("http://d.test/", kind::FRAME)
+            && !l.0.blocks_popup(&url("http://d.test/"), &url(page))
+    );
     assert!(!goes("http://e.test/", kind::OBJECT));
-    assert!(!goes("http://f.test/", kind::PING) && l.0.blocks_popup(&url("http://f.test/"), &url(page)));
+    assert!(
+        !goes("http://f.test/", kind::PING) && l.0.blocks_popup(&url("http://f.test/"), &url(page))
+    );
 }
 
 #[test]
@@ -158,20 +184,35 @@ fn whose_page_it_is() {
     assert!(blocks("http://ad.test/a", "http://example.com/"));
     assert!(blocks("http://ad.test/a", "http://www.example.net/"));
     assert!(!blocks("http://ad.test/a", "http://example.org/"));
-    assert!(!blocks("http://ad.test/b", "http://a.example.com/") && blocks("http://ad.test/b", "http://b.test/"));
+    assert!(
+        !blocks("http://ad.test/b", "http://a.example.com/")
+            && blocks("http://ad.test/b", "http://b.test/")
+    );
     assert!(blocks("http://ad.test/c", "http://example.com/"));
     assert!(blocks("http://ad.test/c", "http://bar.example.com/"));
     assert!(!blocks("http://ad.test/c", "http://a.foo.example.com/"));
     assert!(!blocks("http://ad.test/c", "http://other.test/"));
-    assert!(blocks("http://ad.test/d", "http://x.test/") && !blocks("http://ad.test/d", "http://www.ad.test/"));
-    assert!(!blocks("http://ad.test/e", "http://x.test/") && blocks("http://ad.test/e", "http://www.ad.test/"));
-    assert!(blocks("http://ad.test/f", "http://www.shop.co.uk/") && blocks("http://ad.test/f", "http://shop.de/"));
+    assert!(
+        blocks("http://ad.test/d", "http://x.test/")
+            && !blocks("http://ad.test/d", "http://www.ad.test/")
+    );
+    assert!(
+        !blocks("http://ad.test/e", "http://x.test/")
+            && blocks("http://ad.test/e", "http://www.ad.test/")
+    );
+    assert!(
+        blocks("http://ad.test/f", "http://www.shop.co.uk/")
+            && blocks("http://ad.test/f", "http://shop.de/")
+    );
     assert!(!blocks("http://ad.test/f", "http://shop.example.de/"));
     assert!(blocks("http://ad.test/h", "http://example.com/"));
     let script = |page: &str| l.check("https://any.test/x", kind::SCRIPT, page);
     assert_eq!(script("https://www.only.test/"), Verdict::Blocked);
     assert_eq!(script("https://other.test/"), Verdict::Goes);
-    assert!(blocks("http://bad.test/x", "http://deny.test/") && !blocks("http://a.good.test/x", "http://deny.test/"));
+    assert!(
+        blocks("http://bad.test/x", "http://deny.test/")
+            && !blocks("http://a.good.test/x", "http://deny.test/")
+    );
 }
 
 #[test]
@@ -188,10 +229,22 @@ fn exceptions() {
     assert!(l.blocks("http://ad.test/") && !l.blocks("http://ad.test/ok?"));
     assert!(l.blocks("http://must.test/"));
     let page = |to: &str, kinds, page: &str| l.check(to, kinds, page) != Verdict::Goes;
-    assert!(!page("http://ad.test/", kind::IMAGE, "https://www.white.test/x"));
+    assert!(!page(
+        "http://ad.test/",
+        kind::IMAGE,
+        "https://www.white.test/x"
+    ));
     assert!(!page("http://gone.test/", kind::SCRIPT, "https://a.test/"));
-    assert!(!page("http://ad.test/", kind::IMAGE, "https://generic.test/"));
-    assert!(page("http://ad.test/", kind::SCRIPT, "https://generic.test/"));
+    assert!(!page(
+        "http://ad.test/",
+        kind::IMAGE,
+        "https://generic.test/"
+    ));
+    assert!(page(
+        "http://ad.test/",
+        kind::SCRIPT,
+        "https://generic.test/"
+    ));
     // A frame in a page that is let alone is let alone.
     let (ad, frame) = (url("http://ad.test/"), url("https://frame.test/"));
     let top = url("https://white.test/");
@@ -219,7 +272,10 @@ fn stand_ins_and_policies() {
     assert_eq!(replaced("https://c.test/", kind::SCRIPT), "blocked");
     assert_eq!(replaced("https://d.test/", kind::SCRIPT), "goes");
     assert_eq!(replaced("https://e.test/", kind::SCRIPT), "goes");
-    assert_eq!(l.0.policies(&url("https://p.test/x")), ["script-src 'self' data:"]);
+    assert_eq!(
+        l.0.policies(&url("https://p.test/x")),
+        ["script-src 'self' data:"]
+    );
     assert_eq!(l.0.policies(&url("https://q.test/")), ["frame-src 'none'"]);
     assert!(l.0.policies(&url("https://q.test/ok/")).is_empty());
 }
@@ -238,7 +294,15 @@ fn hidden_elements() {
     );
     let hidden = |page: &str| l.0.hidden(&url(page), &url(page));
     let h = hidden("https://www.example.com/");
-    for has in [".own{", ".not-a{", ".any{", "li:has(> .ad){display:none!important}", "body{overflow: auto !important;}", ".x{color:red !important;top: 0 !important;}", ".gone{display:none"] {
+    for has in [
+        ".own{",
+        ".not-a{",
+        ".any{",
+        "li:has(> .ad){display:none!important}",
+        "body{overflow: auto !important;}",
+        ".x{color:red !important;top: 0 !important;}",
+        ".gone{display:none",
+    ] {
         assert!(h.css.contains(has), "{has} in {}", h.css);
     }
     assert!(!h.css.contains("url("));
@@ -253,7 +317,10 @@ fn hidden_elements() {
     assert_eq!(hidden("https://all.test/"), Default::default());
 
     let everywhere = l.0.everywhere();
-    assert_eq!(&*everywhere.css, "div[id*=\"Gid\"]{display:none!important}\n");
+    assert_eq!(
+        &*everywhere.css,
+        "div[id*=\"Gid\"]{display:none!important}\n"
+    );
     let names = &everywhere.names;
     let of = |page: &str, what, name: &str| {
         let n = number(what, name);
@@ -284,18 +351,34 @@ fn what_is_not_understood_blocks_nothing() {
 fn regular_expressions() {
     use lumen_blocker::regex::Regex;
     for (source, yes, no) in [
-        (r"^https?:\/\/(35|104)\.(\d){1,3}\.(\d){1,3}\/", "https://104.12.3/", "https://105.1.2/"),
-        (r"\w{30,}\.me", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.me", "aaaa.me"),
+        (
+            r"^https?:\/\/(35|104)\.(\d){1,3}\.(\d){1,3}\/",
+            "https://104.12.3/",
+            "https://105.1.2/",
+        ),
+        (
+            r"\w{30,}\.me",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.me",
+            "aaaa.me",
+        ),
         (r"^(a|b)*c$", "ababc", "abdc"),
         (r"a(?=b)b", "ab", "ac"),
         (r"a(?!b)", "ac", "ab"),
         (r"\bfoo\b", "x foo.", "xfoo"),
         (r"[^a-c]+$", "xyz", "xyza"),
-        (r"(a*)*b", "aab", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (
+            r"(a*)*b",
+            "aab",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
         (r"x{2,3}y", "xxy", "xy"),
         (r"a{,2}", "a{,2}", "aa"),
         (r"[a-f,0-9]{8,10}$", "0123abcd", "0123abcz"),
-        (r"^Ad[\u200B-\u200D\uFEFF]*$", "Ad\u{200c}\u{feff}", "Ad\u{200e}"),
+        (
+            r"^Ad[\u200B-\u200D\uFEFF]*$",
+            "Ad\u{200c}\u{feff}",
+            "Ad\u{200e}",
+        ),
         ("^An[uú]ncio$", "Anúncio", "Anncio"),
         (r"\.(php|j$)", "a.j", "a.js"),
     ] {
@@ -303,7 +386,17 @@ fn regular_expressions() {
         assert!(regex.is_match(yes.as_bytes()), "{source} {yes}");
         assert!(!regex.is_match(no.as_bytes()), "{source} {no}");
     }
-    for bad in ["(", "a**", "[", r"\1", "(?<a>b)", r"\p{L}", "a{99999}", "(a{1000}){1000}", "*a"] {
+    for bad in [
+        "(",
+        "a**",
+        "[",
+        r"\1",
+        "(?<a>b)",
+        r"\p{L}",
+        "a{99999}",
+        "(a{1000}){1000}",
+        "*a",
+    ] {
         assert!(Regex::parse(bad, false).is_none(), "{bad}");
     }
 }

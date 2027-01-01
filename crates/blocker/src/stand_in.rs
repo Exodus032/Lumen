@@ -75,10 +75,30 @@ static ALL: &[StandIn] = &[
         "text/xml",
         "<VAST version=\"4.0\"></VAST>",
     ),
-    picture(&["1x1.gif", "1x1-transparent.gif", "1x1-transparent-gif"], 1, 1),
-    picture(&["2x2.png", "2x2-transparent.png", "2x2-transparent-png"], 2, 2),
-    picture(&["3x2.png", "3x2-transparent.png", "3x2-transparent-png"], 3, 2),
-    picture(&["32x32.png", "32x32-transparent.png", "32x32-transparent-png"], 32, 32),
+    picture(
+        &["1x1.gif", "1x1-transparent.gif", "1x1-transparent-gif"],
+        1,
+        1,
+    ),
+    picture(
+        &["2x2.png", "2x2-transparent.png", "2x2-transparent-png"],
+        2,
+        2,
+    ),
+    picture(
+        &["3x2.png", "3x2-transparent.png", "3x2-transparent-png"],
+        3,
+        2,
+    ),
+    picture(
+        &[
+            "32x32.png",
+            "32x32-transparent.png",
+            "32x32-transparent-png",
+        ],
+        32,
+        32,
+    ),
     StandIn {
         names: &["noopmp3-0.1s", "noop-0.1s.mp3", "blank-mp3"],
         content_type: "audio/mpeg",
@@ -120,7 +140,10 @@ static ALL: &[StandIn] = &[
         include_str!("stand_in/chartbeat.js"),
     ),
     script(
-        &["scorecardresearch_beacon.js", "scorecardresearch.com/beacon.js"],
+        &[
+            "scorecardresearch_beacon.js",
+            "scorecardresearch.com/beacon.js",
+        ],
         "window.COMSCORE={purge:function(){window._comscore=[]},beacon:function(){}};\n",
     ),
     script(

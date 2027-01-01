@@ -83,7 +83,13 @@ impl Shield {
     }
 
     /// What becomes of a request of `kinds` by `page` to `url`.
-    fn ask(&self, url: &Url, kinds: u32, page: &Url, top: &Url) -> Result<Option<&'static StandIn>> {
+    fn ask(
+        &self,
+        url: &Url,
+        kinds: u32,
+        page: &Url,
+        top: &Url,
+    ) -> Result<Option<&'static StandIn>> {
         if !self.is_on(top) {
             return Ok(None);
         }

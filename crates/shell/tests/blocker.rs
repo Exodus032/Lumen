@@ -86,8 +86,7 @@ impl Fetcher for Web {
 }
 
 /// The ids of the elements that have a box.
-const SHOWN: &str =
-    "[...document.querySelectorAll('[id]')].filter(e => e.getClientRects().length).map(e => e.id).join()";
+const SHOWN: &str = "[...document.querySelectorAll('[id]')].filter(e => e.getClientRects().length).map(e => e.id).join()";
 
 #[test]
 fn elements_of_the_lists_are_hidden_whenever_they_come() {

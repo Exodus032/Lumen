@@ -999,7 +999,11 @@ impl Pages {
         };
         let _ = write!(html, "<p>{}</p>", esc(&state));
         if let Some(problem) = status.problem.filter(|_| !status.running) {
-            let _ = write!(html, "<p class=\"warn\">Last update failed: {}</p>", esc(&problem));
+            let _ = write!(
+                html,
+                "<p class=\"warn\">Last update failed: {}</p>",
+                esc(&problem)
+            );
         }
         html.push_str(
             "<p class=\"row\"><a class=\"btn\" href=\"about:settings?action=ads-update\">\

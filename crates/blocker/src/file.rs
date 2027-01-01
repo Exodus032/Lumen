@@ -124,15 +124,11 @@ impl Mapped {
 
     /// 0 where there is nothing.
     pub fn u32(&self, at: usize) -> u32 {
-        self.bytes(at, 4)
-            .try_into()
-            .map_or(0, u32::from_le_bytes)
+        self.bytes(at, 4).try_into().map_or(0, u32::from_le_bytes)
     }
 
     pub fn u16(&self, at: usize) -> u16 {
-        self.bytes(at, 2)
-            .try_into()
-            .map_or(0, u16::from_le_bytes)
+        self.bytes(at, 2).try_into().map_or(0, u16::from_le_bytes)
     }
 
     pub fn bytes(&self, at: usize, len: usize) -> &[u8] {

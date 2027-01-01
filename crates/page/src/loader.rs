@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use encoding_rs::Encoding;
-use lumen_common::{Error, Url};
 use lumen_common::csp::Directive;
 use lumen_common::dom::{Document, NodeId, xml_parse};
 use lumen_common::image::{DecodedImage, ImageDecoder, ImageRef};
@@ -25,6 +24,7 @@ use lumen_common::net::{
 use lumen_common::script::{ResourceTiming, ScriptService};
 use lumen_common::stored::{StoredImage, StoredImages};
 use lumen_common::style::{FontFace, StyleEngine, Stylesheet};
+use lumen_common::{Error, Url};
 
 use crate::css;
 use crate::engine::{MAX_PARALLEL, Waker};
