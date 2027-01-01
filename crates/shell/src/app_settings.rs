@@ -252,6 +252,7 @@ impl App {
         let mut prefs = new.engine_prefs();
         // No script engine (`--disable-javascript`): JavaScript stays off.
         prefs.javascript &= self.js_enabled;
+        prefs.dark = self.prefs.get().dark;
         self.prefs.set(prefs);
         self.tabs.spawner().prefs_changed();
         if new.check_spelling != self.settings.check_spelling

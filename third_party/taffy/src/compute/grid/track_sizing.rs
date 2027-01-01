@@ -1199,7 +1199,7 @@ fn distribute_item_space_to_growth_limit(
         distribute_space_up_to_limits(
             extra_space,
             tracks,
-            track_is_affected,
+            &track_is_affected,
             |_| 1.0,
             growth_limit_or_base_size,
             move |track| track.fit_content_limit(),
@@ -1211,6 +1211,11 @@ fn distribute_item_space_to_growth_limit(
     for track in tracks.iter_mut() {
         if track.item_incurred_increase > track.growth_limit_planned_increase {
             track.growth_limit_planned_increase = track.item_incurred_increase;
+        }
+        // Lumen patch: an infinite limit becomes the base size also when the item needs no more.
+        if track.growth_limit == f32::INFINITY && track_is_affected(track) {
+            track.growth_limit_planned_increase =
+                f32_max(track.growth_limit_planned_increase, f32::MIN_POSITIVE);
         }
 
         // Reset the item_incurresed increase ready for the next space distribution

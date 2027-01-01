@@ -1442,7 +1442,7 @@ fn grid_names_areas_and_auto_repeat() {
     );
     assert_eq!(
         (nv.grid_column_start, nv.grid_column_end),
-        (GridLine::Line(1), GridLine::Auto),
+        (GridLine::Line(1), GridLine::Implicit(1)),
         "2nd content-end does not exist"
     );
     let a = s.get("auto");

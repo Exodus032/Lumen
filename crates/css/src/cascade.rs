@@ -559,6 +559,7 @@ fn aux_fingerprint(customs: u64, grid: Option<&GridNames>) -> u64 {
     if let Some(g) = grid {
         g.rows.hash(&mut h);
         g.cols.hash(&mut h);
+        (g.open_rows, g.open_cols).hash(&mut h);
     }
     h.finish()
 }
@@ -7296,14 +7297,14 @@ impl<'b, 'a> Builder<'b, 'a> {
                         Some(s) => PropName::Short(s),
                         None => PropName::Long(prop),
                     };
-                    parse_value_text(
-                        name,
-                        &text,
-                        &ValueCtx {
-                            base: u.base.as_ref(),
-                        },
-                    )
-                    .ok()
+                    let base = u.base.as_ref();
+                    let parse = || parse_value_text(name, &text, &ValueCtx { base }).ok();
+                    match crate::values::relative_numbers(parse) {
+                        (Some(_), Some(spec)) => {
+                            crate::values::for_element(self.lctx_for(&spec), parse)
+                        }
+                        (parsed, _) => parsed,
+                    }
                 });
                 cache.push((ptr, parsed));
                 cache.len() - 1
@@ -8756,11 +8757,26 @@ impl<'b, 'a> Builder<'b, 'a> {
 
         self.s.containment = containment(&self.s);
         self.s.contains_fixed = !self.is_root && contains_fixed(&self.s);
-        let grid = GridNames::build(
+        let mut grid = GridNames::build(
             self.f.rows.as_deref(),
             self.f.cols.as_deref(),
             self.f.areas.as_deref(),
         );
+        for row in [true, false] {
+            let (s, p) = (&self.s, self.parent);
+            let (name, place, tracks) = if row {
+                let place = (s.grid_row_start, s.grid_row_end);
+                ("grid-template-rows", place, &p.grid_template_rows)
+            } else {
+                let place = (s.grid_column_start, s.grid_column_end);
+                ("grid-template-columns", place, &p.grid_template_columns)
+            };
+            if s.property_text(name)
+                .is_some_and(|t| t.starts_with("subgrid"))
+            {
+                grid = GridNames::inherit(grid, self.parent_grid, place, tracks.len(), row);
+            }
+        }
         (self.s, grid)
     }
 }

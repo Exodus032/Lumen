@@ -388,6 +388,7 @@ record!(Prefs {
     throttle_background,
     download_pdfs,
     ask_when_slow,
+    dark,
 });
 
 /// Something that lives in one process. It has a message of its own, or no

@@ -260,6 +260,26 @@ d.close();
 log.push('closed:' + d.readyState);
 </script>"#;
 
+/// A script in the written `<head>` runs before there is a body, and the
+/// written `<body>` is the only one (Wired's player, adverts: the page's
+/// own margins and classes were lost on a second one).
+const WRITE_ONE_BODY: &str = r#"<body><script>
+window.log = [];
+const f = document.createElement('iframe');
+document.body.appendChild(f);
+const d = f.contentDocument;
+d.open();
+d.write('<html class=h>\n<head><script>parent.log.push("head:" + document.body)<\/script></head>\n<body class=b>\n<p>x</p></body></html>');
+d.close();
+log.push(d.documentElement.outerHTML.replace(/\s+/g, '').replace(/<script.*?<.script>/, ''), d.body.className);
+d.open();
+d.write('<title>t</title>');
+log.push(String(d.body));
+d.close();
+log.push(d.body.outerHTML);
+document.title = 'done ' + log.join(' ');
+</script>"#;
+
 /// A subtree from `Range.createContextualFragment` runs its scripts when
 /// inserted (unlike `innerHTML`'s), and the insertion's scripts and
 /// `about:blank` frames take their turns in tree order: a script before an
@@ -331,6 +351,17 @@ fn written_scripts_wait_for_loading_style_sheets() {
     assert_eq!(
         run_page(WRITE_AFTER_SHEET).as_deref(),
         Some("done written closed:loading inline:1")
+    );
+}
+
+#[test]
+fn a_written_document_has_one_body() {
+    assert_eq!(
+        run_page(WRITE_ONE_BODY).as_deref(),
+        Some(
+            "done head:null <htmlclass=\"h\"><head></head><bodyclass=\"b\"><p>x</p></body></html> b \
+             null <body></body>"
+        )
     );
 }
 

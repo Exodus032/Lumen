@@ -4598,7 +4598,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .borrow()
         .as_ref()
         .is_some_and(|p| {
-            p.closed && p.drained() && p.blocker.is_none() && p.running == 0
+            p.ended() && p.blocker.is_none() && p.running == 0
         }));
     // End of the script-created parse: stage 1 = interactive (the parser
     // goes away), 2 = complete.
