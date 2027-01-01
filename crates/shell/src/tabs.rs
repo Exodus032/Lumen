@@ -23,9 +23,10 @@ use lumen_common::external;
 use lumen_common::fetch::check_local;
 use lumen_common::image::ImageRef;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
-    CookieWindowEvent, EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PopupShape, PostData,
-    SessionEntry, SleepingWindow, TabId, TabMemory, TabSpawner, TextInputState, WindowPlace,
+    ConsoleLevel, ConsoleMessage, CookieWindowEvent, DialogKind, DialogReply, Disposition,
+    EngineCommand, EngineEvent, EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow,
+    PopupShape, PostData, SessionEntry, SleepingWindow, TabId, TabMemory, TabSpawner,
+    TextInputState, WindowPlace,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
 use lumen_common::rtc;
@@ -4494,7 +4495,11 @@ mod tests {
         h.open("https://a.test/", OpenMode::Foreground);
         h.loaded();
         assert!(!h.mgr.tabs()[0].cookies_rejected());
-        page_event(&mut h, 0, EngineEvent::CookieWindow(CookieWindowEvent::Rejected));
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::CookieWindow(CookieWindowEvent::Rejected),
+        );
         assert!(h.mgr.tabs()[0].cookies_rejected());
         h.mgr.navigate(Url::parse("https://b.test/").unwrap());
         h.loaded();

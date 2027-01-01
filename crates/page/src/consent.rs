@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lumen_common::consent::{Act, Look, Progress, Verdict, WINDOWS, name_of, whole_page};
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{CookieWindowCommand, CookieWindowEvent, EngineCommand, EngineEvent};
-use lumen_common::msg::{InputEvent, Key, MouseButton, Modifiers};
+use lumen_common::msg::{InputEvent, Key, Modifiers, MouseButton};
 use lumen_common::permissions::PermissionName;
 use lumen_common::style::{StyleChange, Visibility};
 
@@ -56,7 +56,10 @@ impl DocState {
     fn look<R>(&self, f: impl FnOnce(&Look<'_>) -> R) -> R {
         let scroll = self.viewport.scroll;
         let place = |node| {
-            let all = self.rects_now(node).into_iter().reduce(|a, b| a.union(&b))?;
+            let all = self
+                .rects_now(node)
+                .into_iter()
+                .reduce(|a, b| a.union(&b))?;
             Some(all.translate(-scroll.x, -scroll.y))
         };
         f(&Look {
@@ -206,7 +209,10 @@ impl Engine {
             state.borrow_mut().cookie_windows = Notes::default();
         }
         for (_, frame) in std::mem::take(&mut self.cookie_windows.frames) {
-            self.send_to_frame(frame, EngineCommand::CookieWindow(CookieWindowCommand::Stop));
+            self.send_to_frame(
+                frame,
+                EngineCommand::CookieWindow(CookieWindowCommand::Stop),
+            );
         }
     }
 
@@ -217,11 +223,17 @@ impl Engine {
             return;
         }
         let pressed = match event {
-            InputEvent::MouseDown { pos, button: MouseButton::Left, .. } => {
-                self.hit(*pos).and_then(|hit| hit.element)
+            InputEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                ..
+            } => self.hit(*pos).and_then(|hit| hit.element),
+            InputEvent::KeyDown(key) if matches!(key.key, Key::Character(' ')) => {
+                self.focused_node()
             }
-            InputEvent::KeyDown(key) if matches!(key.key, Key::Character(' ')) => self.focused_node(),
-            InputEvent::KeyDown(key) if key.key == Key::Named(lumen_common::msg::NamedKey::Enter) => {
+            InputEvent::KeyDown(key)
+                if key.key == Key::Named(lumen_common::msg::NamedKey::Enter) =>
+            {
                 self.focused_node()
             }
             _ => return,
@@ -336,17 +348,21 @@ impl Engine {
 
     fn cookie_windows_look(&mut self, now: Instant) {
         let Some(state) = self.state() else { return };
+        let counted = lumen_common::tally::start();
         let verdict = {
             let mut st = state.borrow_mut();
             st.flush_layout();
-            let whole = self.cookie_windows.told.is_some()
-                || st.doc.url.host_str().is_some_and(whole_page);
+            let whole =
+                self.cookie_windows.told.is_some() || st.doc.url.host_str().is_some_and(whole_page);
             st.look(|l| l.judge(&self.cookie_windows.windows, whole, Progress::default()))
         };
+        lumen_common::tally::add(counted, 1, || "look for a cookie window".to_owned());
         let frames = match &verdict {
             Verdict::Do { .. } => Vec::new(),
             _ if self.frames.is_empty() => Vec::new(),
-            _ => state.borrow().look(|l| l.window_frames(&self.cookie_windows.windows)),
+            _ => state
+                .borrow()
+                .look(|l| l.window_frames(&self.cookie_windows.windows)),
         };
         if let Verdict::Leave(why) = &verdict {
             trace!("left alone: {why}");
@@ -372,7 +388,10 @@ impl Engine {
         for found in frames {
             if !self.cookie_windows.frames.contains(&found) {
                 self.cookie_windows.frames.push(found);
-                self.send_to_frame(found.1, EngineCommand::CookieWindow(CookieWindowCommand::Look));
+                self.send_to_frame(
+                    found.1,
+                    EngineCommand::CookieWindow(CookieWindowCommand::Look),
+                );
             }
         }
     }
@@ -431,13 +450,21 @@ impl Engine {
         }
         let says = work.progress.refused && !refused;
         self.cookie_windows.due = Some(now + SETTLES);
-        trace!("{} {}", KINDS[kind as usize], name_of(&state.borrow().doc, node));
+        trace!(
+            "{} {}",
+            KINDS[kind as usize],
+            name_of(&state.borrow().doc, node)
+        );
         if says && self.frame_parent.is_some() {
             // (The press may end this document.)
             self.emit(EngineEvent::CookieWindow(CookieWindowEvent::Rejected));
         }
         match act {
-            Act::Refuse(n) | Act::Settings(n) | Act::Interests(n) | Act::Save(n) | Act::Close(n) => {
+            Act::Refuse(n)
+            | Act::Settings(n)
+            | Act::Interests(n)
+            | Act::Save(n)
+            | Act::Close(n) => {
                 self.press_itself(n);
             }
             Act::TurnOff(all) => {
@@ -449,7 +476,10 @@ impl Engine {
                 }
             }
             Act::Script(family) => {
-                let source = format!("(()=>{{try{{{};return 1}}catch(e){{return 0}}}})()", family.script);
+                let source = format!(
+                    "(()=>{{try{{{};return 1}}catch(e){{return 0}}}})()",
+                    family.script
+                );
                 let ran = self.with_script(|ctx| ctx.eval_to_string(&source));
                 trace!("{}: {ran:?}", family.name);
             }
@@ -483,9 +513,10 @@ impl Engine {
                 candidates.reverse();
                 candidates.extend(self.cookie_windows.windows.iter().rev());
             }
-            let gone = progress.refused && !st.look(|l| work.windows.iter().any(|&w| l.asks_still(w)));
-            let whole = self.cookie_windows.told.is_some()
-                || st.doc.url.host_str().is_some_and(whole_page);
+            let gone =
+                progress.refused && !st.look(|l| work.windows.iter().any(|&w| l.asks_still(w)));
+            let whole =
+                self.cookie_windows.told.is_some() || st.doc.url.host_str().is_some_and(whole_page);
             // (A window takes its time to go; what is left of it then says
             // what it still wants.)
             let wait = match () {
@@ -553,17 +584,35 @@ impl Engine {
             pressed: now,
             frame: true,
         });
-        let host = self.state().and_then(|s| s.borrow().doc.url.host_str().map(str::to_owned));
+        let host = self
+            .state()
+            .and_then(|s| s.borrow().doc.url.host_str().map(str::to_owned));
         self.cookie_windows.answered = host;
     }
 
     /// The frame `element` has another document: it was not there to be told.
     pub(crate) fn cookie_window_frame_loaded(&self, element: NodeId) {
-        if self.cookie_windows.frames.iter().any(|(_, frame)| *frame == element) {
-            self.send_to_frame(element, EngineCommand::CookieWindow(CookieWindowCommand::Look));
+        if self
+            .cookie_windows
+            .frames
+            .iter()
+            .any(|(_, frame)| *frame == element)
+        {
+            self.send_to_frame(
+                element,
+                EngineCommand::CookieWindow(CookieWindowCommand::Look),
+            );
         }
     }
 }
 
 /// The acts, for the trace.
-const KINDS: [&str; 7] = ["refuse", "script", "settings", "turn off", "interests", "save", "close"];
+const KINDS: [&str; 7] = [
+    "refuse",
+    "script",
+    "settings",
+    "turn off",
+    "interests",
+    "save",
+    "close",
+];

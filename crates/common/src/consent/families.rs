@@ -34,7 +34,11 @@ const PLAIN: Family = Family {
 pub(super) const FAMILIES: &[Family] = &[
     Family {
         name: "OneTrust",
-        root: &["#onetrust-consent-sdk", "#onetrust-banner-sdk", "#onetrust-pc-sdk"],
+        root: &[
+            "#onetrust-consent-sdk",
+            "#onetrust-banner-sdk",
+            "#onetrust-pc-sdk",
+        ],
         refuse: &["#onetrust-reject-all-handler", ".ot-pc-refuse-all-handler"],
         settings: &["#onetrust-pc-btn-handler"],
         save: &[".save-preference-btn-handler"],
@@ -54,23 +58,43 @@ pub(super) const FAMILIES: &[Family] = &[
     Family {
         name: "Didomi",
         root: &["#didomi-host", "#didomi-popup", "#didomi-notice"],
-        refuse: &["#didomi-notice-disagree-button", ".didomi-continue-without-agreeing"],
+        refuse: &[
+            "#didomi-notice-disagree-button",
+            ".didomi-continue-without-agreeing",
+        ],
         settings: &["#didomi-notice-learn-more-button"],
         script: "Didomi.setUserDisagreeToAll(),Didomi.notice.isVisible()&&Didomi.notice.hide()",
         ..PLAIN
     },
     Family {
         name: "Usercentrics",
-        root: &["#usercentrics-root", "#usercentrics-cmp-ui", "#uc-center-container", "#uc-main-dialog"],
-        refuse: &["[data-testid=uc-deny-all-button]", "#uc-btn-deny-banner", "[data-action-type=deny]"],
-        settings: &["[data-testid=uc-customize-button]", "[data-testid=uc-more-button]"],
+        root: &[
+            "#usercentrics-root",
+            "#usercentrics-cmp-ui",
+            "#uc-center-container",
+            "#uc-main-dialog",
+        ],
+        refuse: &[
+            "[data-testid=uc-deny-all-button]",
+            "#uc-btn-deny-banner",
+            "[data-action-type=deny]",
+        ],
+        settings: &[
+            "[data-testid=uc-customize-button]",
+            "[data-testid=uc-more-button]",
+        ],
         save: &["[data-testid=uc-save-button]", "[data-action-type=save]"],
         script: "window.__ucCmp?__ucCmp.denyAllConsents().then(()=>__ucCmp.saveConsents&&__ucCmp.saveConsents()).then(()=>__ucCmp.closeCmp())\
                  :UC_UI.denyAllConsents().then(()=>UC_UI.closeCMP())",
     },
     Family {
         name: "Sourcepoint",
-        root: &["#sp_message_container*", ".sp_message_container*", ".message-container", "#notice"],
+        root: &[
+            "#sp_message_container*",
+            ".sp_message_container*",
+            ".message-container",
+            "#notice",
+        ],
         refuse: &[".sp_choice_type_13", ".sp_choice_type_REJECT_ALL"],
         settings: &[".sp_choice_type_12"],
         save: &[".sp_choice_type_SAVE_AND_EXIT"],
@@ -85,8 +109,17 @@ pub(super) const FAMILIES: &[Family] = &[
     },
     Family {
         name: "TrustArc",
-        root: &["#truste-consent-track", "#trustarc-banner*", "#consent_blackbar", ".truste_box_overlay"],
-        refuse: &["#truste-consent-required", ".rejectAll", ".declineAllButtonLower"],
+        root: &[
+            "#truste-consent-track",
+            "#trustarc-banner*",
+            "#consent_blackbar",
+            ".truste_box_overlay",
+        ],
+        refuse: &[
+            "#truste-consent-required",
+            ".rejectAll",
+            ".declineAllButtonLower",
+        ],
         settings: &["#truste-show-consent"],
         ..PLAIN
     },
@@ -112,7 +145,6 @@ pub(super) const FAMILIES: &[Family] = &[
         settings: &[".cmplz-view-preferences"],
         save: &[".cmplz-save-preferences"],
         script: "cmplz_deny_all()",
-        ..PLAIN
     },
     Family {
         name: "Klaro",
@@ -123,8 +155,16 @@ pub(super) const FAMILIES: &[Family] = &[
     },
     Family {
         name: "CookieYes",
-        root: &[".cky-consent-container", ".cky-modal", "#cookie-law-info-bar"],
-        refuse: &[".cky-btn-reject", "#cookie_action_close_header_reject", "#wt-cli-reject-btn"],
+        root: &[
+            ".cky-consent-container",
+            ".cky-modal",
+            "#cookie-law-info-bar",
+        ],
+        refuse: &[
+            ".cky-btn-reject",
+            "#cookie_action_close_header_reject",
+            "#wt-cli-reject-btn",
+        ],
         settings: &[".cky-btn-customize"],
         save: &[".cky-btn-preferences"],
         ..PLAIN

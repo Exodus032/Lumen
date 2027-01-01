@@ -130,7 +130,11 @@ impl App {
         let store = self.script.as_ref().filter(|_| origin.is_some());
         let switches: Vec<_> = store
             .into_iter()
-            .flat_map(|script| PermissionName::SWITCHES.iter().map(move |&name| (script, name)))
+            .flat_map(|script| {
+                PermissionName::SWITCHES
+                    .iter()
+                    .map(move |&name| (script, name))
+            })
             .map(|(script, name)| {
                 let usual = match name {
                     PermissionName::Ads => usual.block_ads,

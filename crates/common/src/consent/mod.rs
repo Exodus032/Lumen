@@ -51,7 +51,10 @@ pub enum Verdict {
     Nothing,
     /// A cookie window without a safe way to refuse: the user's.
     Leave(&'static str),
-    Do { window: NodeId, act: Act },
+    Do {
+        window: NodeId,
+        act: Act,
+    },
 }
 
 /// How far an answer has come.
@@ -115,7 +118,11 @@ pub fn may_be_window(el: &ElementData, style: &ComputedStyle) -> bool {
     }
     let about = |name: &str| {
         let about = |v: &str| {
-            let has = |word: &[u8]| v.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word));
+            let has = |word: &[u8]| {
+                v.as_bytes()
+                    .windows(word.len())
+                    .any(|w| w.eq_ignore_ascii_case(word))
+            };
             has(b"cookie") || has(b"consent")
         };
         el.attr(name).is_some_and(about)
@@ -179,17 +186,61 @@ impl Look<'_> {
         }
         let read = self.read(window);
         // (Some say in the same place that they heard.)
-        let asks = |c: &&Control| matches!(c.says, Says::Refuse | Says::No | Says::Accept | Says::Save) || c.refuses;
+        let asks = |c: &&Control| {
+            matches!(c.says, Says::Refuse | Says::No | Says::Accept | Says::Save) || c.refuses
+        };
         let asking = read.controls.iter().filter(asks).map(|c| c.node);
-        asking.chain(read.frames).take(40).any(|n| self.in_sight(n).is_some())
+        asking
+            .chain(read.frames)
+            .take(40)
+            .any(|n| self.in_sight(n).is_some())
+    }
+
+    fn family_around(&self, node: NodeId) -> Option<&'static Family> {
+        let around = path(self.doc, node).filter_map(|n| self.doc.element(n));
+        { around }.find_map(families::of)
+    }
+
+    /// Whether `window` may be about cookies: a quick look at its text, which
+    /// is all that headers and menus cost.
+    fn may_ask(&self, window: NodeId) -> bool {
+        if self.family_around(window).is_some() {
+            return true;
+        }
+        let (mut text, mut stack, mut left) = (String::new(), vec![(window, 0)], NODES);
+        while let Some((node, depth)) = stack.pop() {
+            left -= 1;
+            if left == 0 || text.len() > PAGE {
+                // (The page itself: whether it says so anywhere is not worth
+                // more.)
+                return true;
+            }
+            if let Some(own) = self.doc.text(node) {
+                text.push_str(own);
+                text.push(' ');
+                continue;
+            }
+            let Some(el) = self.doc.element(node) else {
+                continue;
+            };
+            if matches!(el.name.as_str(), "script" | "style" | "svg") || !shown(self.style_of(node))
+            {
+                continue;
+            }
+            if depth < 4 && families::of(el).is_some() {
+                return true;
+            }
+            stack.extend(self.doc.flat_children(node).map(|n| (n, depth + 1)));
+        }
+        words::is_about_cookies(&fold(&text))
     }
 
     /// What `window` shows.
     fn read(&self, window: NodeId) -> Window {
-        let mut out = Window::default();
-        out.family = path(self.doc, window)
-            .filter_map(|n| self.doc.element(n))
-            .find_map(families::of);
+        let mut out = Window {
+            family: self.family_around(window),
+            ..Window::default()
+        };
         let mut left = NODES;
         self.read_into(window, true, 0, &mut left, &mut out);
         out
@@ -209,7 +260,10 @@ impl Look<'_> {
             return;
         }
         let Some(el) = doc.element(node) else { return };
-        if matches!(el.name.as_str(), "script" | "style" | "noscript" | "template" | "svg") {
+        if matches!(
+            el.name.as_str(),
+            "script" | "style" | "noscript" | "template" | "svg"
+        ) {
             return;
         }
         let style = self.style_of(node);
@@ -228,7 +282,7 @@ impl Look<'_> {
                     input(el),
                     Some(InputType::Email | InputType::Password | InputType::Tel)
                 );
-            if let Some(control) = self.control(node, el, style) {
+            if let Some(control) = self.control(node, el, style, out.family) {
                 out.text.push_str(&control.label);
                 out.text.push(' ');
                 out.controls.push(control);
@@ -244,14 +298,17 @@ impl Look<'_> {
         let doc = self.doc;
         let role = el.attr("role");
         let input = input(el).filter(|t| matches!(t, InputType::Checkbox | InputType::Radio));
-        let own = matches!(role, Some("switch" | "checkbox" | "radio")) || el.has_attr("aria-pressed");
+        let own =
+            matches!(role, Some("switch" | "checkbox" | "radio")) || el.has_attr("aria-pressed");
         if (input.is_none() && !own) || out.switches.len() > SWITCHES {
             return;
         }
         let told = |name: &str| el.attr(name).map(|v| v == "true");
         let on = match input {
             Some(_) => doc.element_state(node).contains(ElementState::CHECKED),
-            None => told("aria-checked").or(told("aria-pressed")).unwrap_or(false),
+            None => told("aria-checked")
+                .or(told("aria-pressed"))
+                .unwrap_or(false),
         };
         let fixed = on
             && (is_disabled(doc, node)
@@ -272,8 +329,13 @@ impl Look<'_> {
             return name.to_owned();
         }
         if let Some(ids) = el.attr("aria-labelledby") {
-            let named = ids.split_ascii_whitespace().filter_map(|id| doc.element_by_id(id));
-            let name = named.map(|n| doc.text_content(n)).collect::<Vec<_>>().join(" ");
+            let named = ids
+                .split_ascii_whitespace()
+                .filter_map(|id| doc.element_by_id(id));
+            let name = named
+                .map(|n| doc.text_content(n))
+                .collect::<Vec<_>>()
+                .join(" ");
             if !name.trim().is_empty() {
                 return name;
             }
@@ -306,7 +368,13 @@ impl Look<'_> {
     }
 
     /// `node` as something to press.
-    fn control(&self, node: NodeId, el: &ElementData, style: Option<&ComputedStyle>) -> Option<Control> {
+    fn control(
+        &self,
+        node: NodeId,
+        el: &ElementData,
+        style: Option<&ComputedStyle>,
+        family: Option<&Family>,
+    ) -> Option<Control> {
         let doc = self.doc;
         let kind = input(el);
         let button = el.is("button")
@@ -317,7 +385,8 @@ impl Look<'_> {
         let role = matches!(el.attr("role"), Some("button" | "link" | "tab"));
         let link = el.is("a");
         let pointed = style.is_some_and(|s| s.cursor == Cursor::Pointer);
-        if !(button || role || link || pointed || el.has_attr("onclick") || el.has_attr("tabindex")) {
+        if !(button || role || link || pointed || el.has_attr("onclick") || el.has_attr("tabindex"))
+        {
             return None;
         }
         if matches!(kind, Some(InputType::Checkbox | InputType::Radio)) || el.is("label") {
@@ -333,7 +402,8 @@ impl Look<'_> {
         let mut says = words::says(&label);
         // (What it says and what it is called must not be at odds.)
         if matches!(says, Says::Refuse | Says::No)
-            && spoken.is_some_and(|s| matches!(words::says(s), Says::Accept) || words::sells(&fold(s)))
+            && spoken
+                .is_some_and(|s| matches!(words::says(s), Says::Accept) || words::sells(&fold(s)))
         {
             says = Says::Unclear;
         }
@@ -341,7 +411,10 @@ impl Look<'_> {
         if !sure && says == Says::Unclear {
             return None;
         }
-        if link && self.leads_away(node, el) || is_disabled(doc, node) || el.attr("aria-disabled") == Some("true") {
+        if link && self.leads_away(node, el)
+            || is_disabled(doc, node)
+            || el.attr("aria-disabled") == Some("true")
+        {
             says = Says::Unclear;
             return Some(Control {
                 node,
@@ -353,7 +426,7 @@ impl Look<'_> {
             });
         }
         let part = |parts: fn(&Family) -> &'static [&'static str]| {
-            families::FAMILIES.iter().any(|f| families::is(el, parts(f)))
+            family.is_some_and(|f| families::is(el, parts(f)))
         };
         Some(Control {
             node,
@@ -378,11 +451,17 @@ impl Look<'_> {
                 }
                 continue;
             }
-            let Some(el) = self.doc.element(child) else { continue };
-            if matches!(el.name.as_str(), "svg" | "style" | "script") || !shown(self.style_of(child)) {
+            let Some(el) = self.doc.element(child) else {
+                continue;
+            };
+            if matches!(el.name.as_str(), "svg" | "style" | "script")
+                || !shown(self.style_of(child))
+            {
                 continue;
             }
-            let apart = self.style_of(child).is_some_and(|s| s.display != Display::Inline);
+            let apart = self
+                .style_of(child)
+                .is_some_and(|s| s.display != Display::Inline);
             if apart {
                 out.push(' ');
             }
@@ -401,10 +480,15 @@ impl Look<'_> {
         if href.is_empty() || href.starts_with('#') || self.doc.element(node).is_none() {
             return false;
         }
-        if href.get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:")) {
+        if href
+            .get(..11)
+            .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+        {
             return false;
         }
-        let Some(to) = self.doc.resolve_url(href) else { return true };
+        let Some(to) = self.doc.resolve_url(href) else {
+            return true;
+        };
         let without = |url: &crate::Url| {
             let mut url = url.clone();
             url.set_fragment(None);
@@ -462,16 +546,22 @@ impl Look<'_> {
     }
 
     fn judge_one(&self, window: NodeId, whole: bool, done: Progress) -> Verdict {
+        if !whole && !self.may_ask(window) {
+            return Verdict::Nothing;
+        }
         let mut window = window;
         let mut read = self.read(window);
         if read.text.len() > PAGE && !whole {
             // The page itself lies in a fixed box: the window is what is
             // around the button and says what it is for.
-            let refuses = |c: &&Control| matches!(c.says, Says::Refuse) && self.in_sight(c.node).is_some();
+            let refuses =
+                |c: &&Control| matches!(c.says, Says::Refuse) && self.in_sight(c.node).is_some();
             let Some(button) = read.controls.iter().find(refuses) else {
                 return Verdict::Nothing;
             };
-            let around = std::iter::successors(self.doc.flat_parent(button.node), |&n| self.doc.flat_parent(n));
+            let around = std::iter::successors(self.doc.flat_parent(button.node), |&n| {
+                self.doc.flat_parent(n)
+            });
             let around = around.take(12).take_while(|&n| n != window);
             let about = |n: &NodeId| {
                 let inner = self.read(*n);
@@ -516,7 +606,8 @@ impl Look<'_> {
             _ => c.refuses && read.family.is_some() && foreign(c),
         };
         let all_off = || read.switches.iter().all(|s| !s.on || s.fixed);
-        let saves = |c: &&Control| c.says == Says::Save || (c.saves && read.family.is_some() && foreign(c));
+        let saves =
+            |c: &&Control| c.says == Says::Save || (c.saves && read.family.is_some() && foreign(c));
         if !done.refused {
             // (In the choices some tools have one for every purpose: the one
             // for all stands at the end.)
@@ -524,7 +615,11 @@ impl Look<'_> {
             if let Some(c) = all.clone().find(|c| c.refuses).or(all.next()) {
                 return found(Act::Refuse(c.node));
             }
-            let mut no = read.controls.iter().filter(|c| c.says == Says::No).filter(in_sight);
+            let mut no = read
+                .controls
+                .iter()
+                .filter(|c| c.says == Says::No)
+                .filter(in_sight);
             if has(Says::Accept)
                 && !words::asks_to_refuse(&folded)
                 && let Some(c) = no.next()
@@ -541,7 +636,9 @@ impl Look<'_> {
                 c.says == Says::Settings || (c.opens && read.family.is_some() && foreign(c))
             };
             let mut ways = read.controls.iter().filter(opens).filter(in_sight);
-            if has(Says::Accept) && let Some(c) = ways.next() {
+            if has(Says::Accept)
+                && let Some(c) = ways.next()
+            {
                 return found(Act::Settings(c.node));
             }
             // (Without anything to press it may still be on its way.)
@@ -553,7 +650,9 @@ impl Look<'_> {
         // The choices, or what a refusal left open.
         let mut save = read.controls.iter().filter(saves).filter(in_sight);
         let save = save.next().map(|c| c.node);
-        if read.switches.len() > SWITCHES || read.switches.iter().any(|s| s.radio && s.on && !s.fixed) {
+        if read.switches.len() > SWITCHES
+            || read.switches.iter().any(|s| s.radio && s.on && !s.fixed)
+        {
             return match done.refused {
                 true => Verdict::Nothing,
                 false => Verdict::Leave("choices unknown here"),
@@ -564,7 +663,11 @@ impl Look<'_> {
             return found(Act::TurnOff(on.map(|s| s.node).collect()));
         }
         if !done.interests && save.is_some() {
-            let mut lists = read.controls.iter().filter(|c| c.says == Says::Interests).filter(in_sight);
+            let mut lists = read
+                .controls
+                .iter()
+                .filter(|c| c.says == Says::Interests)
+                .filter(in_sight);
             if let Some(c) = lists.next() {
                 return found(Act::Interests(c.node));
             }
@@ -576,7 +679,11 @@ impl Look<'_> {
             };
         }
         if done.refused && !read.controls.iter().any(|c| refuses(&c)) {
-            let mut close = read.controls.iter().filter(|c| c.says == Says::Close).filter(in_sight);
+            let mut close = read
+                .controls
+                .iter()
+                .filter(|c| c.says == Says::Close)
+                .filter(in_sight);
             if let Some(c) = close.next() {
                 return found(Act::Close(c.node));
             }
@@ -588,7 +695,8 @@ impl Look<'_> {
     pub fn windows_now(&self) -> Vec<NodeId> {
         let may = |&n: &NodeId| {
             let el = self.doc.element(n);
-            el.zip(self.style_of(n)).is_some_and(|(el, s)| may_be_window(el, s))
+            el.zip(self.style_of(n))
+                .is_some_and(|(el, s)| may_be_window(el, s))
         };
         let all = self.doc.shadow_including_descendants(NodeId::ROOT);
         all.filter(may).take(WINDOWS).collect()
@@ -597,18 +705,22 @@ impl Look<'_> {
     /// The names of `node` and what is around it, as far as they are short.
     pub fn leads_to_cookies(&self, node: NodeId) -> bool {
         let around = path(self.doc, node).take(6);
-        around.filter_map(|n| self.doc.element(n).map(|e| (n, e))).any(|(n, e)| {
-            let named = ["id", "class", "href", "aria-label"];
-            let named = named.iter().filter_map(|a| e.attr(a));
-            if matches!(e.name.as_str(), "body" | "html") {
-                return false;
-            }
-            let mut text = String::new();
-            if e.is("a") || e.is("button") {
-                self.label(n, 0, &mut text);
-            }
-            named.chain([&*text]).any(|t| t.len() < 300 && words::leads_to_cookies(t))
-        })
+        around
+            .filter_map(|n| self.doc.element(n).map(|e| (n, e)))
+            .any(|(n, e)| {
+                let named = ["id", "class", "href", "aria-label"];
+                let named = named.iter().filter_map(|a| e.attr(a));
+                if matches!(e.name.as_str(), "body" | "html") {
+                    return false;
+                }
+                let mut text = String::new();
+                if e.is("a") || e.is("button") {
+                    self.label(n, 0, &mut text);
+                }
+                named
+                    .chain([&*text])
+                    .any(|t| t.len() < 300 && words::leads_to_cookies(t))
+            })
     }
 
     /// `node` is in one of `windows`.

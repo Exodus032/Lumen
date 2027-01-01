@@ -79,7 +79,12 @@ impl App {
             } else {
                 p.value_field(bar, which, name, &self.url_text(), layout.omnibox);
             }
-            p.button(bar, (Part::Toolbar, 8), "View site information", layout.site_icon());
+            p.button(
+                bar,
+                (Part::Toolbar, 8),
+                "View site information",
+                layout.site_icon(),
+            );
             if let Some(starred) = self.star_state() {
                 let name = match starred {
                     true => "Edit bookmark for this tab",

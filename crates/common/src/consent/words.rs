@@ -2,6 +2,9 @@
 //! sites. A label counts only when every word of it is known: "Reject and
 //! subscribe" is no refusal, because nobody here knows "subscribe".
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 /// What a label offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Says {
@@ -103,7 +106,10 @@ const WORDS: &[(u32, &str)] = &[
          esclusivamente solamente unicamente unicamente exclusivamente alleen uitsluitend slechts \
          tylko endast bara enbart kun bare vain pouze jen csak numai doar somente apenas yalnizca",
     ),
-    (WITHOUT, "without ohne sans senza sin zonder bez utan uden uten ilman sem"),
+    (
+        WITHOUT,
+        "without ohne sans senza sin zonder bez utan uden uten ilman sem",
+    ),
     (
         NOT,
         "not don t dont do won doesn nicht keine kein nein no non non ne pas pas n nao nao niet geen nie \
@@ -185,11 +191,20 @@ const WORDS: &[(u32, &str)] = &[
          os as e meus de het een mijn en pliki plikow cookie na i z \
          jag och for jeg og evasteet evasteita soubory cookies",
     ),
-    (USE, "use using verwenden verwende utiliser usa usare usar utilizar gebruik gebruiken"),
-    (THANKS, "thanks thank you danke merci grazie gracias obrigado bedankt tack tak takk"),
+    (
+        USE,
+        "use using verwenden verwende utiliser usa usare usar utilizar gebruik gebruiken",
+    ),
+    (
+        THANKS,
+        "thanks thank you danke merci grazie gracias obrigado bedankt tack tak takk",
+    ),
     (OPT, "opt"),
     (OUT, "out"),
-    (EXCEPT, "except but ausser sauf tranne salvo excepto behalve"),
+    (
+        EXCEPT,
+        "except but ausser sauf tranne salvo excepto behalve",
+    ),
     (
         LEGITIMATE,
         "legitimate berechtigte berechtigtes berechtigten legitime legitimes legittimo legittimi \
@@ -262,8 +277,17 @@ fn words(folded: &str) -> impl Iterator<Item = &str> {
 }
 
 fn meaning(word: &str) -> u32 {
-    let has = |list: &&(u32, &str)| list.1.split_ascii_whitespace().any(|w| w == word);
-    WORDS.iter().filter(has).fold(0, |all, (kind, _)| all | kind)
+    // (Made when the first window is there to be read.)
+    static ALL: LazyLock<HashMap<&str, u32>> = LazyLock::new(|| {
+        let mut all = HashMap::new();
+        for (kind, list) in WORDS {
+            for word in list.split_ascii_whitespace() {
+                *all.entry(word).or_insert(0) |= kind;
+            }
+        }
+        all
+    });
+    ALL.get(word).copied().unwrap_or(0)
 }
 
 /// What a button named `label` offers.
@@ -342,7 +366,11 @@ pub(super) fn says(label: &str) -> Says {
     if has(NECESSARY) {
         let clean = !has(NOT | OPTIONAL | SETTINGS | EXCEPT);
         let whole = has(ONLY) || (has(ACCEPT | USE | GO_ON) && !has(ALL));
-        return if clean && whole { Says::Refuse } else { Says::Unclear };
+        return if clean && whole {
+            Says::Refuse
+        } else {
+            Says::Unclear
+        };
     }
     if has(NOT) {
         return match () {
@@ -372,7 +400,13 @@ pub(super) fn says(label: &str) -> Says {
 /// A switch whose row says `text` is for what the site cannot do without.
 pub(super) fn is_necessary(text: &str) -> bool {
     let folded = fold(text);
-    let always = ["always active", "always on", "immer aktiv", "toujours actif", "sempre attiv"];
+    let always = [
+        "always active",
+        "always on",
+        "immer aktiv",
+        "toujours actif",
+        "sempre attiv",
+    ];
     let always = always.into_iter().chain(["siempre activ", "altijd actief"]);
     let mut always = always;
     if always.any(|a| folded.contains(a)) {
@@ -442,8 +476,8 @@ pub(super) fn sells(folded: &str) -> bool {
         "tilaus",
     ];
     const WORDS: &[&str] = &[
-        "abo", "pur", "pay", "paying", "bezahlen", "zahlen", "payer", "payant", "pagare", "pagar", "pago",
-        "premium", "betalen", "betala", "betal", "zaplac", "freepass",
+        "abo", "pur", "pay", "paying", "bezahlen", "zahlen", "payer", "payant", "pagare", "pagar",
+        "pago", "premium", "betalen", "betala", "betal", "zaplac", "freepass",
     ];
     if words(folded).any(|w| WORDS.contains(&w) || STEMS.iter().any(|s| w.starts_with(s))) {
         return true;
@@ -471,9 +505,19 @@ pub(super) fn sells(folded: &str) -> bool {
 /// they want to see.
 pub(super) fn leads_to_cookies(text: &str) -> bool {
     let folded = fold(text);
-    ["cookie", "consent", "privacy", "datenschutz", "privatsph", "confidentialite", "zustimm", "tracking", "einwillig"]
-        .iter()
-        .any(|w| folded.contains(w))
+    [
+        "cookie",
+        "consent",
+        "privacy",
+        "datenschutz",
+        "privatsph",
+        "confidentialite",
+        "zustimm",
+        "tracking",
+        "einwillig",
+    ]
+    .iter()
+    .any(|w| folded.contains(w))
 }
 
 /// No word of `label` is known here: a tool's own button in another language.
@@ -599,7 +643,19 @@ mod tests {
                 "모두 거부",
             ],
         );
-        all(Says::No, &["No", "No thanks", "No, thank you", "Nein", "Nein, danke", "Non merci", "No grazie", "No, gracias"]);
+        all(
+            Says::No,
+            &[
+                "No",
+                "No thanks",
+                "No, thank you",
+                "Nein",
+                "Nein, danke",
+                "Non merci",
+                "No grazie",
+                "No, gracias",
+            ],
+        );
     }
 
     #[test]
@@ -724,8 +780,19 @@ mod tests {
                 "Selectie opslaan",
             ],
         );
-        all(Says::Interests, &["Legitimate interest", "Legitimate interests", "Berechtigtes Interesse", "Intérêt légitime"]);
-        all(Says::Unclear, &["Save and accept all", "Alle akzeptieren und speichern"]);
+        all(
+            Says::Interests,
+            &[
+                "Legitimate interest",
+                "Legitimate interests",
+                "Berechtigtes Interesse",
+                "Intérêt légitime",
+            ],
+        );
+        all(
+            Says::Unclear,
+            &["Save and accept all", "Alle akzeptieren und speichern"],
+        );
         all(Says::Close, &["Close", "Schließen", "Fermer"]);
     }
 
@@ -761,7 +828,11 @@ mod tests {
         ] {
             assert!(is_about_cookies(&fold(text)), "{text}");
         }
-        for text in ["Share your location?", "I consent to being called back", "Subscribe to our newsletter"] {
+        for text in [
+            "Share your location?",
+            "I consent to being called back",
+            "Subscribe to our newsletter",
+        ] {
             assert!(!is_about_cookies(&fold(text)), "{text}");
         }
         assert!(is_necessary("Strictly necessary cookies"));

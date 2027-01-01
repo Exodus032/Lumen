@@ -52,7 +52,12 @@ impl Page {
         // (`data-far`: below the part that shows.)
         let place = |node: NodeId| {
             let far = self.doc.element(node)?.has_attr("data-far");
-            Some(Rect::new(100.0, if far { 2000.0 } else { 600.0 }, 300.0, 100.0))
+            Some(Rect::new(
+                100.0,
+                if far { 2000.0 } else { 600.0 },
+                300.0,
+                100.0,
+            ))
         };
         f(&Look {
             doc: &self.doc,
@@ -63,7 +68,11 @@ impl Page {
     }
 
     fn name(&self, node: NodeId) -> String {
-        self.doc.element(node).and_then(|e| e.id()).unwrap_or("?").to_owned()
+        self.doc
+            .element(node)
+            .and_then(|e| e.id())
+            .unwrap_or("?")
+            .to_owned()
     }
 
     fn judged(&self, done: Progress, whole: bool) -> String {
@@ -95,7 +104,11 @@ impl Page {
 
 #[track_caller]
 fn first(html: &str, expected: &str) {
-    assert_eq!(page(html).judged(Progress::default(), false), expected, "{html}");
+    assert_eq!(
+        page(html).judged(Progress::default(), false),
+        expected,
+        "{html}"
+    );
 }
 
 #[track_caller]
@@ -247,12 +260,34 @@ fn windows_of_the_common_tools() {
 
 #[test]
 fn any_window_by_what_its_buttons_say() {
-    first(&bar("<button id=a>Accept</button><button id=r>Reject</button>"), "refuse r");
-    first(&bar("<button id=a>OK</button><a id=r href='#'>Decline optional cookies</a>"), "refuse r");
-    first(&bar("<div id=a tabindex=0>Accept</div><div id=r style='cursor:pointer'><span>Only necessary</span></div>"), "refuse r");
-    first(&bar("<input type=button id=a value='Accept all'><input type=button id=r value='Reject all'>"), "refuse r");
-    first(&bar("<button id=a>Yes, I agree</button><button id=r>No, thanks</button>"), "refuse r");
-    first(&bar("<button id=a>Accept necessary only</button>"), "refuse a");
+    first(
+        &bar("<button id=a>Accept</button><button id=r>Reject</button>"),
+        "refuse r",
+    );
+    first(
+        &bar("<button id=a>OK</button><a id=r href='#'>Decline optional cookies</a>"),
+        "refuse r",
+    );
+    first(
+        &bar(
+            "<div id=a tabindex=0>Accept</div><div id=r style='cursor:pointer'><span>Only necessary</span></div>",
+        ),
+        "refuse r",
+    );
+    first(
+        &bar(
+            "<input type=button id=a value='Accept all'><input type=button id=r value='Reject all'>",
+        ),
+        "refuse r",
+    );
+    first(
+        &bar("<button id=a>Yes, I agree</button><button id=r>No, thanks</button>"),
+        "refuse r",
+    );
+    first(
+        &bar("<button id=a>Accept necessary only</button>"),
+        "refuse a",
+    );
     // A bar at the top of the page that names itself, as gov.uk's.
     first(
         "<div class='cookie-banner' role=region aria-label='Cookies on GOV.UK'><p>We use some essential cookies.</p>
@@ -272,27 +307,81 @@ fn any_window_by_what_its_buttons_say() {
 #[test]
 fn a_refusal_that_is_none_is_left_alone() {
     for (why, buttons) in [
-        ("subscribes", "<button id=a>Accept</button><button id=r>Reject and subscribe</button>"),
-        ("pays", "<button id=a>Accept all</button><button id=r>Reject and pay 2.99 €</button>"),
-        ("pays elsewhere in the window", "<button>Accept</button><button>Reject</button><p>or read without adverts for 4,99 € a month</p>"),
-        ("pur abo", "<button>Akzeptieren und weiter</button><p>Oder PUR-Abo</p><button>Jetzt abonnieren</button>"),
-        ("signs up", "<button>Accept</button><button id=r>Reject cookies and sign up</button>"),
-        ("logs in", "<button>Accept</button><button id=r>Decline and log in</button>"),
-        ("only closes", "<button>Accept</button><button aria-label=Close>×</button>"),
+        (
+            "subscribes",
+            "<button id=a>Accept</button><button id=r>Reject and subscribe</button>",
+        ),
+        (
+            "pays",
+            "<button id=a>Accept all</button><button id=r>Reject and pay 2.99 €</button>",
+        ),
+        (
+            "pays elsewhere in the window",
+            "<button>Accept</button><button>Reject</button><p>or read without adverts for 4,99 € a month</p>",
+        ),
+        (
+            "pur abo",
+            "<button>Akzeptieren und weiter</button><p>Oder PUR-Abo</p><button>Jetzt abonnieren</button>",
+        ),
+        (
+            "signs up",
+            "<button>Accept</button><button id=r>Reject cookies and sign up</button>",
+        ),
+        (
+            "logs in",
+            "<button>Accept</button><button id=r>Decline and log in</button>",
+        ),
+        (
+            "only closes",
+            "<button>Accept</button><button aria-label=Close>×</button>",
+        ),
         ("only tells", "<button>Got it</button>"),
-        ("only accepts", "<button>OK</button><a href='/privacy'>Cookie policy</a>"),
-        ("leaves the page", "<button>Accept</button><a href='https://offer.test/'>Reject all</a>"),
-        ("leaves for a page of the site", "<button>Accept</button><a href='/cookies?reject=1'>Reject all</a>"),
-        ("is called something else", "<button>Accept</button><button aria-label='Accept all'>Reject all</button>"),
-        ("is turned off", "<button>Accept</button><button disabled>Reject all</button>"),
-        ("asks for an address", "<input type=email><button>Accept</button><button>Reject</button>"),
-        ("is out of sight", "<button>Accept</button><button data-far>Reject all</button>"),
-        ("is hidden", "<button>Accept</button><button class=clear>Reject all</button>"),
+        (
+            "only accepts",
+            "<button>OK</button><a href='/privacy'>Cookie policy</a>",
+        ),
+        (
+            "leaves the page",
+            "<button>Accept</button><a href='https://offer.test/'>Reject all</a>",
+        ),
+        (
+            "leaves for a page of the site",
+            "<button>Accept</button><a href='/cookies?reject=1'>Reject all</a>",
+        ),
+        (
+            "is called something else",
+            "<button>Accept</button><button aria-label='Accept all'>Reject all</button>",
+        ),
+        (
+            "is turned off",
+            "<button>Accept</button><button disabled>Reject all</button>",
+        ),
+        (
+            "asks for an address",
+            "<input type=email><button>Accept</button><button>Reject</button>",
+        ),
+        (
+            "is out of sight",
+            "<button>Accept</button><button data-far>Reject all</button>",
+        ),
+        (
+            "is hidden",
+            "<button>Accept</button><button class=clear>Reject all</button>",
+        ),
     ] {
-        assert_eq!(page(&bar(buttons)).judged(Progress::default(), false), "leave", "{why}");
+        assert_eq!(
+            page(&bar(buttons)).judged(Progress::default(), false),
+            "leave",
+            "{why}"
+        );
     }
     // A tool's own place for it, with another meaning put there.
-    for label in ["Accept all", "Reject and subscribe", "Abo abschließen", "Close"] {
+    for label in [
+        "Accept all",
+        "Reject and subscribe",
+        "Abo abschließen",
+        "Close",
+    ] {
         first(
             &format!("<div id=onetrust-banner-sdk class=fixed>We use cookies<button id=onetrust-accept-btn-handler>More</button>
              <button id=onetrust-reject-all-handler>{label}</button></div>"),
@@ -305,7 +394,9 @@ fn a_refusal_that_is_none_is_left_alone() {
     }
     // Accept and reject swapped in place, and in their names.
     first(
-        &bar("<button id=reject class=reject-all>Accept all</button><button id=accept class=accept-all>Reject all</button>"),
+        &bar(
+            "<button id=reject class=reject-all>Accept all</button><button id=accept class=accept-all>Reject all</button>",
+        ),
         "refuse accept",
     );
     // "No" to refusing.
@@ -337,7 +428,10 @@ fn choices_are_turned_off_and_kept() {
         "settings s",
     );
     // (A way to a page with settings is none.)
-    first(&bar("<button>Accept all</button><a href='/privacy/settings'>Cookie settings</a>"), "leave");
+    first(
+        &bar("<button>Accept all</button><a href='/privacy/settings'>Cookie settings</a>"),
+        "leave",
+    );
     let rows = |marketing: &str, interest: &str| {
         format!(
             "<div role=dialog class=fixed><h2>Cookie preferences</h2>
@@ -383,8 +477,14 @@ fn choices_are_turned_off_and_kept() {
          <button>Save</button></div>",
         "leave",
     );
-    choices("<div role=dialog class=fixed>Cookies, our purposes<button>Save</button></div>", "leave");
-    choices("<div role=dialog class=fixed>Cookies<input type=checkbox checked id=m><button>Save and accept all</button></div>", "nothing");
+    choices(
+        "<div role=dialog class=fixed>Cookies, our purposes<button>Save</button></div>",
+        "leave",
+    );
+    choices(
+        "<div role=dialog class=fixed>Cookies<input type=checkbox checked id=m><button>Save and accept all</button></div>",
+        "nothing",
+    );
 }
 
 #[test]

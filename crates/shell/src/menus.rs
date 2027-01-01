@@ -359,7 +359,13 @@ mod tests {
         }
         let mut switch = of(true, true);
         switch.news = Some("Cookie window answered: rejected".to_owned());
-        let entries = site(&url, Connection::of(&url), Some("http://a.test"), &[], &[switch]);
+        let entries = site(
+            &url,
+            Connection::of(&url),
+            Some("http://a.test"),
+            &[],
+            &[switch],
+        );
         assert_eq!(
             labels(&entries)[3..],
             [

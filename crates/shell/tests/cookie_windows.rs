@@ -73,8 +73,16 @@ fn rejected(event: &EngineEvent) -> bool {
 
 fn press(page: &Page, x: f32, y: f32) {
     let (pos, button, modifiers) = (Point::new(x, y), MouseButton::Left, Modifiers::default());
-    page.send(EngineCommand::Input(InputEvent::MouseDown { pos, button, modifiers }));
-    page.send(EngineCommand::Input(InputEvent::MouseUp { pos, button, modifiers }));
+    page.send(EngineCommand::Input(InputEvent::MouseDown {
+        pos,
+        button,
+        modifiers,
+    }));
+    page.send(EngineCommand::Input(InputEvent::MouseUp {
+        pos,
+        button,
+        modifiers,
+    }));
 }
 
 #[test]
@@ -167,15 +175,29 @@ fn the_users_press_ends_it() {
 fn off_for_all_or_for_the_site() {
     let page = html("<script>bar(two);</script>");
     let pages = [(HOME, page)];
-    let off = Page::visit_as(web(&pages), HOME, false, Prefs::default(), PermissionStore::in_memory());
+    let off = Page::visit_as(
+        web(&pages),
+        HOME,
+        false,
+        Prefs::default(),
+        PermissionStore::in_memory(),
+    );
     assert!(!off.within(QUIET, rejected));
     let store = PermissionStore::in_memory();
-    store.set("https://shop.test", PermissionName::CookieWindows, Setting::Block);
+    store.set(
+        "https://shop.test",
+        PermissionName::CookieWindows,
+        Setting::Block,
+    );
     let site = Page::visit_as(web(&pages), HOME, false, on(), store);
     assert!(!site.within(QUIET, rejected));
     assert_eq!(site.eval("log.length"), "0");
     let store = PermissionStore::in_memory();
-    store.set("https://shop.test", PermissionName::CookieWindows, Setting::Allow);
+    store.set(
+        "https://shop.test",
+        PermissionName::CookieWindows,
+        Setting::Allow,
+    );
     let site = Page::visit_as(web(&pages), HOME, false, Prefs::default(), store);
     assert!(site.within(LONG, rejected), "on for this site alone");
 }
