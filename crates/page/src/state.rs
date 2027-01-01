@@ -175,6 +175,7 @@ pub(crate) struct DocParts {
     pub fetch: FetchCx,
     pub marks: Arc<Mutex<FragmentMarks>>,
     pub encoding: &'static Encoding,
+    pub hiding: crate::hide::Hiding,
     pub error_page: bool,
     pub scripting: bool,
     pub viewport: ViewportInfo,
@@ -236,6 +237,8 @@ impl Drop for Pictured {
 /// `Rc<RefCell<…>>` shared with the script context (PLAN.md §8.2 "Roles").
 pub(crate) struct DocState {
     pub doc: Document,
+    /// What the blocker hides here.
+    pub hiding: crate::hide::Hiding,
     pub error_page: bool,
     /// Document encoding: fallback for scripts and stylesheets.
     pub encoding: &'static Encoding,
@@ -800,6 +803,7 @@ impl DocState {
         parser_links.sort();
         let mut state = DocState {
             error_page: parts.error_page,
+            hiding: parts.hiding,
             encoding: parts.encoding,
             scripting: parts.scripting,
             sheets: Vec::new(),
@@ -1225,6 +1229,7 @@ impl DocState {
 
     fn restyle_inner(&mut self, asked: Option<Asked>) {
         self.collect_changes();
+        self.update_hidden();
         if std::mem::take(&mut self.sheets_dirty) {
             self.rebuild_sheets();
         }
@@ -2135,6 +2140,7 @@ impl DocState {
     }
 
     fn process(&mut self, log: &ChangeLog) {
+        self.hiding.note_change();
         if log.overflowed {
             self.rescan();
             return;
@@ -2319,6 +2325,7 @@ impl DocState {
 
     /// A connected node that may be new.
     fn inserted(&mut self, node: NodeId) {
+        self.hiding.note(&self.doc, node);
         let Some(el) = self.doc.element(node) else {
             return;
         };
@@ -2399,6 +2406,9 @@ impl DocState {
     }
 
     fn attribute_changed(&mut self, element: NodeId, name: &str) {
+        if matches!(name, "class" | "id" | "href") {
+            self.hiding.note(&self.doc, element);
+        }
         let relayout = self.doc.element(element).is_some_and(|el| {
             (el.is("progress") || el.is("meter"))
                 && matches!(name, "value" | "max" | "min" | "low" | "high" | "optimum")
@@ -2576,6 +2586,7 @@ impl DocState {
         self.videos.remove(&node);
         self.image_srcs.remove(&node);
         self.doc.set_image_failed(node, false);
+        self.hiding.forget(node);
         self.detached_images.remove(&node);
         self.image_checks.retain(|&n| n != node);
         self.lazy_images.forget(node);
@@ -2866,6 +2877,7 @@ impl DocState {
                     .collect()
             });
         let mut sheets = sheets;
+        sheets.extend(self.hiding.sheets().iter().cloned());
         sheets.extend(self.transition.as_ref().and_then(|t| t.sheet().cloned()));
         let same_list = |a: &[Arc<dyn Stylesheet>], b: &[Arc<dyn Stylesheet>]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -2952,11 +2964,14 @@ impl DocState {
                                 self.doc.set_image_density(node, density);
                                 self.images.insert(node, image.clone());
                                 self.doc.set_image_failed(node, false);
+                                crate::hide::collapse(&mut self.doc, node, false);
                                 "load"
                             }
                             None => {
                                 self.images.remove(&node);
                                 self.doc.set_image_failed(node, true);
+                                let blocked = self.loader.cx().was_blocked(&source.url);
+                                crate::hide::collapse(&mut self.doc, node, blocked);
                                 "error"
                             }
                         };

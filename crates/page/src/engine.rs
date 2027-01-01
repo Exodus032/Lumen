@@ -1823,6 +1823,13 @@ impl Engine {
             engines.add_realm(origin, Rc::clone(&realms));
             crate::frames::install_frame_starter(env, &page.state, realms);
         }
+        let (hiding, url) = {
+            let mut state = page.state.borrow_mut();
+            (state.hiding.take_script(), state.doc.url.clone())
+        };
+        if let Some(source) = hiding {
+            ctx.run_classic(&source, &url, None);
+        }
         // Debugging aid: `LUMEN_INJECT=<file.js>` runs before any page
         // script of a top-level document (like a document-start user script);
         // `LUMEN_INJECT_FRAMES=1` also injects into child frames.

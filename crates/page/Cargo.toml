@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+lumen-blocker.workspace = true
 lumen-common.workspace = true
 lumen-memory.workspace = true
 encoding_rs.workspace = true

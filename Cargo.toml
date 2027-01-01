@@ -8,6 +8,7 @@
 resolver = "3"
 members = [
     "crates/av1",
+    "crates/blocker",
     "crates/common",
     "crates/damage",
     "crates/gpu",
@@ -40,6 +41,7 @@ publish = false
 [workspace.dependencies]
 # --- internal crates ---------------------------------------------------------
 lumen-av1 = { path = "crates/av1" }
+lumen-blocker = { path = "crates/blocker" }
 lumen-common = { path = "crates/common" }
 lumen-damage = { path = "crates/damage" }
 lumen-gpu = { path = "crates/gpu" }

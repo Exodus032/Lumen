@@ -123,11 +123,12 @@ pub(crate) fn install<'js, R: NetRealm>(ctx: &Ctx<'js>, s: &Rc<R>) -> Result<Obj
                         client,
                         waker: sh.waker(),
                     };
-                    let conn = sh
-                        .services()
-                        .fetcher
-                        .websocket(request)
-                        .map_err(|e| network(&ctx, &e.to_string()))?;
+                    let conn = match sh.services().fetcher.websocket(request) {
+                        Ok(conn) => conn,
+                        // (Like one the policies refuse.)
+                        Err(lumen_common::Error::Blocked(_)) => return Ok(0),
+                        Err(e) => return Err(network(&ctx, &e.to_string())),
+                    };
                     let mut sockets = sh.sockets().borrow_mut();
                     let id = sockets.next_id();
                     sockets.ws.insert(

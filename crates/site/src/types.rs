@@ -12,6 +12,7 @@ use lumen_common::autofill::{
     AutofillCommand, AutofillEvent, AutofillQuery, DatalistOption, Fill, LoginRole,
     SubmittedCredential, SubmittedForm, Trigger,
 };
+use lumen_common::blocking::{Everywhere, Hidden};
 use lumen_common::csp::{Csp, CspText, Digest, Directive, FetchCheck, PolicyText, ViolationText};
 use lumen_common::dom::NodeId;
 use lumen_common::forms::{FileData, InputType, SelectedFile};
@@ -164,6 +165,29 @@ choice!(Error {
     14 => Syntax(a),
     15 => Other(a),
 });
+record!(Hidden {
+    css,
+    steps,
+    script,
+    everywhere,
+    lifted
+});
+
+impl Wire for Everywhere {
+    fn put(&self, to: &mut Put<'_>) {
+        self.number.put(to);
+        self.css.put(to);
+        put_bytes(&self.names, to);
+    }
+    fn get(from: &mut Get<'_>) -> Result<Everywhere> {
+        Ok(Everywhere {
+            number: Wire::get(from)?,
+            css: Wire::get(from)?,
+            names: get_bytes(from)?.into(),
+        })
+    }
+}
+
 record!(ResponseHead {
     url,
     status,

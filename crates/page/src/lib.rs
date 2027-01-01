@@ -107,6 +107,7 @@ mod forms;
 mod frames;
 mod framing;
 mod group;
+mod hide;
 mod host;
 mod icons;
 mod images;

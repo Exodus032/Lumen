@@ -8,7 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+lumen-blocker.workspace = true
 lumen-common.workspace = true
+url.workspace = true
 lumen-memory.workspace = true
 # WebRTC (`Fetcher::rtc`); no code runs before a page opens a connection.
 lumen-rtc.workspace = true

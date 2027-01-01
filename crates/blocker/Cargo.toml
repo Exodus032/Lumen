@@ -1,0 +1,17 @@
+[package]
+name = "lumen-blocker"
+description = "Ad and tracker blocking for the Lumen browser: filter lists, compiled into a mapped file, and what they say about requests and elements."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+lumen-memory.workspace = true
+memmap2.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+lumen-damage.workspace = true

@@ -52,6 +52,7 @@
 pub mod a11y;
 pub mod address;
 pub mod autofill;
+pub mod blocking;
 pub mod canvas;
 pub mod capture_use;
 pub mod charset;
