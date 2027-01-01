@@ -267,3 +267,40 @@ parent.postMessage('c-ready', '*');
     );
     h.send(EngineCommand::Shutdown);
 }
+
+/// A page takes out frames of its own origin and does nothing more: their
+/// realms leave the heap they share all the same.
+#[test]
+fn realms_of_removed_frames_are_collected() {
+    let js = "for (let i = 0; i < 12; i++) document.body.append(document.createElement('iframe'));
+        setTimeout(() => {
+            document.querySelectorAll('iframe').forEach(f => f.remove());
+            console.log('removed');
+        }, 5000);";
+    let doc = page(|b| b.open("script", &[]).text(js).close());
+    let fetcher = MapFetcher::new().with(HOME, "text/html", "<html>");
+    let h = real_harness(Arc::new(fetcher), doc);
+    let script = || {
+        h.send(EngineCommand::ReportMemory);
+        let events = h.until(|e| matches!(e, EngineEvent::Memory(_)));
+        match events.last() {
+            Some(EngineEvent::Memory(memory)) => memory.script,
+            _ => unreachable!(),
+        }
+    };
+    h.navigate(HOME);
+    h.until_loaded();
+    // (The load has its own collection.)
+    pump_until(&h, Duration::from_secs(3), |_| false);
+    let full = script();
+    let (logs, _) = pump_until(&h, Duration::from_secs(10), |logs| {
+        logs.iter().any(|l| l == "removed")
+    });
+    assert_eq!(logs, ["removed"]);
+    let end = Instant::now() + Duration::from_secs(10);
+    while script() > full / 4 {
+        assert!(Instant::now() < end, "{} of {full} bytes left", script());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    h.shutdown();
+}

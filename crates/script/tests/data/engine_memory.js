@@ -255,3 +255,5 @@ class S extends Array{constructor(...a){super(...a);this.k=1}}const s=new S(1,2,
 const t=new Float32Array(3);t.e=1;t.f=2;t.g=3;const b=t.buffer;b.z=1;new DataView(b).w=2;new Uint8Array([1,2]).slice(1);globalThis.z=JSON.parse(JSON.stringify({t:[...t]}))
 //---
 const a=[1,2];Object.defineProperty(a,'5',{get(){return 1}});a.sort();const c=[...a,...a];c.concat(a);Object.assign({},a);({...a});a.p0=1;for(let i=0;i<12;i++)a['p'+i]=i;for(let i=0;i<12;i++)delete a['p'+i]
+//---
+const f=(a,b)=>0,g=function(){},o={m(){},1(){},['x'+1]:()=>1,[Symbol('s')]:function(){}};f.length;g.prototype.x=1;f.z=1;delete g.name;g.name;Object.defineProperty(f,'name',{value:'q'});o.m.name;Object.freeze(o.m);Object.getOwnPropertyNames(o.x1);Object.setPrototypeOf(o[1],null);o[1].name;class A{static name(){}k(){}}class B extends A{};new B().k.name;f.bind().name

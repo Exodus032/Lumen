@@ -532,6 +532,17 @@ A computed member whose name is a symbol has a cached place like a named one
 (`find_own_symbol_at()`): the browser's scripts keep their state there.
 `JS_GetString8()` lends the characters of a flat 8-bit string.
 
+## Functions without property values
+
+`js_closure()` gives an ordinary function the shape with `length`, `name` and
+maybe `prototype`, but no values (`JSObject.prop` is NULL): pages keep hundreds
+of thousands of functions nobody asks for these, and they were two fifths of
+each. `js_make_props()` makes the values when somebody finds, adds or deletes a
+property; whoever reads `prop[i]` of an object that may be a function calls
+`js_has_props()` first. `js_infer_name()` names methods and assigned functions
+by their bytecode's name. Pinned by
+`crates/script/tests/script.rs::functions_nobody_asks_are_small`.
+
 ## When to collect
 
 `JS_RunGC()` lowers the threshold of the next automatic collection to 1.5

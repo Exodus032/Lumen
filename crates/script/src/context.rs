@@ -1178,6 +1178,9 @@ impl Drop for JsContext {
         self.internals = None;
         let realms = &self.shared.realms;
         if let Some(other) = realms.live() {
+            if realms.abandoned.get().is_none() {
+                realms.abandoned.set(Some(Instant::now()));
+            }
             // What this one made for windows of other origins would keep it.
             let host = &self.shared.host;
             realms.forget_windows(|id, w| w.foreign && host.borrow().context_closed(id));
@@ -1405,6 +1408,13 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
 /// ([`ScriptContext::heap_grew`]), and how often there is one.
 const GROWN_HEAP: usize = 24 << 20;
 const GROWN_HEAP_GC_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The realm of a document that is gone is half a megabyte and more, garbage
+/// of the documents that share its heap: a page at rest would keep those of
+/// all the frames it took out. They go this long after the first…
+const ABANDONED_GC_DELAY: Duration = Duration::from_secs(1);
+/// …and so many times as long as the last collection took after that one.
+const ABANDONED_GC_REST: u32 = 100;
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
@@ -2488,6 +2498,7 @@ impl ScriptContext for JsContext {
         {
             return;
         }
+        let started = Instant::now();
         // The window of a closed browsing context of another origin comes from
         // the realm of its first, empty document.
         let host = &self.shared.host;
@@ -2501,7 +2512,17 @@ impl ScriptContext for JsContext {
             self.run(|_, _| ());
             self.runtime.run_gc();
         }
-        collected.set(Some((realm, Instant::now())));
+        let ended = Instant::now();
+        collected.set(Some((realm, ended)));
+        self.shared.realms.collecting.set(ended - started);
+        self.shared.realms.abandoned.set(None);
+    }
+
+    fn collection_due(&self) -> Option<Instant> {
+        let realms = &self.shared.realms;
+        let due = realms.abandoned.get()? + ABANDONED_GC_DELAY;
+        let rest = ABANDONED_GC_DELAY.max(realms.collecting.get() * ABANDONED_GC_REST);
+        Some(realms.collected.get().map_or(due, |(_, at)| due.max(at + rest)))
     }
 
     fn heap_grew(&self) -> bool {

@@ -1133,6 +1133,118 @@ fn small_parsed_values_are_small() {
     );
 }
 
+/// Pages keep hundreds of thousands of functions whose `name`, `length` and
+/// `prototype` nobody reads: these have no values until somebody does.
+#[test]
+fn functions_nobody_asks_are_small() {
+    let mut f = fixture();
+    let mut bytes = |make: &str| {
+        f.ctx.collect_garbage();
+        let before = f.ctx.heap_bytes();
+        f.run(&format!(
+            "globalThis.kept = (() => {{ const out = []; for (let i = 0; i < 20000; i++) out.push({make}); return out; }})();"
+        ));
+        let size = (f.ctx.heap_bytes() - before) / 20_000;
+        f.run("globalThis.kept = null;");
+        size
+    };
+    // (With their places in the array: 24 at most.)
+    let sizes = [
+        bytes("a => a"),
+        bytes("function () { return 1; }"),
+        bytes("({ m() {} }).m"),
+    ];
+    assert!(sizes.iter().all(|s| *s <= 130), "{sizes:?}");
+}
+
+/// … which nobody can tell.
+#[test]
+fn functions_have_their_properties_when_asked() {
+    let mut f = fixture();
+    f.run(
+        r#"const out = [];
+           const names = g => Object.getOwnPropertyNames(g).join();
+           const arrow = (a, b = 1) => a, plain = function (a, b, c) {}, o = {
+             m(a) {}, 7() {}, ['x' + 1]: () => 1, [Symbol('s')]: () => 1, set: function () {} };
+           out.push(names(arrow), names(plain), names(o.m));
+           out.push([arrow.name, arrow.length, plain.name, plain.length, o.m.name, o.m.length, o[7].name, o.x1.name,
+             o[Object.getOwnPropertySymbols(o)[0]].name, o.set.name].join('|'));
+           out.push((() => {}).name === '' && (() => {}).length === 0, (x => x).hasOwnProperty('name'));
+           const a = () => 1; a.z = 1; out.push(names(a));
+           const b = function () {}; delete b.length; out.push(names(b), b.length, 'length' in b);
+           const c = function () {}; Object.defineProperty(c, 'name', { value: 'q' }); out.push(c.name, names(c));
+           const d = () => 1; Object.setPrototypeOf(d, null); out.push(d.name, d.length);
+           const e = function () {}; out.push(new e() instanceof e, e.prototype.constructor === e, e.prototype === e.prototype);
+           const g = () => 1; g.name = 'no'; out.push(g.name);
+           const h = function () {}; h.prototype = o; out.push(Object.getPrototypeOf(new h()) === o);
+           const i = Object.freeze(function () {}); out.push(Object.isFrozen(i), i.length);
+           out.push(JSON.stringify(Object.getOwnPropertyDescriptors(() => 1)));
+           out.push(JSON.stringify(Object.assign({}, () => 1)), JSON.stringify({ ...plain }), Object.keys(arrow).length);
+           class K { static name() { return 'own'; } m() {} static s() {} get g() { return 1; } }
+           class L extends K {} const M = class {};
+           out.push(typeof K.name, L.name, M.name, K.prototype.m.name, K.s.name,
+             Object.getOwnPropertyDescriptor(K.prototype, 'g').get.name, names(K), names(L));
+           const keyed = k => ({ [k]() {}, get [k + 1]() { return 1; } });
+           const [x, y] = [keyed('x'), keyed('y')], getter = (o, k) => Object.getOwnPropertyDescriptor(o, k).get.name;
+           out.push(x.x.name, y.y.name, getter(x, 'x1'), getter(y, 'y1'), keyed(5)[5].name);
+           const twice = n => { const q = () => n; return q; }; out.push(twice(1).name, twice(2).name);
+           const same = [1, 2].map(() => () => 1); const later = same[0]; out.push(later.name, same[1].name);
+           out.push(arrow.bind(1).name, arrow.bind(1, 2).length);
+           console.log(out.join('\n'));"#,
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    let logs = f.host.borrow().logs();
+    assert_eq!(
+        logs[0].lines().collect::<Vec<_>>(),
+        [
+            "length,name",
+            "length,name,prototype",
+            "length,name",
+            "arrow|1|plain|3|m|1|7|x1|[s]|set",
+            "true",
+            "true",
+            "length,name,z",
+            "name,prototype",
+            "0",
+            "true",
+            "q",
+            "length,name,prototype",
+            "d",
+            "0",
+            "true",
+            "true",
+            "true",
+            "g",
+            "true",
+            "true",
+            "0",
+            r#"{"length":{"value":0,"writable":false,"enumerable":false,"configurable":true},"name":{"value":"","writable":false,"enumerable":false,"configurable":true}}"#,
+            "{}",
+            "{}",
+            "0",
+            "function",
+            "L",
+            "M",
+            "m",
+            "s",
+            "get g",
+            "length,name,prototype,s",
+            "length,name,prototype",
+            "x",
+            "y",
+            "get x1",
+            "get y1",
+            "5",
+            "q",
+            "q",
+            "",
+            "",
+            "bound arrow",
+            "0",
+        ]
+    );
+}
+
 /// Empty context: measured 529,464 B of JS heap (`heap_bytes`, release and
 /// debug alike) since the lazy globals resolve through one proxy instead of
 /// a getter each (589,560 B before); budget lowered from 576 to 544 KiB

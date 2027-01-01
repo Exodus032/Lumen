@@ -2120,6 +2120,12 @@ pub trait ScriptContext {
         false
     }
 
+    /// When the documents that are gone and had their realm in this heap are
+    /// worth a collection; `None`: there are none.
+    fn collection_due(&self) -> Option<std::time::Instant> {
+        None
+    }
+
     /// Collect what loading the page left behind, unless the heap is so
     /// large that this stalls the page (it was collected while it grew, and
     /// the engine collects again a little later).
