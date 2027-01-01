@@ -230,7 +230,17 @@ pub struct VideoDecoder {
     reducer: Reducer,
     /// The last pictures that were handed out smaller, as they are.
     kept: VecDeque<Nv12Frame>,
+    /// It was made to get far ahead soon.
+    hasty: bool,
+    /// [`Self::skip_to`], the last picture in front of it, and the one that
+    /// follows that one.
+    from: f64,
+    before: Option<Nv12Frame>,
+    after: Option<Nv12Frame>,
 }
+
+/// Two pictures closer than this are at the same time.
+pub(crate) const SAME: f64 = 0.002;
 
 /// [`VideoDecoder::warm_up`]: the card stays ready until this is dropped.
 #[cfg(windows)]
@@ -281,8 +291,27 @@ enum Reads {
 #[cfg(windows)]
 impl VideoDecoder {
     pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
-        let engine = Engine::new(codec)?;
+        let engine = Engine::new(codec, false)?;
         Ok(VideoDecoder::with(codec, engine, None))
+    }
+
+    /// For a position far behind its keyframe: several times as fast, with
+    /// more memory and a few pictures later. ([`Self::can_hurry`])
+    pub fn hasty(codec: &Codec) -> Result<VideoDecoder, Error> {
+        let engine = Engine::new(codec, true)?;
+        Ok(VideoDecoder {
+            hasty: true,
+            ..VideoDecoder::with(codec, engine, None)
+        })
+    }
+
+    /// Whether [`Self::hasty`] is faster than [`Self::new`].
+    pub fn can_hurry(codec: &Codec) -> bool {
+        matches!(codec, Codec::Avc { .. } | Codec::Hevc { .. })
+    }
+
+    pub fn is_hasty(&self) -> bool {
+        self.hasty
     }
 
     /// On the graphics card. `None`: it does not take this video. After
@@ -357,6 +386,24 @@ impl VideoDecoder {
             shrink: 1,
             reducer: Reducer::default(),
             kept: VecDeque::new(),
+            hasty: false,
+            from: 0.0,
+            before: None,
+            after: None,
+        }
+    }
+
+    /// Of the pictures in front of `from` only the last one is wanted, and
+    /// that only if the next one is later than `from`.
+    pub fn skip_to(&mut self, from: f64) {
+        match &mut self.engine {
+            Engine::Remote(decoder) => decoder.skip_to(from),
+            Engine::Av1(decoder) if self.alpha.is_none() => {
+                decoder.skip_to(from);
+                self.from = from;
+            }
+            // (Each transparency is fetched with its picture.)
+            _ => self.from = if self.alpha.is_none() { from } else { 0.0 },
         }
     }
 
@@ -482,22 +529,50 @@ impl VideoDecoder {
         Ok(frame)
     }
 
+    /// The next picture that is wanted ([`Self::skip_to`]).
     fn pull_engine(&mut self) -> Result<Option<Nv12Frame>, Error> {
+        if let Engine::Remote(decoder) = &mut self.engine {
+            return decoder.pull();
+        }
         // (A picture and its transparency are of one size.)
         let shrink = match self.alpha {
             None => self.shrink,
             Some(_) => 1,
         };
-        let done = match &mut self.engine {
-            Engine::H264(decoder) => decoder.pull(),
-            Engine::Store(decoder) => decoder.pull(),
-            Engine::Av1(decoder) => {
-                decoder.show_at(shrink);
-                decoder.pull()
+        if let Engine::Av1(decoder) = &mut self.engine {
+            decoder.show_at(shrink);
+        }
+        let done = loop {
+            if let Some(frame) = self.after.take() {
+                break Some(frame);
             }
-            Engine::Remote(decoder) => return decoder.pull(),
+            let done = match &mut self.engine {
+                Engine::H264(decoder) => decoder.pull(),
+                Engine::Store(decoder) => decoder.pull(),
+                Engine::Av1(decoder) => decoder.pull(),
+                Engine::Remote(decoder) => decoder.pull(),
+            };
+            let Some(frame) = self.checked(done)? else {
+                // (Nothing follows the last one.)
+                break if self.ended { self.before.take() } else { None };
+            };
+            if frame.pts + SAME < self.from {
+                if let Some(old) = self.before.replace(frame) {
+                    self.recycle(old);
+                }
+                continue;
+            }
+            let late = frame.pts > self.from + SAME;
+            match self.before.take() {
+                Some(before) if late => {
+                    self.after = Some(frame);
+                    break Some(before);
+                }
+                Some(before) => self.recycle(before),
+                None => {}
+            }
+            break Some(frame);
         };
-        let done = self.checked(done)?;
         if self.pipe.is_some() || shrink < 2 {
             return Ok(done);
         }
@@ -579,6 +654,7 @@ impl VideoDecoder {
         self.ended = false;
         // (The next one is as cheap as a flushed one.)
         (self.alpha, self.bare) = (None, None);
+        (self.from, self.before, self.after) = (0.0, None, None);
         self.kept.clear();
         if let Some(pipe) = &mut self.pipe {
             pipe.clear();
@@ -640,15 +716,23 @@ impl VideoDecoder {
 
 #[cfg(windows)]
 impl Engine {
-    fn new(codec: &Codec) -> Result<Engine, Error> {
-        if let Some(remote) = RemoteVideo::open(codec) {
+    fn new(codec: &Codec, hasty: bool) -> Result<Engine, Error> {
+        if let Some(remote) = RemoteVideo::open(codec, hasty) {
             return remote.map(Engine::Remote);
         }
         if let Codec::Avc { sps, pps, nal_len } = codec {
-            return H264Decoder::new(sps, pps, *nal_len).map(Engine::H264);
+            let made = match hasty {
+                true => H264Decoder::hasty(sps, pps, *nal_len),
+                false => H264Decoder::new(sps, pps, *nal_len),
+            };
+            return made.map(Engine::H264);
         }
         if let Some((codec, width, height)) = Engine::in_store(codec) {
-            return StoreDecoder::new(codec, width, height).map(Engine::Store);
+            let made = match hasty {
+                true => StoreDecoder::hasty(codec, width, height),
+                false => StoreDecoder::new(codec, width, height),
+            };
+            return made.map(Engine::Store);
         }
         match codec {
             Codec::Av1 { .. } => Av1Decoder::new().map(Engine::Av1),

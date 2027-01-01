@@ -100,6 +100,14 @@ struct Window {
 
 impl Window {
     fn open() -> Window {
+        Window::open_with(|services| {
+            lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"))
+        })
+    }
+
+    fn open_with(
+        engines: impl FnOnce(EngineServices) -> Arc<dyn lumen_common::msg::TabSpawner>,
+    ) -> Window {
         let port = serve();
         let copied = Arc::default();
         let net = Arc::new(lumen_net::NetFetcher::new());
@@ -123,7 +131,7 @@ impl Window {
             let _ = sink.lock().unwrap().send((tab, epoch, event));
         });
         let mut tabs = TabManager::new(
-            lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")),
+            engines(services),
             deliver,
             Rc::new(RefCell::new(GlobalHistory::in_memory())),
             Arc::new(Quiet(Arc::clone(&copied))),
@@ -381,11 +389,21 @@ fn an_element_is_picked_and_restyled() {
 
 #[test]
 fn a_frame_of_another_origin_is_looked_into() {
-    // (There it is in a process of its own, which the tools do not reach.)
-    if lumen_shell::site_processes::wanted() {
-        return;
-    }
-    let mut w = Window::open();
+    look_into_a_frame(Window::open());
+}
+
+/// … also if its page runs in another process.
+#[cfg(windows)]
+#[test]
+fn a_frame_in_another_process_is_looked_into() {
+    look_into_a_frame(Window::open_with(|services| {
+        let network = Arc::clone(&services.fetcher);
+        let program = env!("CARGO_BIN_EXE_lumen").into();
+        lumen_shell::site_processes::sites(services, network, false, program, None)
+    }));
+}
+
+fn look_into_a_frame(mut w: Window) {
     w.open_tools();
     w.click("document.querySelector('#pick')");
     w.until_tools(

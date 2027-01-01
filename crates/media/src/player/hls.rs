@@ -8,12 +8,12 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lumen_common::media::{CanPlay, PlayerEvent};
-use lumen_common::net::{Fetcher, Request, Tainting};
+use lumen_common::net::{FetchStream, Fetcher, Request, ResponseHead, Tainting};
 use lumen_common::{Error, Result, Url};
 
 use super::{
     AUDIO_FETCH_AHEAD, AUDIO_QUOTA, Buffer, IDLE_WAIT, Shared, Signal, TrackSlot, Tracks,
-    VIDEO_QUOTA, choose, find_slot, finish_fetch,
+    VIDEO_QUOTA, choose, find_slot, finish_fetch, forget, keep, read,
 };
 use crate::audio::mpeg::Format;
 use crate::hls::{self, Master, Media, Part, Place, Playlist, Variant};
@@ -30,11 +30,33 @@ const AGAIN: Duration = Duration::from_secs(1);
 const FIRST_SPEED: f64 = 400_000.0;
 /// Parts smaller than this say little about it.
 const TELLING: usize = 64 << 10;
+/// Memory set aside for a file whose server says how long it is.
+const MOST_EXPECTED: u64 = 16 << 20;
 /// Of the measured speed a quality may use this much.
 const SHARE: f64 = 0.7;
 
 fn bad(why: impl std::fmt::Display) -> Error {
     Error::Decode(format!("HLS: {why}"))
+}
+
+/// A file as it arrives, until nobody wants it any more.
+struct Arriving<'a> {
+    shared: &'a Shared,
+    head: Option<ResponseHead>,
+    body: Vec<u8>,
+}
+
+impl FetchStream for Arriving<'_> {
+    fn head(&mut self, head: ResponseHead) -> bool {
+        self.body = Vec::with_capacity(head.length().map_or(0, |n| n.min(MOST_EXPECTED) as usize));
+        self.head = Some(head);
+        !self.shared.read_in_vain()
+    }
+
+    fn chunk(&mut self, chunk: &[u8]) -> bool {
+        self.body.extend_from_slice(chunk);
+        !self.shared.read_in_vain()
+    }
 }
 
 /// Loads files.
@@ -60,12 +82,21 @@ impl Source<'_> {
         }
         let mut attempt = 1;
         loop {
-            let why = match self.fetcher.fetch(&request) {
-                Ok(response) if (200..300).contains(&response.status) => {
+            let mut file = Arriving {
+                shared: self.shared,
+                head: None,
+                body: Vec::new(),
+            };
+            let result = self.fetcher.fetch_stream(&request, &mut file);
+            if self.shared.read_in_vain() {
+                return Err(Error::Cancelled);
+            }
+            let why = match result.map(|()| file.head) {
+                Ok(Some(response)) if (200..300).contains(&response.status) => {
                     if response.tainting == Tainting::Opaque {
                         self.shared.surface.0.set_opaque();
                     }
-                    let mut body = response.body;
+                    let mut body = file.body;
                     // (All of it: the server knows no ranges.)
                     if let (Some((offset, len)), 200) = (place.bytes, response.status) {
                         let end = (offset.saturating_add(len) as usize).min(body.len());
@@ -74,7 +105,8 @@ impl Source<'_> {
                     }
                     return Ok((body, response.url));
                 }
-                Ok(response) => Error::Network(format!("status {}", response.status)),
+                Ok(Some(response)) => Error::Network(format!("status {}", response.status)),
+                Ok(None) => Error::Network("no response".to_owned()),
                 Err(error) => error,
             };
             if attempt == ATTEMPTS || self.shared.stop() {
@@ -591,8 +623,17 @@ pub(super) fn fetch(
         let generation = shared.seek_generation();
         if generation != seen_seek {
             seen_seek = generation;
-            at_end = false;
+            shared.read_for(generation);
             let time = shared.seek_target();
+            if keep(
+                &mut tracks.lock().unwrap_or_else(|e| e.into_inner()),
+                generation,
+                time,
+            ) {
+                signal.notify();
+                continue;
+            }
+            at_end = false;
             feeds.iter_mut().for_each(|feed| feed.seek(time));
             let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
             for slot in slots.iter_mut() {
@@ -615,7 +656,7 @@ pub(super) fn fetch(
             continue;
         }
         for feed in feeds.iter_mut().filter(|feed| !feed.has_more()) {
-            feed.refresh(&source)?;
+            read!(shared, feed.refresh(&source));
         }
         // Whoever has least ahead is next.
         let ready = |feed: &&mut Feed| feed.has_more() && !feed.is_full(shared, tracks);
@@ -628,9 +669,28 @@ pub(super) fn fetch(
             continue;
         };
         feed.change_quality(&source);
-        let samples = feed.load(&mut source, &mut clocks)?;
-        // (For another position meanwhile: this one is not wanted.)
-        if shared.seek_generation() == seen_seek {
+        let part = feed.next;
+        let samples = match feed.load(&mut source, &mut clocks) {
+            Err(Error::Cancelled) if !shared.stop() => {
+                if feed.next != part {
+                    forget(&mut tracks.lock().unwrap_or_else(|e| e.into_inner()));
+                }
+                continue;
+            }
+            samples => samples?,
+        };
+        // (For another position meanwhile: this one is not wanted, unless
+        // playback goes on with what is there.)
+        let wanted = |generation| {
+            let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            let wanted =
+                generation == seen_seek || keep(&mut slots, generation, shared.seek_target());
+            if !wanted {
+                forget(&mut slots);
+            }
+            wanted
+        };
+        if wanted(shared.seek_generation()) {
             last = last.max(end(&samples));
             give(shared, tracks, samples);
             shared.push_event(PlayerEvent::Progress);

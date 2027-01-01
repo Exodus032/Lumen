@@ -4,8 +4,8 @@
 use lumen_common::autofill::AutofillEvent;
 use lumen_common::msg::EngineEvent;
 use lumen_common::net::{
-    Client, Destination, Initiator, ReferrerPolicy, Request, ResponseHead, Source, Tainting,
-    is_internal_page,
+    Client, Destination, Initiator, ReferrerPolicy, Request, Response, ResponseHead, Source,
+    Tainting, is_internal_page,
 };
 use lumen_common::permissions::NotificationAction;
 use lumen_common::{Origin, Url, site};
@@ -161,6 +161,39 @@ pub fn admit_frame(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bo
 /// that asked for it.
 pub fn keeps_frame(site: &Site, last: &Url) -> bool {
     site.has(last) || !matches!(last.scheme(), "http" | "https" | "file")
+}
+
+/// What the document of a frame is instead if nothing in it needs the process
+/// of its site: there is none, it is empty, or it is a picture, which every
+/// page may show. (Adverts count their visits that way, with dozens of them.)
+/// Where it came from in the end stays untold: it has nobody's origin, at the
+/// address `asked`.
+pub fn stand_in(asked: &Url, document: &Response) -> Option<Response> {
+    let refuses = |name| document.header(name).is_some();
+    let mime = document.mime_type().unwrap_or_default();
+    let (status, mime, body) = if matches!(document.status, 204 | 205) {
+        (document.status, None, Vec::new())
+    } else if refuses("refresh") || refuses("x-frame-options") || refuses("content-disposition") {
+        return None;
+    } else if document.body.trim_ascii().is_empty() {
+        (200, Some("text/html".to_owned()), Vec::new())
+    } else {
+        // (As `<img>` it would come, too, unless it says for whom it is.)
+        let shown = mime.starts_with("image/") && !mime.ends_with("xml");
+        let public = (document.header("cross-origin-resource-policy"))
+            .is_none_or(|policy| policy.trim() == "cross-origin");
+        let free = !refuses("content-security-policy") && public;
+        (shown && free).then(|| (200, Some(mime), document.body.clone()))?
+    };
+    let mut headers = vec![("Content-Security-Policy".to_owned(), "sandbox".to_owned())];
+    headers.extend(mime.map(|mime| ("Content-Type".to_owned(), mime)));
+    Some(Response {
+        url: asked.clone(),
+        status,
+        headers,
+        body,
+        tainting: Tainting::Basic,
+    })
 }
 
 fn may_ask(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) -> bool {
@@ -340,6 +373,38 @@ mod tests {
             &Client::top(url("https://m.a.test/")),
             tops
         ));
+    }
+
+    #[test]
+    fn frames_with_nothing_in_them_need_no_process() {
+        let (asked, secret) = (url("https://b.test/sync"), url("https://c.test/?token=1"));
+        let of = |status, headers: &[(&str, &str)], body: &[u8]| {
+            let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let document = Response {
+                url: secret.clone(),
+                status,
+                headers: headers.collect(),
+                body: body.to_vec(),
+                tainting: Tainting::Basic,
+            };
+            stand_in(&asked, &document)
+        };
+        let html = ("Content-Type", "text/html");
+        let gif = ("Content-Type", "image/gif");
+        let empty = of(200, &[html, ("Set-Cookie", "a=b")], b" \n").unwrap();
+        assert_eq!((empty.url, empty.status), (asked.clone(), 200));
+        assert!(empty.body.is_empty() && empty.headers.len() == 2);
+        assert_eq!(of(204, &[], b"").unwrap().status, 204);
+        let picture = of(200, &[gif], b"GIF89a").unwrap();
+        assert_eq!(picture.body, b"GIF89a");
+        assert_eq!(picture.header("content-security-policy"), Some("sandbox"));
+        // Anything else has its own.
+        assert!(of(200, &[html], b"<p>").is_none());
+        assert!(of(200, &[html, ("Refresh", "0;url=/x")], b"").is_none());
+        assert!(of(200, &[("Content-Type", "image/svg+xml")], b"<svg>").is_none());
+        assert!(of(200, &[gif, ("X-Frame-Options", "DENY")], b"GIF89a").is_none());
+        let own = ("Cross-Origin-Resource-Policy", "same-site");
+        assert!(of(200, &[gif, own], b"GIF89a").is_none());
     }
 
     #[test]

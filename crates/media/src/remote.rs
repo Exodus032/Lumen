@@ -76,6 +76,7 @@ const OPEN_VIDEO: u8 = 3;
 const OPEN_AUDIO: u8 = 4;
 const OPEN_PDF: u8 = 5;
 const OPEN_VIDEO_ON_CARD: u8 = 6;
+const OPEN_VIDEO_HASTY: u8 = 7;
 // To an open decoder.
 const PUSH: u8 = 10;
 const PULL: u8 = 11;
@@ -456,6 +457,8 @@ pub struct RemoteVideo {
     card: bool,
     /// How many times smaller the next frames may be.
     shrink: u32,
+    /// [`VideoDecoder::skip_to`]
+    from: f64,
     /// It goes on after a seek ([`VideoDecoder::flush`]).
     flushes: bool,
     takes_more: bool,
@@ -474,14 +477,15 @@ fn video_state(decoder: &VideoDecoder) -> Writer {
 
 impl RemoteVideo {
     /// `None`: decode in this process.
-    pub(crate) fn open(codec: &Codec) -> Option<Result<RemoteVideo, Error>> {
-        RemoteVideo::open_in(media()?, codec, false)
+    pub(crate) fn open(codec: &Codec, hasty: bool) -> Option<Result<RemoteVideo, Error>> {
+        let question = if hasty { OPEN_VIDEO_HASTY } else { OPEN_VIDEO };
+        RemoteVideo::open_in(media()?, codec, question)
     }
 
     /// `None`: this process decodes, and may use the card.
     pub(crate) fn open_on_card(codec: &Codec) -> Option<Result<RemoteVideo, Error>> {
         let broker = &PROCESSES.get()?.video;
-        let opened = RemoteVideo::open_in(broker, codec, true);
+        let opened = RemoteVideo::open_in(broker, codec, OPEN_VIDEO_ON_CARD);
         // (Without that helper there is no card, but still no decoding here.)
         Some(opened.unwrap_or_else(|| Err(stopped(Failure::Unavailable))))
     }
@@ -489,17 +493,17 @@ impl RemoteVideo {
     fn open_in(
         broker: &Arc<Broker>,
         codec: &Codec,
-        card: bool,
+        question: u8,
     ) -> Option<Result<RemoteVideo, Error>> {
-        let question = if card { OPEN_VIDEO_ON_CARD } else { OPEN_VIDEO };
         let open = || {
             // (A process that ends right now is no fault of this video.)
             for _ in 0..2 {
                 let mut remote = RemoteVideo {
                     session: broker.session().map_err(stopped)?,
                     lost: None,
-                    card,
+                    card: question == OPEN_VIDEO_ON_CARD,
                     shrink: 1,
+                    from: 0.0,
                     flushes: matches!(codec, Codec::Avc { .. }),
                     takes_more: true,
                     colour: Colour::default(),
@@ -572,9 +576,13 @@ impl RemoteVideo {
         self.shrink = shrink;
     }
 
+    pub fn skip_to(&mut self, from: f64) {
+        self.from = from;
+    }
+
     pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
         let mut w = Writer::new();
-        w.u32(self.shrink);
+        w.u32(self.shrink).f64(self.from);
         self.frame(PULL, &w.finish())
     }
 
@@ -712,16 +720,14 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
 }
 
 /// The helper's side of one video.
-fn serve_video(body: &[u8], card: bool, to: &mut Answerer) -> io::Result<()> {
+fn serve_video(body: &[u8], question: u8, to: &mut Answerer) -> io::Result<()> {
     decode::ensure_media_foundation();
     let decoder = read_codec(body)
         .map_err(|e| Error::Decode(e.to_string()))
-        .and_then(|codec| {
-            if card {
-                VideoDecoder::on_card_here(&codec)
-            } else {
-                VideoDecoder::new(&codec)
-            }
+        .and_then(|codec| match question {
+            OPEN_VIDEO_ON_CARD => VideoDecoder::on_card_here(&codec),
+            OPEN_VIDEO_HASTY => VideoDecoder::hasty(&codec),
+            _ => VideoDecoder::new(&codec),
         });
     let mut decoder = match decoder {
         Ok(decoder) => decoder,
@@ -774,6 +780,7 @@ fn next_frame(
         return Ok(decoder.whole(r.f64().map_err(malformed)?));
     }
     decoder.show_at(r.u32().map_err(malformed)?.clamp(1, MAX_SHRINK));
+    decoder.skip_to(r.f64().map_err(malformed)?);
     decoder.pull()
 }
 
@@ -1175,8 +1182,9 @@ pub fn serve(mut to: Answerer) {
                     to.answer(DONE, vec![found.into()], &[])?;
                 }
                 SOUND_FILE => answer_sound_file(&body, &mut to)?,
-                OPEN_VIDEO => serve_video(&body, false, &mut to)?,
-                OPEN_VIDEO_ON_CARD => serve_video(&body, true, &mut to)?,
+                OPEN_VIDEO | OPEN_VIDEO_HASTY | OPEN_VIDEO_ON_CARD => {
+                    serve_video(&body, tag, &mut to)?;
+                }
                 OPEN_AUDIO => serve_audio(&body, &mut to)?,
                 OPEN_PDF => serve_pdf(&body, &mut to)?,
                 _ => refuse(&mut to, "not a question")?,

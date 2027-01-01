@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use lumen_common::display::GapSheet;
 use lumen_common::msg::{EngineCommand, EngineEvent, EventSink, FramePoint, TabId};
 use lumen_common::net::Initiator;
+use lumen_common::script::PortNews;
 use lumen_common::security::FrameContainer;
 use lumen_common::sight::FrameSight;
 use lumen_common::style::ColorScheme;
@@ -147,6 +148,11 @@ pub enum Word {
         id: u64,
         objects: bool,
     },
+    /// For the other end of a message port.
+    Port {
+        link: String,
+        news: PortNews,
+    },
     /// A window or frame is new or has changed.
     Put(Window),
     Gone(u32),
@@ -269,8 +275,8 @@ pub fn hear(word: Word) {
                 let _ = parent.asked.swap_remove(at).1.send(objects);
             }
         }
-        // Only ever said to the browser.
-        Word::Start(..) | Word::Window { .. } => {}
+        // Only ever said to the browser, or for the script engine.
+        Word::Start(..) | Word::Window { .. } | Word::Port { .. } => {}
     }
 }
 

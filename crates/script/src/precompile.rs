@@ -278,6 +278,11 @@ fn worker() {
             job
         };
         let mut made = || {
+            #[cfg(test)]
+            assert!(
+                !job.source.contains(tests::FAULT),
+                "a fault of the compiler"
+            );
             if let Some(disk) = job.disk
                 && let Some(cached) = crate::code_cache::load(disk)
             {
@@ -350,7 +355,7 @@ impl Compiler {
         input.push(0);
         let mut flags = qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
         if job.strip {
-            flags |= crate::context::JS_EVAL_FLAG_STRIP_SOURCE;
+            flags |= crate::own_files::JS_EVAL_FLAG_STRIP_SOURCE;
         }
         // SAFETY: `self.rt`/`self.ctx` are live and owned by this thread
         // (created by it, freed only in `Drop`). `input` is NUL-terminated
@@ -403,6 +408,25 @@ impl Drop for Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compiler panics over a script with this.
+    pub(super) const FAULT: &str = "/* a fault of the compiler */";
+
+    /// Then the tab thread gets to compile the script itself, and the next one
+    /// is compiled here as ever.
+    #[test]
+    fn a_panic_keeps_nobody_waiting() {
+        let url = "https://precompile.test/fault.js";
+        let source = script("f") + FAULT;
+        submit(&source, url, true, true, LIMITS);
+        assert_eq!(take(key_of(&source, url, true)), None);
+        // (Without waiting for it first.)
+        submit(&source, url, true, false, LIMITS);
+        assert_eq!(take(key_of(&source, url, true)), None);
+        let next = script("g");
+        submit(&next, url, true, true, LIMITS);
+        assert!(take(key_of(&next, url, true)).is_some());
+    }
 
     const LIMITS: Limits = Limits {
         max_stack: 10 << 20,

@@ -93,7 +93,8 @@ pub enum Command {
     OmniboxList,
     /// `memory`: print `lumen-memory: browser <MB> helpers <MB> shared <MB>
     /// sum <MB> tabs <live ones>`: private memory of the processes, and what
-    /// they share once.
+    /// they share once; then `lumen-process: <id> <site>: <addresses>` for
+    /// each process of a site.
     Memory,
     /// `choose-files <path>|<path>…`: answer the pending file chooser
     /// request (announced as `lumen-file-chooser: …`); no paths cancels.
