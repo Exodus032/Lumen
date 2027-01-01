@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use lumen_common::display::DisplayList;
+use lumen_common::display::{DisplayList, Hole};
 use lumen_common::msg::*;
 use lumen_common::net::{Initiator, Request};
 use lumen_common::prefs::Prefs;
@@ -160,6 +160,8 @@ pub enum FromSite {
     Pdf {
         order: u64,
         file: Bytes,
+        /// Where the frames of other processes belong.
+        holes: Vec<Hole>,
     },
     /// See [`ToSite::Finish`].
     Finished,
@@ -187,7 +189,7 @@ choice!(FromSite {
     6 => Finished,
     7 => Asleep { tab, token },
     8 => Print { tab, page, job },
-    9 => Pdf { order, file },
+    9 => Pdf { order, file, holes },
     10 => Served { id, served },
     11 => Wish(a),
     12 => Hold(a),
@@ -259,6 +261,13 @@ choice!(Word {
     15 => Port { link, news },
 });
 choice!(PortNews { 0 => Message(a), 1 => Closed });
+record!(Hole {
+    frame,
+    at,
+    width,
+    height,
+    scale
+});
 
 /// [`EngineEvent::OpenPopup`] with a number for its engine, one of this
 /// process's.

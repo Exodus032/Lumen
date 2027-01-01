@@ -918,7 +918,10 @@ impl Route {
             }
             command => {
                 let mut state = lock(&self.state);
-                if matches!(command, EngineCommand::Input(_)) {
+                if matches!(
+                    command,
+                    EngineCommand::Input(_) | EngineCommand::FileDrag { .. }
+                ) {
                     // (To the frame it is over, and the one it has left.
                     // The page may be some events behind.)
                     state.passes = state.passes.saturating_add(2).min(PASSES);

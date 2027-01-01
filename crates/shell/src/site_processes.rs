@@ -219,9 +219,8 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
                     Box::new(move |mut job| {
                         let font = crate::chrome::Fonts::default().small;
                         job.marks = crate::preview::marks(&job, &*text, &font);
-                        let file =
-                            crate::pdf_out::write(&job, Vec::new(), &*painter, &*text, |_| {});
-                        file.unwrap_or_default()
+                        let write = crate::pdf_out::write_with_holes;
+                        write(&job, Vec::new(), &*painter, &*text, |_| {}).unwrap_or_default()
                     })
                 },
                 finish: Box::new(move || {

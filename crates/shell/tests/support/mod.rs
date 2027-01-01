@@ -21,7 +21,7 @@ impl lumen_common::dom::VisitedLinks for Never {
 }
 
 pub struct Page {
-    pub engines: Arc<dyn lumen_common::msg::TabSpawner>,
+    engines: std::sync::Weak<dyn lumen_common::msg::TabSpawner>,
     tx: std::sync::mpsc::Sender<EngineCommand>,
     rx: Receiver<(TabId, EngineEvent)>,
 }
@@ -103,6 +103,7 @@ impl Page {
             TabId(1),
             Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
         );
+        let engines = Arc::downgrade(&engines);
         let page = Page { engines, tx, rx };
         page.send(EngineCommand::Resize {
             viewport: Size::new(1280.0, 724.0),
@@ -123,6 +124,11 @@ impl Page {
 
     pub fn send(&self, command: EngineCommand) {
         self.tx.send(command).unwrap();
+    }
+
+    /// The processes of sites, and what each of them shows.
+    pub fn residents(&self) -> Vec<(u32, String)> {
+        (self.engines.upgrade()).map_or_else(Vec::new, |engines| engines.residents())
     }
 
     pub fn close(self) {

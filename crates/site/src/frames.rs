@@ -923,6 +923,11 @@ impl Nest {
                     return;
                 }
             }
+            EngineCommand::FrameDrag { .. } => {
+                if !route.is_some_and(|r| r.pointer_passes()) {
+                    return;
+                }
+            }
             EngineCommand::SetFocus(on) => {
                 if let Some(route) = route {
                     match on {
@@ -1043,6 +1048,17 @@ impl Nest {
         // (The page around it does not know how far the frame is scrolled.)
         let command = match command {
             EngineCommand::Input(event) => EngineCommand::Input(within(event, state.scroll)),
+            EngineCommand::FrameDrag {
+                phase,
+                pos,
+                data,
+                files,
+            } => EngineCommand::FrameDrag {
+                phase,
+                pos: Point::new(pos.x + state.scroll.x, pos.y + state.scroll.y),
+                data,
+                files: from.given_back(files),
+            },
             command => command,
         };
         self.command_in(&state, command);

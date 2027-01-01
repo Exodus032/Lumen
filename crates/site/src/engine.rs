@@ -7,7 +7,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen_common::disk::{self, Stores};
-use lumen_common::display::{GapSheet, Rasterizer};
+use lumen_common::display::{GapSheet, Hole, Rasterizer};
 use lumen_common::msg::*;
 use lumen_common::net::{Destination, Fetcher, Request};
 use lumen_common::prefs::Prefs;
@@ -63,7 +63,7 @@ pub struct Crew {
     /// Gives memory back to Windows ([`crate::tidy`]).
     pub clean: Clean,
     /// Write a job as a PDF file, with its notes in the margins.
-    pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
+    pub pdf: Box<dyn Fn(PrintJob) -> (Vec<u8>, Vec<Hole>)>,
 }
 
 /// Takes what service workers want from the browser.
@@ -444,8 +444,9 @@ pub fn run(
                     job.links = whole.links;
                     (crew.pdf)(job)
                 });
-                let file = Bytes(file.unwrap_or_default());
-                (sink.send)(FromSite::Pdf { order, file });
+                let (file, holes) = file.unwrap_or_default();
+                let file = Bytes(file);
+                (sink.send)(FromSite::Pdf { order, file, holes });
             }
             ToSite::Paint(paint) => painter.paint(paint),
             ToSite::Frame { tab, start } => {

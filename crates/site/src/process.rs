@@ -7,10 +7,9 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use lumen_common::Url;
 use lumen_common::capture_use;
 use lumen_common::disk::Stores;
-use lumen_common::display::DisplayList;
+use lumen_common::display::{DisplayList, FrameBufferMut, Hole};
 use lumen_common::display_capture::{self, Answer};
 use lumen_common::forms::{LENT, SelectedFile};
 use lumen_common::media::VideoSurfaceRef;
@@ -23,7 +22,9 @@ use lumen_common::permissions::{
 };
 use lumen_common::rtc;
 use lumen_common::shown::Damage;
+use lumen_common::style::Color;
 use lumen_common::tracks::TrackKind;
+use lumen_common::{Rect, Url};
 use lumen_page::abroad::{ELSEWHERE, FrameStart};
 use lumen_sandbox::Role;
 use lumen_sandbox::broker::Lending;
@@ -37,7 +38,7 @@ use crate::guard::{self, Site};
 use crate::keep::{Got, Keeper, Want};
 use crate::live::{Hold, Shelf};
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite};
-use crate::paint::{Easel, Inlay, Look, Memory, News, Pixels, Studio, View};
+use crate::paint::{Easel, Inlay, InlayParams, Look, Memory, News, Pixels, Studio, View};
 use crate::pulse::{Need, Pulse};
 use crate::sites::{Document, Moving, Route, Sites, without_fragment};
 use crate::wire::{Origins, decode, encode};
@@ -120,7 +121,7 @@ pub struct Process {
     /// Files its pages were given, by the number in their name.
     lent: Mutex<Vec<PathBuf>>,
     /// PDF files on their way.
-    files: Mutex<HashMap<u64, Sender<Vec<u8>>>>,
+    files: Mutex<HashMap<u64, Sender<(Vec<u8>, Vec<Hole>)>>>,
     /// Who waits for the answers of its service workers.
     serving: Mutex<HashMap<u64, Sender<Served>>>,
     /// When the user last used a notification of its site: a worker may open
@@ -508,6 +509,20 @@ impl Process {
         }
     }
 
+    /// Files that the process passes on, where they are. (It has only names
+    /// for them, and may name no others.)
+    pub(crate) fn given_back(&self, mut files: Vec<SelectedFile>) -> Vec<SelectedFile> {
+        files.retain_mut(|file| {
+            if !file.is_lent() {
+                return file.path.as_os_str().is_empty();
+            }
+            let name = Url::parse(&file.path.to_string_lossy()).ok();
+            let path = name.and_then(|name| self.lent(&name));
+            path.map(|path| file.path = path).is_some()
+        });
+        files
+    }
+
     /// The file with this name.
     fn lent(&self, name: &Url) -> Option<PathBuf> {
         let number: usize = name.as_str().strip_prefix(LENT)?.parse().ok()?;
@@ -529,8 +544,9 @@ impl Process {
             && self.knows(&prompt.origin)
     }
 
-    /// The pages of `job`, whose document is `page` there, as a PDF file.
-    fn pdf(&self, page: u64, job: &PrintJob) -> Option<Vec<u8>> {
+    /// The pages of `job`, whose document is `page` there, as a PDF file,
+    /// with the pictures of `frames` in it.
+    fn pdf(&self, page: u64, job: &PrintJob, frames: &dyn Inlay) -> Option<Vec<u8>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let order = NEXT.fetch_add(1, Ordering::Relaxed);
         let (to, file) = channel();
@@ -538,9 +554,16 @@ impl Process {
         let job = Box::new(Printed::of(job));
         let sent = self.tell(&ToSite::Pdf { order, page, job });
         // (Nobody sends any more if the process ends.)
-        let file = file.recv().ok().filter(|file| sent && !file.is_empty());
+        let file = file
+            .recv()
+            .ok()
+            .filter(|(file, _)| sent && !file.is_empty());
         lock(&self.files).remove(&order);
-        file
+        let (mut file, holes) = file?;
+        for hole in holes.iter().take(MOST_HOLES) {
+            fill(&mut file, hole, frames);
+        }
+        Some(file)
     }
 
     /// The list of a document of its that is to be printed.
@@ -554,7 +577,8 @@ impl Process {
             process: Arc::clone(self),
             page,
         };
-        let paper = Box::new(move |job: &PrintJob| paper.process.pdf(paper.page, job));
+        let inside = Arc::clone(&frames);
+        let paper = Box::new(move |job: &PrintJob| paper.process.pdf(paper.page, job, &*inside));
         let view = View::of_print(page, Arc::clone(&self.easel), paper, frames);
         let look = Look {
             serial: 0,
@@ -789,9 +813,9 @@ impl Process {
                     tenant.prints(self, tab, page, *job);
                 }
             }
-            FromSite::Pdf { order, file } => {
+            FromSite::Pdf { order, file, holes } => {
                 if let Some(to) = lock(&self.files).remove(&order) {
-                    let _ = to.send(file.0);
+                    let _ = to.send((file.0, holes));
                 }
             }
             FromSite::Served { id, served } => {
@@ -1215,6 +1239,41 @@ impl Process {
         if let Some(sites) = self.sites.upgrade() {
             frames::lost(&sites, self);
         }
+    }
+}
+
+/// Frames in a printed document that get their picture.
+const MOST_HOLES: usize = 256;
+
+/// Put the page of a frame into the room it has in `file`.
+fn fill(file: &mut [u8], hole: &Hole, frames: &dyn Inlay) {
+    /// So often is a page asked that does not paint in time.
+    const TRIES: usize = 10;
+    let (width, height) = (hole.width, hole.height);
+    let pixels = u64::from(width) * u64::from(height);
+    let sound = (1..=4 << 20).contains(&pixels) && hole.scale > 0.0 && hole.scale < 64.0;
+    let room = usize::try_from(hole.at).ok().filter(|_| sound);
+    let room = room.and_then(|at| file.get_mut(at..)?.get_mut(..pixels as usize * 3));
+    let Some(room) = room else { return };
+    let mut picture = vec![0x00FF_FFFF; pixels as usize];
+    let params = InlayParams {
+        left: 0.0,
+        top: 0.0,
+        scale: hole.scale,
+    };
+    let all = [Rect::new(0.0, 0.0, width as f32, height as f32)];
+    for _ in 0..TRIES {
+        let mut target = FrameBufferMut {
+            width,
+            height,
+            pixels: &mut picture,
+        };
+        if frames.draw(hole.frame, &mut target, &params, &all, Color::WHITE) {
+            break;
+        }
+    }
+    for (to, pixel) in room.chunks_exact_mut(3).zip(picture) {
+        to.copy_from_slice(&pixel.to_be_bytes()[1..]);
     }
 }
 
