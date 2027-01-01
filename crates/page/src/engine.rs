@@ -21,7 +21,7 @@ use lumen_common::msg::{
 };
 use lumen_common::net::{Initiator, is_internal_page};
 use lumen_common::patience::{self, Patience};
-use lumen_common::permissions::PermissionName;
+use lumen_common::permissions::{PermissionName, switch_key};
 use lumen_common::script::{
     DomEvent, EventTarget, Leave, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
@@ -1226,9 +1226,12 @@ impl Engine {
             return *answer;
         }
         let usual = self.services.prefs.get().dark_pages;
-        let answer = self.services.script.as_ref().map_or(usual, |script| {
-            script.switched(site, PermissionName::DarkPages, usual)
-        });
+        // (Files have no switch of their own.)
+        let script = self.services.script.as_ref();
+        let answer = match script.filter(|_| switch_key(site).is_some()) {
+            Some(script) => script.switched(site, PermissionName::DarkPages, usual),
+            None => usual,
+        };
         *dark = Some((site.clone(), answer));
         answer
     }
@@ -1524,6 +1527,9 @@ impl Engine {
             EngineCommand::PictureInPicture(news) => self.picture_in_picture(news),
             EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
+                let told =
+                    |state: Rc<RefCell<DocState>>| state.borrow().viewport.preferred_color_scheme;
+                let before = self.state().map(told);
                 self.color_scheme = scheme;
                 *self.dark.borrow_mut() = None;
                 for rt in self.frames.iter().filter_map(|s| s.runtime.as_ref()) {
@@ -1532,6 +1538,10 @@ impl Engine {
                 self.push_viewport();
                 // (Whether its colors are turned may be all that changed.)
                 self.frame_dirty = true;
+                if self.state().map(told) != before {
+                    // Lists of media queries look again.
+                    self.dispatch(EventTarget::Window, DomEvent::simple("media", false, false));
+                }
             }
             // (Replies for this thread are consumed inside `dialog()`.)
             EngineCommand::DialogReply(_) => self.frame_dialog_reply(cmd),

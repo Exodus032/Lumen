@@ -86,7 +86,9 @@ impl Turner {
     }
 
     pub fn at(&self, p: Point) -> Mode {
-        self.grounds.at(p).unwrap_or(self.mode)
+        self.grounds
+            .at(p, |g| g.image.as_ref().is_none_or(covers))
+            .unwrap_or(self.mode)
     }
 
     pub fn under(&self, r: &Rect) -> Mode {
@@ -95,7 +97,7 @@ impl Turner {
 
     /// Item `at` of the list is a surface.
     pub fn record(&mut self, at: u32, ground: Ground) {
-        self.log.push((at, ground));
+        self.log.push((at, ground.clone()));
         self.grounds.push(ground);
     }
 
@@ -133,7 +135,7 @@ impl Turner {
                         to,
                         mode,
                     });
-                    ground = Some((*rect, mode));
+                    ground = Some((*rect, mode, None));
                 }
             }
             DisplayItem::Border { rect, colors, .. } => {
@@ -209,7 +211,7 @@ impl Turner {
                 let under = self.under(area);
                 ground = self
                     .gradient(layer, area, under, place.stencil)
-                    .map(|mode| (*area, mode));
+                    .map(|mode| (*area, mode, None));
             }
             DisplayItem::TiledImage { image, tiling, .. } => {
                 let t = &tiling.tile;
@@ -228,24 +230,23 @@ impl Turner {
                     },
                 );
                 let under = self.under(&tiling.area);
-                if let Some(mode) = picture(image, &drawn, under)
-                    && let Some(rect) = drawn.intersection(&tiling.area)
-                {
-                    ground = Some((rect, mode));
+                let seen = picture(image, &drawn, under);
+                if let Some(rect) = drawn.intersection(&tiling.area) {
+                    ground = seen.map(|image| (rect, Mode::Keep, image));
                 }
             }
             DisplayItem::Image { rect, image, .. } => {
                 let under = self.under(rect);
-                ground = picture(image, rect, under).map(|mode| (*rect, mode));
+                ground = picture(image, rect, under).map(|image| (*rect, Mode::Keep, image));
             }
-            DisplayItem::Video { rect, .. } => ground = Some((*rect, Mode::Keep)),
+            DisplayItem::Video { rect, .. } => ground = Some((*rect, Mode::Keep, None)),
             _ => {}
         }
-        if let Some((rect, mode)) = ground
+        if let Some((rect, mode, image)) = ground
             && !place.stencil
             && let Some(rect) = rect.intersection(&place.shown)
         {
-            self.record(at, Ground { rect, mode });
+            self.record(at, Ground { rect, mode, image });
         }
     }
 
@@ -369,7 +370,8 @@ impl VectorImage for TurnedVector {
 /// What is known of an image in use.
 struct Known {
     of: Weak<DecodedImage>,
-    look: Option<Look>,
+    /// `None` inside: it cannot be drawn.
+    look: Option<Option<Look>>,
     /// Turned on a light surface, and on a dark button.
     light: Option<ImageRef>,
     flip: Option<ImageRef>,
@@ -428,48 +430,48 @@ fn on(image: &ImageRef, mode: Mode) -> ImageRef {
     })
 }
 
-/// Turn the picture `image`, drawn over `rect`, if it is an icon; the mode
-/// of the surface it makes.
-fn picture(image: &mut ImageRef, rect: &Rect, under: Mode) -> Option<Mode> {
+/// Turn the picture `image`, drawn over `rect`, if it is an icon. `Some`: it
+/// is a ground for what lies on it, if it is an image only as far as that
+/// covers its box.
+fn picture(image: &mut ImageRef, rect: &Rect, under: Mode) -> Option<Option<ImageRef>> {
     if image.animation.is_some() {
         return None;
     }
-    if let Some(vector) = &image.vector {
-        // (Pages of a PDF file have a limit.)
-        if vector.pixel_limit().is_some() {
-            return Some(Mode::Keep);
-        }
-        // Large ones may be the ground of a whole section.
-        if rect.width >= 200.0 && rect.height > LOW {
-            let seen = known(image, |k| {
-                if k.look.is_none() {
-                    k.look = glance(&**vector);
-                }
-                k.look
-            });
-            if seen.is_some_and(|l| l.clear < 0.3) {
-                return Some(Mode::Keep);
-            }
-        }
-        if under != Mode::Keep {
-            *image = on(image, under);
-        }
-        return None;
+    // (Pages of a PDF file have a limit.)
+    let paper = |v: &Arc<dyn VectorImage>| v.pixel_limit().is_some();
+    if image.vector.as_ref().is_some_and(paper) || image.stored.as_ref().is_some_and(|s| s.opaque())
+    {
+        return Some(None);
     }
-    if let Some(stored) = &image.stored {
-        if stored.opaque() {
-            return Some(Mode::Keep);
-        }
+    if image.vector.is_some() || image.stored.is_some() {
+        // (Nothing is written on small ones.)
+        let ground = rect.width >= 60.0 && rect.height >= 20.0;
+        let ground = ground.then(|| Some(Arc::clone(image)));
         if under != Mode::Keep {
             *image = on(image, under);
         }
-        return None;
+        return ground;
     }
     // A canvas: clear ones lie over other things.
     let pixels = image.pixels.as_chunks::<4>().0;
     let step = (pixels.len() / 97).max(1);
     let solid = pixels.iter().step_by(step).filter(|p| p[3] > 200).count();
-    (solid * step * 2 > pixels.len()).then_some(Mode::Keep)
+    (solid * step * 2 > pixels.len()).then_some(None)
+}
+
+/// Whether the picture, which may have clear parts, has few of them. Only
+/// asked when something lies on it: it may have to be decoded for that.
+fn covers(image: &ImageRef) -> bool {
+    let seen = known(image, |k| {
+        *k.look.get_or_insert_with(|| match &image.vector {
+            Some(vector) => glance(&**vector),
+            None => image.stored.as_ref().and_then(|stored| {
+                let side = GLANCE as f32;
+                Some(look(&stored.pixels(stored.level_for(side, side))?.pixels))
+            }),
+        })
+    });
+    seen.is_some_and(|l| l.clear < 0.3)
 }
 
 /// Whether a photograph is among the backgrounds of a box.

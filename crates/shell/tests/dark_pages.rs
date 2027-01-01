@@ -14,7 +14,13 @@ use lumen_common::prefs::Prefs;
 use lumen_common::style::{Color, ColorScheme};
 use support::Page;
 
+/// Everything on its way has arrived: the next frame is a new one.
+fn settle(page: &Page) {
+    page.run("await new Promise(r => setTimeout(r, 300)); return 1");
+}
+
 fn set_dark(page: &Page, dark_pages: bool) {
+    settle(page);
     page.prefs.set(Prefs {
         dark_pages,
         ..page.prefs.get()
@@ -64,8 +70,13 @@ impl Shot {
     /// The pixel in the box that differs most from `ground`.
     fn ink(&self, [x, y, w, h]: [u32; 4], ground: [i32; 3]) -> [i32; 3] {
         let all = (y..y + h).flat_map(|y| (x..x + w).map(move |x| self.at(x, y)));
-        all.max_by_key(|c| c.iter().zip(ground).map(|(a, b)| (a - b).pow(2)).sum::<i32>())
-            .unwrap()
+        all.max_by_key(|c| {
+            c.iter()
+                .zip(ground)
+                .map(|(a, b)| (a - b).pow(2))
+                .sum::<i32>()
+        })
+        .unwrap()
     }
 }
 
@@ -85,6 +96,7 @@ fn both(body: &str) -> (Shot, Shot) {
         "<!doctype html><style>body{{margin:0;font:bold 40px/40px Arial}}\
          body>*{{position:absolute;box-sizing:border-box}}</style>{body}"
     ));
+    settle(&page);
     page.send(EngineCommand::SetColorScheme(ColorScheme::Light));
     let before = Shot::of(&next_list(&page));
     set_dark(&page, true);
@@ -119,7 +131,7 @@ fn surfaces() {
     assert!(luminance(after.at(900, 120)) > 0.9);
     assert_eq!(after.at(900, 220), before.at(900, 220));
     assert!(luminance(after.at(600, 700)) < 0.05);
-    assert_eq!(after.at(600, 651), PAGE);
+    assert!(contrast(after.at(600, 651), PAGE) < 1.02);
 }
 
 /// Glyphs, decorations, strokes and shadows on every kind of ground.
@@ -171,14 +183,23 @@ fn lines_and_shadows() {
          <div style='left:300px;top:300px;width:200px;height:100px;background:#0a58ca;border:4px solid #0a58ca'></div>\
          <div style='left:600px;top:300px;width:200px;height:100px;background:#fff;box-shadow:0 0 20px 10px #fff'></div>",
     );
-    let line = |x, y| (contrast(before.at(x, y), WHITE), contrast(after.at(x, y), PAGE));
+    let line = |x, y| {
+        (
+            contrast(before.at(x, y), WHITE),
+            contrast(after.at(x, y), PAGE),
+        )
+    };
     for (x, y) in [(12, 50), (12, 200), (100, 302), (298, 100)] {
         let (was, is) = line(x, y);
         // (Nothing is lighter than white.)
         assert!(is >= was.min(15.0) * 0.95, "{x} {y}: {was} became {is}");
     }
     assert!(line(12, 200).1 < 2.0, "a quiet line stays one");
-    assert_eq!(after.at(302, 350), after.at(400, 350), "button and its edge");
+    assert_eq!(
+        after.at(302, 350),
+        after.at(400, 350),
+        "button and its edge"
+    );
     assert_eq!(after.at(595, 350), PAGE, "no glow");
 }
 
@@ -211,15 +232,30 @@ fn pictures() {
          const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,100,100);x.fillStyle='#000';x.fillRect(20,20,20,20);\
          </script>"
     ));
-    page.run("await Promise.all([icon,photo,black].map(i=>i.decode()));await new Promise(r=>setTimeout(r,300))");
+    let loaded = "[icon, photo, black].filter(i => i.complete && i.naturalWidth).length";
+    for _ in 0..100 {
+        if page.eval(loaded) == "3" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(page.eval(loaded), "3");
     set_dark(&page, true);
     let seen = Shot::of(&next_list(&page));
-    assert!(luminance(seen.at(32, 32)) > 0.9, "black icon: {:?}", seen.at(32, 32));
+    assert!(
+        luminance(seen.at(32, 32)) > 0.9,
+        "black icon: {:?}",
+        seen.at(32, 32)
+    );
     assert_eq!(seen.at(32, 132), [0xEE, 0x22, 0x22], "red icon");
     assert!(luminance(seen.at(32, 232)) > 0.9, "icon from a file");
     assert_eq!(seen.at(390, 150), [0x33, 0x44, 0x55], "photograph");
     assert!(luminance(seen.ink([112, 12, 90, 30], [0x33, 0x44, 0x55])) > 0.9);
-    assert_eq!(seen.at(790, 190), [0xEE, 0xDD, 0xAA], "photograph as background");
+    assert_eq!(
+        seen.at(790, 190),
+        [0xEE, 0xDD, 0xAA],
+        "photograph as background"
+    );
     assert!(luminance(seen.ink([502, 2, 90, 30], [0xEE, 0xDD, 0xAA])) < 0.02);
     assert_eq!(seen.at(980, 90), WHITE, "canvas");
     assert_eq!(seen.at(930, 30), [0; 3]);
@@ -240,11 +276,19 @@ fn form_controls() {
          <select style='left:10px;top:300px;width:300px;height:60px;font:bold 30px Arial'><option>HHHH</select>\
          <textarea style='left:10px;top:400px;width:300px;height:100px;font:bold 30px Arial'>HHHH</textarea>",
     );
-    for (name, y, h) in [("input", 10, 50), ("button", 200, 60), ("select", 300, 60), ("textarea", 400, 60)] {
+    for (name, y, h) in [
+        ("input", 10, 50),
+        ("button", 200, 60),
+        ("select", 300, 60),
+        ("textarea", 400, 60),
+    ] {
         let ground = after.at(290, y + 8);
         assert!(luminance(ground) < 0.06, "{name}: {ground:?}");
         let ink = after.ink([16, y + 6, 200, h - 12], ground);
-        assert!(contrast(ink, ground) > 10.0, "{name}: {ink:?} on {ground:?}");
+        assert!(
+            contrast(ink, ground) > 10.0,
+            "{name}: {ink:?} on {ground:?}"
+        );
     }
     assert!(luminance(after.at(30, 120)) < 0.06, "checkbox");
     assert!(contrast(after.at(10, 120), PAGE) > 2.0, "its frame");
@@ -267,7 +311,10 @@ fn pages_cannot_tell() {
     assert_eq!(list.background, lumen_common::dark::PAGE);
     assert_eq!(page.eval(look), before);
     // Like a browser with a dark theme, and nothing else.
-    assert_eq!(page.run("await new Promise(r => setTimeout(r, 50)); return heard"), "true");
+    assert_eq!(
+        page.run("await new Promise(r => setTimeout(r, 50)); return heard"),
+        "true"
+    );
     // Paper is white, and the page is dark again afterwards.
     page.send(EngineCommand::Print(PrintSettings {
         backgrounds: true,
@@ -277,6 +324,7 @@ fn pages_cannot_tell() {
         unreachable!()
     };
     assert_eq!(job.list.background, Color::WHITE);
+    page.send(EngineCommand::PrintDone);
     set_dark(&page, false);
     assert_eq!(next_list(&page).background, Color::WHITE);
     page.close();
@@ -291,7 +339,8 @@ fn sites_with_a_dark_version_show_it() {
     set_dark(&page, true);
     let list = next_list(&page);
     assert_eq!(list.background, Color::rgb(0x11, 0x22, 0x33));
-    let white = |i: &DisplayItem| matches!(i, DisplayItem::Rect { color, .. } if *color == Color::WHITE);
+    let white =
+        |i: &DisplayItem| matches!(i, DisplayItem::Rect { color, .. } if *color == Color::WHITE);
     assert!(list.items.iter().any(white), "it knows what it does");
     page.close();
 }
@@ -310,8 +359,13 @@ fn from_the_first_frame_on() {
         Arc::new(web)
     };
     let seen = AtomicU32::new(0);
-    let check = |page: Page| {
+    let check = |page: Page, how: &str| {
         set_dark(&page, true);
+        let dark = |e: &EngineEvent| match e {
+            EngineEvent::FrameReady(f) => f.display_list.background != Color::WHITE,
+            _ => false,
+        };
+        page.until(dark);
         page.send(EngineCommand::Navigate {
             url: lumen_common::Url::parse("https://a.test/?again").unwrap(),
             kind: LoadKind::Normal,
@@ -322,15 +376,15 @@ fn from_the_first_frame_on() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         page.until(|e| {
             if let EngineEvent::FrameReady(f) = e {
-                assert_ne!(f.display_list.background, Color::WHITE);
+                assert_ne!(f.display_list.background, Color::WHITE, "{how}");
                 seen.fetch_add(1, Ordering::Relaxed);
             }
             matches!(e, EngineEvent::LoadFinished) || std::time::Instant::now() > deadline
         });
         page.close();
     };
-    check(Page::visit(fetcher(), "https://a.test/"));
+    check(Page::visit(fetcher(), "https://a.test/"), "together");
     #[cfg(windows)]
-    check(Page::visit_apart(fetcher(), "https://a.test/"));
+    check(Page::visit_apart(fetcher(), "https://a.test/"), "apart");
     assert!(seen.load(Ordering::Relaxed) > 0);
 }

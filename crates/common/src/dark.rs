@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::geom::{Point, Rect};
+use crate::image::ImageRef;
 use crate::layout::{FragmentId, LayoutTree};
 use crate::style::{Color, ColorScheme};
 
@@ -46,10 +47,12 @@ pub enum Mode {
 }
 
 /// A surface other things may lie on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ground {
     pub rect: Rect,
     pub mode: Mode,
+    /// A picture that is one only where it is not clear.
+    pub image: Option<ImageRef>,
 }
 
 // --- colors -----------------------------------------------------------------
@@ -253,7 +256,7 @@ pub fn line(c: Color, mode: Mode) -> Color {
 /// in) on one of mode `under`, and what it makes of the things on it.
 pub fn surface(c: Color, alpha: u8, rect: &Rect, under: Mode) -> (Color, Option<Mode>) {
     let (w, h) = (rect.width, rect.height);
-    if w <= 3.0 || h <= 3.0 {
+    if w <= 4.0 || h <= 4.0 {
         return (line(c, under), None);
     }
     let y = luminance(c);
@@ -390,12 +393,13 @@ impl Grounds {
         self.all.push(ground);
     }
 
-    /// The topmost surface at `p`.
-    pub fn at(&self, p: Point) -> Option<Mode> {
+    /// The topmost surface at `p` that is one for `counts`.
+    pub fn at(&self, p: Point, counts: impl Fn(&Ground) -> bool) -> Option<Mode> {
         let hit = |list: &[u32]| {
             list.iter().rev().copied().find(|&i| {
-                let r = &self.all[i as usize].rect;
-                r.x <= p.x && p.x < r.max_x() && r.y <= p.y && p.y < r.max_y()
+                let ground = &self.all[i as usize];
+                let r = &ground.rect;
+                r.x <= p.x && p.x < r.max_x() && r.y <= p.y && p.y < r.max_y() && counts(ground)
             })
         };
         let top = hit(&self.strips[self.strip(p.y)]).max(hit(&self.tall))?;
@@ -677,21 +681,27 @@ mod tests {
     fn surfaces_are_found_by_place() {
         let mut g = Grounds::new(5000.0);
         let r = |x, y, w, h| Rect::new(x, y, w, h);
-        let put = |g: &mut Grounds, rect, mode| g.push(Ground { rect, mode });
+        let put = |g: &mut Grounds, rect, mode| {
+            g.push(Ground {
+                rect,
+                mode,
+                image: None,
+            })
+        };
         put(&mut g, r(0.0, 0.0, 100.0, 5000.0), Mode::Light);
         put(&mut g, r(0.0, 300.0, 100.0, 400.0), Mode::Keep);
         g.fixed = Some(g.all.len());
         put(&mut g, r(0.0, 400.0, 100.0, 50.0), Mode::Flip);
-        assert_eq!(g.at(Point::new(50.0, 420.0)), Some(Mode::Flip));
+        assert_eq!(g.at(Point::new(50.0, 420.0), |_| true), Some(Mode::Flip));
         g.end_fixed();
-        assert_eq!(g.at(Point::new(50.0, 420.0)), Some(Mode::Keep));
-        assert_eq!(g.at(Point::new(50.0, 4900.0)), Some(Mode::Light));
-        assert_eq!(g.at(Point::new(150.0, 420.0)), None);
+        assert_eq!(g.at(Point::new(50.0, 420.0), |_| true), Some(Mode::Keep));
+        assert_eq!(g.at(Point::new(50.0, 4900.0), |_| true), Some(Mode::Light));
+        assert_eq!(g.at(Point::new(150.0, 420.0), |_| true), None);
         // Grounds over more than `TALL` strips go with them too.
         let mut g = Grounds::new(50_000.0);
         g.fixed = Some(0);
         put(&mut g, r(0.0, 0.0, 10.0, 50_000.0), Mode::Keep);
         g.end_fixed();
-        assert_eq!(g.at(Point::new(5.0, 5.0)), None);
+        assert_eq!(g.at(Point::new(5.0, 5.0), |_| true), None);
     }
 }
