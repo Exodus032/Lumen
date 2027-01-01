@@ -78,8 +78,12 @@ pub trait Tenant: Send + Sync {
     fn prints(&self, _: &Arc<Process>, _: u64, _: u64, _: Printed) {}
     /// The process is no more.
     fn lost(&self, from: &Arc<Process>, engine: u64, loss: Loss);
-    /// The address of the page the engine shows.
+    /// The address of the page the engine is part of.
     fn address(&self) -> Option<Url>;
+    /// … and of the document it shows.
+    fn shows(&self) -> Option<Url> {
+        self.address()
+    }
     /// In whose name its documents use the permission, if they have it.
     fn speaks_as(&self, _: PermissionName) -> Option<String> {
         None
@@ -674,6 +678,19 @@ impl Process {
         true
     }
 
+    /// The addresses of the documents there, without what follows `?`.
+    pub fn shows(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        for (_, tenant) in self.all() {
+            let mut url = tenant.shows().map_or("-".to_owned(), String::from);
+            let end = url.find(['?', '#']).unwrap_or(url.len());
+            url.truncate(end);
+            all.push(url);
+        }
+        all.sort();
+        all
+    }
+
     pub fn network(&self) -> Option<&Network> {
         self.network.get()
     }
@@ -1117,6 +1134,11 @@ impl Process {
                 match last.filter(|url| !guard::keeps_frame(&process.site, url)) {
                     None => network.answer_with(id, response, timing, refused),
                     Some(last) => {
+                        let here = response.as_ref().ok();
+                        let here = here.and_then(|r| guard::stand_in(&request.url, r));
+                        if let Some(here) = here {
+                            return network.answer(id, Ok(here), None);
+                        }
                         let document = Document { response, timing };
                         network.answer(id, process.send_away(&request.url, last, document), None);
                     }

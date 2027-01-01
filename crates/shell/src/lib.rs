@@ -128,14 +128,19 @@ pub struct ShellDeps {
     pub rasterizer: Arc<dyn Rasterizer>,
 }
 
-/// Run the browser until the last window closes. `start_urls` are the command-line
-/// arguments: URLs or omnibox-style input, each opened in a tab (the first
-/// active), plus the option `--size=WxH` (initial window size in CSS px).
-pub fn run(deps: ShellDeps, start_urls: Vec<String>) -> lumen_common::Result<()> {
+/// What every process with pages needs from Windows.
+fn tune_process() {
     sys::high_resolution_timers();
     // Date/time inputs use the OS user locale's formats, as Chrome does.
     if let Some(locale) = picker::os_date_locale() {
         lumen_common::datetime::set_locale(locale);
     }
+}
+
+/// Run the browser until the last window closes. `start_urls` are the command-line
+/// arguments: URLs or omnibox-style input, each opened in a tab (the first
+/// active), plus the option `--size=WxH` (initial window size in CSS px).
+pub fn run(deps: ShellDeps, start_urls: Vec<String>) -> lumen_common::Result<()> {
+    tune_process();
     app::run(deps, start_urls)
 }

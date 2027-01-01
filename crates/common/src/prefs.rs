@@ -31,6 +31,8 @@ pub struct Prefs {
     pub throttle_background: bool,
     pub download_pdfs: bool,
     pub ask_when_slow: bool,
+    /// Films may be decoded on the graphics card.
+    pub hardware_video: bool,
 }
 
 impl Default for Prefs {
@@ -45,6 +47,7 @@ impl Default for Prefs {
             throttle_background: true,
             download_pdfs: false,
             ask_when_slow: false,
+            hardware_video: false,
         }
     }
 }
@@ -56,6 +59,7 @@ const GLOBAL_PRIVACY_CONTROL: u8 = 8;
 const THROTTLE_BACKGROUND: u8 = 16;
 const DOWNLOAD_PDFS: u8 = 32;
 const ASK_WHEN_SLOW: u8 = 64;
+const HARDWARE_VIDEO: u8 = 128;
 
 impl Prefs {
     fn bits(self) -> u8 {
@@ -78,6 +82,11 @@ impl Prefs {
             })
             | (if self.download_pdfs { DOWNLOAD_PDFS } else { 0 })
             | (if self.ask_when_slow { ASK_WHEN_SLOW } else { 0 })
+            | (if self.hardware_video {
+                HARDWARE_VIDEO
+            } else {
+                0
+            })
     }
 
     fn from_bits(bits: u8) -> Prefs {
@@ -89,6 +98,7 @@ impl Prefs {
             throttle_background: bits & THROTTLE_BACKGROUND != 0,
             download_pdfs: bits & DOWNLOAD_PDFS != 0,
             ask_when_slow: bits & ASK_WHEN_SLOW != 0,
+            hardware_video: bits & HARDWARE_VIDEO != 0,
         }
     }
 }
@@ -137,6 +147,7 @@ mod tests {
             throttle_background: false,
             download_pdfs: true,
             ask_when_slow: true,
+            hardware_video: true,
         };
         p.set(all);
         assert_eq!(p.get(), all);

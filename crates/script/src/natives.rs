@@ -8,7 +8,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex};
 
 use lumen_common::csp::{Inline, is_handler_attribute};
 use lumen_common::dom::xml::{DOCUMENT, XML_DOCUMENT, XmlNode, split_name};
@@ -40,6 +39,7 @@ use rquickjs::{
 use crate::code::OwnFile;
 use crate::hub::Parcel;
 use crate::net::{self, ScriptRequest, ScriptResponse};
+use crate::own_files::{self, Kind};
 use crate::shared::{
     MAX_HISTORY_STATE_BYTES, MAX_PARALLEL_FETCHES, NetDone, NetRealm, NodeSet, ReadyState, Shared,
     StreamConn, StreamEvent, StreamHead,
@@ -48,116 +48,6 @@ use crate::{base64, css};
 use lumen_common::script::{PostedMessage, ScriptHost};
 use lumen_common::web_storage::{Area, Change, QuotaExceeded};
 
-/// Lazily evaluated prelude chunks (`lazy.js`, split at `//# chunk <name>`).
-const LAZY: &str = include_str!("lazy.js");
-/// The Streams API chunk (its own file: large and mostly independent).
-const STREAMS: &str = include_str!("streams.js");
-/// The canvas 2D chunk (its own file: large and mostly independent).
-const CANVAS: &str = include_str!("canvas.js");
-/// The WebAssembly chunk (its own file: the namespace and its classes).
-const WASM: &str = include_str!("wasm.js");
-/// The media stream chunks (`mstream`: streams, tracks, capture devices;
-/// `recorder`: `MediaRecorder`).
-const MSTREAM: &str = include_str!("mstream.js");
-/// The WebCodecs chunk (its own file: only pages that use it pay for it).
-const CODECS: &str = include_str!("codecs.js");
-/// The WebSocket/EventSource chunk (its own file: only pages that use them
-/// pay for it).
-const WS: &str = include_str!("ws.js");
-/// The WebRTC chunk (its own file: only pages that connect to peers use it).
-const RTC: &str = include_str!("rtc.js");
-/// The software WebGL 1.0 chunk (its own file: large and only for pages that
-/// use 3D or shader canvases).
-const WEBGL: &str = include_str!("webgl.js");
-/// The service worker chunks (`sw`: page-side `navigator.serviceWorker`;
-/// `swglobal`: the service worker global scope).
-const SW: &str = include_str!("sw.js");
-/// The messaging chunk (structured clone, ports, channels, workers): page
-/// and worker realms share it.
-const MESSAGING: &str = include_str!("messaging.js");
-/// Rarely used interfaces, a chunk per feature: XML documents and XPath,
-/// Trusted Types, URLPattern and small ones.
-const INTERFACES: &str = include_str!("interfaces.js");
-/// APIs of modern Chrome that few pages use, a chunk per feature.
-const WEBAPIS: &str = include_str!("webapis.js");
-const MOTION: &str = include_str!("motion.js");
-/// Encrypted Media Extensions.
-const EME: &str = include_str!("eme.js");
-/// The rarer members of element interfaces.
-const ELEMENTS: &str = include_str!("elements.js");
-/// For the developer tools: what they ask of a document, and what their own
-/// page has.
-const INSPECT: &str = include_str!("inspect.js");
-
-/// The built-in script `file`, whose text is `built_in`. A debug build reads it
-/// from the folder `LUMEN_SCRIPT_SRC` if that is set: changes to the scripts
-/// can be tried without a build. (So does one built with `LUMEN_SCRIPT_TRY`,
-/// to measure them.)
-pub(crate) fn own_script(file: &'static str, built_in: &'static str) -> &'static str {
-    use std::sync::{LazyLock, Mutex};
-    static FOLDER: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
-        (cfg!(debug_assertions) || option_env!("LUMEN_SCRIPT_TRY").is_some())
-            .then(|| std::env::var_os("LUMEN_SCRIPT_SRC").map(Into::into))
-            .flatten()
-    });
-    static READ: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
-    let Some(folder) = &*FOLDER else {
-        return built_in;
-    };
-    let mut read = READ
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, text)) = read.iter().find(|(name, _)| *name == file) {
-        return text;
-    }
-    let text = std::fs::read_to_string(folder.join(file))
-        .map_or(built_in, |t| Box::leak(t.into_boxed_str()));
-    read.push((file, text));
-    text
-}
-
-pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
-    let (file, text) = match name {
-        "streams" => ("streams.js", STREAMS),
-        "canvas" => ("canvas.js", CANVAS),
-        "wasm" => ("wasm.js", WASM),
-        "ws" => ("ws.js", WS),
-        "rtc" => ("rtc.js", RTC),
-        "mstream" | "recorder" => ("mstream.js", MSTREAM),
-        "webgl" => ("webgl.js", WEBGL),
-        "codecs" | "tracks" => ("codecs.js", CODECS),
-        "sw" | "swglobal" | "swmore" => ("sw.js", SW),
-        "worker" => ("messaging.js", MESSAGING),
-        "xml" | "trusted" | "urlpattern" | "misc" | "transition" | "svgmore" | "realms" => {
-            ("interfaces.js", INTERFACES)
-        }
-        "elements" | "svgparts" | "internals" | "named" | "namedaudio" => ("elements.js", ELEMENTS),
-        "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => {
-            ("webapis.js", WEBAPIS)
-        }
-        "marquee" | "smil" => ("motion.js", MOTION),
-        "eme" => ("eme.js", EME),
-        "inspect" | "toolspage" => ("inspect.js", INSPECT),
-        _ => ("lazy.js", LAZY),
-    };
-    let src = own_script(file, text);
-    // Tolerate CRLF: shared JS files are edited by several agents.
-    let marker = format!("//# chunk {name}");
-    let at = src
-        .match_indices(&marker)
-        .map(|(at, _)| at)
-        .find(|at| src[at + marker.len()..].starts_with(['\r', '\n']))?;
-    let start = at + src[at..].find('\n')? + 1;
-    let rest = &src[start..];
-    let end = rest
-        .match_indices("//# chunk ")
-        .map(|(i, _)| i)
-        .find(|&i| i > 0)
-        .map(|i| rest[..i].trim_end_matches(['\r', '\n']).len())
-        .unwrap_or(rest.len());
-    Some(&rest[..end])
-}
-
 /// An object for natives page script must never see: without a prototype,
 /// so neither a missing-member lookup nor `set` reaches an accessor the page
 /// defined on `Object.prototype` (it would get the object as `this`).
@@ -165,19 +55,15 @@ pub(crate) fn private_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Object::new_proto(ctx.clone(), None)
 }
 
-pub(crate) const PRIMORDIALS: &str = include_str!("primordials.js");
-
 /// The builtins `messaging.js` uses, as they are before page script runs.
 pub(crate) fn primordials<'js>(
     ctx: &Ctx<'js>,
     cache: Option<(&crate::code::CodeCache, u32)>,
 ) -> Result<Object<'js>> {
-    let source = PRIMORDIALS;
     let file = OwnFile {
         name: "primordials",
-        id: crate::code::id_of(source),
-        text: &|| source.into(),
-        strict: true,
+        kind: Kind::Prelude,
+        text: &|| Some(own_files::PRIMORDIALS.to_owned()),
     };
     Object::from_value(file.run(ctx, cache, None)?)
 }
@@ -190,25 +76,10 @@ pub(crate) fn eval_chunk<'js>(
     internals: Object<'js>,
     natives: Object<'js>,
 ) -> Result<Object<'js>> {
-    // (Finding a chunk in its file and preparing it takes a while, too.)
-    static IDS: LazyLock<Mutex<HashMap<String, (usize, u64)>>> = LazyLock::new(Mutex::default);
-    let text = || chunk_source(name).map(minify);
-    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-    let id = match ids.get(name) {
-        Some(id) => *id,
-        None => {
-            let text = text().ok_or_else(|| type_err(ctx, &format!("unknown chunk {name}")))?;
-            let id = crate::code::id_of(&text);
-            ids.insert(name.to_owned(), id);
-            id
-        }
-    };
-    drop(ids);
     let file = OwnFile {
         name,
-        id,
-        text: &|| text().unwrap_or_default().into(),
-        strict: false,
+        kind: Kind::Chunk,
+        text: &|| own_files::chunk_source(name).map(own_files::minify),
     };
     run_private(ctx, cache, &file, internals, natives)
 }
@@ -229,65 +100,10 @@ pub(crate) fn run_private<'js>(
     Object::from_value(file.run(ctx, cache, Some(this.as_value()))?)
 }
 
-/// The names of all page chunks.
-#[cfg(debug_assertions)]
-pub(crate) fn chunk_names() -> Vec<&'static str> {
-    let files = [
-        LAZY, STREAMS, CANVAS, WASM, MSTREAM, CODECS, WS, RTC, WEBGL, SW, MESSAGING, INTERFACES,
-        WEBAPIS, MOTION, EME, ELEMENTS, INSPECT,
-    ];
-    let lines = files.into_iter().flat_map(str::lines);
-    lines
-        .filter_map(|l| l.strip_prefix("//# chunk "))
-        .map(|rest| rest.split_whitespace().next().unwrap_or(rest))
-        .collect()
-}
-
-/// Part `name` with the code around it (`worker.js`), as a worker runs it.
-pub(crate) fn part_text(name: &str, before: &str, after: &str) -> Option<String> {
-    let part = minify(&part_source(name)?);
-    Some(format!(
-        "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{part}\n{after}\n}}"
-    ))
-}
-
-/// The source of a part of a page chunk that worker realms evaluate on its
-/// own: the lines between each `//# part <name>` and the next `//# end part`.
-pub(crate) fn part_source(name: &str) -> Option<String> {
-    let marker = format!("//# part {name}");
-    let pieces = [LAZY, INTERFACES].into_iter().flat_map(|file| {
-        file.match_indices(&marker).filter_map(|(at, _)| {
-            let rest = &file[at + marker.len()..];
-            let piece = &rest[..rest.find("//# end part")?];
-            piece.starts_with(['\r', '\n']).then_some(piece)
-        })
-    });
-    let source: String = pieces.collect();
-    (!source.is_empty()).then_some(source)
-}
-
-/// The prelude statement listing the lazy globals: `'chunk Name …;'` strings.
-const LAZY_START: &str = "const LAZY = '";
-
-/// The prelude without its table of lazy globals (see [`lazy_globals`]).
-pub(crate) fn without_lazy_globals(prelude: &str) -> String {
-    match lazy_statement(prelude) {
-        Some((from, to)) => [&prelude[..from], &prelude[to..]].concat(),
-        None => prelude.to_owned(),
-    }
-}
-
-fn lazy_statement(prelude: &str) -> Option<(usize, usize)> {
-    let from = prelude.find(LAZY_START)?;
-    // The statement's last line closes a string and ends it: `…;';`.
-    let len = prelude[from..].find(";';")? + 3;
-    Some((from, from + len))
-}
-
 /// Chunk by lazy global: read from the prelude once per process, so a
 /// realm's heap holds none of the names.
 pub(crate) fn lazy_globals(prelude: &'static str) -> HashMap<&'static str, &'static str> {
-    let Some((from, to)) = lazy_statement(prelude) else {
+    let Some((from, to)) = own_files::lazy_statement(prelude) else {
         return HashMap::new();
     };
     prelude[from..to]
@@ -303,21 +119,6 @@ pub(crate) fn lazy_globals(prelude: &'static str) -> HashMap<&'static str, &'sta
                 .map(move |n| (n, chunk))
         })
         .collect()
-}
-
-/// Drop full-line comments, blank lines and indentation from prelude code
-/// (QuickJS keeps the source text of every function in the heap).
-pub(crate) fn minify(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("//") {
-            continue;
-        }
-        out.push_str(t);
-        out.push('\n');
-    }
-    out
 }
 
 fn dom_err(ctx: &Ctx<'_>, name: &str, msg: &str) -> rquickjs::Error {
@@ -4252,7 +4053,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let target = sh.host.borrow_mut().focus_target(id, kind);
         Ok(target.map(|t| t.index() as u32))
     });
-    def!("frameTakesFocus", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+    def!("frameTakesFocus", |sh,
+                             ctx: Ctx<'js>,
+                             raw: u32|
+     -> Result<bool> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         Ok(sh.host.borrow_mut().frame_takes_focus(id))
     });

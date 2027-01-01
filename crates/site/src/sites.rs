@@ -445,6 +445,14 @@ impl TabSpawner for Sites {
         }
     }
 
+    fn residents(&self) -> Vec<(u32, String)> {
+        let list = |p: Arc<Process>| {
+            let pages = p.shows().join(" ");
+            (p.id(), format!("{:?}: {pages}", p.site))
+        };
+        self.all().into_iter().map(list).collect()
+    }
+
     fn prefs_changed(&self) {
         let prefs = self.parts.prefs.get();
         for process in lock(&self.processes).values() {

@@ -2282,6 +2282,9 @@ impl App {
                     mb(used.sum()),
                     self.tabs.live_count()
                 );
+                for (process, pages) in self.tabs.spawner().residents() {
+                    eprintln!("lumen-process: {process} {pages}");
+                }
             }
             Command::OmniboxList => {
                 eprintln!("lumen-omnibox-list: {}", self.describe_suggestions());

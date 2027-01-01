@@ -6,17 +6,16 @@
 //! second one's (`JS_IsShareableCode`, see `README-patch.md` of the vendored
 //! QuickJS); a runtime with one realm keeps nothing here.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::module::Declared;
-use rquickjs::{Ctx, Error, Module, Result, Value, qjs};
+use rquickjs::{Ctx, Error, Exception, Module, Result, Value, qjs};
 
-use crate::context::{JS_EVAL_FLAG_STRIP_SOURCE, read_bytecode};
+use crate::context::read_bytecode;
+use crate::own_files::{self, Kind};
 use crate::shared::{RealmRegistry, Shared};
 
 unsafe extern "C" {
@@ -176,58 +175,51 @@ pub(crate) fn cache(s: &Shared) -> Option<(&CodeCache, u32)> {
     (!s.gone.get() && realms.crowded()).then_some((&realms.code, s.doc_id))
 }
 
-/// The browser's own files as bytecode, once one realm of the process has
-/// compiled them: every page loads twenty of them, a quarter of a second of
-/// compiling. (They come from the code cache on disk after a start.)
-static OWN: LazyLock<Mutex<HashMap<u64, Arc<[u8]>>>> = LazyLock::new(Mutex::default);
-
-fn own_bytecode(key: u64) -> Option<Arc<[u8]>> {
-    let known = OWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(bytes) = known.get(&key) {
-        return Some(bytes.clone());
-    }
-    drop(known);
-    let bytes: Arc<[u8]> = crate::code_cache::load(crate::code_cache::own_key(key)?)?.into();
-    remember_own(key, bytes.clone());
-    Some(bytes)
+/// The browser's own files as bytecode, in the program file (`build.rs`): all
+/// processes of Lumen share those pages.
+fn built_in(key: u64) -> Option<&'static [u8]> {
+    static ALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/own.qbc"));
+    let number = |at: usize| {
+        let bytes = ALL[at..at + 4].try_into();
+        u32::from_le_bytes(bytes.expect("four bytes")) as usize
+    };
+    // (Key, place and length of each.)
+    const ENTRY: usize = 16;
+    let count = number(0);
+    let wanted = key.to_le_bytes();
+    let at = (0..count)
+        .map(|n| 4 + n * ENTRY)
+        .find(|&at| ALL[at..at + 8] == wanted)?;
+    let code = &ALL[4 + count * ENTRY..];
+    Some(&code[number(at + 8)..][..number(at + 12)])
 }
 
-fn remember_own(key: u64, bytes: Arc<[u8]>) {
-    let mut known = OWN.lock().unwrap_or_else(|e| e.into_inner());
-    known.insert(key, bytes);
-}
+/// Those read from [`own_files::folder`] instead, once one realm has compiled
+/// them: every page loads twenty.
+static TRIED: LazyLock<Mutex<HashMap<u64, Arc<[u8]>>>> = LazyLock::new(Mutex::default);
 
 /// A file of the browser's own, `lumen:<name>`. Its functions keep no copy of
 /// their text: to pages they are native code.
 pub(crate) struct OwnFile<'a> {
     pub name: &'a str,
-    /// Length and [`crate::fnsource::digest`] of the text.
-    pub id: (usize, u64),
-    pub text: &'a dyn Fn() -> Cow<'a, str>,
-    pub strict: bool,
-}
-
-/// [`OwnFile::id`] of `text`.
-pub(crate) fn id_of(text: &str) -> (usize, u64) {
-    (text.len(), crate::fnsource::digest(text))
+    pub kind: Kind,
+    /// `None`: there is no such file.
+    pub text: &'a dyn Fn() -> Option<String>,
 }
 
 /// Every script of the browser's own as it is loaded, with the global
 /// variables it uses but does not declare (for `tests/own_globals.rs`).
 #[cfg(debug_assertions)]
 pub fn own_globals() -> Vec<OwnGlobals> {
-    use crate::natives;
     unsafe extern "C" {
         fn JS_GlobalNames(ctx: *mut qjs::JSContext, code: qjs::JSValueConst) -> qjs::JSValue;
     }
-    fn names(ctx: &Ctx<'_>, name: &str, text: &str, strict: bool, worker: bool) -> OwnGlobals {
-        let file = OwnFile {
-            name,
-            id: id_of(text),
-            text: &|| text.into(),
-            strict,
+    fn names(ctx: &Ctx<'_>, piece: &own_files::Piece, worker: bool) -> OwnGlobals {
+        let name = match worker {
+            true => format!("worker {}", piece.name),
+            false => piece.name.clone(),
         };
-        let code = file.compile(ctx, name);
+        let code = own_files::compile(ctx, &name, piece.kind, &piece.text);
         let code = code.unwrap_or_else(|_| panic!("{name}: {:?}", ctx.catch()));
         // SAFETY: a live context whose lock is held; `code` is owned here,
         // lent to the call and then freed; the result is an owned value.
@@ -252,7 +244,7 @@ pub fn own_globals() -> Vec<OwnGlobals> {
         used.sort();
         used.dedup();
         OwnGlobals {
-            file: name.to_owned(),
+            file: name,
             worker,
             used,
         }
@@ -260,34 +252,12 @@ pub fn own_globals() -> Vec<OwnGlobals> {
     let runtime = rquickjs::Runtime::new().expect("a runtime");
     let context = rquickjs::Context::full(&runtime).expect("a context");
     context.with(|ctx| {
-        let mut out = vec![
-            names(&ctx, "prelude", crate::context::prelude_text(), true, false),
-            names(&ctx, "primordials", natives::PRIMORDIALS, true, false),
-        ];
-        for chunk in natives::chunk_names() {
-            let text = natives::minify(natives::chunk_source(chunk).expect("a chunk"));
-            out.push(names(&ctx, chunk, &text, false, false));
-        }
-        let worker = crate::worker::prelude_text();
-        out.push(names(&ctx, "worker prelude", worker, true, true));
-        out.push(names(
-            &ctx,
-            "worker primordials",
-            natives::PRIMORDIALS,
-            true,
-            true,
-        ));
-        // (The two tables of `worker.js`.)
-        let from = worker.find("const WORKER_CHUNKS").expect("its chunks");
-        let end = from + worker[from..].find("\nfunction shape(").expect("its parts");
-        let tables = format!(
-            "{};[[...WORKER_CHUNKS], ...Object.entries(WORKER_PARTS).map(([k, [a, b]]) => [k, a, b])]",
-            &worker[from..end]
-        );
-        let tables = ctx.eval::<Vec<Vec<String>>, _>(tables);
-        let mut parts = tables.expect("the tables of worker.js");
-        let chunks = parts.remove(0);
-        // Those it runs at once.
+        let (pages, workers) = own_files::pieces(&ctx);
+        let page = pages.iter().map(|p| names(&ctx, p, false));
+        let worker = workers.iter().map(|p| names(&ctx, p, true));
+        let mut out: Vec<_> = page.chain(worker).collect();
+        // Workers run some of the pages' as well: those at once …
+        let worker = &workers[0].text;
         let eager = worker
             .split_once("for (const name of [")
             .expect("its list")
@@ -296,25 +266,15 @@ pub fn own_globals() -> Vec<OwnGlobals> {
         let eager = eager
             .split(',')
             .map(|n| n.trim().trim_matches('\'').to_owned());
-        let chunks: Vec<String> = eager.chain(chunks).collect();
+        // … and those when they are needed.
+        let (later, parts) = own_files::worker_tables(&ctx, worker);
+        let chunks: Vec<String> = eager.chain(later).collect();
         assert!(chunks.iter().any(|c| c == "net") && parts.len() > 5);
-        for chunk in chunks {
-            let text = natives::minify(natives::chunk_source(&chunk).expect("a chunk"));
-            out.push(names(&ctx, &format!("worker {chunk}"), &text, false, true));
-        }
-        for part in parts {
-            let [name, before, after] = &part[..] else {
-                panic!("{part:?}");
-            };
-            let text = natives::part_text(name, before, after).expect("a part");
-            out.push(names(
-                &ctx,
-                &format!("worker part {name}"),
-                &text,
-                false,
-                true,
-            ));
-        }
+        let shared = |p: &&own_files::Piece| match p.kind {
+            Kind::Prelude => p.name == "primordials",
+            _ => chunks.contains(&p.name),
+        };
+        out.extend(pages.iter().filter(shared).map(|p| names(&ctx, p, true)));
         out
     })
 }
@@ -328,36 +288,31 @@ pub struct OwnGlobals {
 }
 
 impl OwnFile<'_> {
-    /// Compiled, owned by the caller.
-    fn compile(&self, ctx: &Ctx<'_>, file: &str) -> Result<qjs::JSValue> {
+    /// Its code, owned by the caller. (Its functions are read at their first
+    /// call.)
+    fn read(&self, ctx: &Ctx<'_>, key: u64) -> Result<qjs::JSValue> {
+        if own_files::folder().is_none()
+            && let Some(bytes) = built_in(key)
+        {
+            return read_bytecode(ctx, bytes);
+        }
+        let known = || TRIED.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = known().get(&key).cloned();
+        if let Some(bytes) = bytes {
+            return read_bytecode(ctx, bytes);
+        }
         let text = (self.text)();
-        let raw = ctx.as_raw().as_ptr();
-        let file = CString::new(file)?;
-        let mut input = Vec::with_capacity(text.len() + 1);
-        input.extend_from_slice(text.as_bytes());
-        input.push(0);
-        let mut flags =
-            qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_STRIP_SOURCE;
-        if self.strict {
-            flags |= qjs::JS_EVAL_FLAG_STRICT;
-        }
-        // SAFETY: `ctx` is live and its runtime lock held; `input` and `file`
-        // are NUL-terminated and outlive the call. The result is an owned
-        // value or the exception marker, which owns nothing.
-        let code = unsafe {
-            qjs::JS_Eval(
-                raw,
-                input.as_ptr().cast(),
-                text.len() as _,
-                file.as_ptr(),
-                flags as i32,
-            )
+        let none = || Exception::throw_type(ctx, &format!("there is no lumen:{}", self.name));
+        let text = text.ok_or_else(none)?;
+        let code = own_files::compile(ctx, self.name, self.kind, &text)?;
+        let Some(bytes) = own_files::write_bytecode(ctx, code) else {
+            return Ok(code);
         };
-        // SAFETY: only looks at the tag.
-        if unsafe { qjs::JS_IsException(code) } {
-            return Err(Error::Exception);
-        }
-        Ok(code)
+        // SAFETY: owned here, and not used again.
+        unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), code) };
+        let bytes: Arc<[u8]> = bytes.into();
+        known().insert(key, bytes.clone());
+        read_bytecode(ctx, bytes)
     }
 
     /// Run it with `this` (default: the global object).
@@ -367,46 +322,12 @@ impl OwnFile<'_> {
         cache: Option<(&CodeCache, u32)>,
         this: Option<&Value<'js>>,
     ) -> Result<Value<'js>> {
-        let file = format!("lumen:{}", self.name);
-        let key = crate::precompile::key(&file, self.id.0, self.id.1, self.strict);
+        let key = own_files::key(self.name, self.kind);
         let shared = cache.and_then(|(code, doc)| code.script(ctx, key, doc));
         let code = match shared {
             Some(code) => code,
             None => {
-                let read = own_bytecode(key).and_then(|bytes| {
-                    let read = read_bytecode(ctx, bytes);
-                    if read.is_err() {
-                        // (Compiling reports what there is to say.)
-                        let _ = ctx.catch();
-                    }
-                    read.ok()
-                });
-                let code = match read {
-                    Some(code) => code,
-                    None => {
-                        let code = self.compile(ctx, &file)?;
-                        if let Some(bytes) = write_bytecode(ctx, code) {
-                            if let Some(disk) = crate::code_cache::own_key(key) {
-                                crate::code_cache::store(disk, &bytes);
-                            }
-                            remember_own(key, bytes.clone());
-                            // (Read again its functions wait for their first call.)
-                            match read_bytecode(ctx, bytes) {
-                                Ok(read) => {
-                                    // SAFETY: owned here, and not used again.
-                                    unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), code) };
-                                    read
-                                }
-                                Err(_) => {
-                                    let _ = ctx.catch();
-                                    code
-                                }
-                            }
-                        } else {
-                            code
-                        }
-                    }
-                };
+                let code = self.read(ctx, key)?;
                 if let Some((cache, doc)) = cache {
                     cache.keep_script(ctx, key, doc, code);
                 }
@@ -427,26 +348,29 @@ impl OwnFile<'_> {
     }
 }
 
-/// `code`, which stays the caller's, as bytecode for [`read_bytecode`].
-fn write_bytecode(ctx: &Ctx<'_>, code: qjs::JSValue) -> Option<Arc<[u8]>> {
-    let raw = ctx.as_raw().as_ptr();
-    let mut size = 0;
-    // SAFETY: `ctx` is live and its runtime lock held; `code` is a live
-    // function object. The buffer is the caller's: copied, then freed with
-    // the context's allocator.
-    let bytes = unsafe {
-        let flags = qjs::JS_WRITE_OBJ_BYTECODE as i32;
-        let buf = qjs::JS_WriteObject(raw, &mut size, code, flags);
-        if buf.is_null() {
-            None
-        } else {
-            let bytes = std::slice::from_raw_parts(buf, size as usize).into();
-            qjs::js_free(raw, buf.cast());
-            Some(bytes)
-        }
-    };
-    if bytes.is_none() {
-        let _ = ctx.catch();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is missing in the program file every process compiles, and what
+    /// another engine wrote nobody can read.
+    #[test]
+    fn the_program_file_has_all_own_scripts_as_this_engine_writes_them() {
+        let runtime = rquickjs::Runtime::new().expect("a runtime");
+        let context = rquickjs::Context::full(&runtime).expect("a context");
+        context.with(|ctx| {
+            let (pages, workers) = own_files::pieces(&ctx);
+            assert!(pages.len() > 60 && workers.len() > 5);
+            for piece in pages.iter().chain(&workers) {
+                let name = &piece.name;
+                let code = own_files::compile(&ctx, name, piece.kind, &piece.text);
+                let code = code.unwrap_or_else(|_| panic!("{name}: {:?}", ctx.catch()));
+                let bytes = own_files::write_bytecode(&ctx, code);
+                // SAFETY: owned here, and not used again.
+                unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), code) };
+                let built_in = built_in(own_files::key(name, piece.kind));
+                assert!(built_in == bytes.as_deref(), "{name}");
+            }
+        });
     }
-    bytes
 }

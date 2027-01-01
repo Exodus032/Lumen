@@ -45,6 +45,102 @@ fn pages_talk_to_each_other_over_the_browsers_network() {
     page.close();
 }
 
+/// reCAPTCHA, payment forms and players talk to their frames over a port.
+#[test]
+fn ports_reach_frames_of_other_sites() {
+    let frame = "<!doctype html><script>onmessage = e => {
+        const [port, extra] = e.ports;
+        port.onmessage = m => {
+            // (A port in a message of a port goes home again.)
+            if (m.ports[0]) m.ports[0].postMessage('back: ' + m.data);
+            else port.postMessage(m.data + '!');
+        };
+        port.postMessage(typeof extra + (e.data.port === port));
+    };</script>";
+    let web = MapFetcher::new()
+        .with(
+            "https://a.test/",
+            "text/html",
+            "<!doctype html><iframe id=f src=https://b.test/></iframe>",
+        )
+        .with("https://b.test/", "text/html", frame);
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let said = page.run(
+        "const c = new MessageChannel(), said = [];
+         const next = () => new Promise(r => c.port1.onmessage = e => r(e.data));
+         let got = next();
+         c.port1.postMessage('early');
+         f.contentWindow.postMessage({ port: c.port2 }, 'https://b.test', [c.port2]);
+         said.push(await got); got = next(); said.push(await got);
+         got = next(); c.port1.postMessage('late'); said.push(await got);
+         const d = new MessageChannel();
+         const home = new Promise(r => d.port1.onmessage = e => r(e.data));
+         c.port1.postMessage('x', [d.port2]);
+         said.push(await home);
+         return said.join();",
+    );
+    assert_eq!(said, "undefinedtrue,early!,late!,back: x");
+    page.close();
+}
+
+/// Dozens of frames in pages with adverts only count a visit.
+#[test]
+fn frames_with_nothing_in_them_get_no_process() {
+    const PIXEL: &[u8] = include_bytes!("fixtures/pixel.gif");
+    let html = "<!doctype html><script>let loads = 0</script>\
+        <iframe onload=loads++ src=https://empty.test/></iframe>\
+        <iframe onload=loads++ src=https://pixel.test/></iframe>\
+        <iframe id=f onload=loads++ src=https://page.test/></iframe>";
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", html)
+        .with("https://empty.test/", "text/html", "")
+        .with("https://pixel.test/", "image/gif", PIXEL)
+        .with("https://page.test/", "text/html", "<p>text");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let shut = "[...document.querySelectorAll('iframe')].every(f => !f.contentDocument)";
+    assert_eq!(page.eval(&format!("[loads, {shut}].join()")), "3,true");
+    let of = |sites: Vec<(u32, String)>| {
+        let mut sites: Vec<_> = sites.into_iter().map(|(_, pages)| pages).collect();
+        sites.sort();
+        sites
+    };
+    let sites = of(page.engines.residents());
+    assert_eq!(
+        sites,
+        [
+            "Web(\"https://a.test\"): https://a.test/",
+            "Web(\"https://page.test\"): https://page.test/"
+        ]
+    );
+    // One of them goes on to a page that does.
+    page.run(
+        "const f = document.querySelector('iframe');
+         await new Promise(r => { f.onload = r; f.src = 'https://page.test/' }); return 1;",
+    );
+    assert_eq!(
+        of(page.engines.residents())[1],
+        "Web(\"https://page.test\"): https://page.test/ https://page.test/"
+    );
+    page.close();
+}
+
+/// Without that a page moves half as often, and dates are American.
+#[test]
+fn time_is_as_fine_there() {
+    let web = MapFetcher::new().with("https://a.test/", "text/html", "<!doctype html>");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    let waited = page.run(
+        "const all = []; for (let n = 0; n < 40; n++) {
+            const from = performance.now(); await new Promise(r => setTimeout(r, 5));
+            all.push(performance.now() - from);
+         }
+         return all.sort((a, b) => a - b)[10];",
+    );
+    let waited: f64 = waited.parse().unwrap();
+    assert!(waited < 10.0, "{waited} ms instead of 5");
+    page.close();
+}
+
 #[test]
 fn a_video_has_a_window_of_its_own() {
     const FILM: &[u8] = include_bytes!("../../media/tests/data/tiny-vp9-opus.webm");

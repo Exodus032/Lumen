@@ -1,13 +1,12 @@
 //! What the browser and a site's process say to each other.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use lumen_common::display::DisplayList;
 use lumen_common::msg::*;
 use lumen_common::net::{Initiator, Request};
 use lumen_common::prefs::Prefs;
-use lumen_common::script::{DragOperation, PostedMessage};
+use lumen_common::script::{DragOperation, PortNews, PostedMessage};
 use lumen_common::security::Sandbox;
 use lumen_common::sight::FrameSight;
 use lumen_common::style::Cursor;
@@ -257,7 +256,9 @@ choice!(Word {
     12 => Away(a),
     13 => Ask { to, id },
     14 => Answer { frame, id, objects },
+    15 => Port { link, news },
 });
+choice!(PortNews { 0 => Message(a), 1 => Closed });
 
 /// [`EngineEvent::OpenPopup`] with a number for its engine, one of this
 /// process's.
@@ -388,6 +389,7 @@ record!(Prefs {
     throttle_background,
     download_pdfs,
     ask_when_slow,
+    hardware_video,
 });
 
 /// Something that lives in one process. It has a message of its own, or no
@@ -481,14 +483,14 @@ plain!(Cursor {
     NwseResize,
 });
 
-/// (What else a message carries stays with documents of the same process.)
+/// (What it carries beside ports stays with documents of the same process.)
 impl Wire for PostedMessage {
     fn put(&self, to: &mut Put<'_>) {
         to.out.str(self.json());
+        self.links.put(to);
     }
     fn get(from: &mut Get<'_>) -> Result<PostedMessage> {
-        let none: Option<Arc<dyn Any + Send + Sync>> = None;
-        Ok(PostedMessage::new(Wire::get(from)?, none))
+        Ok(PostedMessage::linked(Wire::get(from)?, Wire::get(from)?))
     }
 }
 

@@ -21,6 +21,7 @@ impl lumen_common::dom::VisitedLinks for Never {
 }
 
 pub struct Page {
+    pub engines: Arc<dyn lumen_common::msg::TabSpawner>,
     tx: std::sync::mpsc::Sender<EngineCommand>,
     rx: Receiver<(TabId, EngineEvent)>,
 }
@@ -30,6 +31,7 @@ impl Page {
         let page = Page::start(
             Arc::new(lumen_net::NetFetcher::new()),
             Arc::new(lumen_common::fakes::NoMedia),
+            false,
         );
         let encoded: String = html
             .chars()
@@ -47,19 +49,27 @@ impl Page {
 
     /// The document at `url` of an in-process web.
     pub fn visit(web: Arc<dyn Fetcher>, url: &str) -> Page {
-        let page = Page::start(web, Arc::new(lumen_common::fakes::NoMedia));
+        let page = Page::start(web, Arc::new(lumen_common::fakes::NoMedia), false);
         page.load(url);
         page
     }
 
     /// [`Self::visit`] with codecs.
     pub fn watch(web: Arc<dyn Fetcher>, media: Arc<dyn MediaService>, url: &str) -> Page {
-        let page = Page::start(web, media);
+        let page = Page::start(web, media, false);
         page.load(url);
         page
     }
 
-    fn start(fetcher: Arc<dyn Fetcher>, media: Arc<dyn MediaService>) -> Page {
+    /// [`Self::visit`] with a process per site, whatever the switch says.
+    #[cfg(windows)]
+    pub fn visit_apart(web: Arc<dyn Fetcher>, url: &str) -> Page {
+        let page = Page::start(web, Arc::new(lumen_common::fakes::NoMedia), true);
+        page.load(url);
+        page
+    }
+
+    fn start(fetcher: Arc<dyn Fetcher>, media: Arc<dyn MediaService>, apart: bool) -> Page {
         let script = Arc::new(lumen_script::ScriptEngine::new());
         let fetcher = Arc::new(lumen_script::ServiceWorkerFetcher::new(
             fetcher,
@@ -80,11 +90,20 @@ impl Page {
             prefs: Arc::default(),
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
-        let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
+        let program = env!("CARGO_BIN_EXE_lumen");
+        let engines: Arc<dyn lumen_common::msg::TabSpawner> = match apart {
+            #[cfg(windows)]
+            true => {
+                let network = Arc::clone(&services.fetcher);
+                lumen_shell::site_processes::sites(services, network, false, program.into(), None)
+            }
+            _ => lumen_shell::site_processes::engines(services, program),
+        };
+        let tx = engines.spawn(
             TabId(1),
             Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
         );
-        let page = Page { tx, rx };
+        let page = Page { engines, tx, rx };
         page.send(EngineCommand::Resize {
             viewport: Size::new(1280.0, 724.0),
             scale: 1.0,
