@@ -16,7 +16,7 @@ use crate::layout::{
     ClipRoute, Fragment, FragmentKind, GeometryTables, LayoutTree, NO_PARENT, layout_unit,
 };
 use crate::style::{
-    BlendMode, ClipShape, ComputedStyle, Display, LengthPercentage, Overflow, Position, StyleMap,
+    BlendMode, ClipShape, ComputedStyle, Display, LengthPercentage, Position, StyleMap,
     Visibility,
 };
 
@@ -641,8 +641,6 @@ fn own_clip(f: &Fragment) -> Option<Rect> {
 
 /// What clips the contents of fragment `i`, in its layout coordinates.
 fn contents_clip(scene: &Scene<'_>, i: usize, scroll_margin: &[Margin; 4]) -> Option<Rect> {
-    /// Far enough for an axis that does not clip.
-    const OPEN: f32 = 1e7;
     let tree = scene.tree;
     let f = &tree.fragments[i];
     let s = &f.style;
@@ -656,44 +654,5 @@ fn contents_clip(scene: &Scene<'_>, i: usize, scroll_margin: &[Margin; 4]) -> Op
     if tree.is_scroll_container(i) {
         return Some(grow(&exact_port(f), scroll_margin));
     }
-    let both = s.containment.paint;
-    let margin = clip_margin(s);
-    let mut clip = match margin.1 {
-        ClipEdge::Border => f.exact_rect(),
-        ClipEdge::Padding => exact_padding_box(f),
-        ClipEdge::Content => exact_padding_box(f).deflate(&f.padding),
-    };
-    let m = margin.0;
-    clip = clip.inflate(&EdgeSizes::new(m, m, m, m));
-    if !both && s.overflow_x == Overflow::Visible {
-        (clip.x, clip.width) = (clip.x - OPEN, 2.0 * OPEN);
-    }
-    if !both && s.overflow_y == Overflow::Visible {
-        (clip.y, clip.height) = (clip.y - OPEN, 2.0 * OPEN);
-    }
-    Some(clip)
-}
-
-enum ClipEdge {
-    Border,
-    Padding,
-    Content,
-}
-
-/// `overflow-clip-margin`.
-fn clip_margin(s: &ComputedStyle) -> (f32, ClipEdge) {
-    let mut out = (0.0, ClipEdge::Padding);
-    if let Some(text) = s.property_text("overflow-clip-margin") {
-        for word in text.split_ascii_whitespace() {
-            match word {
-                "border-box" => out.1 = ClipEdge::Border,
-                "content-box" => out.1 = ClipEdge::Content,
-                _ => {
-                    let px = word.strip_suffix("px").and_then(|v| v.parse().ok());
-                    out.0 = px.unwrap_or(out.0);
-                }
-            }
-        }
-    }
-    out
+    Some(f.exact_rect().deflate(&s.contents_clip(&f.border, &f.padding)))
 }

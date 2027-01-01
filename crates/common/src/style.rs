@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::dom::{ChangeLog, Document, NodeId};
 use crate::envelope::Envelope;
-use crate::geom::{Affine, AxisTransform, Edges, Rect, Size};
+use crate::geom::{Affine, AxisTransform, EdgeSizes, Edges, Rect, Size};
 use crate::matrix::{Mat4, Projective};
 use crate::text::TextSystem;
 use crate::{Error, Result, Url};
@@ -1966,6 +1966,9 @@ pub enum GridLine {
     Auto,
     /// 1-based line number; negative counts from the end.
     Line(i16),
+    /// A name no line has: the `n`th implicit line after the explicit grid,
+    /// before it when negative.
+    Implicit(i16),
     Span(u16),
 }
 
@@ -3441,11 +3444,69 @@ impl ComputedStyle {
         self.transform.is_some() || self.contains_fixed
     }
 
-    /// Something clips the box's contents at its padding box.
+    /// Something clips the box's contents at its padding box (never an inline
+    /// box: `overflow` and `contain` do not apply to it).
     pub fn clips_contents(&self) -> bool {
+        if self.display == Display::Inline {
+            return false;
+        }
         self.overflow_x != Overflow::Visible
             || self.overflow_y != Overflow::Visible
             || self.containment.paint
+    }
+
+    /// It clips along one axis only (`overflow-x: clip` beside
+    /// `overflow-y: visible`): without rounded corners.
+    pub fn clips_one_axis(&self) -> bool {
+        !self.containment.paint
+            && (self.overflow_x == Overflow::Visible) != (self.overflow_y == Overflow::Visible)
+    }
+
+    /// Where the contents of a box that [`Self::clips_contents`] are cut, as
+    /// distances from its border box inward: at the padding box, or as
+    /// `overflow-clip-margin` says where both axes clip; far outside along an
+    /// axis that does not.
+    pub fn contents_clip(&self, border: &EdgeSizes, padding: &EdgeSizes) -> EdgeSizes {
+        const OPEN: f32 = -1e7;
+        let scrolls =
+            |o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
+        let mut inset = *border;
+        if scrolls(self.overflow_x) || scrolls(self.overflow_y) {
+            return inset;
+        }
+        if self.clips_one_axis() {
+            if self.overflow_x == Overflow::Visible {
+                (inset.left, inset.right) = (OPEN, OPEN);
+            } else {
+                (inset.top, inset.bottom) = (OPEN, OPEN);
+            }
+        } else if let Some(text) = self.property_text("overflow-clip-margin") {
+            let mut by = 0.0;
+            for word in text.split_ascii_whitespace() {
+                match word {
+                    "border-box" => inset = EdgeSizes::ZERO,
+                    "content-box" => {
+                        inset.top += padding.top;
+                        inset.right += padding.right;
+                        inset.bottom += padding.bottom;
+                        inset.left += padding.left;
+                    }
+                    _ => {
+                        let px = word.strip_suffix("px").and_then(|v| v.parse().ok());
+                        by = px.unwrap_or(by);
+                    }
+                }
+            }
+            for side in [
+                &mut inset.top,
+                &mut inset.right,
+                &mut inset.bottom,
+                &mut inset.left,
+            ] {
+                *side -= by;
+            }
+        }
+        inset
     }
 
     /// Whether it is a container for `scroll-state()` queries.

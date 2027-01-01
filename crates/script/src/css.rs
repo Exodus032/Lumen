@@ -433,7 +433,8 @@ fn split_tracks(list: &str) -> Vec<&str> {
 
 fn grid_line(g: GridLine) -> String {
     match g {
-        GridLine::Auto => "auto".into(),
+        // (Names are kept beside it.)
+        GridLine::Auto | GridLine::Implicit(_) => "auto".into(),
         GridLine::Line(n) => n.to_string(),
         GridLine::Span(n) => format!("span {n}"),
     }

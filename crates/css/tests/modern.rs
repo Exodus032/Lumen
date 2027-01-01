@@ -110,6 +110,38 @@ fn if_takes_the_first_branch_that_holds() {
     assert_eq!(none, LengthPercentageAuto::Auto);
 }
 
+/// Numbers and angles computed from lengths of the element or the window
+/// (Adobe's front page was scaled to nothing).
+#[test]
+fn numbers_know_the_lengths_of_their_element() {
+    let style = |css: &str| Page::new(&format!("#x {{ font-size: 20px; {css} }}")).x();
+    assert_eq!(style("opacity: tan(atan2(50vw, 1600px))").opacity, 0.25);
+    assert_eq!(style("opacity: calc(1em / 100px)").opacity, 0.2);
+    assert_eq!(
+        style("--a: atan2(1em, 80px); opacity: tan(var(--a))").opacity,
+        0.25
+    );
+    assert_eq!(style("opacity: 1; opacity: calc(1em / 1)").opacity, 1.0);
+}
+
+/// A subgrid has the line names of the tracks it takes from its parent
+/// (apple.com's products lay beside each other instead of in rows).
+#[test]
+fn subgrids_know_the_lines_of_their_parent() {
+    use lumen_common::style::GridLine;
+    let place = |own: &str| {
+        let css = format!(
+            "body {{ display: grid; grid-template-rows: [image] auto [price] auto [end] auto }}
+             #p {{ display: grid; grid-template-rows: subgrid; {own} }} #x {{ grid-row: price }}"
+        );
+        Page::new(&css).x().grid_row_start
+    };
+    assert_eq!(place("grid-row: 1 / -1"), GridLine::Line(2));
+    assert_eq!(place("grid-row: price / span 2"), GridLine::Line(1));
+    assert_eq!(place("grid-row: 3 / -1"), GridLine::Implicit(1));
+    assert_eq!(place("grid-row: span 2"), GridLine::Auto);
+}
+
 #[test]
 fn attributes_have_types() {
     assert_eq!(width("width: attr(data-w px)"), px(12.0));

@@ -3534,6 +3534,48 @@ impl DocState {
         svgs.map(|(&id, _)| id).collect()
     }
 
+    /// The `<svg>` element `svg` as a document of its own.
+    fn svg_markup(
+        &self,
+        svg: NodeId,
+        color: Color,
+        size: Option<(f32, f32)>,
+        undisplayed: &svg::Undisplayed,
+    ) -> svg::Markup {
+        let vars = |element: NodeId, name: &str| {
+            let engine = &self.services.style;
+            engine.custom_property(&self.doc, &self.styles, element, name)
+        };
+        svg::markup(
+            &self.doc,
+            svg,
+            color,
+            size,
+            &self.styles,
+            undisplayed,
+            &self.images,
+            &self.svg_files,
+            &vars,
+        )
+    }
+
+    /// The style of an element inside `display: none`.
+    fn undisplayed_style(&mut self, element: NodeId) -> Option<Arc<ComputedStyle>> {
+        if !self.doc.node(element).is_element() {
+            return None;
+        }
+        let input = StyleInput {
+            document: &self.doc,
+            author_sheets: &self.sheets,
+            scoped_sheets: &self.scoped_sheets,
+            container_sizes: &self.used_container_sizes,
+            media: &self.media,
+            text: self.services.text.as_ref(),
+        };
+        let engine = &self.services.style;
+        engine.undisplayed_style(&input, &mut self.styles, element)
+    }
+
     /// Serialize and decode the outermost `<svg>`s whose subtree changed and,
     /// after a restyle, those whose display or `color` changed; the image
     /// goes into `images` under the `<svg>` (layout draws it as the
@@ -3580,27 +3622,23 @@ impl DocState {
                 continue;
             }
             let size = unscaled_svg_size(&self.doc, &self.layout, svg);
-            let style_engine = &self.services.style;
-            let (doc, styles) = (&self.doc, &self.styles);
-            let vars = |element: NodeId, name: &str| {
-                style_engine.custom_property(doc, styles, element, name)
-            };
             let mut laps = Laps::of("svg");
-            let mut markup = svg::markup(
-                &self.doc,
-                svg,
-                color,
-                size,
-                &self.styles,
-                &self.images,
-                &self.svg_files,
-                &vars,
-            );
+            let mut undisplayed = svg::Undisplayed::new();
+            let mut markup = self.svg_markup(svg, color, size, &undisplayed);
+            if !markup.unstyled.is_empty() {
+                for id in std::mem::take(&mut markup.unstyled) {
+                    if let Some(style) = self.undisplayed_style(id) {
+                        undisplayed.insert(id, style);
+                    }
+                }
+                markup = self.svg_markup(svg, color, size, &undisplayed);
+            }
             for url in std::mem::take(&mut markup.wanted) {
                 self.svg_files.insert(url.clone(), None);
                 self.loader
                     .push(Target::SvgFile(url.clone()), Work::SvgFile(url));
             }
+            let entry = self.svgs.entry(svg).or_default();
             entry.color = color;
             entry.size = size;
             entry.external_refs = markup.external_refs;
@@ -4590,20 +4628,7 @@ impl ScriptHost for DocState {
         let style = match pseudo {
             None => self.styles.get(element).cloned().or_else(|| {
                 // Inside `display: none`: computed on demand, like Chrome.
-                if !self.doc.node(element).is_element() {
-                    return None;
-                }
-                let input = StyleInput {
-                    document: &self.doc,
-                    author_sheets: &self.sheets,
-                    scoped_sheets: &self.scoped_sheets,
-                    container_sizes: &self.used_container_sizes,
-                    media: &self.media,
-                    text: self.services.text.as_ref(),
-                };
-                self.services
-                    .style
-                    .undisplayed_style(&input, &mut self.styles, element)
+                self.undisplayed_style(element)
             }),
             Some(which) => self.styles.pseudo(element, which).cloned(),
         }?;

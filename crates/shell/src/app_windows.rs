@@ -652,6 +652,7 @@ impl Browser {
             } else {
                 Vec::new()
             },
+            ..Options::default()
         };
         self.show(event_loop, profile, options, init);
     }
@@ -687,7 +688,7 @@ impl Browser {
             size: Some((css(place.width), css(place.height))),
             position: Some((place.x, place.y)),
             headless: self.options.headless,
-            urls: Vec::new(),
+            ..Options::default()
         };
         let profile = match opener.incognito {
             true => self.incognito.clone(),

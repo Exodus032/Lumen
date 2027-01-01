@@ -83,6 +83,10 @@ impl HtmlParser for MarkingParser {
         self.inner.parse(bytes, charset_hint, url, scripting)
     }
 
+    fn parse_beginning(&self, html: &str, url: &Url) -> Document {
+        self.inner.parse_beginning(html, url)
+    }
+
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {
         let nodes = self.inner.parse_fragment(doc, context, html);
         self.mark(doc, context, &nodes);

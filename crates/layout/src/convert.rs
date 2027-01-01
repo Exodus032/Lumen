@@ -232,6 +232,8 @@ fn grid_line(l: GridLine) -> taffy::GridPlacement {
         GridLine::Auto => taffy::GridPlacement::Auto,
         GridLine::Line(0) => taffy::GridPlacement::Auto,
         GridLine::Line(n) => taffy::GridPlacement::Line(n.into()),
+        // (No line has the empty name either.)
+        GridLine::Implicit(n) => taffy::GridPlacement::NamedLine(Default::default(), n),
         GridLine::Span(n) => taffy::GridPlacement::Span(n.max(1)),
     }
 }

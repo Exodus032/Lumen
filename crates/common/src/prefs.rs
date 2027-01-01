@@ -18,6 +18,8 @@
 //!   built-in viewer (Chrome's "Download PDFs"). Read by `lumen-page`.
 //! - `ask_when_slow` — somebody can ask the user about a script that runs too
 //!   long ([`crate::msg::EngineEvent::Unresponsive`]); off = a time limit.
+//! - `dark` — pages are to be dark (`prefers-color-scheme`): `lumen-net` tells
+//!   the sites that ask with `Accept-CH`.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -31,6 +33,7 @@ pub struct Prefs {
     pub throttle_background: bool,
     pub download_pdfs: bool,
     pub ask_when_slow: bool,
+    pub dark: bool,
 }
 
 impl Default for Prefs {
@@ -45,6 +48,7 @@ impl Default for Prefs {
             throttle_background: true,
             download_pdfs: false,
             ask_when_slow: false,
+            dark: false,
         }
     }
 }
@@ -56,6 +60,7 @@ const GLOBAL_PRIVACY_CONTROL: u8 = 8;
 const THROTTLE_BACKGROUND: u8 = 16;
 const DOWNLOAD_PDFS: u8 = 32;
 const ASK_WHEN_SLOW: u8 = 64;
+const DARK: u8 = 128;
 
 impl Prefs {
     fn bits(self) -> u8 {
@@ -78,6 +83,7 @@ impl Prefs {
             })
             | (if self.download_pdfs { DOWNLOAD_PDFS } else { 0 })
             | (if self.ask_when_slow { ASK_WHEN_SLOW } else { 0 })
+            | (if self.dark { DARK } else { 0 })
     }
 
     fn from_bits(bits: u8) -> Prefs {
@@ -89,6 +95,7 @@ impl Prefs {
             throttle_background: bits & THROTTLE_BACKGROUND != 0,
             download_pdfs: bits & DOWNLOAD_PDFS != 0,
             ask_when_slow: bits & ASK_WHEN_SLOW != 0,
+            dark: bits & DARK != 0,
         }
     }
 }
@@ -137,6 +144,7 @@ mod tests {
             throttle_background: false,
             download_pdfs: true,
             ask_when_slow: true,
+            dark: true,
         };
         p.set(all);
         assert_eq!(p.get(), all);

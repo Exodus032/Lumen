@@ -114,6 +114,10 @@ pub trait CoreStyle {
     fn fills_available(&self) -> bool {
         false
     }
+    /// Lumen patch: see [`Style::ratio_of_content`].
+    fn ratio_of_content(&self) -> bool;
+    /// Lumen patch: see [`Style::automatic_minimum`].
+    fn automatic_minimum(&self) -> Size<Option<f32>>;
     /// Which box do size styles apply to
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -732,6 +736,13 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// with just a `viewBox`). Its content size is the space available to it, so as a flex item it
     /// starts from the container's main size.
     pub item_fills_available: bool,
+    /// Lumen patch: `aspect_ratio` is the natural one of a replaced element, which is about its
+    /// content box whatever `box_sizing` says.
+    pub ratio_of_content: bool,
+    /// Lumen patch: what the automatic minimum size of a flex item is limited to beside its
+    /// contents (form controls: nothing of a percentage width, and nothing at all where they
+    /// scroll).
+    pub automatic_minimum: Size<Option<f32>>,
     /// Is it a compressible replaced element that is not a replaced element (a form control with
     /// an intrinsic size)? <https://drafts.csswg.org/css-sizing-3/#compressible>
     pub item_is_compressible_replaced: bool,
@@ -895,6 +906,8 @@ impl<S: CheapCloneStr> Style<S> {
         item_static_align: None,
         item_is_replaced: false,
         item_fills_available: false,
+        ratio_of_content: false,
+        automatic_minimum: Size::NONE,
         item_is_compressible_replaced: false,
         box_sizing: BoxSizing::BorderBox,
         direction: Direction::Ltr,
@@ -999,6 +1012,14 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
     #[inline(always)]
     fn fills_available(&self) -> bool {
         self.item_fills_available
+    }
+    #[inline(always)]
+    fn ratio_of_content(&self) -> bool {
+        self.ratio_of_content
+    }
+    #[inline(always)]
+    fn automatic_minimum(&self) -> Size<Option<f32>> {
+        self.automatic_minimum
     }
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -1107,6 +1128,14 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn fills_available(&self) -> bool {
         (*self).fills_available()
+    }
+    #[inline(always)]
+    fn ratio_of_content(&self) -> bool {
+        (*self).ratio_of_content()
+    }
+    #[inline(always)]
+    fn automatic_minimum(&self) -> Size<Option<f32>> {
+        (*self).automatic_minimum()
     }
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -1683,6 +1712,8 @@ mod tests {
             item_static_align: None,
             item_is_replaced: false,
             item_fills_available: false,
+            ratio_of_content: false,
+            automatic_minimum: Size::NONE,
             item_is_compressible_replaced: false,
             box_sizing: Default::default(),
             #[cfg(feature = "float_layout")]
