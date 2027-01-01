@@ -4252,10 +4252,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let target = sh.host.borrow_mut().focus_target(id, kind);
         Ok(target.map(|t| t.index() as u32))
     });
-    def!("frameTakesFocus", |sh,
-                             ctx: Ctx<'js>,
-                             raw: u32|
-     -> Result<bool> {
+    def!("frameTakesFocus", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         Ok(sh.host.borrow_mut().frame_takes_focus(id))
     });

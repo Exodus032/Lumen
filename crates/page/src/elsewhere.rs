@@ -107,8 +107,11 @@ impl DocumentRequest {
         if no_document(document) {
             return Arrived::Nothing;
         }
-        let own =
-            lumen_common::csp::Csp::of_response(&document.headers, &document.url, document.status);
+        let own = lumen_common::csp::Csp::of_response(
+            &document.headers,
+            &document.url,
+            document.status,
+        );
         let restrictions = own.map_or(Sandbox::NONE, |csp| csp.sandbox()) | sandbox;
         let origin = match restrictions.contains(Sandbox::ORIGIN) {
             true => Origin::new_opaque(),

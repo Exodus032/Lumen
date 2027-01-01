@@ -636,7 +636,8 @@ fn write_subtree(
                     write_attr(out, "width", &format!("{width}"));
                     write_attr(out, "height", &format!("{height}"));
                 }
-                if is_root && let Some(color) = root_color {
+                if is_root && let Some(color) = root_color
+                {
                     let alpha = f32::from(color.a) / 255.0;
                     let value = format!("rgba({},{},{},{alpha})", color.r, color.g, color.b);
                     write_attr(out, "color", &value);
@@ -686,7 +687,9 @@ fn write_subtree(
                         refer(id, target);
                     });
                 }
-                let own_style = own_style.as_deref().map(|own| urls_of_file(own, file));
+                let own_style = own_style
+                    .as_deref()
+                    .map(|own| urls_of_file(own, file));
                 // Declarations with variables, as they are where it is used.
                 if user.is_some()
                     && let Some(own) = own_style.as_deref().filter(|own| own.contains("var("))
@@ -1397,16 +1400,7 @@ mod tests {
         }
         let vars = |node: NodeId, _: &str| (node == icon).then(|| "blue".to_owned());
         let (images, files) = (ImageMap::default(), SvgFiles::new());
-        let m = markup(
-            &doc,
-            svg,
-            Color::BLACK,
-            None,
-            &styles,
-            &images,
-            &files,
-            &vars,
-        );
+        let m = markup(&doc, svg, Color::BLACK, None, &styles, &images, &files, &vars);
         assert!(m.text.contains("fill:blue\""), "{}", m.text);
     }
 
@@ -1445,16 +1439,7 @@ mod tests {
         let styles = StyleMap::new(doc.len());
         let write = |files: &SvgFiles| {
             let images = ImageMap::default();
-            markup(
-                &doc,
-                svg,
-                Color::BLACK,
-                None,
-                &styles,
-                &images,
-                files,
-                &no_vars,
-            )
+            markup(&doc, svg, Color::BLACK, None, &styles, &images, files, &no_vars)
         };
         let m = write(&SvgFiles::new());
         assert_eq!(m.wanted, std::slice::from_ref(&url));
@@ -1818,10 +1803,7 @@ mod tests {
     /// `color="currentColor"`, which is the color around the SVG.
     #[test]
     fn own_color_gives_way_to_the_computed_color() {
-        for (name, value) in [
-            ("style", "color: var(--wordmark)"),
-            ("color", "currentColor"),
-        ] {
+        for (name, value) in [("style", "color: var(--wordmark)"), ("color", "currentColor")] {
             root_color(name, value);
         }
     }
