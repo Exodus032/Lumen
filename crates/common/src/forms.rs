@@ -260,6 +260,10 @@ pub struct ControlState {
     /// `<textarea>`, y for list-box `<select>`), ≥ 0; layout clamps it and
     /// reports the used value ([`crate::layout::TextControlGeometry::scroll`]).
     pub scroll: Point,
+    /// The user or script scrolled the text with this selection in a value
+    /// of this length: the caret is not brought back into view until they
+    /// change.
+    pub scrolled_at: Option<(TextSelection, u32)>,
     /// `setCustomValidity()` message; `Some` (non-empty) = custom error.
     pub custom_validity: Option<Box<str>>,
     /// Form owner set by the parser's form element pointer when that form

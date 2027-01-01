@@ -1691,7 +1691,7 @@ impl<'a> Builder<'a> {
         let FragmentKind::Control(widget, state) = f.kind else {
             return;
         };
-        if widget == Widget::Plain {
+        if matches!(widget, Widget::Plain | Widget::Lines { .. }) {
             return;
         }
         let Some(op) = self.visible_opacity(i) else {
@@ -1708,7 +1708,7 @@ impl<'a> Builder<'a> {
         // The shape the focus ring surrounds (checkbox, radio, range).
         let mut focus_shape = None;
         match widget {
-            Widget::Plain => {}
+            Widget::Plain | Widget::Lines { .. } => {}
             Widget::Checkbox {
                 checked,
                 indeterminate,
@@ -3192,7 +3192,7 @@ fn overlaps_itself(tree: &LayoutTree, i: usize) -> bool {
         let border = painted_border(f, 1.0).is_some();
         // (A widget has several parts.)
         let content = match f.kind {
-            FragmentKind::Box | FragmentKind::Control(Widget::Plain, _) => 0,
+            FragmentKind::Box | FragmentKind::Control(Widget::Plain | Widget::Lines { .. }, _) => 0,
             FragmentKind::Control(..) => 2,
             _ => 1,
         };

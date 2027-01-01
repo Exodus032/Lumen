@@ -19,7 +19,7 @@ use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::{
     CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutDirty, LayoutInput,
-    LayoutTree, Relayout,
+    LayoutTree, Relayout, Widget,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::FramePoint;
@@ -4138,6 +4138,9 @@ impl DocState {
         // Most elements asked about do not scroll, whatever moves inside.
         self.update_node_style(element);
         self.flush_layout();
+        if let Some(field) = self.field_scroll(element) {
+            return Some(field);
+        }
         self.layout.scroll_extent_in(element, &self.geometry)?;
         self.update_style_query();
         self.flush_layout();
@@ -4149,11 +4152,45 @@ impl DocState {
         })
     }
 
+    /// How far the text of the `<textarea>` `element` is scrolled in the
+    /// current layout.
+    fn field_scroll(&self, element: NodeId) -> Option<ElementScroll> {
+        if !self.doc.element(element)?.is("textarea") {
+            return None;
+        }
+        let f = self.layout.first_fragment_for(element)?;
+        let FragmentKind::Control(Widget::Lines { height, scroll }, _) = f.kind else {
+            return None;
+        };
+        let client = f.padding_box().size();
+        let all = f.padding.top + height + f.padding.bottom;
+        Some(ElementScroll {
+            offset: Point::new(0.0, scroll),
+            scroll: Size::new(client.width, client.height.max(all)),
+            client,
+        })
+    }
+
     /// Set inner scroll offsets of `element` (clamped to its range); records
     /// the element's `scroll` event. `None` when it does not scroll.
     pub fn set_scroll_offset(&mut self, element: NodeId, to: Point) -> Option<Point> {
         self.update_style_query();
         self.flush_layout();
+        if let Some(field) = self.field_scroll(element) {
+            let range = field.scroll.height - field.client.height;
+            let to = Point::new(0.0, to.y.clamp(0.0, range));
+            if to != field.offset {
+                let len = forms::raw_value(&self.doc, element).len() as u32;
+                let control = self.doc.control_mut(element);
+                control.scroll.y = to.y;
+                control.scrolled_at = Some((control.selection, len));
+                self.invalidate_control(element);
+                if !self.scroll_events.contains(&element) {
+                    self.scroll_events.push(element);
+                }
+            }
+            return Some(to);
+        }
         let range = self.layout.scroll_range_in(element, &self.geometry)?;
         let to = Point::new(to.x.clamp(0.0, range.x), to.y.clamp(0.0, range.y));
         let current = self.layout.scroll.offset(element);
@@ -4220,6 +4257,22 @@ impl DocState {
             .filter(|&n| self.doc.node(n).is_element())
             .collect();
         for el in chain {
+            if let Some(field) = self.field_scroll(el) {
+                let hidden = self.styles.get(el).is_some_and(|s| {
+                    use lumen_common::style::Overflow::{Clip, Hidden};
+                    matches!(s.overflow_y, Clip | Hidden)
+                });
+                let (_, dy) = masked(step(Some(field.client.height)), stopped_x, stopped_y);
+                if !hidden
+                    && let Some(to) =
+                        self.set_scroll_offset(el, Point::new(0.0, field.offset.y + dy))
+                    && to != field.offset
+                {
+                    self.user_scrolled.push(el);
+                    return (0.0, 0.0);
+                }
+                continue;
+            }
             if !self.layout.scroll_overflow.contains_key(&el) {
                 continue;
             }
