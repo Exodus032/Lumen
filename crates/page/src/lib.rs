@@ -88,6 +88,7 @@ mod anchoring;
 mod autofill;
 mod boxes;
 mod canvas;
+mod consent;
 mod controls;
 mod css;
 mod cues;

@@ -106,6 +106,7 @@ impl App {
         };
         let url = tab.url().clone();
         let connection = connection(&self.fetcher, tab);
+        let answered = tab.cookies_rejected();
         if url.as_str() == NEW_TAB_URL {
             self.focus_omnibox();
             return;
@@ -137,7 +138,11 @@ impl App {
                     _ => usual.answer_cookie_windows,
                 };
                 let on = script.permissions().switched(&url, name, usual);
-                menus::Switch::new(name, on, usual)
+                let mut switch = menus::Switch::new(name, on, usual);
+                if name == PermissionName::CookieWindows && answered {
+                    switch.news = Some("Cookie window answered: rejected".to_owned());
+                }
+                switch
             })
             .collect();
         let entries = menus::site(&url, connection, origin.as_deref(), &decisions, &switches);

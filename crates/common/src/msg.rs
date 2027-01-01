@@ -689,6 +689,8 @@ pub enum PictureInPictureNews {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    /// Of a frame: it lies in what may be a cookie window.
+    CookieWindow(CookieWindowCommand),
     /// The user does not wait for the script any longer
     /// ([`EngineEvent::Unresponsive`]).
     GiveUp,
@@ -1103,6 +1105,21 @@ pub enum SiteIconEvent {
     Found(Option<SiteIcon>),
 }
 
+/// What a frame has to do with the cookie window it may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieWindowCommand {
+    /// Refuse, if it is one.
+    Look,
+    /// The user is at it.
+    Stop,
+}
+
+/// How a cookie window was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieWindowEvent {
+    Rejected,
+}
+
 /// Engine → shell. For one navigation the order is:
 /// `LoadStarted` → `NavigationCommitted` → `TitleChanged`? → `FrameReady`+ →
 /// (`LoadFinished` | `LoadFailed`). A `LoadFailed` caused by a fetch or
@@ -1128,6 +1145,8 @@ pub enum SiteIconEvent {
 /// (PLAN.md §9).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineEvent {
+    /// Lumen refused what a cookie window of the document asked for.
+    CookieWindow(CookieWindowEvent),
     LoadStarted {
         url: Url,
     },

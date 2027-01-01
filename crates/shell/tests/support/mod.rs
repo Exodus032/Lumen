@@ -70,7 +70,35 @@ impl Page {
     }
 
     fn start(fetcher: Arc<dyn Fetcher>, media: Arc<dyn MediaService>, apart: bool) -> Page {
-        let script = Arc::new(lumen_script::ScriptEngine::new());
+        let script = lumen_script::ScriptEngine::new();
+        Page::start_with(fetcher, media, apart, script, Arc::default())
+    }
+
+    /// A page that has loaded, with the user's `prefs` and decisions.
+    pub fn visit_as(
+        web: Arc<dyn Fetcher>,
+        url: &str,
+        apart: bool,
+        prefs: lumen_common::prefs::Prefs,
+        permissions: Arc<lumen_common::permissions::PermissionStore>,
+    ) -> Page {
+        let script = lumen_script::ScriptEngine::new().with_permissions(permissions);
+        let prefs = Arc::new(lumen_common::prefs::EnginePrefs::new(prefs));
+        let media = Arc::new(lumen_common::fakes::NoMedia);
+        let page = Page::start_with(web, media, apart, script, prefs);
+        page.send(EngineCommand::SetVisible(true));
+        page.load(url);
+        page
+    }
+
+    fn start_with(
+        fetcher: Arc<dyn Fetcher>,
+        media: Arc<dyn MediaService>,
+        apart: bool,
+        script: lumen_script::ScriptEngine,
+        prefs: Arc<lumen_common::prefs::EnginePrefs>,
+    ) -> Page {
+        let script = Arc::new(script);
         let fetcher = Arc::new(lumen_script::ServiceWorkerFetcher::new(
             fetcher,
             script.service_workers(),
@@ -87,7 +115,7 @@ impl Page {
             media,
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
             visited: Arc::new(Never),
-            prefs: Arc::default(),
+            prefs,
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
         let program = env!("CARGO_BIN_EXE_lumen");
@@ -112,7 +140,7 @@ impl Page {
         page
     }
 
-    fn load(&self, url: &str) {
+    pub fn load(&self, url: &str) {
         self.send(EngineCommand::Navigate {
             url: Url::parse(url).unwrap(),
             kind: LoadKind::Normal,
@@ -163,6 +191,19 @@ impl Page {
             }
             if done(&event) {
                 return event;
+            }
+        }
+    }
+
+    /// Whether an event `wanted` came within `time`.
+    pub fn within(&self, time: Duration, wanted: impl Fn(&EngineEvent) -> bool) -> bool {
+        let deadline = Instant::now() + time;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok((_, event)) if wanted(&event) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
             }
         }
     }

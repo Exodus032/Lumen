@@ -720,6 +720,7 @@ pub(crate) struct Engine {
     /// (as of the end of the last turn).
     pub(crate) local_due: Option<Instant>,
     pub(crate) a11y: crate::a11y::Listener,
+    pub(crate) cookie_windows: crate::consent::CookieWindows,
     /// Creates the script realm for a same-origin child frame in this
     /// engine's QuickJS runtime (set on local child engines by the parent).
     pub(crate) context_factory: Option<crate::frames::ContextFactory>,
@@ -939,6 +940,7 @@ impl Engine {
             frame_early: VecDeque::new(),
             local_due: None,
             a11y: crate::a11y::Listener::default(),
+            cookie_windows: crate::consent::CookieWindows::default(),
             context_factory: None,
             dialogs: None,
             within: None,
@@ -1198,6 +1200,9 @@ impl Engine {
         if let Some(t) = self.a11y.due {
             next.at(t);
         }
+        if let Some(t) = self.cookie_windows_due() {
+            next.at(t);
+        }
         next.tell(now);
         next.time
     }
@@ -1330,6 +1335,7 @@ impl Engine {
             marks,
         }));
         self.push_viewport();
+        self.cookie_windows_begin();
         self.inspect_document(true);
     }
 
@@ -1576,6 +1582,7 @@ impl Engine {
             }
             EngineCommand::Inspect(cmd) => self.inspect(cmd),
             EngineCommand::Tools(message) => self.tools(message),
+            EngineCommand::CookieWindow(command) => self.cookie_windows_told(command),
             EngineCommand::SetSandbox(sandbox) => self.sandbox = sandbox,
             EngineCommand::ContextMessage {
                 message,
@@ -2116,6 +2123,7 @@ impl Engine {
                 if !self.for_tools.is_empty() {
                     self.tell_tools();
                 }
+                self.cookie_windows_step(now);
                 self.a11y_step(now);
                 self.local_due = self.frames_due();
             }

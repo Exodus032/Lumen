@@ -235,6 +235,8 @@ impl Drop for Pictured {
 /// One document and everything derived from it. Lives in an
 /// `Rc<RefCell<…>>` shared with the script context (PLAN.md §8.2 "Roles").
 pub(crate) struct DocState {
+    /// What may be a cookie window ([`crate::consent`]).
+    pub(crate) cookie_windows: crate::consent::Notes,
     pub doc: Document,
     pub error_page: bool,
     /// Document encoding: fallback for scripts and stylesheets.
@@ -799,6 +801,7 @@ impl DocState {
             .collect();
         parser_links.sort();
         let mut state = DocState {
+            cookie_windows: crate::consent::Notes::default(),
             error_page: parts.error_page,
             encoding: parts.encoding,
             scripting: parts.scripting,
@@ -1258,6 +1261,7 @@ impl DocState {
             // (Which keeps of `old` only what runs.)
             self.styles = self.services.style.recompute_styles(&input, old);
             self.check_restyled_svgs();
+            self.all_restyled();
             self.invalidate_layout();
             self.css_scan = true;
             self.svg_restyled = true;
@@ -1500,6 +1504,7 @@ impl DocState {
 
     /// Which document-wide scans the changed styles call for.
     fn note_style_scans(&mut self, changes: &[StyleChange]) {
+        self.note_windows(changes);
         for c in changes {
             let old = c.old.as_deref();
             let new = match c.pseudo {

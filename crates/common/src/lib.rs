@@ -56,6 +56,7 @@ pub mod canvas;
 pub mod capture_use;
 pub mod charset;
 pub mod codecs;
+pub mod consent;
 pub mod corner;
 pub mod csp;
 pub mod datetime;

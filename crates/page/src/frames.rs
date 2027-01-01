@@ -1168,6 +1168,7 @@ impl Engine {
             EngineEvent::LoadFinished => {
                 let Some(i) = index(self) else { return };
                 self.frames[i].loaded = true;
+                self.cookie_window_frame_loaded(element);
                 self.dispatch(
                     EventTarget::Node(element),
                     DomEvent::simple("load", false, false),
@@ -1319,6 +1320,7 @@ impl Engine {
                 }
             }
             EngineEvent::WheelPassed { dx, dy } => self.wheel_scroll(Some(element), dx, dy),
+            EngineEvent::CookieWindow(_) => self.cookie_window_in_frame(element),
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
                 if self.focus_frame == Some(element) {
