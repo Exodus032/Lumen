@@ -47,15 +47,15 @@ unsafe extern "C" {
     fn JS_NewModuleOfCode(ctx: *mut qjs::JSContext, code: *mut qjs::JSModuleDef) -> qjs::JSValue;
 }
 
-/// The module [`write_bytecode`] made `bytes` of, owned by the caller and in no
-/// realm; `None` if they are not a module.
-fn read_module_code(ctx: &Ctx<'_>, bytes: Arc<[u8]>) -> Option<*mut qjs::JSModuleDef> {
+/// The module [`own_files::write_bytecode`] made `bytes` of, owned by the
+/// caller and in no realm; `None` if they are not a module.
+fn read_module_code(ctx: &Ctx<'_>, bytes: Arc<Vec<u8>>) -> Option<*mut qjs::JSModuleDef> {
     let (buf, len) = (bytes.as_ptr(), bytes.len());
     let owner = Box::into_raw(Box::new(bytes));
     // SAFETY: as in `read_bytecode`.
     let code = unsafe {
         let ctx = ctx.as_raw().as_ptr();
-        JS_ReadModuleCode(ctx, buf, len, owner.cast(), free_bytes::<Arc<[u8]>>)
+        JS_ReadModuleCode(ctx, buf, len, owner.cast(), free_bytes::<Arc<Vec<u8>>>)
     };
     if code.is_null() {
         let _ = ctx.catch();
@@ -68,14 +68,16 @@ fn read_module_code(ctx: &Ctx<'_>, bytes: Arc<[u8]>) -> Option<*mut qjs::JSModul
 /// are called: most never are. The code cache has it as `key` then.
 pub(crate) fn make_lazy(ctx: &Ctx<'_>, module: &Module<'_, Declared>, key: Option<u64>) {
     let (raw, m) = (ctx.as_raw().as_ptr(), module.as_raw());
-    let Some(bytes) = write_bytecode(ctx, qjs::JS_MKPTR(qjs::JS_TAG_MODULE, m.cast())) else {
+    let Some(bytes) = own_files::write_bytecode(ctx, qjs::JS_MKPTR(qjs::JS_TAG_MODULE, m.cast()))
+    else {
         return;
     };
+    let bytes = Arc::new(bytes);
     // SAFETY: a live module.
     if let Some(key) = key
         && !unsafe { JS_ModuleHasAttributes(m) }
     {
-        crate::code_cache::store(key, &bytes);
+        crate::code_cache::store(key, bytes.clone());
     }
     if let Some(code) = read_module_code(ctx, bytes) {
         // SAFETY: a live module of this context that is not linked yet, and

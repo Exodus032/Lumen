@@ -1293,12 +1293,11 @@ fn eval_stripped<'js>(
                 if buf.is_null() {
                     return Err(rquickjs::Error::Exception);
                 }
-                let bytes = std::slice::from_raw_parts(buf, size as usize);
-                if let Some(key) = key {
-                    crate::code_cache::store(key, bytes);
-                }
-                let bytes = Arc::from(bytes);
+                let bytes: Arc<[u8]> = std::slice::from_raw_parts(buf, size as usize).into();
                 qjs::js_free(raw, buf.cast());
+                if let Some(key) = key {
+                    crate::code_cache::store(key, bytes.clone());
+                }
                 let obj = read_bytecode(ctx, bytes);
                 obj?
             };
