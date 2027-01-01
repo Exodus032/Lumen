@@ -278,6 +278,8 @@ pub struct Settings {
     pub block_third_party_cookies: bool,
     pub do_not_track: bool,
     pub global_privacy_control: bool,
+    /// Lumen rejects what cookie windows ask for.
+    pub answer_cookie_windows: bool,
     /// PDFs download instead of opening in the built-in viewer.
     pub download_pdfs: bool,
 
@@ -342,6 +344,7 @@ impl Default for Settings {
             block_third_party_cookies: false,
             do_not_track: false,
             global_privacy_control: false,
+            answer_cookie_windows: true,
             download_pdfs: false,
             download_folder: String::new(),
             ask_download: false,
@@ -433,6 +436,10 @@ impl Settings {
                     s.global_privacy_control =
                         parse_bool(value).unwrap_or(defaults.global_privacy_control);
                 }
+                "answer_cookie_windows" => {
+                    s.answer_cookie_windows =
+                        parse_bool(value).unwrap_or(defaults.answer_cookie_windows);
+                }
                 "download_pdfs" => {
                     s.download_pdfs = parse_bool(value).unwrap_or(defaults.download_pdfs);
                 }
@@ -518,6 +525,7 @@ impl Settings {
         );
         put("do_not_track", b(self.do_not_track));
         put("global_privacy_control", b(self.global_privacy_control));
+        put("answer_cookie_windows", b(self.answer_cookie_windows));
         put("download_pdfs", b(self.download_pdfs));
         put("download_folder", &self.download_folder);
         put("ask_download", b(self.ask_download));
@@ -565,6 +573,9 @@ impl Settings {
             // (`App::apply_theme`: the setting may follow the system.)
             dark: false,
             hardware_video: self.hardware_video,
+            block_ads: false,
+            answer_cookie_windows: self.answer_cookie_windows,
+            dark_pages: false,
         }
     }
 
@@ -666,6 +677,7 @@ impl Settings {
                 self.block_third_party_cookies = checked("block_third_party_cookies");
                 self.do_not_track = checked("do_not_track");
                 self.global_privacy_control = checked("global_privacy_control");
+                self.answer_cookie_windows = checked("answer_cookie_windows");
                 self.download_pdfs = checked("download_pdfs");
             }
             "downloads" => {
@@ -1221,6 +1233,7 @@ mod tests {
             block_third_party_cookies: true,
             do_not_track: true,
             global_privacy_control: true,
+            answer_cookie_windows: false,
             download_pdfs: true,
             download_folder: "D:\\files".into(),
             ask_download: true,
@@ -1273,6 +1286,7 @@ mod tests {
         let engine = Prefs {
             ask_when_slow: true,
             hardware_video: s.hardware_video,
+            answer_cookie_windows: true,
             ..Prefs::default()
         };
         assert_eq!(s.engine_prefs(), engine);

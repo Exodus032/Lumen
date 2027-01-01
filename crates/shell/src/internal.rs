@@ -950,21 +950,19 @@ impl Pages {
         use lumen_common::permissions::{PermissionName, Setting};
         html.push_str(
             "<section id=\"sites\"><h2>Site settings</h2>\
-             <p class=\"muted\">Location, notifications, camera, microphone and clipboard \
-             decisions you made when sites asked.</p>",
+             <p class=\"muted\">What you decided when sites asked, and what Lumen does \
+             differently on a site.</p>",
         );
         let rows = self.permissions().map(|p| p.sites()).unwrap_or_default();
         if rows.is_empty() {
-            html.push_str("<p class=\"muted\">No site has asked for a permission yet.</p>");
+            html.push_str("<p class=\"muted\">Every site has the usual settings.</p>");
         }
-        let options: Vec<(String, String)> = [
-            ("ask", "Ask (default)"),
-            ("allow", "Allow"),
-            ("block", "Block"),
-        ]
-        .iter()
-        .map(|&(v, l)| (v.to_owned(), l.to_owned()))
-        .collect();
+        let options = |labels: [&str; 3]| -> Vec<(String, String)> {
+            let values = ["ask", "allow", "block"].into_iter().zip(labels);
+            values.map(|(v, l)| (v.to_owned(), l.to_owned())).collect()
+        };
+        let asked = options(["Ask (default)", "Allow", "Block"]);
+        let switched = options(["As in the settings", "On", "Off"]);
         for row in rows {
             let _ = write!(
                 html,
@@ -976,9 +974,14 @@ impl Pages {
             );
             let mut automatic = Vec::new();
             for name in PermissionName::ALL {
-                if name == PermissionName::PersistentStorage {
+                let shown = match name.is_switch() {
+                    true => PermissionName::SWITCHES.contains(&name),
+                    false => name != PermissionName::PersistentStorage,
+                };
+                if !shown {
                     continue;
                 }
+                let options = if name.is_switch() { &switched } else { &asked };
                 let current = row.permissions.iter().find(|p| p.0 == name).map_or(
                     Setting::Ask,
                     |&(_, s, auto)| {
@@ -991,7 +994,7 @@ impl Pages {
                     },
                 );
                 let _ = write!(html, "<p class=\"row\"><label>{} ", esc(name.label()));
-                select(html, name.as_str(), &options, current.as_str());
+                select(html, name.as_str(), options, current.as_str());
                 html.push_str("</label></p>");
             }
             if !automatic.is_empty() {
@@ -1004,7 +1007,7 @@ impl Pages {
             let _ = write!(
                 html,
                 "<p class=\"row\"><button type=\"submit\">Save</button> \
-                 <a href=\"about:settings?action=site-reset&amp;origin={}\">Reset permissions</a></p></form>",
+                 <a href=\"about:settings?action=site-reset&amp;origin={}\">Reset</a></p></form>",
                 esc(&query_component(&row.origin))
             );
         }
@@ -1570,6 +1573,14 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
         s.global_privacy_control,
         "Send Global Privacy Control",
         "Adds Sec-GPC: 1 to every request and tells scripts through navigator.globalPrivacyControl.",
+    );
+    checkbox(
+        html,
+        "answer_cookie_windows",
+        s.answer_cookie_windows,
+        "Reject cookie windows",
+        "Lumen chooses \"Reject all\" for you, and only that: a window without a safe way to refuse \
+         stays open. You can turn this off for a site in its page information.",
     );
     checkbox(
         html,
