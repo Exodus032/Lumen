@@ -625,7 +625,8 @@ pub(crate) fn parse_declaration(
     } else {
         let parse = || parse_value_text(prop, text, &ValueCtx { base });
         let (expanded, relative) = crate::values::relative_numbers(parse);
-        Some(expanded?).filter(|_| relative.is_none())
+        let expanded = expanded?;
+        relative.is_none().then_some(expanded)
     };
     let Some(expanded) = expanded else {
         let (shorthand, longhands) = match prop {
