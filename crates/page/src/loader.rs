@@ -479,7 +479,7 @@ impl<J> Queue<J> {
 
 type Jobs = Arc<Mutex<Queue<FetchJob>>>;
 
-fn lock(queue: &Mutex<Queue<FetchJob>>) -> MutexGuard<'_, Queue<FetchJob>> {
+fn lock<T>(queue: &Mutex<T>) -> MutexGuard<'_, T> {
     queue.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
