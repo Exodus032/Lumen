@@ -77,9 +77,10 @@ pub(crate) unsafe extern "C" fn call(
     argv: *mut qjs::JSValue,
     flags: qjs::c_int,
 ) -> qjs::JSValue {
-    let rt = qjs::JS_GetRuntime(ctx);
-    let id = RuntimeOpaque::from_runtime_ptr(rt).get_callable_id();
-    let ptr = qjs::JS_GetOpaque(function, id);
+    // Lumen patch: only objects of the callable class come here (it is that
+    // class's handler), so nothing asks the runtime for its number.
+    let mut class = 0;
+    let ptr = qjs::JS_GetAnyOpaque(function, &mut class);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
     (ptr.as_ref().v_table.call)(ptr, ctx, function, this, argc, argv, flags)
 }

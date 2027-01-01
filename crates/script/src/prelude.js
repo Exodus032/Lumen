@@ -45,10 +45,15 @@ const EV = Symbol.for('lumen.event');
 const ST = Symbol.for('lumen.state');
 const LIVE = Symbol('live');
 const CACHE = Symbol('cache');
+// (`make` gets `o`, so that a getter that runs often needs no closure. It may
+// throw: a prototype gets no cache that all its nodes would share.)
 const memo = (o, k, make) => {
   let c = o[CACHE];
-  if (!c) Object.defineProperty(o, CACHE, { value: (c = {}), configurable: true });
-  return c[k] || (c[k] = make());
+  if (c !== undefined && c[k]) return c[k];
+  const v = make(o);
+  c = o[CACHE];
+  if (c === undefined) Object.defineProperty(o, CACHE, { value: (c = {}), configurable: true });
+  return c[k] = v;
 };
 const KEY = Symbol('key');
 const I = { __proto__: null };
@@ -476,31 +481,44 @@ function keepLoading(id) {
   const w = T.get(id);
   if (w !== undefined) loadingImgs.set(id, w);
 }
+// (`name` is lowercase.)
 function written(name) {
   epoch++; labels++;
-  name = String(name).toLowerCase();
   if (name === 'class') classed++;
   else if (name[0] === 'o' && name[1] === 'n') heard++;
 }
 function setAttr(id, name, value, cssom = false, ns = '') {
   value = String(value);
-  if (observers.length) I.attributeRecord(id, String(name), ns);
-  const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
-  const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
-  if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
+  name = String(name);
+  const lower = name.toLowerCase();
+  if (observers.length) I.attributeRecord(id, name, ns);
+  const ce = I.ceAttr && I.ceAttr(id, lower);
+  const media = I.mediaAttr(id, lower);
+  if (N.setAttr(id, name, value, cssom)) keepLoading(id);
   if (ce) ce(value, ns);
   if (media) media(value);
-  written(name);
+  written(lower);
+}
+// `setProperty(name, value)` on the `style` attribute; an empty value removes.
+function setStyle(id, name, value, important) {
+  if (observers.length === 0 && (I.ceAttr === undefined || !I.ceAttr(id, 'style'))) {
+    if (N.stylePut(id, name, value, important)) { epoch++; labels++; }
+    return;
+  }
+  const text = N.styleSet(id, name, value, important);
+  if (text !== null) setAttr(id, 'style', text, true);
 }
 function removeAttr(id, name, ns = '') {
-  if (N.getAttr(id, String(name)) === null) return;
-  if (observers.length) I.attributeRecord(id, String(name), ns);
-  const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
-  const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
-  if (N.removeAttr(id, String(name))) keepLoading(id);
+  name = String(name);
+  if (N.getAttr(id, name) === null) return;
+  const lower = name.toLowerCase();
+  if (observers.length) I.attributeRecord(id, name, ns);
+  const ce = I.ceAttr && I.ceAttr(id, lower);
+  const media = I.mediaAttr(id, lower);
+  if (N.removeAttr(id, name)) keepLoading(id);
   if (ce) ce(null, ns);
   if (media) media(null);
-  written(name);
+  written(lower);
 }
 function setData(id, value, at = 0, gone = Infinity, put = 0) {
   if (observers.length) {
@@ -515,7 +533,8 @@ function setData(id, value, at = 0, gone = Infinity, put = 0) {
 // ---------------------------------------------------------------------------
 // Collections.
 // ---------------------------------------------------------------------------
-const toIndex = k => (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1);
+// (Nearly all names start with a letter: they need no regular expression.)
+const toIndex = k => (typeof k === 'string' && k < ':' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1);
 function NodeList() { illegal(); }
 function HTMLCollection() { illegal(); }
 const liveHandler = {
@@ -620,8 +639,11 @@ class Event {
   constructor(type, init, key, kind) {
     let s;
     if (key !== KEY) {
-      init = init || {};
-      s = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, rawPath: null, attrs: false };
+      // (A copy is made at once; a literal grows by one member at a time.)
+      s = { ...EVENT_KIND.state };
+      s.type = String(type);
+      if (init) { s.bubbles = !!init.bubbles; s.cancelable = !!init.cancelable; s.composed = !!init.composed; }
+      s.time = N.now();
     } else {
       s = { ...kind.state };
       s.type = String(type);
@@ -1001,6 +1023,13 @@ function invoke(t, ev, s, h, phase, capture) {
 I.installEvents = () => { if (eventMembers) installEvents(); };
 I.listens = (t, type) => { syncAttrHandler(t, type); const list = t[LS] && t[LS].get(type); return !!list && list.length > 0; };
 const NOWHERE = [];
+// The places in an event's path that `N.path` and `N.hearers` put at the end of
+// `found`, before their number, doubled, and one if there are attributes.
+function heardAt(s, found) {
+  const last = found.pop(), n = last >> 1;
+  if (last & 1) s.attrs = true;
+  return n ? found.splice(found.length - n) : NOWHERE;
+}
 // (`shown`: `event.target` of the window's `load` & co. is its document.)
 function dispatch(target, ev, shown) {
   const s = ev[EV], type = s.type, h = about(type);
@@ -1010,17 +1039,9 @@ function dispatch(target, ev, shown) {
   const node = target !== G && ID in target;
   // The nodes above the target that have listeners or the attribute, by their
   // place in the path (`ids`).
-  // `N.path` appends them, and then their number, doubled, and one if there
-  // are attributes.
   let ids = null, at = NOWHERE, had = heard;
-  const take = found => {
-    const last = found.pop(), n = last >> 1;
-    if (last & 1) s.attrs = true;
-    at = n ? found.splice(found.length - n) : NOWHERE;
-    return found;
-  };
   s.attrs = false;
-  if (node) ids = take(N.path(target[ID], s.composed, h.on));
+  if (node) { ids = N.path(target[ID], s.composed, h.on); at = heardAt(s, ids); }
   s.rawPath = ids;
   const top = ids !== null && ids[ids.length - 1] === 0 && type !== 'load';
   // Shadow trees (`wc` chunk): each listener sees the target retargeted
@@ -1035,13 +1056,12 @@ function dispatch(target, ev, shown) {
   try {
     if (rt) dispatchShown(target, ev, s, h, rt, ids, at, top);
     else {
-      // (Listeners on the way may have made others or written an attribute;
-      // the path stays.)
-      const changed = () => { if (had !== heard && node) { had = heard; take(N.hearers(ids, h.on)); } };
+      // (Listeners on the way may have made others or written an attribute:
+      // then `heard` is another; the path stays.)
       if (h.captured || capturedElsewhere || h.legacy !== null) {
         if (top) invoke(G, ev, s, h, 1, true);
         for (let i = Infinity; !s.stop;) {
-          if (had !== heard) changed();
+          if (had !== heard && node) { had = heard; at = heardAt(s, N.hearers(ids, h.on)); }
           let k = at.length - 1;
           while (k >= 0 && at[k] >= i) k--;
           if (k < 0) break;
@@ -1049,12 +1069,13 @@ function dispatch(target, ev, shown) {
           invoke(wrap(ids[i]), ev, s, h, 1, true);
         }
         if (!s.stop) invoke(target, ev, s, h, 2, true);
-        if (had !== heard) changed();
+        // (For the handlers of the target.)
+        if (had !== heard && node) { had = heard; at = heardAt(s, N.hearers(ids, h.on)); }
       }
       if (!s.stop) invoke(target, ev, s, h, 2, false);
       if (s.bubbles) {
         for (let i = 0; !s.stop;) {
-          if (had !== heard) changed();
+          if (had !== heard && node) { had = heard; at = heardAt(s, N.hearers(ids, h.on)); }
           let k = 0;
           while (k < at.length && at[k] <= i) k++;
           if (k === at.length) break;
@@ -1232,6 +1253,8 @@ const nid = n => {
   if (id === undefined) throw new TypeError('Illegal invocation');
   return id;
 };
+const childList = n => { const id = nid(n); return liveNodes(() => N.childIds(id), true); };
+const elementList = n => { const id = nid(n); return liveElements(() => N.elementChildIds(id), true); };
 // Convert `append(...nodes)` arguments into one node.
 function convertNodes(nodes) {
   nodes = nodes.map(n => (typeof n === 'object' && n !== null && ID in n ? n : document.createTextNode(String(n))));
@@ -1259,9 +1282,14 @@ getters(Node.prototype, {
     function () { const id = nid(this); const k = N.kind(id); return k === 9 || k === 10 ? null : isData(k) ? N.data(id) : N.text(id); },
     function (v) {
       const id = nid(this);
+      v = nstr(v);
+      if (quiet()) {
+        splitTree(id);
+        if (N.putText(id, v)) { epoch++; sweepDirty = true; return; }
+      }
       const k = N.kind(id);
-      if (isData(k)) setData(id, nstr(v));
-      else if (k === 1 || k === 11) replaceChildrenWith(id, () => N.setText(id, nstr(v)));
+      if (isData(k)) setData(id, v);
+      else if (k === 1 || k === 11) replaceChildrenWith(id, () => N.setText(id, v));
     },
   ],
   // Script-created documents: `dom` chunk.
@@ -1274,7 +1302,7 @@ getters(Node.prototype, {
     if (p == null || N.kind(p) !== 1) return null;
     return wrap(p);
   },
-  childNodes() { const id = nid(this); return memo(this, 'cn', () => liveNodes(() => N.childIds(id), true)); },
+  childNodes() { return memo(this, 'cn', childList); },
   firstChild() { return wrap(N.first(nid(this))); },
   lastChild() { return wrap(N.last(nid(this))); },
   previousSibling() { return wrap(N.prev(nid(this))); },
@@ -1333,7 +1361,7 @@ const parentNodeMixin = {
   getElementsByClassName(names) { const id = nid(this); names = String(names); return liveElements(() => N.byClass(id, names), 'class'); },
 };
 const parentNodeGetters = {
-  children() { const id = nid(this); return memo(this, 'ch', () => liveElements(() => N.elementChildIds(id), true)); },
+  children() { return memo(this, 'ch', elementList); },
   childElementCount() { return N.elementChildIds(nid(this)).length; },
   firstElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[0]) : null; },
   lastElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[c.length - 1]) : null; },
@@ -2278,7 +2306,7 @@ Object.assign(I, {
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
   listen, unlisten, isA,
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
-  memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
+  memo, illegal, nstr, toIndex, setAttr, setStyle, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
   DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, nodes: T,

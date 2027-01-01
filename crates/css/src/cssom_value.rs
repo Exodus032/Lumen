@@ -27,6 +27,9 @@ pub(crate) fn num(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
+    if let Some(s) = short_num(v) {
+        return s;
+    }
     let sci = format!("{v:.5e}");
     let (mantissa, e) = sci.split_once('e').expect("scientific");
     let e: i32 = e.parse().expect("exponent");
@@ -37,6 +40,42 @@ pub(crate) fn num(v: f64) -> String {
         return if s == "-0" { "0".into() } else { s };
     }
     format!("{}e{e:+03}", trim_zeros(mantissa))
+}
+
+/// [`num`] of an everyday number: its six digits as an integer. `None` where
+/// that might round another way than the exact value does. (Scripts that
+/// animate write such a number for every element in every frame.)
+fn short_num(v: f64) -> Option<String> {
+    const TENS: [f64; 10] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+    let a = v.abs();
+    if !(1e-4..1e6).contains(&a) {
+        return None;
+    }
+    let mut decimals = 0;
+    while a * TENS[decimals] < 1e5 && decimals < 9 {
+        decimals += 1;
+    }
+    let scaled = a * TENS[decimals];
+    let digits = scaled.round();
+    if ((scaled - scaled.floor()) - 0.5).abs() < 1e-4 || !(1e5..1e6).contains(&digits) {
+        return None;
+    }
+    let (mut digits, one) = (digits as u64, TENS[decimals] as u64);
+    let whole = digits / one;
+    digits %= one;
+    let mut out = String::with_capacity(12);
+    if v < 0.0 {
+        out.push('-');
+    }
+    let _ = write!(out, "{whole}");
+    if digits != 0 {
+        while digits % 10 == 0 {
+            digits /= 10;
+            decimals -= 1;
+        }
+        let _ = write!(out, ".{digits:0decimals$}");
+    }
+    Some(out)
 }
 
 fn trim_zeros(s: &str) -> String {

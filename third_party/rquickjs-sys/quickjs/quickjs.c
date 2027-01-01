@@ -343,6 +343,10 @@ typedef struct JSMallocBlockHeader {
     int      ref_count;
     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
 } JSMallocBlockHeader;
+/* Lumen patch: JS_DupValueInline() & co. of rquickjs-sys count there. */
+_Static_assert(offsetof(JSMallocBlockHeader, user_data)
+               - offsetof(JSMallocBlockHeader, ref_count) == sizeof(int32_t),
+               "the reference count comes right before the block");
 
 #ifdef LUMEN_STRESS
 #include "quickjs-stress.h"
@@ -55115,6 +55119,24 @@ exception:
     return ret;
 }
 
+/* Lumen patch: whether toLowerCase() or toUpperCase() leaves 'p' as it is,
+   as it does most names; ASCII only. */
+static bool js_string_has_case(JSString *p, int to_lower)
+{
+    const uint8_t *s;
+    uint8_t from = to_lower ? 'A' : 'a';
+    uint32_t i, n = p->len;
+
+    if (p->is_wide_char)
+        return false;
+    s = str8(p);
+    for (i = 0; i < n; i++) {
+        if (s[i] >= 0x80 || (uint8_t)(s[i] - from) < 26)
+            return false;
+    }
+    return true;
+}
+
 static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv, int to_lower)
 {
@@ -55128,7 +55150,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(val))
         return val;
     p = JS_VALUE_GET_STRING(val);
-    if (p->len == 0)
+    if (p->len == 0 || js_string_has_case(p, to_lower))
         return val;
     if (string_buffer_init(ctx, b, p->len))
         goto fail;

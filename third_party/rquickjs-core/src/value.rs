@@ -74,17 +74,19 @@ impl<'js> Hash for Value<'js> {
 }
 
 impl<'js> Clone for Value<'js> {
+    #[inline]
     fn clone(&self) -> Self {
         let ctx = self.ctx.clone();
-        let value = unsafe { qjs::JS_DupValue(ctx.as_ptr(), self.value) };
+        let value = unsafe { qjs::JS_DupValueInline(self.value) };
         Self { ctx, value }
     }
 }
 
 impl<'js> Drop for Value<'js> {
+    #[inline]
     fn drop(&mut self) {
         unsafe {
-            qjs::JS_FreeValue(self.ctx.as_ptr(), self.value);
+            qjs::JS_FreeValueInline(self.ctx.as_ptr(), self.value);
         }
     }
 }
@@ -140,7 +142,7 @@ impl<'js> Value<'js> {
 
     #[inline]
     pub(crate) unsafe fn from_js_value_const(ctx: Ctx<'js>, value: qjs::JSValueConst) -> Self {
-        let value = qjs::JS_DupValue(ctx.as_ptr(), value);
+        let value = qjs::JS_DupValueInline(value);
         Self { ctx, value }
     }
 
@@ -152,7 +154,7 @@ impl<'js> Value<'js> {
     #[inline]
     pub(crate) fn into_js_value(self) -> qjs::JSValue {
         let value = self.value;
-        unsafe { qjs::JS_FreeContext(self.ctx.as_ptr()) };
+        unsafe { qjs::JS_FreeContextInline(self.ctx.as_ptr()) };
         mem::forget(self);
         value
     }

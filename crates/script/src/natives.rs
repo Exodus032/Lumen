@@ -2596,6 +2596,49 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             )?,
         )?;
     }
+    // `textContent = value` when nobody watches the tree. False, with nothing
+    // done: node `raw` has no children to replace, or something has the focus,
+    // which may have to go first.
+    def!("putText", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     value: String|
+     -> Result<bool> {
+        let (id, text) = {
+            let host = sh.host.borrow();
+            let d = host.document();
+            let id = node(&ctx, d, raw)?;
+            let parent = d.element(id).is_some() || is_fragment(d, id);
+            if !parent || d.focused().is_some() {
+                return Ok(false);
+            }
+            // A text that script never saw is as good as the new one.
+            let only = d.children(id).next().filter(|&c| {
+                let n = d.node(c);
+                n.as_text().is_some_and(|t| !t.is_empty())
+                    && n.next_sibling().is_none()
+                    && !value.is_empty()
+                    && !sh.wrapped.borrow().contains(c)
+            });
+            let same = only.and_then(|c| d.node(c).as_text()) == Some(value.as_str());
+            if same {
+                return Ok(true);
+            }
+            (id, only)
+        };
+        if let Some(text) = text {
+            sh.with_doc_mut(|d| d.set_text(text, value));
+            return Ok(true);
+        }
+        clear_children(&sh, id);
+        if !value.is_empty() {
+            sh.with_doc_mut(|d| {
+                let t = d.create_text(value);
+                d.append_child(id, t);
+            });
+        }
+        Ok(true)
+    });
     def!("createElement", |sh,
                            ctx: Ctx<'js>,
                            name: String,
@@ -2787,6 +2830,35 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r');
         let list = d.element(id).and_then(|e| e.attr(&name)).unwrap_or("");
         !token.is_empty() && list.split(space).any(|t| t == token)
+    });
+    // The attribute `name` after `add()` or `remove()` of `tokens` in its
+    // `DOMTokenList`, or what is wrong: 0: nothing is to be written, 1: a
+    // token that is none.
+    def!("tokensWith", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32,
+                        name: String,
+                        add: bool,
+                        tokens: Rest<String>|
+     -> Result<rquickjs::Value<'js>> {
+        let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r');
+        if tokens.0.iter().any(|t| t.is_empty() || t.contains(space)) {
+            return 1.into_js(&ctx);
+        }
+        sh.with_doc(|d| {
+            let old = d.element(node(&ctx, d, raw)?).and_then(|e| e.attr(&name));
+            let mut list: Vec<&str> = Vec::new();
+            let new = tokens.0.iter().map(String::as_str);
+            for t in old.unwrap_or("").split(space).chain(new.clone().filter(|_| add)) {
+                if !t.is_empty() && !list.contains(&t) && (add || !new.clone().any(|n| n == t)) {
+                    list.push(t);
+                }
+            }
+            if old.is_none() && (!add || list.is_empty()) {
+                return 0.into_js(&ctx);
+            }
+            list.join(" ").into_js(&ctx)
+        })
     });
     doc_fn!("attrNames", |ctx, d, id| d
         .element(id)
@@ -3747,6 +3819,30 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let mut styles = sh.inline_styles.borrow_mut();
             let set = (&*name, &*value, important);
             Ok(Nullable(styles.set(&*sh.services.style, quirks, text, set)))
+        })
+    });
+    // `styleSet` and the write of the attribute; whether there was one.
+    def!("stylePut", |sh,
+                      ctx: Ctx<'js>,
+                      raw: u32,
+                      name: String,
+                      value: String,
+                      important: bool|
+     -> Result<bool> {
+        sh.with_doc_mut(|d| {
+            let id = node(&ctx, d, raw)?;
+            let quirks = d.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+            let old = d.element(id).and_then(|e| e.inline_style());
+            let text = old.unwrap_or_default();
+            let set = (&*name, &*value, important);
+            let style = &*sh.services.style;
+            let new = sh.inline_styles.borrow_mut().set(style, quirks, text, set);
+            let Some(new) = new else { return Ok(false) };
+            if old != Some(&*new) {
+                vet_attribute(d, id, "style", &new, true);
+                d.set_attribute(id, "style", new);
+            }
+            Ok(true)
         })
     });
     // CSSOM declaration blocks (`el.style`, rule styles) in the engine's

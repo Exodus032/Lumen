@@ -576,13 +576,17 @@ fn push_decl(out: &mut String, name: &str, value: &str, important: bool) {
 
 /// `cssText` of a declaration block (Blink's `StylePropertySerializer`).
 pub fn serialize(decls: &[CssDecl]) -> String {
-    let index: HashMap<&str, usize> = decls
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.name.as_str(), i))
-        .collect();
+    // (Most blocks are faster looked through than hashed.)
+    let index: Option<HashMap<&str, usize>> = (decls.len() > 16).then(|| {
+        let places = decls.iter().enumerate();
+        places.map(|(i, d)| (d.name.as_str(), i)).collect()
+    });
+    let place = |name: &str| match &index {
+        Some(index) => index.get(name).copied(),
+        None => decls.iter().rposition(|d| d.name == name),
+    };
     let mut done = vec![false; decls.len()];
-    let mut out = String::new();
+    let mut out = String::with_capacity(decls.iter().map(|d| d.name.len() + d.value.len() + 4).sum());
     for (i, d) in decls.iter().enumerate() {
         if done[i] {
             continue;
@@ -594,7 +598,7 @@ pub fn serialize(decls: &[CssDecl]) -> String {
                 let Some(ix) = sh
                     .longhands
                     .iter()
-                    .map(|l| index.get(l).copied().filter(|&j| !done[j]))
+                    .map(|l| place(l).filter(|&j| !done[j]))
                     .collect::<Option<Vec<usize>>>()
                 else {
                     continue;

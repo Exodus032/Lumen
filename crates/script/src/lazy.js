@@ -1931,7 +1931,7 @@ I.IntersectionObserver = IntersectionObserver;
 {
 // `element.style`, which most scripts use that need little else of `dom`.
 const { I, N } = this;
-const { KEY, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, nid, HTMLElement } = I;
+const { KEY, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, setStyle, nid, HTMLElement } = I;
 // CSSOM declaration blocks (`el.style`, rule `style`) in the engine's model
 // (`N.cssParse`/`cssExpand`/`cssText`/`cssValue`; Chrome's: shorthands
 // expanded to longhands with canonical values, folded back into shorthands
@@ -2062,7 +2062,7 @@ defineProps(CSSStyleDeclaration.prototype, {
     const k = this[KEY];
     if (k.computed) throw domErr('NoModificationAllowedError', `These styles are computed, and therefore the '${name}' property is read-only.`);
     value = value == null ? '' : String(value).trim();
-    if (value === '') { const list = declOps.list(this); if (cssBlock.remove(list, name)[1]) declOps.write(this, list); return; }
+    if (value === '' && k.onChange) { const list = declOps.list(this); if (cssBlock.remove(list, name)[1]) declOps.write(this, list); return; }
     priority = String(priority ?? '').toLowerCase();
     if (priority !== '' && priority !== 'important') return;
     if (k.onChange) {
@@ -2071,9 +2071,7 @@ defineProps(CSSStyleDeclaration.prototype, {
       if (value !== null && cssBlock.set(list, name, value, priority === 'important', k.desc)) declOps.write(this, list);
       return;
     }
-    if (!knownCss(name)) return;
-    const text = N.styleSet(k.id, name, value, priority === 'important');
-    if (text !== null) setAttr(k.id, 'style', text, true);
+    if (knownCss(name)) setStyle(k.id, name, value, priority === 'important');
   },
   removeProperty(name) {
     const list = declOps.list(this);
@@ -2096,6 +2094,17 @@ const isProperty = name => {
     if (properties.size < 1000) properties.set(name, is);
   }
   return is;
+};
+// The name of the property that member `k` stands for, or null.
+const members = new Map();
+const propertyOf = k => {
+  let name = members.get(k);
+  if (name === undefined) {
+    name = kebab(k);
+    if (!isProperty(name)) name = null;
+    if (members.size < 1000) members.set(k, name);
+  }
+  return name;
 };
 // The properties are members of every declaration block of an element, by
 // their IDL names in order.
@@ -2121,10 +2130,12 @@ const styleHandler = {
   },
   set(t, k, v) {
     if (typeof k !== 'string' || k in t) return Reflect.set(t, k, v);
-    const name = kebab(k);
+    const name = propertyOf(k);
     // Not a CSS property (`style.foo = 1`): a plain expando, as in Chrome.
-    if (!isProperty(name)) return Reflect.set(t, k, v);
-    t.setProperty(name, v);
+    if (name === null) return Reflect.set(t, k, v);
+    const at = t[KEY];
+    if (at.onChange || at.computed) t.setProperty(name, v);
+    else setStyle(at.id, name, v == null ? '' : String(v).trim(), false);
     return true;
   },
   has(t, k) {
@@ -2142,8 +2153,9 @@ I.styleBlock = state => {
   return new Proxy(t, styleHandler);
 };
 const styleDecl = (id, computed, pseudo) => I.styleBlock({ id, computed, pseudo });
+const ownStyle = el => styleDecl(nid(el), false, null);
 getters(HTMLElement.prototype, {
-  style: [function () { return memo(this, 'st', () => styleDecl(nid(this), false, null)); }, function (v) { this.style.cssText = nstr(v); }],
+  style: [function () { return memo(this, 'st', ownStyle); }, function (v) { this.style.cssText = nstr(v); }],
 });
 I.assign(I, { styleDecl, cssBlock, cssName, cssNamesOf, knownCss });
 ({ CSSStyleDeclaration });
@@ -2174,6 +2186,7 @@ const rectList = I.rectList = rects => {
 class DOMTokenList {
   constructor() { illegal(); }
 }
+const classTokens = el => { nid(el); return tokenList(el, 'class'); };
 function tokenList(el, attr) {
   const t = Object.create(DOMTokenList.prototype);
   t[KEY] = [el[ID], attr];
@@ -2183,6 +2196,12 @@ const tokenTraps = I.listTraps(t => tokens(t));
 const tokens = t => { const v = N.getAttr(t[KEY][0], t[KEY][1]); return v ? [...new Set(v.split(/[ \t\n\f\r]+/).filter(Boolean))] : []; };
 // The `<iframe sandbox>` keywords Chrome supports.
 const SANDBOX_TOKENS = ' allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-storage-access-by-user-activation allow-top-navigation allow-top-navigation-by-user-activation allow-top-navigation-to-custom-protocols ';
+function editTokens(t, add, list) {
+  for (let i = 0; i < list.length; i++) list[i] = String(list[i]);
+  const at = t[KEY], v = N.tokensWith(at[0], at[1], add, ...list);
+  if (v === 1) list.forEach(checkToken);
+  else if (v !== 0) setAttr(at[0], at[1], v);
+}
 const setTokens = (t, list) => { const v = [...new Set(list)].join(' '); if (v || N.getAttr(t[KEY][0], t[KEY][1]) !== null) setAttr(t[KEY][0], t[KEY][1], v); };
 // Attributes with a list of what they can be, but for `sandbox`.
 const LINK_TYPES = { link: ' alternate dns-prefetch expect icon manifest modulepreload next pingback preconnect prefetch preload prerender prev search stylesheet compression-dictionary ', a: ' noreferrer noopener opener ' };
@@ -2202,14 +2221,13 @@ defineProps(DOMTokenList.prototype, {
   contains(s) {
     return N.hasToken(this[KEY][0], this[KEY][1], String(s));
   },
-  add(...s) { s = s.map(checkToken); const t = tokens(this); setTokens(this, t.concat(s)); },
-  remove(...s) { s = s.map(checkToken); const t = tokens(this); if (N.getAttr(this[KEY][0], this[KEY][1]) !== null) setTokens(this, t.filter(x => !s.includes(x))); },
+  add(...s) { editTokens(this, true, s); },
+  remove(...s) { editTokens(this, false, s); },
   toggle(s, force) {
-    s = checkToken(s);
-    const has = tokens(this).includes(s);
-    if (has && force !== true) { this.remove(s); return false; }
-    if (!has && force !== false) { this.add(s); return true; }
-    return has;
+    s = String(s);
+    const at = this[KEY], has = N.hasToken(at[0], at[1], s), is = force === undefined ? !has : !!force;
+    if (is === has) checkToken(s); else editTokens(this, is, [s]);
+    return is;
   },
   replace(a, b) {
     a = String(a); b = String(b);
@@ -2699,7 +2717,7 @@ const urlParts = p => {
   }
 };
 getters(Element.prototype, {
-  classList: [function () { return memo(this, 'cl', () => tokenList(this, 'class')); }, function (v) { setAttr(nid(this), 'class', String(v)); }],
+  classList: [function () { return memo(this, 'cl', classTokens); }, function (v) { setAttr(nid(this), 'class', String(v)); }],
   slot: [function () { return N.getAttr(nid(this), 'slot') || ''; }, function (v) { setAttr(nid(this), 'slot', v); }],
   attributes() {
     return memo(this, 'nm', () => {
@@ -2986,7 +3004,7 @@ getters(HTMLElement.prototype, {
     else if (!v || v !== v) removeAttr(nid(this), 'hidden');
     else setAttr(nid(this), 'hidden', '');
   }],
-  dataset() { return memo(this, 'ds', () => dataset(this)); },
+  dataset() { return memo(this, 'ds', dataset); },
   tabIndex: [function () { const v = parseInt(N.getAttr(nid(this), 'tabindex'), 10); return isNaN(v) ? (TAB_STOPS.test(this.localName) || firstSummary(this) ? 0 : -1) : v; }, function (v) { setAttr(nid(this), 'tabindex', String(v | 0)); }],
   innerText: [function () { return N.innerText(nid(this)); }, function (v) {
     const id = nid(this), text = nstr(v);
