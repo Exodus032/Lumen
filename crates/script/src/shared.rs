@@ -1662,8 +1662,8 @@ impl Shared {
         self.host.borrow_mut().consume_activation();
     }
 
-    /// The autoplay policy: the user did something here, or in the document
-    /// of this site before.
+    /// The autoplay policy: the user did something here, or where it counts
+    /// for this document.
     pub fn may_play_sound(&self) -> bool {
         self.sticky_activation.get() || self.host.borrow().activated_before()
     }

@@ -2186,13 +2186,6 @@ fn run_decode(
 
             video_done = eos_sent && drained && queue.is_empty();
 
-            // Ready state progression.
-            if in_order && !held && shared.started.load(Ordering::Acquire) {
-                shared.advance_ready(ReadyState::HaveCurrentData, seen_seek);
-                if buffered_ahead >= 2.0 {
-                    shared.advance_ready(ReadyState::HaveFutureData, seen_seek);
-                }
-            }
             let to_the_end = shared
                 .duration_opt()
                 .is_some_and(|duration| clock + buffered_ahead + 0.1 >= duration);
@@ -2209,6 +2202,15 @@ fn run_decode(
                         && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS)))
             {
                 shared.advance_ready(ReadyState::HaveEnoughData, seen_seek);
+            } else if in_order && !held && shared.started.load(Ordering::Acquire) {
+                // (Only what is reached is told: who looks at `canplay` finds
+                // the highest state, as in Chrome.)
+                let next = if buffered_ahead >= 2.0 {
+                    ReadyState::HaveFutureData
+                } else {
+                    ReadyState::HaveCurrentData
+                };
+                shared.advance_ready(next, seen_seek);
             }
         } else if in_order && !held && shared.metadata_ready.load(Ordering::Acquire) {
             // Audio-only element: derive the ready state from the audio
@@ -2225,18 +2227,19 @@ fn run_decode(
                 }
             };
             if has_samples {
-                shared.advance_ready(ReadyState::HaveCurrentData, seen_seek);
-                if buffered >= 2.0 {
-                    shared.advance_ready(ReadyState::HaveFutureData, seen_seek);
-                }
                 // Longer files are read ahead only so far.
                 let enough = complete
                     || shared
                         .duration_opt()
                         .is_some_and(|duration| clock + buffered + 0.1 >= duration);
-                if enough || buffered >= ENOUGH_SECONDS {
-                    shared.advance_ready(ReadyState::HaveEnoughData, seen_seek);
-                }
+                let next = if enough || buffered >= ENOUGH_SECONDS {
+                    ReadyState::HaveEnoughData
+                } else if buffered >= 2.0 {
+                    ReadyState::HaveFutureData
+                } else {
+                    ReadyState::HaveCurrentData
+                };
+                shared.advance_ready(next, seen_seek);
             }
         }
 

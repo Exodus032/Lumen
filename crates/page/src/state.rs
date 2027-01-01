@@ -5402,7 +5402,10 @@ impl ScriptHost for DocState {
     }
 
     fn activated_before(&self) -> bool {
+        let policy = self.doc.security.as_ref().map(|s| &s.policy);
         self.activated_before
+            || policy.and_then(|p| p.allows_feature("autoplay")) == Some(true)
+                && self.place.used_around()
     }
 
     fn session_storage(&self) -> lumen_common::web_storage::SessionStorage {

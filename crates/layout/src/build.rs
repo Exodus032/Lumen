@@ -257,6 +257,16 @@ fn svg_length(v: &str, font: f32, root_font: f32) -> Option<Result<f32, f32>> {
     Some(Ok(n * scale))
 }
 
+/// The ratio that the `width` and `height` attributes of a picture or film
+/// give until it is in: HTML maps them to `aspect-ratio: auto w / h`.
+fn stated_ratio(e: &ElementData) -> Option<f32> {
+    let side = |name: &str| {
+        let side = e.attr(name)?.trim().parse::<f32>().ok();
+        side.filter(|side| *side > 0.0)
+    };
+    Some(side("width")? / side("height")?)
+}
+
 /// An outer `<svg>`'s replaced box (SVG 2 §8.2 / CSS 2.2 §10.3.2): the
 /// natural size from absolute `width`/`height` attributes, the missing one
 /// from the `viewBox` ratio; with only a `viewBox` it has just a ratio (it
@@ -722,18 +732,11 @@ impl<'a> Builder<'a> {
                     .as_ref()
                     .filter(|i| !i.natural_size && i.height > 0)
                     .map(|i| i.width as f32 / i.height as f32);
-                // Until the image is in, `width`/`height` attributes give its
-                // ratio (HTML maps them to `aspect-ratio: auto w / h`).
-                let attr = |n: &str| {
-                    self.doc
-                        .element(self.doc.size_source(id))?
-                        .attr(n)
-                        .and_then(|v| v.trim().parse::<f32>().ok())
-                        .filter(|v| *v > 0.0)
-                };
-                let ratio = match (&image, attr("width"), attr("height")) {
-                    (None, Some(w), Some(h)) => Some(w / h),
-                    _ => own_ratio,
+                // Until the image is in, its attributes give the ratio.
+                let stated = || stated_ratio(self.doc.element(self.doc.size_source(id))?);
+                let ratio = match &image {
+                    None => stated(),
+                    Some(_) => own_ratio,
                 };
                 let natural = natural.map(|size| {
                     let part = lumen_common::shape::view_box(style, size);
@@ -778,8 +781,10 @@ impl<'a> Builder<'a> {
                     .or_else(|| image.as_ref().map(|i| (i.width as f32, i.height as f32)));
                 return Some(Replaced {
                     image,
-                    // (Only what it shows has a ratio.)
-                    ratio: natural.is_none().then_some(0.0),
+                    // (The 300×150 have no ratio.)
+                    ratio: natural
+                        .is_none()
+                        .then(|| stated_ratio(e).unwrap_or(0.0)),
                     natural: natural.or(Some((300.0, 150.0))),
                     video: video
                         .or_else(|| e.has_attr("controls").then(lumen_common::media::no_source)),

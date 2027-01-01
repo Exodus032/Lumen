@@ -857,6 +857,52 @@ fn a_site_in_use_may_go_on_playing_sound() {
     }
 }
 
+/// A click on a preview picture puts a player of another site in its place,
+/// which starts with sound if `allow` lets it (YouTube in reddit's posts).
+#[test]
+fn a_clicked_preview_starts_its_player() {
+    let frame = "const v = document.createElement('video'), say = what => console.log([location.hash, what, navigator.userActivation.hasBeenActive].join(' '));
+        v.src = URL.createObjectURL(new MediaSource());
+        v.onplay = () => say('play');
+        v.play().catch(e => say(e.name));";
+    let player = format!("<body><script>{frame}</script>");
+    let inner = "<body><script>
+        const f = document.createElement('iframe');
+        f.sandbox = 'allow-scripts';
+        f.allow = 'autoplay *';
+        f.src = 'player#inner';
+        document.body.append(f);</script>";
+    let page = "<body><p style='height:99px'><script>
+        const add = (name, allow, src = 'player#' + name) => {
+          const f = document.createElement('iframe');
+          f.sandbox = 'allow-scripts';
+          if (allow) f.allow = allow;
+          f.src = src;
+          document.body.append(f);
+        };
+        add('before', 'autoplay *');
+        onclick = () => { add('allowed', 'autoplay *'); add('silent', ''); add('', 'autoplay *', 'outer'); };</script>";
+    let mut tab = Tab::open(
+        &[
+            ("", "text/html", page),
+            ("player", "text/html", &player),
+            ("outer", "text/html", inner),
+        ],
+        &[],
+    );
+    tab.until("#before NotAllowedError false");
+    tab.click();
+    for line in [
+        "#allowed play false",
+        "#silent NotAllowedError false",
+        "#inner play false",
+    ] {
+        if !tab.saw(line) {
+            tab.until(line);
+        }
+    }
+}
+
 /// A page without scripts whose media element brings the script context: its
 /// inline handlers still name elements.
 #[test]
