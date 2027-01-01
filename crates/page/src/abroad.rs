@@ -46,6 +46,8 @@ pub struct Window {
     pub origin: Origin,
     /// Its opener policy: a number of [`crate::group`]'s.
     pub policy: u8,
+    /// The user did something there.
+    pub used: bool,
     pub corner: Point,
     pub history: u32,
 }

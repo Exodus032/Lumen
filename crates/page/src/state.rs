@@ -19,7 +19,7 @@ use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::{
     CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutDirty, LayoutInput,
-    LayoutTree, Relayout,
+    LayoutTree, Relayout, Widget,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::FramePoint;
@@ -1586,6 +1586,7 @@ impl DocState {
     /// normally converges because containers are size-contained).
     pub fn flush_layout(&mut self) {
         self.settle_insertions();
+        self.adopt_loaded_images();
         if !self.layout_dirty {
             return;
         }
@@ -2960,7 +2961,7 @@ impl DocState {
                     let loaded = image.is_some();
                     let event = if loaded { "load" } else { "error" };
                     let srcs = &self.image_srcs;
-                    let size = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
+                    let size = image.as_ref().map_or((0, 0), |i| i.natural());
                     let mut detached: Vec<NodeId> = self
                         .detached_images
                         .iter_mut()
@@ -3271,6 +3272,43 @@ impl DocState {
         }
     }
 
+    /// An `<img>` that loaded before script inserted it has its picture at
+    /// once: galleries measure it in the same task.
+    fn adopt_loaded_images(&mut self) {
+        if self.detached_images.is_empty() || self.image_checks.is_empty() {
+            return;
+        }
+        let ready = |&img: &NodeId| {
+            self.detached_images
+                .get(&img)
+                .is_some_and(|d| d.image.is_some())
+                && self.doc.is_connected(img)
+                && self.styles.get(img).is_some_and(|s| s.is_displayed())
+        };
+        let ready: Vec<NodeId> = self.image_checks.iter().copied().filter(ready).collect();
+        for img in ready {
+            let style = self.services.style.as_ref();
+            let source = images::picture_source(&self.doc, img, &self.media, style);
+            self.doc.set_size_source(img, source);
+            let Some((source, density)) =
+                images::element_source(&self.doc, img, &self.media, style)
+            else {
+                continue;
+            };
+            let held = self.detached_images.get(&img);
+            if held.is_none_or(|d| d.source.as_ref() != Some(&source)) {
+                continue;
+            }
+            if let Some(image) = self.detached_images.remove(&img).and_then(|d| d.image) {
+                self.image_srcs.insert(img, source);
+                self.images.insert(img, image);
+                self.doc.set_image_density(img, density);
+                self.doc.set_image_failed(img, false);
+                self.invalidate_box(img);
+            }
+        }
+    }
+
     /// The connected element `img` selects no source: an `<img>` that names
     /// one (`src=""`) fails, once. `earlier`: its load before it was shown
     /// or connected.
@@ -3377,7 +3415,7 @@ impl DocState {
                     DetachedImage {
                         source: Some(source),
                         loaded: Some(true),
-                        size: (image.width, image.height),
+                        size: image.natural(),
                         image: Some(image),
                     },
                 );
@@ -4150,6 +4188,9 @@ impl DocState {
         // Most elements asked about do not scroll, whatever moves inside.
         self.update_node_style(element);
         self.flush_layout();
+        if let Some(field) = self.field_scroll(element) {
+            return Some(field);
+        }
         self.layout.scroll_extent_in(element, &self.geometry)?;
         self.update_style_query();
         self.flush_layout();
@@ -4161,11 +4202,45 @@ impl DocState {
         })
     }
 
+    /// How far the text of the `<textarea>` `element` is scrolled in the
+    /// current layout.
+    fn field_scroll(&self, element: NodeId) -> Option<ElementScroll> {
+        if !self.doc.element(element)?.is("textarea") {
+            return None;
+        }
+        let f = self.layout.first_fragment_for(element)?;
+        let FragmentKind::Control(Widget::Lines { height, scroll }, _) = f.kind else {
+            return None;
+        };
+        let client = f.padding_box().size();
+        let all = f.padding.top + height + f.padding.bottom;
+        Some(ElementScroll {
+            offset: Point::new(0.0, scroll),
+            scroll: Size::new(client.width, client.height.max(all)),
+            client,
+        })
+    }
+
     /// Set inner scroll offsets of `element` (clamped to its range); records
     /// the element's `scroll` event. `None` when it does not scroll.
     pub fn set_scroll_offset(&mut self, element: NodeId, to: Point) -> Option<Point> {
         self.update_style_query();
         self.flush_layout();
+        if let Some(field) = self.field_scroll(element) {
+            let range = field.scroll.height - field.client.height;
+            let to = Point::new(0.0, to.y.clamp(0.0, range));
+            if to != field.offset {
+                let len = forms::raw_value(&self.doc, element).len() as u32;
+                let control = self.doc.control_mut(element);
+                control.scroll.y = to.y;
+                control.scrolled_at = Some((control.selection, len));
+                self.invalidate_control(element);
+                if !self.scroll_events.contains(&element) {
+                    self.scroll_events.push(element);
+                }
+            }
+            return Some(to);
+        }
         let range = self.layout.scroll_range_in(element, &self.geometry)?;
         let to = Point::new(to.x.clamp(0.0, range.x), to.y.clamp(0.0, range.y));
         let current = self.layout.scroll.offset(element);
@@ -4232,6 +4307,22 @@ impl DocState {
             .filter(|&n| self.doc.node(n).is_element())
             .collect();
         for el in chain {
+            if let Some(field) = self.field_scroll(el) {
+                let hidden = self.styles.get(el).is_some_and(|s| {
+                    use lumen_common::style::Overflow::{Clip, Hidden};
+                    matches!(s.overflow_y, Clip | Hidden)
+                });
+                let (_, dy) = masked(step(Some(field.client.height)), stopped_x, stopped_y);
+                if !hidden
+                    && let Some(to) =
+                        self.set_scroll_offset(el, Point::new(0.0, field.offset.y + dy))
+                    && to != field.offset
+                {
+                    self.user_scrolled.push(el);
+                    return (0.0, 0.0);
+                }
+                continue;
+            }
             if !self.layout.scroll_overflow.contains_key(&el) {
                 continue;
             }
@@ -4568,7 +4659,7 @@ impl ScriptHost for DocState {
             (px(w), px(h), ImageState::Loaded)
         };
         if let Some(image) = self.images.get(&element) {
-            return natural((image.width, image.height));
+            return natural(image.natural());
         }
         if let Some(d) = self.detached_images.get(&element) {
             return match (&d.source, d.loaded) {
@@ -5414,7 +5505,10 @@ impl ScriptHost for DocState {
     }
 
     fn activated_before(&self) -> bool {
+        let policy = self.doc.security.as_ref().map(|s| &s.policy);
         self.activated_before
+            || policy.and_then(|p| p.allows_feature("autoplay")) == Some(true)
+                && self.place.used_around()
     }
 
     fn session_storage(&self) -> lumen_common::web_storage::SessionStorage {
