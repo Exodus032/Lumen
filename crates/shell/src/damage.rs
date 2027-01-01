@@ -651,7 +651,7 @@ mod tests {
         // A clip cuts it: not a pixel beside that.
         let cut = list(vec![
             DisplayItem::PushClip {
-                rect: Rect::new(10.0, 20.0, 320.5, 90.0),
+                rect: Rect::new(10.0, 20.0, 300.5, 90.0),
                 radii: CornerRadii::ZERO,
             },
             video.clone(),
@@ -675,7 +675,7 @@ mod tests {
         let only = PxRect {
             x: 10,
             y: 20,
-            w: 321,
+            w: 301,
             h: 90,
         };
         assert_eq!(page_regions(&damage, &cut, &shown), [only]);
@@ -847,16 +847,19 @@ mod tests {
             content,
         };
         assert_eq!(regions(&list(vec![frame])), [exact]);
-        // Cut by a clip: that may mix colors at its edge.
+        // Cut by a clip: also the pixels that it touches, and no others.
         let clip = DisplayItem::PushClip {
             rect: Rect::new(100.6, 100.0, 300.0, 201.0),
             radii: CornerRadii::ZERO,
         };
         let cut = list(vec![clip, video(place), DisplayItem::PopClip]);
-        let [region] = regions(&cut)[..] else {
-            panic!("one region");
+        let touched = PxRect {
+            x: 125,
+            y: 167,
+            w: 376,
+            h: 252,
         };
-        assert!(region.x < 125 && region.x + region.w > 501);
+        assert_eq!(regions(&cut), [touched]);
     }
 
     /// What moves is told apart from what stands still, until it has not
