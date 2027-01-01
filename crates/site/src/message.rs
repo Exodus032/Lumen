@@ -404,6 +404,9 @@ record!(Prefs {
     ask_when_slow,
     dark,
     hardware_video,
+    block_ads,
+    answer_cookie_windows,
+    dark_pages,
 });
 
 /// Something that lives in one process. It has a message of its own, or no

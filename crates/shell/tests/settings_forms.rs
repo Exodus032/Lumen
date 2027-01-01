@@ -107,6 +107,7 @@ fn custom() -> Settings {
         block_third_party_cookies: true,
         do_not_track: false,
         global_privacy_control: true,
+        answer_cookie_windows: false,
         download_pdfs: true,
         download_folder: "D:\\files".into(),
         ask_download: true,
@@ -209,6 +210,7 @@ fn each_section_applies_only_its_fields() {
                 expected.block_third_party_cookies = target.block_third_party_cookies;
                 expected.do_not_track = target.do_not_track;
                 expected.global_privacy_control = target.global_privacy_control;
+                expected.answer_cookie_windows = target.answer_cookie_windows;
                 expected.download_pdfs = target.download_pdfs;
             }
             "downloads" => {

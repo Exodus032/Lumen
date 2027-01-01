@@ -682,6 +682,9 @@ plain!(PermissionName {
     Microphone,
     ClipboardRead,
     PersistentStorage,
+    Ads,
+    CookieWindows,
+    DarkPages,
 });
 record!(PermissionPrompt {
     id,

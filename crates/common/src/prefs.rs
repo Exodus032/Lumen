@@ -20,6 +20,9 @@
 //!   long ([`crate::msg::EngineEvent::Unresponsive`]); off = a time limit.
 //! - `dark` — pages are to be dark (`prefers-color-scheme`): `lumen-net` tells
 //!   the sites that ask with `Accept-CH`.
+//! - `block_ads`, `answer_cookie_windows`, `dark_pages` — what holds for a site
+//!   without a switch of its own
+//!   ([`crate::permissions::PermissionStore::switched`]).
 
 use std::sync::atomic::{AtomicU16, Ordering};
 
@@ -36,6 +39,9 @@ pub struct Prefs {
     pub dark: bool,
     /// Films may be decoded on the graphics card.
     pub hardware_video: bool,
+    pub block_ads: bool,
+    pub answer_cookie_windows: bool,
+    pub dark_pages: bool,
 }
 
 impl Default for Prefs {
@@ -52,6 +58,9 @@ impl Default for Prefs {
             ask_when_slow: false,
             dark: false,
             hardware_video: false,
+            block_ads: false,
+            answer_cookie_windows: false,
+            dark_pages: false,
         }
     }
 }
@@ -65,6 +74,9 @@ const DOWNLOAD_PDFS: u16 = 32;
 const ASK_WHEN_SLOW: u16 = 64;
 const DARK: u16 = 128;
 const HARDWARE_VIDEO: u16 = 256;
+const BLOCK_ADS: u16 = 512;
+const ANSWER_COOKIE_WINDOWS: u16 = 1024;
+const DARK_PAGES: u16 = 2048;
 
 impl Prefs {
     fn bits(self) -> u16 {
@@ -93,6 +105,13 @@ impl Prefs {
             } else {
                 0
             })
+            | (if self.block_ads { BLOCK_ADS } else { 0 })
+            | (if self.answer_cookie_windows {
+                ANSWER_COOKIE_WINDOWS
+            } else {
+                0
+            })
+            | (if self.dark_pages { DARK_PAGES } else { 0 })
     }
 
     fn from_bits(bits: u16) -> Prefs {
@@ -106,6 +125,9 @@ impl Prefs {
             ask_when_slow: bits & ASK_WHEN_SLOW != 0,
             dark: bits & DARK != 0,
             hardware_video: bits & HARDWARE_VIDEO != 0,
+            block_ads: bits & BLOCK_ADS != 0,
+            answer_cookie_windows: bits & ANSWER_COOKIE_WINDOWS != 0,
+            dark_pages: bits & DARK_PAGES != 0,
         }
     }
 }
@@ -156,6 +178,9 @@ mod tests {
             ask_when_slow: true,
             dark: true,
             hardware_video: true,
+            block_ads: true,
+            answer_cookie_windows: true,
+            dark_pages: true,
         };
         p.set(all);
         assert_eq!(p.get(), all);
