@@ -559,7 +559,7 @@ fn aux_fingerprint(customs: u64, grid: Option<&GridNames>) -> u64 {
     if let Some(g) = grid {
         g.rows.hash(&mut h);
         g.cols.hash(&mut h);
-        (g.open_rows, g.open_cols).hash(&mut h);
+        (g.open_rows, g.open_cols, g.spans).hash(&mut h);
     }
     h.finish()
 }
@@ -1864,8 +1864,8 @@ impl<'a> Traversal<'a> {
                         // the children: they inherit nothing new.
                         changed = inherited_changed(&o, &new);
                         // Container queries see its size before zooming.
-                        child_force |= o.zoom() != new.zoom()
-                            && new.container_type != ContainerType::Normal;
+                        child_force |=
+                            o.zoom() != new.zoom() && new.container_type != ContainerType::Normal;
                         new
                     }
                     None => {

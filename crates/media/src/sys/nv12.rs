@@ -179,16 +179,27 @@ fn workers(pixels: u64) -> u32 {
     }
 }
 
+/// The same for one that has to go through many pictures at once: each thread
+/// has one of its own, so more of them help.
+fn hasty_workers() -> u32 {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8) as u32)
+}
+
 /// Have a decoder's threads share each frame instead of decoding several
 /// ahead: 30 MB instead of 79 (H.264) and 122 instead of 246 (HEVC) at 1080p,
 /// and still more than 60 frames per second. `pixels`: of a picture, 0 if
-/// that is not known.
-pub fn limit_memory(transform: &IMFTransform, pixels: u64) {
+/// that is not known. `hasty`: several ahead after all, which is three to four
+/// times as fast and comes at the price of more memory.
+pub fn set_threads(transform: &IMFTransform, pixels: u64, hasty: bool) {
+    let workers = match hasty {
+        true => hasty_workers(),
+        false => workers(pixels),
+    };
     // SAFETY: attribute writes on a valid transform.
     if let Ok(attributes) = unsafe { transform.GetAttributes() } {
         // An optimization: older decoders may refuse it.
-        let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, workers(pixels)) };
-        let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
+        let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, workers) };
+        let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, u32::from(!hasty)) };
     }
 }
 

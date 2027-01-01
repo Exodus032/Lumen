@@ -20,6 +20,10 @@ lumen-wasm.workspace = true
 # linked from icu.dll by `intl.rs`.
 windows-sys.workspace = true
 
+[build-dependencies]
+# `build.rs` compiles the browser's own scripts.
+rquickjs.workspace = true
+
 [dev-dependencies]
 # Damaged input for every reader.
 lumen-damage.workspace = true

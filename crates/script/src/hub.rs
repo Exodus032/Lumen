@@ -9,9 +9,15 @@
 //! when it runs the task ([`Hub::take`]). So a transferred port brings the
 //! messages it has not delivered yet along, whichever realm it goes to, and
 //! a realm that starts a port late misses nothing.
+//!
+//! A port that goes to another process ([`PortLinks`]) stays behind as well:
+//! what comes to it is sent on over its link, as is its end. Over there the
+//! other side of the link is the peer of a new port.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
+
+use lumen_common::script::{PortLinks, PortNews, PortWay, PostedMessage};
 
 /// The origin a realm's shared state (`BroadcastChannel`, CacheStorage,
 /// IndexedDB) is keyed by. Every opaque origin serializes to `"null"`, so
@@ -244,15 +250,18 @@ struct Port {
     started: bool,
     /// Messages (wire form) its owner has not taken yet, oldest first.
     queue: VecDeque<Parcel>,
+    /// Its owner is in another process: the link that leads there.
+    link: Option<String>,
 }
 
 impl Port {
-    fn new(peer: u64, owner: u64) -> Port {
+    fn new(peer: u64, owner: Option<u64>) -> Port {
         Port {
             peer,
-            owner: Some(owner),
+            owner,
             started: false,
             queue: VecDeque::new(),
+            link: None,
         }
     }
 }
@@ -270,6 +279,9 @@ struct State {
     next_sub: u64,
     /// Ports without an owner, by the ticket that claims each.
     transit: HashMap<String, u64>,
+    /// Ports whose owners are in other processes, by their links.
+    links: HashMap<String, u64>,
+    way: Option<PortWay>,
     /// Undeliverable messages, dropped once the lock is free.
     trash: Vec<Parcel>,
 }
@@ -378,8 +390,8 @@ impl Hub {
             let a = st.next_port + 1;
             let b = st.next_port + 2;
             st.next_port = b;
-            st.ports.insert(a, Port::new(b, realm));
-            st.ports.insert(b, Port::new(a, realm));
+            st.ports.insert(a, Port::new(b, Some(realm)));
+            st.ports.insert(b, Port::new(a, Some(realm)));
             (a, b)
         })
     }
@@ -396,14 +408,7 @@ impl Hub {
                 st.trash.push(wire);
                 return;
             };
-            let Some(target) = st.ports.get_mut(&peer) else {
-                st.trash.push(wire);
-                return;
-            };
-            target.queue.push_back(wire);
-            if let (true, Some(owner)) = (target.started, target.owner) {
-                send(st, owner, HubEvent::PortReady { port: peer });
-            }
+            arrive(st, peer, wire);
         });
     }
 
@@ -603,10 +608,154 @@ fn remove_port(st: &mut State, port: u64) {
         return;
     };
     st.trash.extend(p.queue);
-    if let Some(peer) = st.ports.get(&p.peer)
-        && let (true, Some(owner)) = (peer.started, peer.owner)
-    {
+    if let Some(link) = p.link {
+        st.links.remove(&link);
+    }
+    let Some(peer) = st.ports.get(&p.peer) else {
+        return;
+    };
+    if let Some(link) = peer.link.clone() {
+        st.ports.remove(&p.peer);
+        st.links.remove(&link);
+        say(st, &link, PortNews::Closed);
+    } else if let (true, Some(owner)) = (peer.started, peer.owner) {
         send(st, owner, HubEvent::PortDone { port: p.peer });
+    }
+}
+
+/// `wire` comes to `port`.
+fn arrive(st: &mut State, port: u64, wire: Parcel) {
+    let Some(target) = st.ports.get_mut(&port) else {
+        st.trash.push(wire);
+        return;
+    };
+    if let Some(link) = target.link.clone() {
+        return forward(st, Waiting::from([(link, Some(wire))]));
+    }
+    target.queue.push_back(wire);
+    if let (true, Some(owner)) = (target.started, target.owner) {
+        send(st, owner, HubEvent::PortReady { port });
+    }
+}
+
+fn say(st: &State, link: &str, news: PortNews) {
+    if let Some(way) = &st.way {
+        way(link, news);
+    }
+}
+
+/// What waits to be sent over a link: a message, or that link's end.
+type Waiting = VecDeque<(String, Option<Parcel>)>;
+
+/// Send what is `waiting`, and after it what waits at the ports it brings
+/// along. (A loop: those can bring ports to any depth.)
+fn forward(st: &mut State, mut waiting: Waiting) {
+    while let Some((link, wire)) = waiting.pop_front() {
+        let Some(mut wire) = wire else {
+            if let Some(port) = st.links.remove(&link) {
+                st.ports.remove(&port);
+            }
+            say(st, &link, PortNews::Closed);
+            continue;
+        };
+        let text = std::mem::take(&mut wire.text);
+        let links = leave(st, &mut wire.tickets, &mut waiting);
+        let message = PostedMessage::linked(text, links);
+        say(st, &link, PortNews::Message(message));
+        // (What cannot leave the process ends here.)
+        st.trash.push(wire);
+    }
+}
+
+/// The ports under `tickets` go to another process: their links. What their
+/// peers have sent goes to `waiting`.
+fn leave(st: &mut State, tickets: &mut Vec<String>, waiting: &mut Waiting) -> Vec<String> {
+    let mut links = Vec::new();
+    tickets.retain(|ticket| {
+        let Some(port) = st.transit.remove(ticket) else {
+            return true;
+        };
+        let Some(p) = st.ports.get_mut(&port) else {
+            return true;
+        };
+        let peer = p.peer;
+        let queue = std::mem::take(&mut p.queue);
+        p.link = Some(ticket.clone());
+        st.links.insert(ticket.clone(), port);
+        links.push(ticket.clone());
+        let sent = queue.into_iter().map(|wire| (ticket.clone(), Some(wire)));
+        waiting.extend(sent);
+        if !st.ports.contains_key(&peer) {
+            waiting.push_back((ticket.clone(), None));
+        }
+        false
+    });
+    links
+}
+
+/// The ports that `message` brings from another process get a place here.
+fn settle(st: &mut State, message: &PostedMessage) {
+    let brought = tickets_of(message.json());
+    for link in &message.links {
+        let known = st.links.contains_key(link) || st.transit.contains_key(link);
+        if known || !brought.contains(link) {
+            continue;
+        }
+        let (port, end) = (st.next_port + 1, st.next_port + 2);
+        st.next_port = end;
+        st.ports.insert(port, Port::new(end, None));
+        let far = Port {
+            link: Some(link.clone()),
+            ..Port::new(port, None)
+        };
+        st.ports.insert(end, far);
+        st.transit.insert(link.clone(), port);
+        st.links.insert(link.clone(), end);
+    }
+}
+
+/// The hub for a browser with several processes. (What goes over the links is
+/// sent with the hub locked: in the order it was posted.)
+pub(crate) struct Links(pub Arc<Hub>);
+
+impl PortLinks for Links {
+    fn connect(&self, way: PortWay) {
+        self.0.with(|st| st.way = Some(way));
+    }
+
+    fn ship(&self, message: PostedMessage, send: &mut dyn FnMut(PostedMessage)) {
+        self.0.with(|st| {
+            let mut waiting = Waiting::new();
+            let links = leave(st, &mut tickets_of(message.json()), &mut waiting);
+            send(PostedMessage::linked(message.json().to_owned(), links));
+            forward(st, waiting);
+        });
+        // (Dropped with the lock free: what it carries beside ports ends.)
+        drop(message);
+    }
+
+    fn land(&self, message: PostedMessage) -> PostedMessage {
+        self.0.with(|st| settle(st, &message));
+        let json = message.json().to_owned();
+        let cargo = Parcel::cargo(&self.0, &json);
+        PostedMessage::new(json, cargo.map(|c| Arc::new(c) as _))
+    }
+
+    fn told(&self, link: &str, news: PortNews) {
+        self.0.with(|st| {
+            let Some(&end) = st.links.get(link) else {
+                return;
+            };
+            match news {
+                PortNews::Closed => remove_port(st, end),
+                PortNews::Message(message) => {
+                    settle(st, &message);
+                    if let Some(port) = st.ports.get(&end).map(|p| p.peer) {
+                        arrive(st, port, Parcel::new(&self.0, message.json().to_owned()));
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -736,5 +885,105 @@ mod tests {
         hub.unsubscribe(b.0, s2);
         hub.broadcast(a.0, s1, "none".into());
         assert!(b.1.try_recv().is_err());
+    }
+
+    /// Two processes, and the browser between them (which passes on what one
+    /// has for the other).
+    #[test]
+    fn a_port_works_in_another_process() {
+        type Post = Arc<Mutex<VecDeque<(String, PortNews)>>>;
+        let process = || {
+            let (hub, post) = (Arc::new(Hub::default()), Post::default());
+            let out = Arc::clone(&post);
+            Links(Arc::clone(&hub)).connect(Arc::new(move |link, news| {
+                out.lock().unwrap().push_back((link.to_owned(), news));
+            }));
+            (hub, post)
+        };
+        let ((here, out), (there, back)) = (process(), process());
+        let pass = || loop {
+            let news = out.lock().unwrap().pop_front();
+            let answer = back.lock().unwrap().pop_front();
+            if news.is_none() && answer.is_none() {
+                break;
+            }
+            if let Some((link, news)) = news {
+                Links(there.clone()).told(&link, news);
+            }
+            if let Some((link, news)) = answer {
+                Links(here.clone()).told(&link, news);
+            }
+        };
+        // A message that `realm` of `from` gives the port away with.
+        let give = |from: &Arc<Hub>, to: &Arc<Hub>, realm: u64, port: u64| {
+            let t = ticket();
+            assert!(from.move_port(realm, port, t.clone()));
+            let text = format!("P{t}|;null");
+            let cargo = Parcel::cargo(from, &text).map(|c| Arc::new(c) as _);
+            let mut gone = None;
+            let message = PostedMessage::new(text, cargo);
+            Links(from.clone()).ship(message, &mut |m| gone = Some(m));
+            (t, Links(to.clone()).land(gone.expect("sent at once")))
+        };
+        let texts = |hub: &Arc<Hub>, realm: &(u64, Receiver<HubEvent>)| -> Vec<String> {
+            deliver(hub, realm).into_iter().map(|m| m.1).collect()
+        };
+        let (a, b) = (realm(&here), realm(&there));
+        let (p, q) = here.pair(a.0);
+        here.start_port(a.0, p);
+        post(&here, a.0, p, "1");
+        let (t, message) = give(&here, &there, a.0, q);
+        post(&here, a.0, p, "2");
+        let far = there.bind_port(b.0, &t).expect("the port has come along");
+        drop(message);
+        pass();
+        there.start_port(b.0, far);
+        post(&there, b.0, far, "3");
+        pass();
+        assert_eq!(texts(&there, &b), ["1", "2"]);
+        assert_eq!(texts(&here, &a), ["3"]);
+
+        // A port in a message of a port, with a message of its own.
+        let (r, s) = here.pair(a.0);
+        let t = ticket();
+        post(&here, a.0, r, "deep");
+        here.move_port(a.0, s, t.clone());
+        post(&here, a.0, p, &format!("P{t}|;null"));
+        here.close_port(a.0, r);
+        pass();
+        assert_eq!(texts(&there, &b).len(), 1);
+        // (`take` in `deliver` dropped the message, and its port with it.)
+        assert_eq!(there.bind_port(b.0, &t), None);
+
+        // … back, and back again: through all of them in the same order.
+        let (t, _message) = give(&there, &here, b.0, far);
+        let home = here.bind_port(a.0, &t).expect("home");
+        here.start_port(a.0, home);
+        for n in 0..3 {
+            post(&here, a.0, p, &format!("{n}"));
+        }
+        pass();
+        assert_eq!(texts(&here, &a), ["0", "1", "2"]);
+        here.close_port(a.0, p);
+        pass();
+        assert_eq!(texts(&here, &a), ["done"]);
+        here.close_port(a.0, home);
+        pass();
+        for hub in [&here, &there] {
+            hub.with(|st| {
+                assert_eq!(
+                    (st.ports.len(), st.links.len(), st.transit.len()),
+                    (0, 0, 0)
+                )
+            });
+        }
+
+        // A message nobody gets closes the other end.
+        let (p, q) = here.pair(a.0);
+        here.start_port(a.0, p);
+        let (_, message) = give(&here, &there, a.0, q);
+        drop(message);
+        pass();
+        assert_eq!(texts(&here, &a), ["done"]);
     }
 }

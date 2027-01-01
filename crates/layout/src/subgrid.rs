@@ -169,7 +169,8 @@ fn auto_tracks(n: usize) -> Vec<GridTemplateComponent<String>> {
 }
 
 /// Replace subgrid `id` at `area` by its items for sizing the parent's
-/// columns (or rows). `grid`: the parent whose tracks are sized. Only the subgridded axis of the items' places counts,
+/// columns (or rows), and by empty boxes at its ends where no item has its
+/// edges around it. `grid`: the parent whose tracks are sized. Only the subgridded axis of the items' places counts,
 /// in the other one they fill the subgrid's.
 #[allow(clippy::too_many_arguments)]
 fn expand(
@@ -215,6 +216,50 @@ fn expand(
     let (_, across) = gutters(tree, grid, id, false);
     let (_, down) = gutters(tree, grid, id, true);
     let items = items_of(tree, id);
+    let (n, own_axis, before, after) = if rows {
+        let ends = (around.top + e.top, around.bottom + e.bottom);
+        (nr, own.rows, ends.0, ends.1)
+    } else {
+        let ends = (around.left + e.left, around.right + e.right);
+        (nc, own.columns, ends.0, ends.1)
+    };
+    for (first, edge) in [(true, before), (false, after)] {
+        let span = |a: &Area| if rows { a.rows } else { a.columns };
+        let held = |a: &Area| {
+            if first {
+                span(a).0 == 0
+            } else {
+                span(a).1 >= n
+            }
+        };
+        if !own_axis || n == 0 || edge == 0.0 || areas.iter().any(held) {
+            continue;
+        }
+        let empty = taffy::Style {
+            display: taffy::Display::Block,
+            ..Default::default()
+        };
+        let plain = Arc::new(ComputedStyle::default());
+        let node = tree.push(BoxNode::new(BoxKind::Block, None, plain, empty));
+        let (mut at, mut space) = (area, Around::zero());
+        let track = if first { 0 } else { n - 1 };
+        if rows {
+            at.rows = (area.rows.0 + track, area.rows.0 + track + 1);
+            *(if first {
+                &mut space.top
+            } else {
+                &mut space.bottom
+            }) = edge;
+        } else {
+            at.columns = (area.columns.0 + track, area.columns.0 + track + 1);
+            *(if first {
+                &mut space.left
+            } else {
+                &mut space.right
+            }) = edge;
+        }
+        out.push((node, at, space));
+    }
     for (item, a) in items.into_iter().zip(areas) {
         let mut at = area;
         let mut space = around;
@@ -405,6 +450,7 @@ pub(crate) fn compute(
             continue;
         }
         let mut all: Items = Vec::new();
+        let boxes = tree.nodes.len();
         for ((&item, kind), &area) in items.iter().zip(&kinds).zip(&areas) {
             if sub(kind) {
                 expand(tree, id, item, area, Around::zero(), rows, inputs, &mut all);
@@ -413,6 +459,7 @@ pub(crate) fn compute(
             }
         }
         let sized = size_tracks(tree, id, &all, rows, inputs);
+        tree.nodes.truncate(boxes);
         let Some((width, sized)) = sized else {
             break;
         };

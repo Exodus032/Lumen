@@ -407,6 +407,8 @@ pub enum MediaControl {
 #[derive(Clone, Default)]
 pub struct PostedMessage {
     json: String,
+    /// The ports it brings into another process ([`PortLinks`]).
+    pub links: Vec<String>,
     /// (Only dropped: see above.)
     _cargo: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -415,7 +417,17 @@ impl PostedMessage {
     pub fn new(json: String, cargo: Option<Arc<dyn Any + Send + Sync>>) -> PostedMessage {
         PostedMessage {
             json,
+            links: Vec::new(),
             _cargo: cargo,
+        }
+    }
+
+    /// As it goes from one process to another, or arrives there.
+    pub fn linked(json: String, links: Vec<String>) -> PostedMessage {
+        PostedMessage {
+            json,
+            links,
+            _cargo: None,
         }
     }
 
@@ -440,6 +452,35 @@ impl std::fmt::Debug for PostedMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("PostedMessage").field(&self.json).finish()
     }
+}
+
+/// What passes between the two ends of a `MessagePort` in two processes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PortNews {
+    Message(PostedMessage),
+    /// The other end is gone.
+    Closed,
+}
+
+/// Sends news over a link.
+pub type PortWay = Arc<dyn Fn(&str, PortNews) + Send + Sync>;
+
+/// The ports of a process with ends in others. A port that goes there with a
+/// message leaves its place behind, and both are connected by a link, whose
+/// name is the ticket that the port travels under.
+pub trait PortLinks: Send + Sync {
+    /// How news gets to the other processes.
+    fn connect(&self, way: PortWay);
+
+    /// `message` leaves this process: `send` gets it as it goes, before any
+    /// news of its links does.
+    fn ship(&self, message: PostedMessage, send: &mut dyn FnMut(PostedMessage));
+
+    /// It has arrived here.
+    fn land(&self, message: PostedMessage) -> PostedMessage;
+
+    /// News from the other end of `link`.
+    fn told(&self, link: &str, news: PortNews);
 }
 
 /// The page engine's side of the script contract (one per document).

@@ -3996,10 +3996,17 @@ pub(crate) fn scroll_sides(s: &ComputedStyle, kind: &str, port: Size) -> EdgeSiz
             .iter()
             .find_map(|side| {
                 let v = s.property_text(&format!("scroll-{kind}-{side}"))?;
-                match v.strip_suffix('%') {
+                let one = |v: &str| match v.strip_suffix('%') {
                     Some(p) => p.parse::<f32>().ok().map(|p| p / 100.0 * whole),
                     None => v.strip_suffix("px")?.parse().ok(),
-                }
+                };
+                // (As computed: `calc(50% - 560px)`.)
+                let Some(sum) = v.strip_prefix("calc(").and_then(|v| v.strip_suffix(')')) else {
+                    return one(v);
+                };
+                let mut words = sum.split(' ');
+                let (a, sign, b) = (one(words.next()?)?, words.next()?, one(words.next()?)?);
+                Some(if sign == "-" { a - b } else { a + b })
             })
             .unwrap_or(0.0)
     };

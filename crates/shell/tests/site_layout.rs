@@ -482,3 +482,68 @@ fn hidden_contents_are_measured() {
     );
     page.close();
 }
+
+/// The edges of subgrids in subgrids count in the tracks they are at, whether
+/// an item is there or not, and lines are found by name through all of them
+/// (apple.com's banner cards).
+#[test]
+fn edges_and_names_of_nested_subgrids() {
+    let set = |id: &str, place: &str, item: &str| {
+        format!(
+            "<ul class=set id={id}><li class=sub><div class='sub wrap'><div class='sub row'>\
+             <div class=cc style='{place}'><div class=fc style='{item}'></div></div></div></div></ul>"
+        )
+    };
+    let named = "grid-row:content;grid-column:content";
+    let page = page(
+        "ul,li{margin:0;padding:0;list-style:none}.set{display:grid;width:400px;grid-template-rows:[content-start badge] min-content [flow] min-content [content-end asset] auto [end]}\
+         .sub{display:grid;grid-template-rows:subgrid;grid-row:1/-1}.wrap{grid-template-columns:[content] 100%}.row{grid-template-columns:subgrid;grid-column:1/-1}\
+         .cc{display:grid;grid-template-rows:subgrid;padding-top:56px;margin-bottom:452px}.fc{height:140px}",
+        &[
+            set("a", named, "grid-row:flow"),
+            set("b", "grid-row:1/3", "grid-row:2"),
+            set("c", "grid-row:1/3", "grid-row:1"),
+        ]
+        .concat(),
+    );
+    check(
+        &page,
+        &[
+            (
+                "['a','b','c'].map(i => box(i).split(',')[3]).join()",
+                "648,648,648",
+            ),
+            (
+                "['a','b','c'].map(i => document.getElementById(i).querySelector('.cc').offsetHeight).join()",
+                "196,196,196",
+            ),
+            (
+                "['a','b','c'].map(i => getComputedStyle(document.getElementById(i)).gridTemplateRows.replace(/\\[.*?\\] ?/g, '').trim()).join()",
+                "56px 592px 0px,56px 592px 0px,196px 452px 0px",
+            ),
+        ],
+    );
+    page.close();
+}
+
+/// `scroll-padding: calc(50% - 300px)` (apple.com's galleries rest beside the
+/// edge).
+#[test]
+fn scroll_padding_is_calculated() {
+    let page = page(
+        "#s{width:800px;height:50px;overflow-x:scroll;scrollbar-width:none;scroll-snap-type:x mandatory;scroll-padding:calc(50% - 300px)}\
+         #s>div{display:flex;width:2000px;padding:0 100px}i{flex:0 0 400px;height:20px;scroll-snap-align:start}",
+        "<div id=s><div><i></i><i id=b></i><i></i></div></div>",
+    );
+    check(
+        &page,
+        &[
+            ("(s => s.scrollLeft)(document.getElementById('s'))", "0"),
+            (
+                "(s => (s.scrollTo(380, 0), s.scrollLeft))(document.getElementById('s'))",
+                "400",
+            ),
+        ],
+    );
+    page.close();
+}
