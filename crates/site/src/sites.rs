@@ -939,10 +939,11 @@ impl Route {
                 if let EngineCommand::Input(InputEvent::MouseDown { .. }) = &command {
                     state.pressed = state.focus.is_some();
                 }
-                if let EngineCommand::Eval { source } = &command
-                    && source.starts_with("@frame")
-                {
-                    state.asked += 1;
+                if let EngineCommand::Eval { source } = &command {
+                    // (Each of them may be in another process.)
+                    let frames = source.split(' ').step_by(2);
+                    let depth = frames.take_while(|word| *word == "@frame").count();
+                    state.asked = state.asked.saturating_add(depth as u32);
                 }
                 if let EngineCommand::ScrollPosition(to) = &command {
                     state.scroll = *to;

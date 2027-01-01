@@ -210,6 +210,20 @@ fn pages_load_again_while_they_load() {
     page.close();
 }
 
+/// A frame of a frame of a page, each in its process, answers automation.
+#[test]
+fn frames_in_frames_elsewhere_are_asked() {
+    let holds = |site| format!("<!doctype html><iframe src=https://{site}.test/></iframe>");
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", holds("b"))
+        .with("https://b.test/", "text/html", holds("c"))
+        .with("https://c.test/", "text/html", "<!doctype html>");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    assert_eq!(page.eval("@frame 0 @frame 0 location.host"), "c.test");
+    assert_eq!(page.eval("@frame 0 location.host"), "b.test");
+    page.close();
+}
+
 /// Without that a page moves half as often, and dates are American.
 #[test]
 fn time_is_as_fine_there() {
