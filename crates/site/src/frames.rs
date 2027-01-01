@@ -393,14 +393,15 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
         }
         Word::Window { to, event } => {
             let event_may = guard::may_say(&from.site, &event)
-                && matches!(
-                    event,
-                    EngineEvent::OpenUrl {
-                        disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
-                        ..
-                    } | EngineEvent::CloseWindow
-                        | EngineEvent::FocusWindow
-                );
+                && match &event {
+                    EngineEvent::OpenUrl { disposition, .. } => matches!(
+                        disposition,
+                        Disposition::CurrentTab | Disposition::CurrentTabReplace
+                    ),
+                    EngineEvent::CloseWindow | EngineEvent::FocusWindow => true,
+                    EngineEvent::Inspect(news) => answers_for(sites, from, news.from),
+                    _ => false,
+                };
             let tenant = {
                 let windows = lock(&sites.windows);
                 let Some(held) = windows.held.get(&to) else {
@@ -732,6 +733,9 @@ impl Nest {
         }
         for word in &state.sights {
             say(&process, word);
+        }
+        for command in self.route.upgrade().iter().flat_map(|r| r.looked_at()) {
+            process.command(engine, command);
         }
         if let Some(storage) = self.route.upgrade().and_then(|r| r.storage()) {
             process.command(engine, EngineCommand::SetSessionStorage(storage));
@@ -1644,6 +1648,36 @@ impl Inlay for Inlays {
 /// The nest of `frame` in the tab of `route`.
 pub fn nest(sites: &Sites, frame: u32) -> Option<Arc<Nest>> {
     lock(&sites.windows).nests.get(&frame).cloned()
+}
+
+/// The nest that the window or frame `id` is in, or is itself.
+pub(crate) fn nest_around(sites: &Sites, id: u32) -> Option<Arc<Nest>> {
+    let windows = lock(&sites.windows);
+    let mut at = id;
+    for _ in 0..64 {
+        if let Some(nest) = windows.nests.get(&at) {
+            return Some(Arc::clone(nest));
+        }
+        at = windows.held.get(&at)?.window.parent?;
+    }
+    None
+}
+
+/// All nests in the tab of `route`.
+pub(crate) fn nests_in(sites: &Sites, route: &Weak<Route>) -> Vec<Arc<Nest>> {
+    let windows = lock(&sites.windows);
+    let nests = windows.nests.values();
+    let nests = nests.filter(|nest| nest.route.ptr_eq(route));
+    nests.cloned().collect()
+}
+
+/// Whether the developer tools hear of the document in `id` from `process`.
+pub(crate) fn answers_for(sites: &Sites, process: &Arc<Process>, id: u32) -> bool {
+    let windows = lock(&sites.windows);
+    match windows.held.get(&id) {
+        Some(held) => held.is_of(process),
+        None => id >> NUMBERS == process.number,
+    }
 }
 
 /// Whose file chooser `id` is.

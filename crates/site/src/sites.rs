@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::disk::Stores;
 use lumen_common::geom::{Point, Rect};
-use lumen_common::inspect::{InspectCommand, ToolsMessage};
+use lumen_common::inspect::{HERE, InspectCommand, ToolsMessage};
 use lumen_common::msg::*;
 use lumen_common::net::*;
 use lumen_common::permissions::{PermissionName, SiteEvent};
@@ -575,6 +575,8 @@ struct State {
     slept: Option<SleepingWindow>,
     /// Its last engine has ended.
     gone: bool,
+    /// What the developer tools have set for all documents of the tab.
+    looked: Vec<Arc<str>>,
     /// Holds the route until the tab is over.
     keep: Option<Arc<Route>>,
     /// The page has not said yet where the last press went, …
@@ -754,8 +756,67 @@ impl Route {
         }
     }
 
+    /// What an engine has to be told if the developer tools look at the tab.
+    pub(crate) fn looked_at(&self) -> Vec<EngineCommand> {
+        let state = lock(&self.state);
+        let attach = EngineCommand::Inspect(InspectCommand::Attach);
+        if !state.standing.contains(&attach) {
+            return Vec::new();
+        }
+        let set = state.looked.iter().map(|json| {
+            let json = Arc::clone(json);
+            EngineCommand::Inspect(InspectCommand::Message { to: HERE, json })
+        });
+        std::iter::once(attach).chain(set).collect()
+    }
+
+    /// The developer tools have something for the documents of the tab, those
+    /// of frames elsewhere as well. `true`: none of it is for the page's own
+    /// engine.
+    fn inspects(&self, command: &InspectCommand) -> bool {
+        let all = match command {
+            InspectCommand::Attach => command.clone(),
+            InspectCommand::Detach => {
+                lock(&self.state).looked.clear();
+                command.clone()
+            }
+            InspectCommand::Message { to, json } => {
+                if let Some(nest) = frames::nest_around(&self.sites, *to) {
+                    nest.command(EngineCommand::Inspect(command.clone()));
+                    return true;
+                }
+                // (The tools set these for the tab, asking its page.)
+                const SET: [&str; 3] = [
+                    "Network.enable",
+                    "Network.setCacheDisabled",
+                    "Network.emulateNetworkConditions",
+                ];
+                let quoted = |name: &&str| json.contains(&format!("\"{name}\""));
+                let Some(set) = SET.iter().find(|name| quoted(name)) else {
+                    return false;
+                };
+                let mut state = lock(&self.state);
+                state
+                    .looked
+                    .retain(|old| !old.contains(&format!("\"{set}\"")));
+                state.looked.push(Arc::clone(json));
+                let json = Arc::clone(json);
+                InspectCommand::Message { to: HERE, json }
+            }
+        };
+        for nest in frames::nests_in(&self.sites, &self.own) {
+            nest.command(EngineCommand::Inspect(all.clone()));
+        }
+        false
+    }
+
     /// The window wants something. `false`: the tab is over.
     fn command(self: &Arc<Route>, command: EngineCommand) -> bool {
+        if let EngineCommand::Inspect(inspect) = &command
+            && self.inspects(inspect)
+        {
+            return true;
+        }
         {
             let mut state = lock(&self.state);
             let ends = matches!(

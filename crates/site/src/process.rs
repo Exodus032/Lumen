@@ -741,6 +741,13 @@ impl Process {
                             initiator: Initiator::Browser,
                         }
                     }
+                    EngineEvent::Inspect(news) => {
+                        let sites = self.sites.upgrade();
+                        if !sites.is_some_and(|s| frames::answers_for(&s, self, news.from)) {
+                            return true;
+                        }
+                        EngineEvent::Inspect(news)
+                    }
                     event if !guard::may_say(&self.site, &event) => return false,
                     event => event,
                 };
