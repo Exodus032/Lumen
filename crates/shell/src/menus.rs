@@ -256,12 +256,42 @@ fn is_loopback(url: &Url) -> bool {
     host == "localhost" || host.ends_with(".localhost") || ip.is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Site information for the page at `url`, whose `origin` got `decisions`.
+/// What Lumen does by itself on the page's site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Switch {
+    pub name: PermissionName,
+    pub on: bool,
+    /// What turning it round stores: nothing when that is the usual.
+    pub turned: Setting,
+    /// What came of it on this page.
+    pub news: Option<String>,
+}
+
+impl Switch {
+    /// `usual`: what the settings say for every site.
+    pub fn new(name: PermissionName, on: bool, usual: bool) -> Switch {
+        let turned = match !on {
+            turned if turned == usual => Setting::Ask,
+            true => Setting::Allow,
+            false => Setting::Block,
+        };
+        Switch {
+            name,
+            on,
+            turned,
+            news: None,
+        }
+    }
+}
+
+/// Site information for the page at `url`, whose `origin` got `decisions`
+/// and has these `switches`.
 pub fn site(
     url: &Url,
     connection: Connection,
     origin: Option<&str>,
     decisions: &[(PermissionName, Setting)],
+    switches: &[Switch],
 ) -> Vec<MenuEntry> {
     let title = url.host_str().unwrap_or(match connection {
         Connection::Browser => "Lumen",
@@ -292,6 +322,26 @@ pub fn site(
         return entries;
     };
     entries.push(MenuEntry::Separator);
+    for switch in switches {
+        if let Some(news) = &switch.news {
+            entries.push(MenuEntry::Note {
+                text: news.clone(),
+                strong: false,
+            });
+        }
+        entries.push(MenuEntry::item(
+            switch.name.label(),
+            Some(if switch.on { "On" } else { "Off" }),
+            MenuAction::Permission {
+                origin: origin.to_owned(),
+                name: switch.name,
+                setting: switch.turned,
+            },
+        ));
+    }
+    if !switches.is_empty() {
+        entries.push(MenuEntry::Separator);
+    }
     for &(name, setting) in decisions {
         // (One click turns it round; "ask" is what Reset gives back.)
         let (now, next) = match setting {
@@ -401,7 +451,7 @@ mod tests {
 
         let url = Url::parse("https://a.test/x").unwrap();
         let of = Connection::of(&url);
-        let entries = site(&url, of, Some("https://a.test"), &[]);
+        let entries = site(&url, of, Some("https://a.test"), &[], &[]);
         assert_eq!(
             labels(&entries),
             [
@@ -412,7 +462,7 @@ mod tests {
             ]
         );
         let decided = [(PermissionName::Camera, Setting::Allow)];
-        let entries = site(&url, of, Some("https://a.test"), &decided);
+        let entries = site(&url, of, Some("https://a.test"), &decided, &[]);
         assert!(entries.iter().any(|e| matches!(
             e,
             MenuEntry::Item {
@@ -426,7 +476,7 @@ mod tests {
         )));
         assert!(enabled(&entries, "Reset permissions"));
         assert!(!enabled(
-            &site(&url, Connection::of(&url), None, &[]),
+            &site(&url, Connection::of(&url), None, &[], &[]),
             "Site settings"
         ));
     }

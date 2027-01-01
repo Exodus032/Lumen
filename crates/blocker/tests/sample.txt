@@ -1,0 +1,29 @@
+[Adblock Plus 2.0]
+! Title: Sample
+&rb=&uuid=$third-party
+/banner/*/img^
+||ads.example.net^$third-party,domain=example.com|~b.example.com
+||online.*/promo?key=
+|https://a.test/|
+-ad-300x250.$~script,image
+@@||ads.example.net/ok^$script,domain=example.com
+@@||example.org^$generichide
+@@||example.net^$document,elemhide
+||must.test^$important,redirect=noop.js,script
+||video.test/*.mp4$rewrite=abp-resource:blank-mp4,domain=example.com
+$csp=script-src 'self' data: 'unsafe-inline',domain=example.com
+||popup.test^$popup
+/^https?:\/\/s3\.*\.amazonaws\.com\/[a-f0-9]{45,}\/[a-f,0-9]{3,10}$/$script,third-party,xmlhttprequest
+/^https:\/\/cdn\.jsdelivr\.net\/npm\/[-a-z_]{4,22}@latest\/dist\/(?!x)script\.min\.js$/
+||gone.test^$badfilter
+$image,domain=example.com,denyallow=example.net
+##.ad-box
+###ad_top
+##a[href^="https://go.test/"]
+##div[id*="Gid"]
+example.com,~a.example.com##.own > p:not(.x)
+example.*##.any
+example.com#@#.ad-box
+example.com#?#li:has(> span:has-text(/^Ad|x(y)+$/i))
+example.com##body:style(overflow: auto !important)
+example.com##+js(set, a\,b.c, noopFunc)

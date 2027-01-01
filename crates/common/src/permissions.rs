@@ -41,18 +41,39 @@ pub enum PermissionName {
     /// Never prompted: `navigator.storage.persist()` is granted by Chrome's
     /// heuristic (here: the origin may show notifications).
     PersistentStorage,
+    /// Switches of the browser's own, which no page can ask for or read
+    /// ([`PermissionStore::switched`]): Lumen keeps adverts out,
+    Ads,
+    /// answers cookie windows,
+    CookieWindows,
+    /// and darkens pages.
+    DarkPages,
 }
 
 impl PermissionName {
     /// Every permission, in `about:settings` column order.
-    pub const ALL: [PermissionName; 6] = [
+    pub const ALL: [PermissionName; 9] = [
         PermissionName::Geolocation,
         PermissionName::Notifications,
         PermissionName::Camera,
         PermissionName::Microphone,
         PermissionName::ClipboardRead,
         PermissionName::PersistentStorage,
+        PermissionName::Ads,
+        PermissionName::CookieWindows,
+        PermissionName::DarkPages,
     ];
+
+    /// The switches the settings and the page information show.
+    pub const SWITCHES: &[PermissionName] = &[PermissionName::Ads, PermissionName::CookieWindows];
+
+    /// What Lumen does by itself on a site, not what the site may do.
+    pub fn is_switch(self) -> bool {
+        matches!(
+            self,
+            PermissionName::Ads | PermissionName::CookieWindows | PermissionName::DarkPages
+        )
+    }
 
     /// The Permissions API name (`geolocation`, `clipboard-read`, …).
     pub fn parse(name: &str) -> Option<PermissionName> {
@@ -63,6 +84,9 @@ impl PermissionName {
             "microphone" => PermissionName::Microphone,
             "clipboard-read" => PermissionName::ClipboardRead,
             "persistent-storage" => PermissionName::PersistentStorage,
+            "ads" => PermissionName::Ads,
+            "cookie-windows" => PermissionName::CookieWindows,
+            "dark-pages" => PermissionName::DarkPages,
             _ => return None,
         })
     }
@@ -75,6 +99,9 @@ impl PermissionName {
             PermissionName::Microphone => "microphone",
             PermissionName::ClipboardRead => "clipboard-read",
             PermissionName::PersistentStorage => "persistent-storage",
+            PermissionName::Ads => "ads",
+            PermissionName::CookieWindows => "cookie-windows",
+            PermissionName::DarkPages => "dark-pages",
         }
     }
 
@@ -96,6 +123,10 @@ impl PermissionName {
             PermissionName::Microphone => "Use your microphone",
             PermissionName::ClipboardRead => "See text and images copied to the clipboard",
             PermissionName::PersistentStorage => "Store files on this device",
+            // (Never asked for.)
+            PermissionName::Ads | PermissionName::CookieWindows | PermissionName::DarkPages => {
+                self.label()
+            }
         }
     }
 
@@ -108,6 +139,9 @@ impl PermissionName {
             PermissionName::Microphone => "Microphone",
             PermissionName::ClipboardRead => "Clipboard",
             PermissionName::PersistentStorage => "Storage",
+            PermissionName::Ads => "Block ads and trackers",
+            PermissionName::CookieWindows => "Reject cookie windows",
+            PermissionName::DarkPages => "Dark pages",
         }
     }
 }
@@ -271,6 +305,13 @@ pub fn origin_key(url: &Url) -> Option<String> {
         _ => false,
     };
     secure.then(|| origin.ascii_serialization())
+}
+
+/// Where the switches of the page at `url` are kept: its origin, secure or
+/// not. `None`: not a page of the web.
+pub fn switch_key(url: &Url) -> Option<String> {
+    let web = matches!(url.scheme(), "http" | "https");
+    web.then(|| url.origin().ascii_serialization())
 }
 
 /// How Chrome shows an origin in a prompt (`url_formatter`'s
@@ -503,7 +544,22 @@ impl PermissionStore {
         }
         match &self.parent {
             Some(p) if p.setting(origin, name) == Setting::Block => PermissionState::Denied,
+            // (A switch is the user's, and grants the site nothing.)
+            Some(p) if name.is_switch() && p.setting(origin, name) == Setting::Allow => {
+                PermissionState::Granted
+            }
             _ => PermissionState::Prompt,
+        }
+    }
+
+    /// Whether the switch `name` is on for the page at `url`; `usual`: where
+    /// the user has not set it for the site.
+    pub fn switched(&self, url: &Url, name: PermissionName, usual: bool) -> bool {
+        match switch_key(url).map(|origin| self.state(&origin, name)) {
+            Some(PermissionState::Granted) => true,
+            Some(PermissionState::Denied) => false,
+            Some(PermissionState::Prompt) => usual,
+            None => false,
         }
     }
 
@@ -901,6 +957,22 @@ mod tests {
         let sink = Arc::clone(&seen);
         store.subscribe(move |e| sink.lock().unwrap().push(e.clone()));
         seen
+    }
+
+    #[test]
+    fn switches_follow_the_site_then_the_usual() {
+        let normal = PermissionStore::in_memory();
+        let private = PermissionStore::incognito(&normal);
+        let page = Url::parse("http://plain.test/a").unwrap();
+        let name = PermissionName::CookieWindows;
+        assert!(normal.switched(&page, name, true) && !normal.switched(&page, name, false));
+        normal.set("http://plain.test", name, Setting::Block);
+        assert!(!normal.switched(&page, name, true) && !private.switched(&page, name, true));
+        normal.set("http://plain.test", name, Setting::Allow);
+        assert!(private.switched(&page, name, false));
+        private.set("http://plain.test", name, Setting::Block);
+        assert!(!private.switched(&page, name, true) && normal.switched(&page, name, true));
+        assert!(!normal.switched(&Url::parse("about:settings").unwrap(), name, true));
     }
 
     #[test]

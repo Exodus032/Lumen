@@ -6,6 +6,7 @@ videos run, what it costs. Everything headless, silent, each run with a fresh pr
 Each visit: load, settle, accept the cookie window with a real click, picture, scroll
 two screens, start the biggest video if none runs (its middle, then the player's own
 buttons, also in frames of other origins), picture, ten seconds left alone.
+Of Lumen, `requests` counts what left.
 With --play N the video found then runs N seconds more (`play`: seconds it went on, stops,
 sound decoded, lost pictures, processor), jumps, and its full screen button is pressed.
 Memory is the private memory of the whole process tree; the processor is counted in
@@ -114,7 +115,7 @@ class Lumen(Browser):
     def __init__(s, exe, prof):
         s.exe, s.prof = exe, prof
     async def open(s, url):
-        env = dict(os.environ, APPDATA=str(s.prof), LOCALAPPDATA=str(s.prof), LUMEN_AUTOMATION="1")
+        env = dict(os.environ, APPDATA=str(s.prof), LOCALAPPDATA=str(s.prof), LUMEN_AUTOMATION="1", LUMEN_LOG_REQUESTS="1")
         s.p = await asyncio.create_subprocess_exec(str(s.exe), "--headless", "--position=1940,20", f"--size={SIZE[0]}x{SIZE[1]}", url, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, limit=2**24)
         s.meter, s.lines, s.q = Meter(s.p.pid), [], asyncio.Queue()
         async def rd():
@@ -360,7 +361,7 @@ async def play(b, seconds, file):
 
 async def visit(kind, name, url, a):
     out = Path(a.out); prof = ROOT / "target/tmpprofile-main/survey" / f"{kind}-{name}-{os.getpid()}"
-    shutil.rmtree(prof, ignore_errors=True); prof.mkdir(parents=True); (out / kind).mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(prof, ignore_errors=True); (shutil.copytree(a.profile, prof) if a.profile and kind == "lumen" else prof.mkdir(parents=True)); (out / kind).mkdir(parents=True, exist_ok=True)
     b = {"lumen": Lumen, "chrome": Chrome, "firefox": Firefox}[kind](a.lumen, prof); r = {"site": name, "browser": kind, "asked": url}; t = time.time()
     try:
         await b.open(url); r["load_s"] = round(time.time() - t, 1); await asyncio.sleep(5)
@@ -382,6 +383,7 @@ async def visit(kind, name, url, a):
         try: await b.close()
         except Exception as e: r.setdefault("fault", repr(e)[:150])
         r["errors"] = [x[:260] for x in b.lines if re.search(r"ncaught|panicked|stopped working", x)][:8]
+        if kind == "lumen": r["requests"] = sum(bool(re.match(r"net (h[23] )?[A-Z]+ https?:", x)) for x in b.lines)
     await asyncio.sleep(.5); shutil.rmtree(prof, ignore_errors=True); return r
 
 
@@ -396,6 +398,7 @@ def sites(files):
 async def main():
     q = argparse.ArgumentParser(); q.add_argument("--lumen", required=True); q.add_argument("--out", required=True); q.add_argument("--sites", nargs="+", default=[str(Path(__file__).with_name("survey-sites.txt"))])
     q.add_argument("--only", default=""); q.add_argument("--browsers", default="lumen,chrome"); q.add_argument("--jobs", type=int, default=2); q.add_argument("--floor-gb", type=float, default=3); q.add_argument("--play", type=float, default=0, help="seconds a film must go on")
+    q.add_argument("--profile", default="", help="a folder every profile of Lumen starts as: with Lumen/Blocker the lists are there")
     a = q.parse_args(); os.makedirs(a.out, exist_ok=True); S = sites(a.sites); only = [x for x in a.only.split(",") if x]
     todo = asyncio.Queue(); [todo.put_nowait(x) for x in S.items() if not only or x[0] in only]; log = open(Path(a.out) / "results.jsonl", "a", encoding="utf8")
     async def work():

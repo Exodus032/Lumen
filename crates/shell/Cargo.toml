@@ -12,6 +12,7 @@ name = "lumen"
 path = "src/main.rs"
 
 [dependencies]
+lumen-blocker.workspace = true
 lumen-common.workspace = true
 lumen-memory.workspace = true
 lumen-gpu.workspace = true

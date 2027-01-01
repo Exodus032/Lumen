@@ -987,8 +987,15 @@ impl Engine {
             ..self.media()
         };
         // Declarative shadow roots' sheets apply to their trees only.
-        let (sheets, scoped) =
+        let (mut sheets, scoped) =
             crate::state::cascade_sheets(&doc, &sources, &Default::default(), |_| Vec::new());
+        let hiding = crate::hide::Hiding::new(
+            &*self.services.fetcher,
+            &*self.services.style,
+            &cx.client,
+            &mut doc,
+        );
+        sheets.extend_from_slice(hiding.sheets());
         // Web fonts (`@font-face`) of this document register under its
         // own scope (dropped with the `DocState`).
         doc.font_scope = FontScope::new_unique();
@@ -1004,7 +1011,8 @@ impl Engine {
         });
         drop((sheets, scoped));
         let marks = Arc::new(Mutex::new(FragmentMarks::default()));
-        let parts = self.doc_parts(cx, marks.clone(), encoding, false, scripting, title);
+        let mut parts = self.doc_parts(cx, marks.clone(), encoding, false, scripting, title);
+        parts.hiding = hiding;
         self.install(
             DocState::new(doc, sources, styles, media, images, parts),
             marks,
@@ -1434,6 +1442,7 @@ impl Engine {
             script: self.services.script.clone(),
             media: self.services.media.clone(),
             pictures: Arc::default(),
+            blocked: Arc::default(),
         }
     }
 
@@ -1456,6 +1465,7 @@ impl Engine {
             fetch,
             marks,
             encoding,
+            hiding: Default::default(),
             error_page,
             scripting: scripting && !error_page,
             viewport: self.viewport_info(),

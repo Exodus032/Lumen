@@ -1146,6 +1146,14 @@ impl Engine {
             st.sent_frames.contains(&element) || asked.is_some_and(|(_, spec)| *spec != slot.spec);
     }
 
+    /// The blocker stopped the document of the frame `element`: it takes no
+    /// room, until it has another one.
+    fn collapse_frame(&mut self, element: NodeId, on: bool) {
+        if let Some(state) = self.state() {
+            crate::hide::collapse(&mut state.borrow_mut().doc, element, on);
+        }
+    }
+
     fn handle_frame_event(&mut self, element: NodeId, event: EngineEvent) {
         let index = |engine: &Self| engine.frames.iter().position(|s| s.element == element);
         match event {
@@ -1168,6 +1176,7 @@ impl Engine {
             EngineEvent::LoadFinished => {
                 let Some(i) = index(self) else { return };
                 self.frames[i].loaded = true;
+                self.collapse_frame(element, false);
                 self.dispatch(
                     EventTarget::Node(element),
                     DomEvent::simple("load", false, false),
@@ -1176,6 +1185,9 @@ impl Engine {
                 self.repaint_existing_frame();
             }
             EngineEvent::LoadFailed { error, .. } => {
+                let blocked = matches!(&error, lumen_common::Error::Blocked(why)
+                    if why == lumen_common::blocking::REFUSAL);
+                self.collapse_frame(element, blocked);
                 // The child shows its own error page; no parent `load`, and
                 // the parent's own load stops waiting for it. A refused
                 // document does fire `load`, so that the page cannot tell

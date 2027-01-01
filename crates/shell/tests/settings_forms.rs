@@ -106,7 +106,9 @@ fn custom() -> Settings {
         javascript: false,
         block_third_party_cookies: true,
         do_not_track: false,
+        block_ads: false,
         global_privacy_control: true,
+        answer_cookie_windows: false,
         download_pdfs: true,
         download_folder: "D:\\files".into(),
         ask_download: true,
@@ -137,8 +139,8 @@ fn unchanged_forms_reproduce_the_settings() {
         pages.set_settings(shown.clone());
         let html = settings_html(&pages);
         let urls = submissions(&html);
-        // Eleven section forms, "Clear browsing data" and "Add an address".
-        assert_eq!(urls.len(), 13, "{urls:?}");
+        // Twelve section forms, "Clear browsing data" and "Add an address".
+        assert_eq!(urls.len(), 14, "{urls:?}");
         // Start from the opposite settings so every field must be carried
         // by some form (the theme is chosen by links, not a form field).
         let mut s = if shown == Settings::default() {
@@ -169,7 +171,7 @@ fn unchanged_forms_reproduce_the_settings() {
                 other => panic!("{url}: {other:?}"),
             }
         }
-        assert_eq!(sections, 11);
+        assert_eq!(sections, 12);
         assert_eq!(s, shown, "forms of {shown:?}");
     }
 }
@@ -209,8 +211,10 @@ fn each_section_applies_only_its_fields() {
                 expected.block_third_party_cookies = target.block_third_party_cookies;
                 expected.do_not_track = target.do_not_track;
                 expected.global_privacy_control = target.global_privacy_control;
+                expected.answer_cookie_windows = target.answer_cookie_windows;
                 expected.download_pdfs = target.download_pdfs;
             }
+            "ads" => expected.block_ads = target.block_ads,
             "downloads" => {
                 expected.download_folder = target.download_folder.clone();
                 expected.ask_download = target.ask_download;
@@ -257,7 +261,7 @@ fn forms_carry_the_settings_revision() {
         .iter()
         .filter(|u| u.query_pairs().any(|(k, _)| k == "section"))
         .collect();
-    assert_eq!(sections.len(), 11);
+    assert_eq!(sections.len(), 12);
     for url in &urls {
         assert!(!is_stale_form(url, shown), "{url}");
     }

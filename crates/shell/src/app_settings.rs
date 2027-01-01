@@ -318,9 +318,14 @@ impl App {
                     self.ask_passwords_file(tab, epoch, export);
                     return true;
                 }
+                // (Its news is in its section.)
+                let place = match *request {
+                    Request::AdsUpdate => "#ads",
+                    _ => "",
+                };
                 let url = match self.apply_request(*request) {
                     Some(notice) => self.pages.notice_url(notice),
-                    None => Url::parse(SETTINGS_URL).expect("static URL"),
+                    None => Url::parse(&format!("{SETTINGS_URL}{place}")).expect("static URL"),
                 };
                 rerender_settings(&mut self.tabs, tab, epoch, url, true)
             }
@@ -376,6 +381,12 @@ impl App {
                     self.autofill_stores.addresses.clear();
                 }
                 Some(cleared_notice(what))
+            }
+            Request::AdsUpdate => {
+                if let Some(blocker) = self.fetcher.blocker() {
+                    blocker.update();
+                }
+                None
             }
             Request::Refresh => {
                 self.update_memory_view();
@@ -499,6 +510,14 @@ impl App {
             }
             EngineEvent::Memory(_) | EngineEvent::TitleChanged(_) | EngineEvent::Exited => true,
             _ => false,
+        }
+    }
+
+    /// An attempt to fetch the filter lists ended: the settings say how.
+    pub(super) fn filter_lists_changed(&mut self) {
+        let shown = |t: &Tab| t.is_live() && is_settings_page(t.url());
+        if self.tabs.reload_where(shown) {
+            self.request_redraw();
         }
     }
 

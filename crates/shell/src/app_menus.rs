@@ -5,9 +5,9 @@
 
 use std::time::Instant;
 
-use lumen_common::msg::{self, DownloadRequest, TabId};
+use lumen_common::msg::{self, Disposition, DownloadRequest, EngineEvent, TabId};
 use lumen_common::net::{Client, Initiator};
-use lumen_common::permissions::origin_key;
+use lumen_common::permissions::{PermissionName, switch_key};
 use lumen_common::{Point, Rect, Url};
 use winit::window::CursorIcon;
 
@@ -131,7 +131,7 @@ impl App {
             self.focus_omnibox();
             return;
         }
-        let origin = origin_key(&url);
+        let origin = switch_key(&url);
         let decisions: Vec<_> = self
             .script
             .as_ref()
@@ -143,11 +143,94 @@ impl App {
             .map(|row| row.permissions)
             .unwrap_or_default()
             .into_iter()
-            .filter(|&(_, _, automatic)| !automatic)
+            .filter(|&(name, _, automatic)| !automatic && !name.is_switch())
             .map(|(name, setting, _)| (name, setting))
             .collect();
-        let entries = menus::site(&url, connection, origin.as_deref(), &decisions);
+        let usual = self.settings.engine_prefs();
+        let store = self.script.as_ref().filter(|_| origin.is_some());
+        let switches: Vec<_> = store
+            .into_iter()
+            .flat_map(|script| {
+                PermissionName::SWITCHES
+                    .iter()
+                    .map(move |&name| (script, name))
+            })
+            .map(|(script, name)| {
+                let usual = match name {
+                    PermissionName::Ads => usual.block_ads,
+                    PermissionName::DarkPages => usual.dark_pages,
+                    _ => usual.answer_cookie_windows,
+                };
+                let on = script.permissions().switched(&url, name, usual);
+                let mut switch = menus::Switch::new(name, on, usual);
+                if name == PermissionName::Ads && on {
+                    switch.news = Some(self.ads_news(&url));
+                }
+                switch
+            })
+            .collect();
+        let entries = menus::site(&url, connection, origin.as_deref(), &decisions, &switches);
         self.open_menu_below(entries, self.layout().site_icon(), false);
+    }
+
+    /// What the blocker did on the page at `url`.
+    fn ads_news(&self, url: &Url) -> String {
+        let here = self.fetcher.blocker().is_some_and(|b| b.list().is_some());
+        match self.fetcher.blocked_on(url) {
+            _ if !here => "Filter lists are not here yet".to_owned(),
+            0 => "No ads or trackers on this page".to_owned(),
+            1 => "1 request blocked on this page".to_owned(),
+            n => format!("{n} requests blocked on this page"),
+        }
+    }
+
+    /// Whether `event` of `tab` is a window with an advert: it is not opened,
+    /// or closed again if it began empty.
+    pub(super) fn blocks_popup(&mut self, tab: TabId, event: &EngineEvent) -> bool {
+        let web = |url: &Url| matches!(url.scheme(), "http" | "https");
+        let url = match event {
+            EngineEvent::OpenPopup { url, window, .. } if !url.as_ref().is_some_and(web) => {
+                let opener = self.tabs.tabs().iter().find(|t| t.id() == tab);
+                if let Some(opener) = opener.map(|t| t.url().clone()) {
+                    self.empty_windows.retain(|(t, _)| self.tabs.has_tab(*t));
+                    self.empty_windows.push((window.tab, opener));
+                }
+                return false;
+            }
+            EngineEvent::LoadStarted { url }
+            | EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+                ..
+            } if web(url) => {
+                let Some(i) = self.empty_windows.iter().position(|(t, _)| *t == tab) else {
+                    return false;
+                };
+                let (_, opener) = self.empty_windows.swap_remove(i);
+                let blocked = self.fetcher.blocks_popup(url, &opener);
+                if blocked && let Some(i) = self.tabs.tabs().iter().position(|t| t.id() == tab) {
+                    if automation_enabled() {
+                        eprintln!("lumen-blocked-popup: {url}");
+                    }
+                    self.close_tab(i);
+                }
+                return blocked;
+            }
+            EngineEvent::OpenPopup { url: Some(url), .. } => url,
+            EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::NewForegroundTab,
+                initiator: Initiator::Origin(_),
+                ..
+            } => url,
+            _ => return false,
+        };
+        let opener = self.tabs.tabs().iter().find(|t| t.id() == tab);
+        let blocked = opener.is_some_and(|t| self.fetcher.blocks_popup(url, t.url()));
+        if blocked && automation_enabled() {
+            eprintln!("lumen-blocked-popup: {url}");
+        }
+        blocked
     }
 
     /// A right click on the browser's own parts at `p`.
@@ -225,6 +308,11 @@ impl App {
             } => {
                 if let Some(script) = &self.script {
                     script.permissions().set(&origin, name, setting);
+                    // (What was left out is asked for now, or the other way
+                    // round.)
+                    if name == PermissionName::Ads {
+                        self.run_action(Action::Reload);
+                    }
                 }
             }
             MenuAction::ResetPermissions(origin) => {

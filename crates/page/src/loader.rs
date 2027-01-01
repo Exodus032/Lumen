@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use encoding_rs::Encoding;
-use lumen_common::Url;
 use lumen_common::csp::Directive;
 use lumen_common::dom::{Document, NodeId, xml_parse};
 use lumen_common::image::{DecodedImage, ImageDecoder, ImageRef};
@@ -25,6 +24,7 @@ use lumen_common::net::{
 use lumen_common::script::{ResourceTiming, ScriptService};
 use lumen_common::stored::{StoredImage, StoredImages};
 use lumen_common::style::{FontFace, StyleEngine, Stylesheet};
+use lumen_common::{Error, Url};
 
 use crate::css;
 use crate::engine::{MAX_PARALLEL, Waker};
@@ -63,6 +63,8 @@ pub(crate) struct FetchCx {
     pub media: Arc<dyn MediaService>,
     /// The document's pictures.
     pub pictures: Arc<StoredImages>,
+    /// Those the blocker stopped.
+    pub blocked: Arc<Mutex<HashSet<Url>>>,
 }
 
 /// The element a subresource is fetched for: its `integrity`, and what a
@@ -217,11 +219,13 @@ impl FetchCx {
     pub fn send(&self, mut request: Request) -> Option<Response> {
         request.cache = self.cache;
         let started = Instant::now();
-        let response = self
-            .fetcher
-            .fetch(&request)
-            .ok()
-            .filter(Response::is_success);
+        let response = self.fetcher.fetch(&request);
+        if request.destination == Destination::Image
+            && matches!(&response, Err(Error::Blocked(why)) if why == lumen_common::blocking::REFUSAL)
+        {
+            lock(&self.blocked).insert(request.url.clone());
+        }
+        let response = response.ok().filter(Response::is_success);
         let ended = Instant::now();
         if let Some(response) = &response {
             record(
@@ -241,6 +245,11 @@ impl FetchCx {
             }
             verdict.is_ok()
         })
+    }
+
+    /// Whether the blocker stopped the picture at `url`.
+    pub fn was_blocked(&self, url: &Url) -> bool {
+        lock(&self.blocked).contains(url)
     }
 
     /// `@font-face` source: a CORS request (the fetcher's rules for
@@ -470,7 +479,7 @@ impl<J> Queue<J> {
 
 type Jobs = Arc<Mutex<Queue<FetchJob>>>;
 
-fn lock(queue: &Mutex<Queue<FetchJob>>) -> MutexGuard<'_, Queue<FetchJob>> {
+fn lock<T>(queue: &Mutex<T>) -> MutexGuard<'_, T> {
     queue.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

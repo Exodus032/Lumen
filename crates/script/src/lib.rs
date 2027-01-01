@@ -432,6 +432,15 @@ impl ScriptService for ScriptEngine {
         ))
     }
 
+    fn switched(
+        &self,
+        url: &Url,
+        name: lumen_common::permissions::PermissionName,
+        usual: bool,
+    ) -> bool {
+        self.perms.store.switched(url, name, usual)
+    }
+
     fn serves(&self, origin: &lumen_common::Origin) -> bool {
         origin.is_tuple() && self.service_workers.serves(&origin.ascii_serialization())
     }

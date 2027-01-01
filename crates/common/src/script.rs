@@ -248,6 +248,14 @@ pub trait ScriptService: Send + Sync {
         false
     }
 
+    /// Whether the user's switch `name` is on for the page at `url`; `usual`:
+    /// where it is not set for the site. (A site's process asks the browser:
+    /// not for every event.)
+    fn switched(&self, url: &Url, name: crate::permissions::PermissionName, usual: bool) -> bool {
+        let _ = (url, name);
+        usual
+    }
+
     /// Where the profile keeps what its sites store, for their own processes:
     /// this one leaves it to them from now on (`None`: nothing is kept).
     fn hand_over(&self) -> Option<crate::disk::Stores> {

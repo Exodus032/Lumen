@@ -229,6 +229,8 @@ pub struct Pages {
     certificate: Mutex<Option<lumen_net::ShownCertificate>>,
     /// The normal profile's site permissions ("Site settings").
     permissions: Mutex<Option<Arc<lumen_common::permissions::PermissionStore>>>,
+    /// Whose lists "Ads and trackers" describes.
+    blocker: Mutex<Option<Arc<lumen_blocker::Blocker>>>,
     /// The normal profile's saved passwords and addresses ("Passwords",
     /// "Addresses").
     autofill: Mutex<Option<Arc<crate::autofill::Stores>>>,
@@ -301,6 +303,7 @@ impl Pages {
             downloads: Mutex::default(),
             certificate: Mutex::default(),
             permissions: Mutex::default(),
+            blocker: Mutex::default(),
             autofill: Mutex::default(),
         }
     }
@@ -330,6 +333,7 @@ impl Pages {
             certificate: Mutex::default(),
             // Site settings show (and edit) the normal profile's decisions.
             permissions: Mutex::new(self.permissions()),
+            blocker: Mutex::new(lock(&self.blocker).clone()),
             // Saved passwords and addresses are shared with incognito
             // windows.
             autofill: Mutex::new(self.autofill()),
@@ -345,6 +349,11 @@ impl Pages {
 
     pub fn permissions(&self) -> Option<Arc<lumen_common::permissions::PermissionStore>> {
         lock(&self.permissions).clone()
+    }
+
+    /// The blocker "Ads and trackers" describes.
+    pub fn set_blocker(&self, blocker: Arc<lumen_blocker::Blocker>) {
+        *lock(&self.blocker) = Some(blocker);
     }
 
     /// The stores the "Passwords" and "Addresses" sections list and edit.
@@ -685,6 +694,14 @@ impl Fetcher for Pages {
         self.inner.document_cookies(client)
     }
 
+    fn hidden(&self, page: &Url, top: &Url) -> Option<lumen_common::blocking::Hidden> {
+        self.inner.hidden(page, top)
+    }
+
+    fn hidden_by_name(&self, page: &Url, top: &Url, names: &[u32]) -> String {
+        self.inner.hidden_by_name(page, top, names)
+    }
+
     fn set_document_cookie(&self, client: &Client, cookie: &str) {
         self.inner.set_document_cookie(client, cookie);
     }
@@ -729,6 +746,7 @@ impl Pages {
              <a class=\"item\" href=\"#startup\">On startup</a>\
              <a class=\"item\" href=\"#search\">Search engine</a>\
              <a class=\"item\" href=\"#privacy\">Privacy and security</a>\
+             <a class=\"item\" href=\"#ads\">Ads and trackers</a>\
              <a class=\"item\" href=\"#downloads\">Downloads</a>\
              <a class=\"item\" href=\"#network\">Network</a>\
              <a class=\"item\" href=\"#spelling\">Spelling</a>\
@@ -751,6 +769,7 @@ impl Pages {
         startup_section(&mut html, &s, rev);
         search_section(&mut html, &s, rev);
         privacy_section(&mut html, &s, rev);
+        self.ads_section(&mut html, &s, rev);
         downloads_section(&mut html, &s, rev);
         network_section(&mut html, &s, rev);
         spelling_section(&mut html, &s, rev);
@@ -941,6 +960,64 @@ impl Pages {
         html.push_str("</section>");
     }
 
+    /// "Ads and trackers": the switch for every site, and where the filter
+    /// lists come from and how old they are.
+    fn ads_section(&self, html: &mut String, s: &Settings, rev: u64) {
+        html.push_str("<section id=\"ads\"><h2>Ads and trackers</h2>");
+        form_start(html, "ads", rev);
+        checkbox(
+            html,
+            "block_ads",
+            s.block_ads,
+            "Block ads and trackers",
+            "Requests to advertising and tracking servers never leave, and the places they \
+             leave empty are closed. The icon in front of the address switches this off for \
+             one site.",
+        );
+        html.push_str(SAVE_FORM);
+        let Some(blocker) = lock(&self.blocker).clone() else {
+            html.push_str("</section>");
+            return;
+        };
+        let status = blocker.status();
+        html.push_str("<p class=\"label\">Filter lists</p><p class=\"muted\">");
+        for (i, source) in lumen_blocker::store::SOURCES.iter().enumerate() {
+            let _ = write!(
+                html,
+                "{}<a href=\"{}\">{}</a>",
+                if i > 0 { " and " } else { "" },
+                esc(source.url),
+                esc(source.name)
+            );
+        }
+        html.push_str(
+            " say what is blocked. They are made by volunteers and are not part of Lumen, \
+             which fetches them from <a href=\"https://easylist.to/\">easylist.to</a> every few \
+             days.</p>",
+        );
+        let state = match status.updated {
+            _ if status.running => "Updating the lists\u{2026}".to_owned(),
+            Some(at) => format!(
+                "Updated {}, {} rules",
+                listing::short_date(at, crate::sys::local_utc_offset()),
+                grouped(status.rules)
+            ),
+            None => "The lists are not here yet, so nothing is blocked".to_owned(),
+        };
+        let _ = write!(html, "<p>{}</p>", esc(&state));
+        if let Some(problem) = status.problem.filter(|_| !status.running) {
+            let _ = write!(
+                html,
+                "<p class=\"warn\">Last update failed: {}</p>",
+                esc(&problem)
+            );
+        }
+        html.push_str(
+            "<p class=\"row\"><a class=\"btn\" href=\"about:settings?action=ads-update\">\
+             Update now</a></p></section>",
+        );
+    }
+
     /// "Site settings": every origin with a decision, one form each (a
     /// select per permission, Chrome's "Ask (default)/Allow/Block") and a
     /// "Reset permissions" link; actions go through the settings bridge
@@ -949,21 +1026,19 @@ impl Pages {
         use lumen_common::permissions::{PermissionName, Setting};
         html.push_str(
             "<section id=\"sites\"><h2>Site settings</h2>\
-             <p class=\"muted\">Location, notifications, camera, microphone and clipboard \
-             decisions you made when sites asked.</p>",
+             <p class=\"muted\">What you decided when sites asked, and what Lumen does \
+             differently on a site.</p>",
         );
         let rows = self.permissions().map(|p| p.sites()).unwrap_or_default();
         if rows.is_empty() {
-            html.push_str("<p class=\"muted\">No site has asked for a permission yet.</p>");
+            html.push_str("<p class=\"muted\">Every site has the usual settings.</p>");
         }
-        let options: Vec<(String, String)> = [
-            ("ask", "Ask (default)"),
-            ("allow", "Allow"),
-            ("block", "Block"),
-        ]
-        .iter()
-        .map(|&(v, l)| (v.to_owned(), l.to_owned()))
-        .collect();
+        let options = |labels: [&str; 3]| -> Vec<(String, String)> {
+            let values = ["ask", "allow", "block"].into_iter().zip(labels);
+            values.map(|(v, l)| (v.to_owned(), l.to_owned())).collect()
+        };
+        let asked = options(["Ask (default)", "Allow", "Block"]);
+        let switched = options(["As in the settings", "On", "Off"]);
         for row in rows {
             let _ = write!(
                 html,
@@ -975,9 +1050,14 @@ impl Pages {
             );
             let mut automatic = Vec::new();
             for name in PermissionName::ALL {
-                if name == PermissionName::PersistentStorage {
+                let shown = match name.is_switch() {
+                    true => PermissionName::SWITCHES.contains(&name),
+                    false => name != PermissionName::PersistentStorage,
+                };
+                if !shown {
                     continue;
                 }
+                let options = if name.is_switch() { &switched } else { &asked };
                 let current = row.permissions.iter().find(|p| p.0 == name).map_or(
                     Setting::Ask,
                     |&(_, s, auto)| {
@@ -990,7 +1070,7 @@ impl Pages {
                     },
                 );
                 let _ = write!(html, "<p class=\"row\"><label>{} ", esc(name.label()));
-                select(html, name.as_str(), &options, current.as_str());
+                select(html, name.as_str(), options, current.as_str());
                 html.push_str("</label></p>");
             }
             if !automatic.is_empty() {
@@ -1003,7 +1083,7 @@ impl Pages {
             let _ = write!(
                 html,
                 "<p class=\"row\"><button type=\"submit\">Save</button> \
-                 <a href=\"about:settings?action=site-reset&amp;origin={}\">Reset permissions</a></p></form>",
+                 <a href=\"about:settings?action=site-reset&amp;origin={}\">Reset</a></p></form>",
                 esc(&query_component(&row.origin))
             );
         }
@@ -1547,6 +1627,19 @@ fn downloads_section(html: &mut String, s: &Settings, rev: u64) {
     form_end(html);
 }
 
+/// `142306` as `142,306`.
+fn grouped(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
     html.push_str("<section id=\"privacy\"><h2>Privacy and security</h2>");
     form_start(html, "privacy", rev);
@@ -1570,6 +1663,14 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
         s.global_privacy_control,
         "Send Global Privacy Control",
         "Adds Sec-GPC: 1 to every request and tells scripts through navigator.globalPrivacyControl.",
+    );
+    checkbox(
+        html,
+        "answer_cookie_windows",
+        s.answer_cookie_windows,
+        "Reject cookie windows",
+        "Lumen chooses \"Reject all\" for you, and only that: a window without a safe way to refuse \
+         stays open. You can turn this off for a site in its page information.",
     );
     checkbox(
         html,

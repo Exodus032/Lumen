@@ -72,6 +72,7 @@ mod quic;
 #[cfg(test)]
 mod quic_loopback;
 mod route;
+mod shield;
 mod sniff;
 mod socket;
 mod tcp;
@@ -106,6 +107,7 @@ use crate::hints::Hints;
 use crate::hsts::Hsts;
 pub use crate::quic::random_bytes;
 use crate::route::Routes;
+use crate::shield::Shield;
 
 /// Maximum (decoded) body size of responses the engine reads: 32 MiB.
 pub const BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -156,6 +158,8 @@ pub struct NetFetcher {
     /// Sites to visit over HTTPS only.
     hsts: Mutex<Hsts>,
     hints: Mutex<Hints>,
+    /// Keeps adverts and trackers out.
+    shield: Option<Shield>,
     /// How the last responses came, by requested URL (newest last).
     /// By initiator and URL: what one origin may see, another may not.
     timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
@@ -283,6 +287,7 @@ impl NetFetcher {
             alt_svc_file: None,
             hsts: Mutex::default(),
             hints: Mutex::default(),
+            shield: None,
             timings: Mutex::default(),
         }
     }
@@ -298,6 +303,53 @@ impl NetFetcher {
     pub fn with_prefs(mut self, prefs: Arc<EnginePrefs>) -> NetFetcher {
         self.prefs = prefs;
         self
+    }
+
+    /// Have `blocker` look at every request of a page, but where the user
+    /// switched it off (`sites`, and [`Prefs::block_ads`] of
+    /// [`Self::with_prefs`], which comes first).
+    pub fn with_blocker(
+        mut self,
+        blocker: Arc<lumen_blocker::Blocker>,
+        sites: Arc<lumen_common::permissions::PermissionStore>,
+    ) -> NetFetcher {
+        self.shield = Some(Shield::new(blocker, sites, Arc::clone(&self.prefs)));
+        self
+    }
+
+    pub fn blocker(&self) -> Option<&Arc<lumen_blocker::Blocker>> {
+        self.shield.as_ref().map(|s| s.blocker())
+    }
+
+    /// How many requests the blocker stopped on the page at `url` since it
+    /// loaded.
+    pub fn blocked_on(&self, url: &Url) -> u32 {
+        self.shield.as_ref().map_or(0, |s| s.blocked_on(url))
+    }
+
+    /// Whether the page at `opener` may not open a window with `url`.
+    pub fn blocks_popup(&self, url: &Url, opener: &Url) -> bool {
+        self.shield
+            .as_ref()
+            .is_some_and(|s| s.blocks_popup(url, opener))
+    }
+
+    /// The harmless file that answers `request` instead of the server;
+    /// an error when nothing does.
+    fn stand_in(&self, request: &Request, walk: &Walk<'_>) -> Result<Option<Response>> {
+        let Some(shield) = &self.shield else {
+            return Ok(None);
+        };
+        Ok(shield.check(request, &walk.url)?.map(|file| Response {
+            url: walk.url.clone(),
+            status: 200,
+            headers: vec![
+                ("content-type".to_owned(), file.content_type.to_owned()),
+                ("access-control-allow-origin".to_owned(), "*".to_owned()),
+            ],
+            body: file.bytes(),
+            tainting: walk.tainting,
+        }))
     }
 
     /// Drop every cached response ("Clear browsing data": cache) and what
@@ -778,6 +830,12 @@ impl NetFetcher {
             // (A document is told only about a chain within its origin.)
             let told = request.mode != Mode::Navigate || walk.url.origin() == request.url.origin();
             redirects = redirects.filter(|_| told).map(|n| n + 1);
+            if let Some(shield) = &self.shield
+                && shield.check(request, &walk.url)?.is_some()
+            {
+                // (There is no answer to put in the place of this one's.)
+                return Err(Error::Blocked(lumen_common::blocking::REFUSAL.to_owned()));
+            }
         }
     }
 
@@ -1681,7 +1739,16 @@ impl Fetcher for NetFetcher {
         let walk = Walk::new(request)?;
         let tainting = walk.tainting;
         let mut response = match request.url.scheme() {
-            "http" | "https" => return self.fetch_http(request, walk),
+            "http" | "https" => {
+                if let Some(response) = self.stand_in(request, &walk)? {
+                    return Ok(response);
+                }
+                let mut response = self.fetch_http(request, walk)?;
+                if let Some(shield) = &self.shield {
+                    shield.add_policies(request, &mut response);
+                }
+                return Ok(response);
+            }
             "blob" => self.fetch_blob(request),
             "data" => local::fetch_data(request),
             "file" => local::fetch_file(request),
@@ -1703,7 +1770,13 @@ impl Fetcher for NetFetcher {
 
     fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
         match request.url.scheme() {
-            "http" | "https" => self.fetch_http_stream(request, Walk::new(request)?, out),
+            "http" | "https" => {
+                let walk = Walk::new(request)?;
+                match self.stand_in(request, &walk)? {
+                    Some(response) => stream_buffered(response, out),
+                    None => self.fetch_http_stream(request, walk, out),
+                }
+            }
             _ => stream_buffered(self.fetch(request)?, out),
         }
     }
@@ -1722,7 +1795,19 @@ impl Fetcher for NetFetcher {
             .remove(url.as_str());
     }
 
+    fn hidden(&self, page: &Url, top: &Url) -> Option<lumen_common::blocking::Hidden> {
+        self.shield.as_ref()?.hidden(page, top)
+    }
+
+    fn hidden_by_name(&self, page: &Url, top: &Url, names: &[u32]) -> String {
+        let shield = self.shield.as_ref();
+        shield.map_or_else(String::new, |s| s.hidden_by_name(page, top, names))
+    }
+
     fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
+        if let Some(shield) = &self.shield {
+            shield.check_socket(&request.client, &request.url)?;
+        }
         let profile = socket::Profile {
             jar: Arc::clone(&self.jar),
             prefs: Arc::clone(&self.prefs),

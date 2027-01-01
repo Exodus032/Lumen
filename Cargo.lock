@@ -1578,6 +1578,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-blocker"
+version = "0.1.0"
+dependencies = [
+ "lumen-common",
+ "lumen-damage",
+ "lumen-memory",
+ "memmap2",
+ "url",
+]
+
+[[package]]
 name = "lumen-common"
 version = "0.1.0"
 dependencies = [
@@ -1677,6 +1688,7 @@ dependencies = [
  "brotli-decompressor",
  "cookie",
  "flate2",
+ "lumen-blocker",
  "lumen-common",
  "lumen-damage",
  "lumen-memory",
@@ -1686,6 +1698,7 @@ dependencies = [
  "ruzstd",
  "tungstenite",
  "ureq",
+ "url",
  "webpki-roots 1.0.12",
 ]
 
@@ -1696,6 +1709,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "icu_normalizer",
+ "lumen-blocker",
  "lumen-common",
  "lumen-damage",
  "lumen-memory",
@@ -1775,6 +1789,7 @@ name = "lumen-shell"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "lumen-blocker",
  "lumen-common",
  "lumen-css",
  "lumen-gpu",

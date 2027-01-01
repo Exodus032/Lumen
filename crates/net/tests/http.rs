@@ -9,6 +9,7 @@ use std::thread;
 use lumen_common::net::LUMEN_USER_AGENT;
 use lumen_common::net::{CacheMode, Client, Destination, Fetcher, Initiator, Method, Request};
 use lumen_common::net_error::NetCode;
+use lumen_common::permissions::{PermissionName, PermissionStore, Setting};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::{Error, Url};
 use lumen_net::{ACCEPT_LANGUAGE, BODY_LIMIT, NetFetcher};
@@ -1949,4 +1950,87 @@ fn open_ended_bodies_take_no_place() {
     });
     // (A place would be given after half a minute at the latest.)
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+/// A fetcher with a list, whose user may switch it off.
+fn shielded(rules: &str) -> (NetFetcher, Arc<PermissionStore>) {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("lumen-net-{}-{n}.bin", std::process::id()));
+    std::fs::write(&path, lumen_blocker::compile(&[rules]).0).unwrap();
+    let blocker = lumen_blocker::Blocker::with_list(lumen_blocker::List::open(&path).unwrap());
+    let sites = PermissionStore::in_memory();
+    let prefs = Arc::new(EnginePrefs::new(lumen_common::prefs::Prefs {
+        block_ads: true,
+        ..Default::default()
+    }));
+    let fetcher = NetFetcher::new()
+        .with_prefs(prefs)
+        .with_blocker(blocker, Arc::clone(&sites));
+    (fetcher, sites)
+}
+
+#[test]
+fn blocked_requests_never_leave() {
+    let server = Server::start(|seen| match seen.path.as_str() {
+        "/go" => {
+            b"HTTP/1.1 302 Found\r\nLocation: /ads/sent-on\r\nContent-Length: 0\r\n\r\n".to_vec()
+        }
+        _ => b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+    });
+    let (fetcher, sites) = shielded(
+        "/ads/*\n/stub.js$script,redirect=noopjs\n/page$csp=frame-src 'none'\n@@/ads/fine^\n/socket$websocket\n/pop$popup",
+    );
+    let top = server.url("/page");
+    let page = Client::top(top.clone());
+    let ask = |path: &str, destination| {
+        let request = Request::from_client(server.url(path), destination, &page);
+        fetcher.fetch(&request)
+    };
+    let refused = Err(Error::Blocked(lumen_common::blocking::REFUSAL.to_owned()));
+    let document = fetcher
+        .fetch(&Request::from_browser(top.clone(), Destination::Document))
+        .unwrap();
+    assert_eq!(
+        document.header("content-security-policy"),
+        Some("frame-src 'none'")
+    );
+
+    assert_eq!(ask("/ads/a.js", Destination::Script), refused);
+    assert_eq!(server.hits("/ads/a.js"), 0);
+    // Not by a detour either.
+    assert_eq!(ask("/go", Destination::Image), refused);
+    assert_eq!(server.hits("/ads/sent-on"), 0);
+    assert!(ask("/ads/fine", Destination::Image).is_ok());
+    let stub = ask("/stub.js", Destination::Script).unwrap();
+    assert!(stub.status == 200 && stub.content_type().unwrap().starts_with("text/javascript"));
+    assert_eq!(server.hits("/stub.js"), 0);
+    assert_eq!(fetcher.blocked_on(&top), 3);
+    let mut socket = server.url("/socket");
+    socket.set_scheme("ws").unwrap();
+    let request = lumen_common::net::WebSocketRequest {
+        url: socket,
+        protocols: Vec::new(),
+        client: page.clone(),
+        waker: None,
+    };
+    assert!(matches!(fetcher.websocket(request), Err(Error::Blocked(_))));
+    assert!(fetcher.blocks_popup(&server.url("/pop"), &top));
+    assert!(!fetcher.blocks_popup(&server.url("/other"), &top));
+    assert_eq!(fetcher.blocked_on(&top), 5);
+
+    // What the user opens goes, and a new visit counts from nothing.
+    let own = Request::from_browser(server.url("/ads/mine"), Destination::Document);
+    assert!(fetcher.fetch(&own).is_ok());
+    let again = Request::from_browser(top.clone(), Destination::Document);
+    fetcher.fetch(&again).unwrap();
+    assert_eq!(fetcher.blocked_on(&top), 0);
+
+    // Off for this site.
+    let origin = top.origin().ascii_serialization();
+    sites.set(&origin, PermissionName::Ads, Setting::Block);
+    assert!(ask("/ads/a.js", Destination::Script).is_ok());
+    assert!(fetcher.hidden(&top, &top).is_none());
+    sites.set(&origin, PermissionName::Ads, Setting::Ask);
+    assert_eq!(ask("/ads/b.js", Destination::Script), refused);
 }

@@ -541,6 +541,14 @@ impl Fetcher for Watched {
         self.inner.document_cookies(client)
     }
 
+    fn hidden(&self, page: &Url, top: &Url) -> Option<lumen_common::blocking::Hidden> {
+        self.inner.hidden(page, top)
+    }
+
+    fn hidden_by_name(&self, page: &Url, top: &Url, names: &[u32]) -> String {
+        self.inner.hidden_by_name(page, top, names)
+    }
+
     fn set_document_cookie(&self, client: &Client, cookie: &str) {
         self.inner.set_document_cookie(client, cookie);
     }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
+use crate::blocking::Hidden;
 use crate::csp::{Csp, Directive, FetchCheck};
 use crate::integrity::Integrity;
 use crate::security::Sandbox;
@@ -1276,6 +1277,20 @@ pub trait Fetcher: Send + Sync {
     ) -> Result<EventSourceConn> {
         let _ = request;
         Err(Error::UnsupportedScheme("eventsource".to_owned()))
+    }
+
+    /// What the blocker hides in the document at `page` in the tab of `top`;
+    /// `None`: nothing is blocked there. The default has no blocker.
+    fn hidden(&self, page: &Url, top: &Url) -> Option<Hidden> {
+        let _ = (page, top);
+        None
+    }
+
+    /// Style rules of [`crate::blocking::Everywhere`] for elements with one
+    /// of `names` there.
+    fn hidden_by_name(&self, page: &Url, top: &Url, names: &[u32]) -> String {
+        let _ = (page, top, names);
+        String::new()
     }
 
     /// WebRTC connections. The default has none (`RTCPeerConnection` then

@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use lumen_common::blocking::{Everywhere, Hidden};
 use lumen_common::csp::{Csp, ViolationText};
 use lumen_common::net::*;
 use lumen_common::rtc::{Net, RtcService};
@@ -106,6 +107,21 @@ pub enum Ask {
         id: u64,
         call: Call,
     },
+    /// What the blocker hides in the document at `page`; `known`: the number
+    /// of the [`Everywhere`] that is here already.
+    Hidden {
+        id: u64,
+        page: Url,
+        top: Url,
+        known: u64,
+    },
+    /// [`Fetcher::hidden_by_name`].
+    HiddenNames {
+        id: u64,
+        page: Url,
+        top: Url,
+        names: Vec<u32>,
+    },
 }
 choice!(Ask {
     0 => Fetch { id, request },
@@ -118,6 +134,8 @@ choice!(Ask {
     7 => Events { id, url, with_credentials, client },
     8 => Want { id, want },
     9 => Call { id, call },
+    10 => Hidden { id, page, top, known },
+    11 => HiddenNames { id, page, top, names },
 });
 
 /// The browser → a site's process.
@@ -162,6 +180,14 @@ pub enum Tell {
     Closed {
         id: u64,
     },
+    Hidden {
+        id: u64,
+        hidden: Option<Hidden>,
+    },
+    HiddenNames {
+        id: u64,
+        css: String,
+    },
 }
 choice!(Tell {
     0 => Head { id, head },
@@ -173,6 +199,8 @@ choice!(Tell {
     6 => Closed { id },
     7 => Got { id, got },
     8 => Call { id, said },
+    9 => Hidden { id, hidden },
+    10 => HiddenNames { id, css },
 });
 
 /// Sends to the other process; `false` when it is gone.
@@ -185,6 +213,7 @@ type Waker = Option<Arc<dyn Fn() + std::marker::Send + Sync>>;
 enum Waiting {
     Fetch(Sender<Tell>),
     Cookies(Sender<String>),
+    Hidden(Sender<Option<Hidden>>),
     Want(Box<dyn FnOnce(Got) + std::marker::Send>),
     Socket(lumen_common::queue::Sender<WebSocketEvent>, Waker),
     Events(lumen_common::queue::Sender<EventSourceEvent>, Waker),
@@ -201,6 +230,8 @@ pub struct RemoteFetcher {
     send: Send<Ask>,
     waiting: Mutex<HashMap<u64, Waiting>>,
     timings: Mutex<VecDeque<(Url, FetchTiming)>>,
+    /// The last one the browser sent.
+    everywhere: Mutex<Option<Arc<Everywhere>>>,
     /// For connections between browsers.
     net: Arc<RemoteNet>,
     rtc: OnceLock<Box<dyn RtcService>>,
@@ -224,6 +255,7 @@ impl RemoteFetcher {
             send,
             waiting: Mutex::default(),
             timings: Mutex::default(),
+            everywhere: Mutex::default(),
             rtc: OnceLock::new(),
         })
     }
@@ -245,6 +277,8 @@ impl RemoteFetcher {
             | Tell::ServerEvent { id, .. }
             | Tell::Got { id, .. }
             | Tell::Call { id, .. }
+            | Tell::Hidden { id, .. }
+            | Tell::HiddenNames { id, .. }
             | Tell::Closed { id } => *id,
         };
         let tell = match tell {
@@ -261,15 +295,26 @@ impl RemoteFetcher {
         let mut waiting = lock(&self.waiting);
         let over = matches!(
             tell,
-            Tell::End { .. } | Tell::Cookies { .. } | Tell::Closed { .. }
+            Tell::End { .. }
+                | Tell::Cookies { .. }
+                | Tell::Hidden { .. }
+                | Tell::HiddenNames { .. }
+                | Tell::Closed { .. }
         );
         let wake = match (waiting.get(&id), tell) {
             (Some(Waiting::Fetch(to)), tell) => {
                 let _ = to.send(tell);
                 None
             }
-            (Some(Waiting::Cookies(to)), Tell::Cookies { cookies, .. }) => {
-                let _ = to.send(cookies);
+            (
+                Some(Waiting::Cookies(to)),
+                Tell::Cookies { cookies: text, .. } | Tell::HiddenNames { css: text, .. },
+            ) => {
+                let _ = to.send(text);
+                None
+            }
+            (Some(Waiting::Hidden(to)), Tell::Hidden { hidden, .. }) => {
+                let _ = to.send(hidden);
                 None
             }
             (Some(Waiting::Socket(to, wake)), Tell::SocketEvent { event, .. }) => {
@@ -504,6 +549,49 @@ impl Fetcher for RemoteFetcher {
         lock(&self.waiting).insert(id, Waiting::Cookies(to));
         let client = client.clone();
         if !(self.send)(Ask::Cookies { id, client }) {
+            lock(&self.waiting).remove(&id);
+            return String::new();
+        }
+        answer.recv().unwrap_or_default()
+    }
+
+    fn hidden(&self, page: &Url, top: &Url) -> Option<Hidden> {
+        let id = next_id();
+        let (to, answer) = channel();
+        lock(&self.waiting).insert(id, Waiting::Hidden(to));
+        let kept = lock(&self.everywhere).clone();
+        let ask = Ask::Hidden {
+            id,
+            page: page.clone(),
+            top: top.clone(),
+            known: kept.as_ref().map_or(0, |e| e.number),
+        };
+        if !(self.send)(ask) {
+            lock(&self.waiting).remove(&id);
+            return None;
+        }
+        let mut hidden = answer.recv().ok()??;
+        if let Some(came) = &mut hidden.everywhere {
+            match kept.filter(|k| k.number == came.number) {
+                // (Only its number came.)
+                Some(kept) => *came = kept,
+                None => *lock(&self.everywhere) = Some(Arc::clone(came)),
+            }
+        }
+        Some(hidden)
+    }
+
+    fn hidden_by_name(&self, page: &Url, top: &Url, names: &[u32]) -> String {
+        let id = next_id();
+        let (to, answer) = channel();
+        lock(&self.waiting).insert(id, Waiting::Cookies(to));
+        let ask = Ask::HiddenNames {
+            id,
+            page: page.clone(),
+            top: top.clone(),
+            names: names.to_vec(),
+        };
+        if !(self.send)(ask) {
             lock(&self.waiting).remove(&id);
             return String::new();
         }
@@ -821,6 +909,34 @@ impl Network {
                     false => String::new(),
                 };
                 self.tell(Tell::Cookies { id, cookies });
+            }
+            // (What is hidden where is no secret: the lists are public.)
+            Ask::Hidden {
+                id,
+                page,
+                top,
+                known,
+            } => {
+                let mut hidden = self.fetcher.hidden(&page, &top);
+                if let Some(everywhere) = hidden.as_mut().and_then(|h| h.everywhere.as_mut())
+                    && everywhere.number == known
+                {
+                    *everywhere = Arc::new(Everywhere {
+                        number: known,
+                        css: "".into(),
+                        names: [].into(),
+                    });
+                }
+                self.tell(Tell::Hidden { id, hidden });
+            }
+            Ask::HiddenNames {
+                id,
+                page,
+                top,
+                names,
+            } => {
+                let css = self.fetcher.hidden_by_name(&page, &top, &names);
+                self.tell(Tell::HiddenNames { id, css });
             }
             Ask::SetCookie { client, cookie } => {
                 if guard::client_is(&self.site, &client, &*self.tops) {

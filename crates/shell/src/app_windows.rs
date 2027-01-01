@@ -35,6 +35,7 @@ use lumen_common::msg::{
     TabSpawner, WindowPlace,
 };
 use lumen_common::net::Initiator;
+use lumen_common::permissions::PermissionStore;
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::security::Sandbox;
 use lumen_common::text::TextSystem;
@@ -131,19 +132,25 @@ impl Profile {
     /// A fresh incognito profile over `normal`'s bookmarks and settings
     /// (see the module docs for what it isolates).
     fn incognito(normal: &Profile, common: &Common) -> Profile {
-        let fetcher = Arc::new(lumen_net::NetFetcher::new().with_prefs(Arc::clone(&common.prefs)));
+        // Permission decisions stay in memory, over the normal profile's
+        // blocks (never its grants).
+        let permissions = match normal.pages.permissions() {
+            Some(store) => PermissionStore::incognito(&store),
+            None => PermissionStore::in_memory(),
+        };
+        let mut fetcher = lumen_net::NetFetcher::new().with_prefs(Arc::clone(&common.prefs));
+        if let Some(blocker) = normal.fetcher.blocker() {
+            fetcher = fetcher.with_blocker(Arc::clone(blocker), Arc::clone(&permissions));
+        }
+        let fetcher = Arc::new(fetcher);
         let inner: Arc<dyn lumen_common::net::Fetcher> = fetcher.clone();
         let pages = Arc::new(normal.pages.incognito(inner));
         // No storage directory, service worker file, code cache or HTTP cache builder:
         // the engine keeps everything in memory.
-        // Permission decisions stay in memory, over the normal profile's
-        // blocks (never its grants).
-        let script = normal.script.as_ref().map(|engine| {
+        let script = normal.script.as_ref().map(|_| {
             Arc::new(
                 lumen_script::ScriptEngine::new()
-                    .with_permissions(lumen_common::permissions::PermissionStore::incognito(
-                        &engine.permissions(),
-                    ))
+                    .with_permissions(permissions)
                     .with_devices(Arc::new(crate::permissions::SystemDevices)),
             )
         });
@@ -596,6 +603,19 @@ impl Browser {
         deps.pages.set_autofill(Arc::clone(&autofill));
         if let Some(engine) = &deps.script {
             WorkerHost::install(engine, false, &common.proxy);
+        }
+        if let Some(blocker) = deps.fetcher.blocker() {
+            let (prefs, proxy) = (Arc::clone(&common.prefs), Arc::clone(&common.proxy));
+            // (A test run fetches them only when it asks.)
+            let wanted = move || prefs.get().block_ads && !automation_enabled();
+            let changed = move || {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::FilterLists);
+                }
+            };
+            if let Err(e) = blocker.start(deps.fetcher.clone(), wanted, changed) {
+                eprintln!("lumen: filter lists: {e}");
+            }
         }
         let normal = Profile {
             incognito: false,
@@ -1291,6 +1311,12 @@ impl ApplicationHandler<UserEvent> for Browser {
                     return;
                 };
                 idx
+            }
+            UserEvent::FilterLists => {
+                for window in &mut self.windows {
+                    window.filter_lists_changed();
+                }
+                self.current
             }
             UserEvent::ServiceWorker(incognito, request) => {
                 let Some(idx) = self.service_worker_request(incognito, request) else {

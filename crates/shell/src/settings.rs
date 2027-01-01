@@ -278,7 +278,11 @@ pub struct Settings {
     pub javascript: bool,
     pub block_third_party_cookies: bool,
     pub do_not_track: bool,
+    /// Adverts and trackers stay out.
+    pub block_ads: bool,
     pub global_privacy_control: bool,
+    /// Lumen rejects what cookie windows ask for.
+    pub answer_cookie_windows: bool,
     /// PDFs download instead of opening in the built-in viewer.
     pub download_pdfs: bool,
 
@@ -342,7 +346,9 @@ impl Default for Settings {
             javascript: true,
             block_third_party_cookies: false,
             do_not_track: false,
+            block_ads: true,
             global_privacy_control: false,
+            answer_cookie_windows: true,
             download_pdfs: false,
             download_folder: String::new(),
             ask_download: false,
@@ -427,12 +433,19 @@ impl Settings {
                     s.block_third_party_cookies =
                         parse_bool(value).unwrap_or(defaults.block_third_party_cookies);
                 }
+                "block_ads" => {
+                    s.block_ads = parse_bool(value).unwrap_or(defaults.block_ads);
+                }
                 "do_not_track" => {
                     s.do_not_track = parse_bool(value).unwrap_or(defaults.do_not_track);
                 }
                 "global_privacy_control" => {
                     s.global_privacy_control =
                         parse_bool(value).unwrap_or(defaults.global_privacy_control);
+                }
+                "answer_cookie_windows" => {
+                    s.answer_cookie_windows =
+                        parse_bool(value).unwrap_or(defaults.answer_cookie_windows);
                 }
                 "download_pdfs" => {
                     s.download_pdfs = parse_bool(value).unwrap_or(defaults.download_pdfs);
@@ -518,7 +531,9 @@ impl Settings {
             b(self.block_third_party_cookies),
         );
         put("do_not_track", b(self.do_not_track));
+        put("block_ads", b(self.block_ads));
         put("global_privacy_control", b(self.global_privacy_control));
+        put("answer_cookie_windows", b(self.answer_cookie_windows));
         put("download_pdfs", b(self.download_pdfs));
         put("download_folder", &self.download_folder);
         put("ask_download", b(self.ask_download));
@@ -566,6 +581,9 @@ impl Settings {
             // (`App::apply_theme`: the setting may follow the system.)
             dark: false,
             hardware_video: self.hardware_video,
+            block_ads: self.block_ads,
+            answer_cookie_windows: self.answer_cookie_windows,
+            dark_pages: false,
         }
     }
 
@@ -667,8 +685,10 @@ impl Settings {
                 self.block_third_party_cookies = checked("block_third_party_cookies");
                 self.do_not_track = checked("do_not_track");
                 self.global_privacy_control = checked("global_privacy_control");
+                self.answer_cookie_windows = checked("answer_cookie_windows");
                 self.download_pdfs = checked("download_pdfs");
             }
+            "ads" => self.block_ads = checked("block_ads"),
             "downloads" => {
                 self.ask_download = checked("ask_download");
                 // (A folder that is none leaves the old one.)
@@ -782,6 +802,8 @@ pub enum Request {
     Clear(ClearData),
     /// `action=refresh`: re-measure memory for the About section.
     Refresh,
+    /// `action=ads-update`: fetch the filter lists now.
+    AdsUpdate,
     /// `action=site&origin=…&geolocation=allow…`: one site's permissions
     /// from its "Site settings" form (only the listed ones change).
     Site {
@@ -854,6 +876,7 @@ impl Request {
                     Request::Clear(what)
                 }
                 "refresh" => Request::Refresh,
+                "ads-update" => Request::AdsUpdate,
                 "password-remove" => match get("origin").filter(|o| !o.is_empty()) {
                     Some(origin) => Request::PasswordRemove {
                         origin: origin.to_owned(),
@@ -1306,7 +1329,9 @@ mod tests {
             javascript: false,
             block_third_party_cookies: true,
             do_not_track: true,
+            block_ads: false,
             global_privacy_control: true,
+            answer_cookie_windows: false,
             download_pdfs: true,
             download_folder: "D:\\files".into(),
             ask_download: true,
@@ -1359,6 +1384,8 @@ mod tests {
         let engine = Prefs {
             ask_when_slow: true,
             hardware_video: s.hardware_video,
+            answer_cookie_windows: true,
+            block_ads: true,
             ..Prefs::default()
         };
         assert_eq!(s.engine_prefs(), engine);
