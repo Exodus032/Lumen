@@ -103,7 +103,11 @@ const CHINESE: &[&str] = &[
     "Noto Sans CJK SC",
 ];
 const TRADITIONAL_CHINESE: &[&str] = &["Microsoft JhengHei", "Microsoft YaHei", "SimSun"];
-const THAI_LAO: &[&str] = &["Leelawadee UI", "Tahoma", "Noto Sans Thai"];
+const THAI: &[&str] = &["Tahoma", "Leelawadee UI", "Noto Sans Thai"];
+const LAO: &[&str] = &["Leelawadee UI", "Noto Sans Lao"];
+const THAANA: &[&str] = &["MV Boli"];
+const TAI_LE: &[&str] = &["Microsoft Tai Le"];
+const GEORGIAN: &[&str] = &["Sylfaen", "Segoe UI"];
 const INDIC: &[&str] = &["Nirmala UI", "Noto Sans Devanagari"];
 const MIDDLE_EASTERN: &[&str] = &[
     "Segoe UI",
@@ -140,7 +144,11 @@ pub(crate) fn script_fallback(c: char, script: FontScript) -> &'static [&'static
         | 0xFE30..=0xFE4F
         | 0xFF00..=0xFFEF
         | 0x20000..=0x3FFFF => chinese,
-        0x0E00..=0x0EFF => THAI_LAO,
+        0x0E00..=0x0E7F => THAI,
+        0x0E80..=0x0EFF | 0x1A00..=0x1A1F => LAO,
+        0x0780..=0x07BF => THAANA,
+        0x1950..=0x197F => TAI_LE,
+        0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => GEORGIAN,
         0x0900..=0x0DFF => INDIC,
         0x0590..=0x08FF => MIDDLE_EASTERN,
         0x1200..=0x139F | 0x2D80..=0x2DDF | 0x1E900..=0x1E95F => ETHIOPIC,
@@ -216,6 +224,15 @@ mod tests {
         assert_eq!(script_fallback('あ', FontScript::Common), JAPANESE);
         assert_eq!(script_fallback('한', FontScript::Common), KOREAN);
         assert!(script_fallback('a', FontScript::Common).is_empty());
+        // As in Chromium (the languages of wikipedia.org).
+        for (c, font) in [
+            ('ไ', "Tahoma"),
+            ('ລ', "Leelawadee UI"),
+            ('ދ', "MV Boli"),
+            ('ქ', "Sylfaen"),
+        ] {
+            assert_eq!(script_fallback(c, FontScript::Common)[0], font);
+        }
         assert_eq!(generic_names(&FontFamily::SansSerif).unwrap()[0], "Arial");
         assert_eq!(
             generic_names(&FontFamily::Monospace).unwrap()[0],

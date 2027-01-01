@@ -87,6 +87,7 @@ mod session;
 pub mod settings;
 mod share;
 pub mod site_processes;
+pub mod start;
 mod suggest;
 #[allow(unsafe_code)]
 mod sys;
@@ -137,10 +138,9 @@ fn tune_process() {
     }
 }
 
-/// Run the browser until the last window closes. `start_urls` are the command-line
-/// arguments: URLs or omnibox-style input, each opened in a tab (the first
-/// active), plus the option `--size=WxH` (initial window size in CSS px).
-pub fn run(deps: ShellDeps, start_urls: Vec<String>) -> lumen_common::Result<()> {
+/// Run the browser until the last window closes. The options' `urls` are URLs
+/// or omnibox-style input, each opened in a tab (the first active).
+pub fn run(deps: ShellDeps, options: start::Options) -> lumen_common::Result<()> {
     tune_process();
-    app::run(deps, start_urls)
+    app::run(deps, options)
 }

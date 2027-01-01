@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
+use lumen_common::layout::layout_unit_ceil;
 use lumen_common::style::{
     BorderStyle, Clear, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
     TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
@@ -522,6 +523,8 @@ pub(crate) struct LineOut {
     pub baseline: f32,
     /// Extra advance per justification opportunity.
     pub extra: f32,
+    /// Nothing on it makes a line: its inline boxes have a place, no height.
+    pub phantom: bool,
 }
 
 /// Result of the last full layout of an IFC.
@@ -893,7 +896,7 @@ fn min_content(tree: &mut BoxTree, ic: &InlineContent, height: Option<f32>) -> f
             }
         }
     }
-    best.max(cur - trail)
+    layout_unit_ceil(best.max(cur - trail))
 }
 
 /// Max-content inline size: the widest forced line.
@@ -916,7 +919,7 @@ fn max_content(tree: &mut BoxTree, ic: &InlineContent, height: Option<f32>) -> f
             }
         }
     }
-    best.max(cur - trail)
+    layout_unit_ceil(best.max(cur - trail))
 }
 
 /// Layout entry point for IFC nodes (mirrors taffy's leaf sizing rules).
@@ -1788,7 +1791,9 @@ fn layout_lines(
                 match p.kind {
                     PieceKind::Break { .. } => {
                         forced = true;
-                        break j + 1;
+                        // Inline boxes that end right after it end on its line.
+                        let ends = |p: &&Piece| matches!(p.kind, PieceKind::End(_));
+                        break j + 1 + pieces[j + 1..].iter().take_while(ends).count();
                     }
                     PieceKind::Float(item) if !pieces[j].placed => {
                         let node = ic.item_node(item);
@@ -2051,9 +2056,13 @@ fn layout_lines(
             height,
             baseline,
             extra,
+            phantom,
         });
         y += height;
-        if let PieceKind::Break(at) = pieces[end - 1].kind
+        let last = pieces[i..end]
+            .iter()
+            .rfind(|p| !matches!(p.kind, PieceKind::End(_)));
+        if let Some(PieceKind::Break(at)) = last.map(|p| p.kind)
             && let Item::Break { clear, .. } = ic.items[at as usize]
             && clear != Clear::None
             && let Some(below) = env.ctx.cleared_threshold(crate::convert::clear(clear))

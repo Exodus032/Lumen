@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use crate::mp4::Kind;
-use crate::track_buffer::{Sample, TrackBuffer};
+use crate::track_buffer::{Sample, TrackBuffer, needless};
 
 /// Where a track's coded frames come from.
 #[allow(clippy::large_enum_variant)] // one or two per player
@@ -72,6 +72,14 @@ impl Buffer {
         }
     }
 
+    /// Pass the next picture by while `clock` plays.
+    pub fn pass_video(&mut self, clock: f64) {
+        match self {
+            Buffer::File(buffer) => buffer.pass_video(clock),
+            Buffer::Script(track) => track.pass(),
+        }
+    }
+
     pub fn seek(&mut self, t: f64) {
         match self {
             Buffer::File(buffer) => buffer.seek(t),
@@ -113,6 +121,32 @@ impl Buffer {
         match self {
             Buffer::File(buffer) => buffer.buffered(),
             Buffer::Script(track) => track.buffered().to_vec(),
+        }
+    }
+
+    /// Go on to `t` without reading anything again, if what was read last came
+    /// after the keyframe that `t` needs.
+    pub fn go_on(&mut self, t: f64) -> bool {
+        match self {
+            Buffer::File(buffer) => buffer.goes_on(t),
+            Buffer::Script(track) => track.go_on(t),
+        }
+    }
+
+    /// The keyframe to start with for `t`: its time.
+    pub fn key_time(&self, t: f64) -> Option<f64> {
+        match self {
+            Buffer::File(buffer) => buffer.key_time(t),
+            Buffer::Script(track) => track.key_time(t),
+        }
+    }
+
+    /// Whether the picture of the next sample would be neither shown on the
+    /// way to `position` nor missed by another one.
+    pub fn next_is_needless(&self, position: f64) -> bool {
+        match self {
+            Buffer::File(buffer) => buffer.next_is_needless(position),
+            Buffer::Script(track) => track.next_is_needless(position),
         }
     }
 
@@ -439,6 +473,30 @@ impl SourceTrack {
         self.cursor = Cursor::Want(t);
         self.read = t;
         self.lead = t;
+    }
+
+    /// [`Buffer::go_on`]
+    pub fn go_on(&mut self, t: f64) -> bool {
+        let goes = match self.cursor {
+            Cursor::At(next) => self.locate(t).is_some_and(|key| key < next),
+            Cursor::Want(_) => false,
+        };
+        if goes {
+            self.lead = t;
+        }
+        goes
+    }
+
+    pub fn key_time(&self, t: f64) -> Option<f64> {
+        self.locate(t).map(|at| self.samples[at].pts)
+    }
+
+    /// [`Buffer::next_is_needless`]
+    pub fn next_is_needless(&self, position: f64) -> bool {
+        match self.cursor {
+            Cursor::At(next) => needless(&self.samples, next, position),
+            Cursor::Want(_) => false,
+        }
     }
 
     /// Whether a new decoder can show `t`.

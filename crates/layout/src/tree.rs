@@ -540,7 +540,20 @@ impl BoxTree {
                 BoxKind::Block | BoxKind::TablePart => {
                     compute_block_layout(tree, id, inputs, ctx.as_deref_mut())
                 }
-                BoxKind::Flex => fit_content(tree, id, inputs, compute_flexbox_layout),
+                BoxKind::Flex => {
+                    let mut out = fit_content(tree, id, inputs, compute_flexbox_layout);
+                    // (A slider the page draws; see `compute_replaced`.)
+                    let style = &tree.node(id).taffy;
+                    let width = style.size.width.into_raw().tag();
+                    if style.item_is_compressible_replaced
+                        && inputs.available_space.width == AvailableSpace::MinContent
+                        && inputs.known_dimensions.width.is_none()
+                        && width & taffy::style::CompactLength::PERCENTAGE_BIT != 0
+                    {
+                        out.size.width = 0.0;
+                    }
+                    out
+                }
                 BoxKind::Grid => compute_grid(tree, id, inputs),
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx.as_deref_mut()),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
@@ -938,6 +951,15 @@ impl CoreStyle for ContainerStyle<'_> {
     }
     fn is_replaced(&self) -> bool {
         self.style.is_replaced()
+    }
+    fn fills_available(&self) -> bool {
+        self.style.fills_available()
+    }
+    fn ratio_of_content(&self) -> bool {
+        self.style.ratio_of_content()
+    }
+    fn automatic_minimum(&self) -> taffy::Size<Option<f32>> {
+        self.style.automatic_minimum()
     }
     fn box_sizing(&self) -> taffy::BoxSizing {
         self.style.box_sizing()

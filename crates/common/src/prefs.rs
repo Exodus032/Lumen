@@ -18,8 +18,10 @@
 //!   built-in viewer (Chrome's "Download PDFs"). Read by `lumen-page`.
 //! - `ask_when_slow` — somebody can ask the user about a script that runs too
 //!   long ([`crate::msg::EngineEvent::Unresponsive`]); off = a time limit.
+//! - `dark` — pages are to be dark (`prefers-color-scheme`): `lumen-net` tells
+//!   the sites that ask with `Accept-CH`.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 /// One consistent snapshot of the engine preferences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,6 +33,7 @@ pub struct Prefs {
     pub throttle_background: bool,
     pub download_pdfs: bool,
     pub ask_when_slow: bool,
+    pub dark: bool,
     /// Films may be decoded on the graphics card.
     pub hardware_video: bool,
 }
@@ -47,22 +50,24 @@ impl Default for Prefs {
             throttle_background: true,
             download_pdfs: false,
             ask_when_slow: false,
+            dark: false,
             hardware_video: false,
         }
     }
 }
 
-const JAVASCRIPT: u8 = 1;
-const BLOCK_THIRD_PARTY_COOKIES: u8 = 2;
-const DO_NOT_TRACK: u8 = 4;
-const GLOBAL_PRIVACY_CONTROL: u8 = 8;
-const THROTTLE_BACKGROUND: u8 = 16;
-const DOWNLOAD_PDFS: u8 = 32;
-const ASK_WHEN_SLOW: u8 = 64;
-const HARDWARE_VIDEO: u8 = 128;
+const JAVASCRIPT: u16 = 1;
+const BLOCK_THIRD_PARTY_COOKIES: u16 = 2;
+const DO_NOT_TRACK: u16 = 4;
+const GLOBAL_PRIVACY_CONTROL: u16 = 8;
+const THROTTLE_BACKGROUND: u16 = 16;
+const DOWNLOAD_PDFS: u16 = 32;
+const ASK_WHEN_SLOW: u16 = 64;
+const DARK: u16 = 128;
+const HARDWARE_VIDEO: u16 = 256;
 
 impl Prefs {
-    fn bits(self) -> u8 {
+    fn bits(self) -> u16 {
         (if self.javascript { JAVASCRIPT } else { 0 })
             | (if self.block_third_party_cookies {
                 BLOCK_THIRD_PARTY_COOKIES
@@ -82,6 +87,7 @@ impl Prefs {
             })
             | (if self.download_pdfs { DOWNLOAD_PDFS } else { 0 })
             | (if self.ask_when_slow { ASK_WHEN_SLOW } else { 0 })
+            | (if self.dark { DARK } else { 0 })
             | (if self.hardware_video {
                 HARDWARE_VIDEO
             } else {
@@ -89,7 +95,7 @@ impl Prefs {
             })
     }
 
-    fn from_bits(bits: u8) -> Prefs {
+    fn from_bits(bits: u16) -> Prefs {
         Prefs {
             javascript: bits & JAVASCRIPT != 0,
             block_third_party_cookies: bits & BLOCK_THIRD_PARTY_COOKIES != 0,
@@ -98,6 +104,7 @@ impl Prefs {
             throttle_background: bits & THROTTLE_BACKGROUND != 0,
             download_pdfs: bits & DOWNLOAD_PDFS != 0,
             ask_when_slow: bits & ASK_WHEN_SLOW != 0,
+            dark: bits & DARK != 0,
             hardware_video: bits & HARDWARE_VIDEO != 0,
         }
     }
@@ -107,11 +114,11 @@ impl Prefs {
 /// written by the shell, read by any thread. One atomic byte, so a reader
 /// always sees a whole snapshot.
 #[derive(Debug)]
-pub struct EnginePrefs(AtomicU8);
+pub struct EnginePrefs(AtomicU16);
 
 impl EnginePrefs {
     pub fn new(prefs: Prefs) -> EnginePrefs {
-        EnginePrefs(AtomicU8::new(prefs.bits()))
+        EnginePrefs(AtomicU16::new(prefs.bits()))
     }
 
     /// The current preferences.
@@ -147,9 +154,19 @@ mod tests {
             throttle_background: false,
             download_pdfs: true,
             ask_when_slow: true,
+            dark: true,
             hardware_video: true,
         };
         p.set(all);
         assert_eq!(p.get(), all);
+    }
+
+    #[test]
+    fn each_has_a_bit_of_its_own() {
+        for i in 0..u16::BITS {
+            let bits = 1 << i;
+            let back = Prefs::from_bits(bits).bits();
+            assert!(back == bits || back == 0, "{bits:b} became {back:b}");
+        }
     }
 }

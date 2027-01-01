@@ -401,6 +401,7 @@ record!(Prefs {
     throttle_background,
     download_pdfs,
     ask_when_slow,
+    dark,
     hardware_video,
 });
 

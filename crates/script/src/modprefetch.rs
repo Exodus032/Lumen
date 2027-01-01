@@ -230,21 +230,33 @@ impl ModulePrefetch {
     }
 
     fn work(self: &Arc<Self>, cx: &FetchContext) {
+        let _expendable = lumen_memory::expendable();
         loop {
             let (url, nonce) = {
                 let mut state = self.state();
                 let Some((url, nonce)) = state.queue.pop_front() else {
                     state.workers -= 1;
+                    // (The loader may have taken the last one itself.)
+                    let arrived = state.arrived();
+                    drop(state);
+                    arrived.iter().for_each(|wake| wake());
                     return;
                 };
                 state.entries.insert(url.clone(), Entry::Running);
                 state.busy += 1;
                 (url, nonce)
             };
-            let result = fetch(cx, &url, &nonce);
-            if let Ok(module) = &result {
-                self.prefetch_imports(cx, &url, &module.source, &nonce);
-            }
+            // (Whatever happens, somebody waits for an answer.)
+            let result = net::guarded(|| {
+                #[cfg(test)]
+                assert!(!url.contains("fault"), "a fault of the loader");
+                let result = fetch(cx, &url, &nonce);
+                if let Ok(module) = &result {
+                    self.prefetch_imports(cx, &url, &module.source, &nonce);
+                }
+                result
+            })
+            .flatten();
             let mut state = self.state();
             state.entries.insert(url, Entry::Done(result));
             state.busy -= 1;
@@ -332,7 +344,85 @@ fn static_imports(source: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::static_imports;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    use super::*;
+
+    struct Files;
+
+    impl Fetcher for Files {
+        fn fetch(
+            &self,
+            request: &lumen_common::net::Request,
+        ) -> lumen_common::Result<lumen_common::net::Response> {
+            Ok(lumen_common::net::Response {
+                url: request.url.clone(),
+                status: 200,
+                headers: vec![("content-type".into(), "text/javascript".into())],
+                body: b"export default 1".to_vec(),
+                tainting: lumen_common::net::Tainting::Basic,
+            })
+        }
+    }
+
+    /// Whoever waits for a module whose loading ends in a panic is woken and
+    /// gets an error, and the others are still loaded: one after the other, by
+    /// more modules than there are threads.
+    #[test]
+    fn a_panic_is_an_error_of_the_module() {
+        let base = Url::parse("https://a.example/").unwrap();
+        let cx = FetchContext {
+            client: Client::top(base.clone()),
+            base,
+            fetcher: Arc::new(Files),
+            map: Arc::default(),
+        };
+        let modules = Arc::new(ModulePrefetch::default());
+        let url = |i: usize| format!("https://a.example/fault{i}.js");
+        let (tell, told) = channel();
+        let source: String = (0..2 * MAX_PARALLEL_FETCHES)
+            .map(|i| format!("import '{}';", url(i)))
+            .collect();
+        modules.prefetch_imports(&cx, "https://a.example/a.js", &source, "");
+        let wake: Wake = Arc::new(move || tell.send(()).unwrap());
+        if !modules.await_module("https://a.example/a.js", wake) {
+            told.recv_timeout(Duration::from_secs(20)).expect("woken");
+        }
+        assert!(modules.is_complete("https://a.example/a.js"));
+        for i in 0..2 * MAX_PARALLEL_FETCHES {
+            assert!(matches!(modules.take(&url(i)), Some(Err(_))), "{i}");
+        }
+        assert_eq!(modules.state().busy, 0);
+        modules.prefetch(&cx, "https://a.example/b.js", "", None);
+        let module = modules.take("https://a.example/b.js");
+        assert!(module.is_none_or(|m| m.is_ok()));
+    }
+
+    /// The loader takes the last module before a thread gets to it: who waits
+    /// for it hears that there is nothing more to wait for.
+    #[test]
+    fn a_module_taken_from_the_queue_is_not_waited_for() {
+        let modules = ModulePrefetch::default();
+        let (tell, told) = channel();
+        {
+            let mut state = modules.state();
+            state.queue("https://a.example/a.js", "");
+            state.workers = 1;
+        }
+        let wake: Wake = Arc::new(move || tell.send(()).unwrap());
+        assert!(!modules.await_module("https://a.example/a.js", wake));
+        assert!(modules.take("https://a.example/a.js").is_none());
+        let base = Url::parse("https://a.example/").unwrap();
+        let cx = FetchContext {
+            client: Client::top(base.clone()),
+            base,
+            fetcher: Arc::new(Files),
+            map: Arc::default(),
+        };
+        Arc::new(modules).work(&cx);
+        told.try_recv().expect("woken");
+    }
 
     #[test]
     fn scans_static_import_specifiers() {

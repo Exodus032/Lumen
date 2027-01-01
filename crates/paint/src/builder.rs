@@ -727,7 +727,7 @@ impl<'a> Builder<'a> {
         let child_scroll = own_shift;
         self.child_clip[i] = if is_box && clips_children {
             self.clips.push(ClipNode {
-                kind: inner_clip(&xf, f, &f.border),
+                kind: contents_clip(&xf, f),
                 parent: own,
                 key: clip_key(frag, SLOT_CHILDREN),
                 scroll: child_scroll,
@@ -1266,9 +1266,7 @@ impl<'a> Builder<'a> {
         let thumb_shown = |o: Overflow, scroll: f32, client: f32| {
             matches!(o, Overflow::Auto | Overflow::Scroll) && scroll.round() > client.round()
         };
-        if thumb_shown(f.style.overflow_y, scroll.height, client.height)
-            && pad.height >= gutter_h
-        {
+        if thumb_shown(f.style.overflow_y, scroll.height, client.height) && pad.height >= gutter_h {
             let track_len = (pad.height - gutter_h).max(0.0);
             // At least 20 px, but never longer than a shorter track
             // (SoundCloud's 15 px scrollers panicked in `clamp`).
@@ -1597,9 +1595,25 @@ impl<'a> Builder<'a> {
                 && style.border_collapse == lumen_common::style::BorderCollapse::Collapse
             {
                 // A collapsed border lies on the edge: both cells draw all
-                // of it, at the same place.
-                rect = rect.inflate(&widths);
-                widths = widths.map(|w| w * 2.0);
+                // of it, at the same place. (Each has half of it: what whole
+                // pixels made of that counts neither for its width nor for
+                // its place.)
+                let [x0, y0, x1, y1] = f.sub.map(|part| f32::from(part) / 64.0);
+                rect = Rect::new(
+                    rect.x + x0,
+                    rect.y + y0,
+                    rect.width + x1 - x0,
+                    rect.height + y1 - y0,
+                )
+                .inflate(&style.border_width);
+                let half = style.border_width;
+                let whole = |shown: f32, half: f32| if shown > 0.0 { half * 2.0 } else { 0.0 };
+                widths = EdgeSizes::new(
+                    whole(widths.top, half.top),
+                    whole(widths.right, half.right),
+                    whole(widths.bottom, half.bottom),
+                    whole(widths.left, half.left),
+                );
             }
             match &shaped {
                 Some(b) => {
@@ -2747,6 +2761,18 @@ fn push_item(node: &ClipNode) -> DisplayItem {
         translate_item(&mut pushed, node.scroll.x, node.scroll.y);
     }
     pushed
+}
+
+/// The clip of the contents of `f`.
+fn contents_clip(xf: &AxisTransform, f: &Fragment) -> ClipKind {
+    let inset = f.contents_clip();
+    if f.style.clips_one_axis() {
+        return ClipKind::Rect {
+            rect: xf.apply_rect(&f.rect.deflate(&inset)),
+            radii: CornerRadii::default(),
+        };
+    }
+    inner_clip(xf, f, &inset)
 }
 
 /// The clip to what is `inset` in the border box of `f`, along its corners.

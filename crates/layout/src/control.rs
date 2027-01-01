@@ -85,6 +85,33 @@ pub(crate) enum ControlKind {
     Bar,
 }
 
+impl ControlKind {
+    /// What the automatic minimum size of the control as a flex item is at
+    /// most, as in Chromium: a percentage counts as zero, and those that
+    /// scroll have none.
+    pub fn automatic_minimum(self, style: &ComputedStyle) -> taffy::Size<Option<f32>> {
+        match self {
+            ControlKind::TextArea | ControlKind::ListBox | ControlKind::Color => taffy::Size {
+                width: Some(0.0),
+                height: Some(0.0),
+            },
+            ControlKind::Text { .. }
+            | ControlKind::File
+            | ControlKind::Range
+            | ControlKind::Dropdown => taffy::Size {
+                width: match style.width {
+                    w @ (LengthPercentageAuto::Percent(_) | LengthPercentageAuto::Calc(_)) => {
+                        w.resolve(0.0)
+                    }
+                    _ => None,
+                },
+                height: None,
+            },
+            _ => taffy::Size::NONE,
+        }
+    }
+}
+
 /// The control kind of element `id`, or `None` if it is no control box.
 pub(crate) fn control_kind(e: &ElementData, style: &ComputedStyle) -> Option<ControlKind> {
     if e.namespace != Namespace::Html {

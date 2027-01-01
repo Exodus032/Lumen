@@ -8,7 +8,6 @@ use std::rc::Rc;
 use html5ever::interface::{ElementFlags, NodeOrText, QualName, QuirksMode, TreeSink};
 use html5ever::tendril::StrTendril;
 use html5ever::{LocalName, Namespace, ns};
-use lumen_common::Url;
 use lumen_common::dom::{self, Attribute, Document, ElementData, ElementState, NodeData, NodeId};
 
 /// A node handle handed to the tree builder.
@@ -42,10 +41,10 @@ pub(crate) struct Element {
 /// Blink (`kMaximumHTMLParserDOMTreeDepth`).
 const MAX_DEPTH: u32 = 512;
 
-/// The tree sink. Interior mutability because html5ever drives `&self`
-/// methods; the finished [`Document`] is moved out by [`TreeSink::finish`].
-pub(crate) struct DomSink {
-    doc: RefCell<Document>,
+/// The tree sink, which builds in the caller's document. Interior mutability
+/// because html5ever drives `&self` methods.
+pub(crate) struct DomSink<'d> {
+    doc: RefCell<&'d mut Document>,
     /// What the tree builder sees as the document node: [`NodeId::ROOT`]
     /// for a full parse, an unattached placeholder for a fragment parse.
     document: NodeId,
@@ -70,13 +69,13 @@ pub(crate) struct DomSink {
     declarative_roots: RefCell<HashMap<NodeId, NodeId>>,
 }
 
-impl DomSink {
+impl<'d> DomSink<'d> {
     pub(crate) fn set_encoding(&self, encoding: &'static encoding_rs::Encoding) {
         self.doc.borrow_mut().encoding = encoding;
     }
 
-    pub(crate) fn new(url: &Url, keep_comments: bool) -> DomSink {
-        let mut doc = Document::new(url.clone());
+    /// `doc`: an empty one.
+    pub(crate) fn new(doc: &'d mut Document, keep_comments: bool) -> DomSink<'d> {
         doc.scripting = keep_comments;
         DomSink {
             doc: RefCell::new(doc),
@@ -94,7 +93,7 @@ impl DomSink {
     /// Sink creating fragment nodes, unattached, inside an existing
     /// document. The tree builder's document node is a detached placeholder
     /// ([`Self::document`]) for the caller to recycle afterwards.
-    pub(crate) fn for_fragment(mut doc: Document, shadows: bool) -> DomSink {
+    pub(crate) fn for_fragment(doc: &'d mut Document, shadows: bool) -> DomSink<'d> {
         let document = doc.create_node(NodeData::Comment(String::new()));
         DomSink {
             doc: RefCell::new(doc),
@@ -198,15 +197,18 @@ fn convert_attr(attr: html5ever::Attribute) -> Attribute {
     }
 }
 
-impl TreeSink for DomSink {
+impl TreeSink for DomSink<'_> {
     type Handle = Handle;
-    type Output = Document;
-    type ElemName<'a> = &'a QualName;
+    type Output = ();
+    type ElemName<'a>
+        = &'a QualName
+    where
+        Self: 'a;
 
     /// Full parses record `parser_form` only for controls whose form is not
     /// an ancestor (misnested tables); ordinary forms create no state.
-    fn finish(self) -> Document {
-        let mut doc = self.doc.into_inner();
+    fn finish(self) {
+        let doc = self.doc.into_inner();
         if !self.fragment {
             for (control, form) in self.form_links.into_inner() {
                 if !doc.ancestors(control).any(|a| a == form) {
@@ -214,7 +216,6 @@ impl TreeSink for DomSink {
                 }
             }
         }
-        doc
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}

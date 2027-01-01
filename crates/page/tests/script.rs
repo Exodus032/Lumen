@@ -987,9 +987,7 @@ fn scripts_are_fetched_beside_the_style_sheets() {
 #[test]
 fn many_pictures_load_at_once() {
     let names: Vec<String> = (0..20).map(|i| format!("{i}.png")).collect();
-    let doc = page(|b| {
-        (names.iter()).fold(b, |b, name| b.open("img", &[("src", name)]).close())
-    });
+    let doc = page(|b| (names.iter()).fold(b, |b, name| b.open("img", &[("src", name)]).close()));
     let files = names.iter().fold(html_fetcher(), |f, name| {
         f.with(&format!("https://example.com/{name}"), "image/png", "PNG")
     });

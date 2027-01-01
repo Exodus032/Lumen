@@ -525,6 +525,8 @@ pub(crate) fn install_with<'js>(
             .name("lumen-wasm-compile".to_owned())
             .stack_size(2 << 20)
             .spawn(move || {
+                // (After a panic `compilePoll` finds the channel closed.)
+                let _expendable = lumen_memory::expendable();
                 let _ = done.send(Compiled::new(bytes.into()).map_err(|e| e.to_string()));
             });
         if started.is_err() {

@@ -562,6 +562,8 @@ impl Settings {
             throttle_background: self.throttle_background,
             download_pdfs: self.download_pdfs,
             ask_when_slow: true,
+            // (`App::apply_theme`: the setting may follow the system.)
+            dark: false,
             hardware_video: self.hardware_video,
         }
     }

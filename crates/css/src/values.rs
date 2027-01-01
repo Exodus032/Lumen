@@ -5,6 +5,7 @@
 //! computation, because `em`, `rem` and viewport units depend on the element.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use cssparser::{ParseError, Parser, Token};
@@ -1334,14 +1335,46 @@ pub(crate) fn parse_length(input: &mut Parser<'_>, opts: LenOpts) -> PResult<Len
     }
 }
 
-/// A constant math function of type `kind`.
+thread_local! {
+    /// The lengths of the element whose values are parsed again, if any.
+    static ELEMENT: Cell<Option<LenCtx>> = const { Cell::new(None) };
+    /// The functions parsed without them that need them.
+    static RELATIVE: RefCell<Vec<Calc>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What `parse` makes of a text, and the numbers, angles and times in it that
+/// only an element's lengths tell (`tan(atan2(100vw, 1px))`): with those it is
+/// parsed again, [`for_element`].
+pub(crate) fn relative_numbers<T>(parse: impl FnOnce() -> T) -> (T, Option<LenSpec>) {
+    RELATIVE.take();
+    let value = parse();
+    let found = RELATIVE.take();
+    let spec = (!found.is_empty()).then(|| LenSpec::Calc(Arc::new(Calc::Max(found))));
+    (value, spec)
+}
+
+/// `parse` for the element with the lengths `ctx`.
+pub(crate) fn for_element<T>(ctx: LenCtx, parse: impl FnOnce() -> T) -> T {
+    ELEMENT.set(Some(ctx));
+    let value = parse();
+    ELEMENT.set(None);
+    value
+}
+
+/// A math function of type `kind`.
 fn constant_fn(input: &mut Parser<'_>, name: &str, kind: Kind) -> PResult<f32> {
     if !is_math_fn(name) {
         return fail();
     }
     let (calc, k) = input.parse_nested_block(|i| parse_math_fn(name, i, AnchorFns::None))?;
-    match calc.eval(&DUMMY_CTX) {
-        CalcVal::Num(n) if k == kind => Ok(n),
+    let ctx = ELEMENT.get();
+    match calc.eval(&ctx.unwrap_or(DUMMY_CTX)) {
+        CalcVal::Num(n) if k == kind => {
+            if ctx.is_none() && !calc.is_absolute() {
+                RELATIVE.with_borrow_mut(|found| found.push(calc));
+            }
+            Ok(n)
+        }
         _ => fail(),
     }
 }
