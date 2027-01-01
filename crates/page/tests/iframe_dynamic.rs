@@ -274,7 +274,7 @@ parent.postMessage('c-ready', '*');
 fn realms_of_removed_frames_are_collected() {
     let js = "for (let i = 0; i < 12; i++) document.body.append(document.createElement('iframe'));
         setTimeout(() => {
-            document.querySelectorAll('iframe').forEach(f => f.remove());
+            document.body.textContent = '';
             console.log('removed');
         }, 5000);";
     let doc = page(|b| b.open("script", &[]).text(js).close());
