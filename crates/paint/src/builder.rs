@@ -1758,7 +1758,7 @@ impl<'a> Builder<'a> {
                 // Layout keeps `ARROW_AREA` px at the inline end of the
                 // content box free of text: the chevron is centred there.
                 let c = f.content_box();
-                let area = ARROW_AREA.min(c.width);
+                let area = (ARROW_AREA * f.style.zoom()).min(c.width);
                 let side = if c.height > 0.0 { area } else { 0.0 };
                 if side > 0.0 {
                     let start = if rtl { c.x } else { c.max_x() - area };
@@ -1776,7 +1776,7 @@ impl<'a> Builder<'a> {
             }
             Widget::Range { fraction } => {
                 let c = f.content_box();
-                let d = c.height.min(c.width).min(RANGE_THUMB);
+                let d = c.height.min(c.width).min(RANGE_THUMB * f.style.zoom());
                 if c.is_empty() || d <= 0.0 {
                     return;
                 }

@@ -1014,6 +1014,7 @@ pub(crate) fn run(
         && let Some(r) = doc.document_element()
         && let Some(s) = styles.get(r)
     {
+        let s = s.plain();
         ctx.root_font.set(s.font_size);
         let lh = ctx.line_height_of(s);
         ctx.root_line_height.set(lh);
@@ -1790,16 +1791,15 @@ impl<'a> Traversal<'a> {
                     );
                 }
                 if parent.is_none() && doc.node(id).parent() == Some(NodeId::ROOT) {
-                    if self.incremental && old.as_ref().map(|o| o.font_size) != Some(new.font_size)
-                    {
+                    let old = old.as_ref().map(|o| o.plain());
+                    let new = new.plain();
+                    if self.incremental && old.map(|o| o.font_size) != Some(new.font_size) {
                         // `rem` changed: everything may depend on it.
                         child_force = true;
                     }
                     self.ctx.root_font.set(new.font_size);
-                    let lh = self.ctx.line_height_of(&new);
-                    if self.incremental
-                        && old.as_ref().map(|o| self.ctx.line_height_of(o)) != Some(lh)
-                    {
+                    let lh = self.ctx.line_height_of(new);
+                    if self.incremental && old.map(|o| self.ctx.line_height_of(o)) != Some(lh) {
                         // `rlh` changed: descendants may depend on it.
                         child_force = true;
                     }
@@ -2212,6 +2212,11 @@ fn inherited_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
     if old == new {
         return false;
     }
+    if old.zoom() != new.zoom() {
+        return true;
+    }
+    // (Children inherit what was not zoomed.)
+    let (old, new) = (old.plain(), new.plain());
     // `new` with every non-inherited property (except the ones children
     // read) taken from `old`: unequal only when an inherited one differs.
     let mut t = new.clone();
@@ -2273,7 +2278,7 @@ fn motion_starts(
 /// The transitions that start when `id`'s style goes from `old` to `new`.
 fn transition_starts(id: Subject, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) {
     // (That a link was visited starts none.)
-    let (old, new) = (old.told(), new.told());
+    let (old, new) = (old.told().plain(), new.told().plain());
     let Some(items) = &new.transitions else {
         return;
     };
@@ -2672,7 +2677,7 @@ fn stretch_slot(prop: Prop) -> usize {
 
 /// `stretch` for the sizing property in slot `k`: the margin box fills the
 /// containing block (percentage margins and paddings count as zero).
-fn stretch_size(s: &mut ComputedStyle, k: usize) {
+fn stretch_size(s: &mut ComputedStyle, k: usize, zoom: f32) {
     let horizontal = k.is_multiple_of(2);
     let margin = |m: LengthPercentageAuto| match m {
         LengthPercentageAuto::Px(v) => v,
@@ -2682,7 +2687,7 @@ fn stretch_size(s: &mut ComputedStyle, k: usize) {
         LengthPercentage::Px(v) => v,
         _ => 0.0,
     };
-    let (m, p, b) = (&s.margin, &s.padding, &s.border_width);
+    let (m, p, b) = (&s.margin, &s.padding, s.border_width.map(|w| w / zoom));
     let mut around = if horizontal {
         margin(m.left) + margin(m.right)
     } else {
@@ -3086,10 +3091,16 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     if old == new {
         return StyleDamage::None;
     }
+    if old.zoom() != new.zoom() {
+        // (Natural sizes change, too.)
+        return StyleDamage::Relayout;
+    }
     // Copy the paint-only properties over; if what remains is equal, only
     // painting changed.
     let mut t = new.clone();
     t.unvisited.clone_from(&old.unvisited);
+    // (What it says is in the other fields as well.)
+    t.zoomed.clone_from(&old.zoomed);
     t.color = old.color;
     t.background_color = old.background_color;
     t.background_image.clone_from(&old.background_image);
@@ -3298,9 +3309,7 @@ impl<'a> Ctx<'a> {
                             && q.name.as_ref().is_none_or(named)
                     })
                 });
-                size = container
-                    .and_then(|a| self.container_sizes.get(&a))
-                    .copied();
+                size = container.and_then(|a| self.container_size(styles, a));
                 if size.is_none() {
                     return false;
                 }
@@ -3330,6 +3339,17 @@ impl<'a> Ctx<'a> {
         self.size_dep.set(true);
     }
 
+    /// The measured content box of container `id`, before zooming.
+    fn container_size(&self, styles: &StyleMap, id: NodeId) -> Option<ContainerSize> {
+        let size = *self.container_sizes.get(&id)?;
+        let zoom = styles.get(id).map_or(1.0, |s| s.zoom());
+        Some(ContainerSize {
+            width: size.width / zoom,
+            height: size.height / zoom,
+            ..size
+        })
+    }
+
     /// Reference px sizes for container query length units (`cqw`/`cqi`
     /// and `cqh`/`cqb`) of element `id`: the nearest ancestor query
     /// container eligible for each axis, from its measured content box, or
@@ -3348,16 +3368,16 @@ impl<'a> Ctx<'a> {
                 // `size` answers both axes.
                 ContainerType::Size => {
                     if w.is_none() {
-                        w = Some(self.container_sizes.get(&a).map_or(vp.width, |s| s.width));
+                        w = Some(self.container_size(styles, a).map_or(vp.width, |s| s.width));
                     }
                     if h.is_none() {
-                        h = Some(self.container_sizes.get(&a).map_or(vp.height, |s| s.height));
+                        h = Some(self.container_size(styles, a).map_or(vp.height, |s| s.height));
                     }
                 }
                 // `inline-size` answers only the inline axis.
                 ContainerType::InlineSize => {
                     if w.is_none() {
-                        w = Some(self.container_sizes.get(&a).map_or(vp.width, |s| s.width));
+                        w = Some(self.container_size(styles, a).map_or(vp.width, |s| s.width));
                     }
                 }
                 ContainerType::Normal => {}
@@ -3961,7 +3981,7 @@ impl<'a> Ctx<'a> {
         builder.build_only(&matched);
         let before = builder.before.take();
         let own_customs = customs.clone();
-        let (mut style, grid) = builder.finish();
+        let (mut style, grid, zoom) = builder.finish();
         self.position_tries(&mut style, |block| {
             let mut matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
             matched.push(Matched {
@@ -3991,7 +4011,7 @@ impl<'a> Ctx<'a> {
             let vmatched = self.matched(vbuf, hints.as_ref(), inline_block.as_ref());
             let vcustoms =
                 compute_customs(&paux.customs, &vmatched, self.reset_customs, &self.host(id));
-            let (v, _) = Builder {
+            let (v, ..) = Builder {
                 only_colors: true,
                 ..Builder::new(
                     parent.map_or(initial_style(), |p| p),
@@ -4008,6 +4028,7 @@ impl<'a> Ctx<'a> {
             .build(&vmatched);
             style = recolored(style, &v);
         }
+        let style = style.zoomed_by(zoom);
         let style = if animated {
             Arc::new(style)
         } else {
@@ -4116,8 +4137,10 @@ impl<'a> Ctx<'a> {
         if !fits {
             return None;
         }
+        let above = parent.map_or(initial_style(), |p| p.told());
         let mut b = Builder {
-            parent: parent.map_or(initial_style(), |p| p.told()),
+            parent: above.plain(),
+            zoom_above: above.zoom(),
             is_root: self.doc.node(id).parent() == Some(NodeId::ROOT),
             ctx: self,
             customs: &before.customs,
@@ -4139,7 +4162,8 @@ impl<'a> Ctx<'a> {
         self.reads.set(NameSet::ALL);
         self.size_dep.set(before.size_dep);
         self.quick.set(true);
-        Some((Arc::new(b.finish().0), before.aux.clone()))
+        let (style, _, zoom) = b.finish();
+        Some((Arc::new(style.zoomed_by(zoom)), before.aux.clone()))
     }
 
     /// Pseudo-element styles of `id` that exist per the `StyleMap`
@@ -4326,12 +4350,14 @@ impl<'a> Ctx<'a> {
                         };
                         b.build_only(&matched);
                         let used_attr = b.used_attr.get();
-                        (b.finish().0, used_attr)
+                        let (s, _, zoom) = b.finish();
+                        (s, zoom, used_attr)
                     };
-                    let (mut s, used_attr) = build(style.told(), false);
+                    let (mut s, zoom, used_attr) = build(style.told(), false);
                     if style.unvisited.is_some() {
                         s = recolored(s, &build(style, true).0);
                     }
+                    let s = s.zoomed_by(zoom);
                     let keep = match which {
                         PseudoElement::Before | PseudoElement::After => {
                             matches!(s.content, Content::Items(_)) && s.display != Display::None
@@ -4366,7 +4392,7 @@ impl<'a> Ctx<'a> {
         let motion = self.motion.borrow();
         let now = motion.now;
         let like: &ComputedStyle = match like {
-            Some(s) => s,
+            Some(s) => s.plain(),
             None => initial_style(),
         };
         let typed = |name: &str, text: &str| {
@@ -5022,7 +5048,11 @@ struct Flags {
 }
 
 struct Builder<'b, 'a> {
+    /// The parent's style before zooming ([`lumen_common::zoom`]), like the
+    /// one being built.
     parent: &'b ComputedStyle,
+    /// How much the parent is zoomed.
+    zoom_above: f32,
     is_root: bool,
     ctx: &'b Ctx<'a>,
     customs: &'b CustomMap,
@@ -5725,6 +5755,8 @@ impl<'b, 'a> Builder<'b, 'a> {
         parent_grid: Option<&'b GridNames>,
         cq: Option<(f32, f32)>,
     ) -> Self {
+        let zoom_above = parent.zoom();
+        let parent = parent.plain();
         let mut s = ComputedStyle::inherit_from(parent);
         s.border_width = Edges::all(3.0);
         s.inert |= el.has_attr("inert");
@@ -5737,6 +5769,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         Builder {
             parent,
+            zoom_above,
             is_root,
             ctx,
             customs,
@@ -5814,9 +5847,15 @@ impl<'b, 'a> Builder<'b, 'a> {
             |name| motion.running(self.subject(), name),
         )
     }
-    fn build(mut self, matched: &[Matched<'_>]) -> (ComputedStyle, Option<GridNames>) {
+    fn build(mut self, matched: &[Matched<'_>]) -> (ComputedStyle, Option<GridNames>, f32) {
         self.build_only(matched);
         self.finish()
+    }
+
+    /// The element's `zoom` times those of its ancestors.
+    fn zoom(&self) -> f32 {
+        let own = self.s.property_text("zoom").and_then(|t| t.parse().ok());
+        self.zoom_above * own.filter(|z: &f32| *z > 0.0).unwrap_or(1.0)
     }
 
     /// The element's running animations and transition items (for the
@@ -6699,11 +6738,15 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return list.join(", ").into();
             }
             "zoom" => {
-                return match text.strip_suffix('%').map(str::parse::<f64>) {
-                    Some(Ok(v)) => num(v / 100.0).into(),
-                    _ if matches!(text, "normal" | "0") => "1".into(),
-                    _ => text.into(),
+                let parsed = |percent: bool| {
+                    let mut i = cssparser::Parser::new(text);
+                    match percent {
+                        true => crate::values::parse_percentage(&mut i).ok(),
+                        false => crate::values::parse_number(&mut i).ok(),
+                    }
                 };
+                let v = parsed(false).or_else(|| parsed(true));
+                return num(f64::from(v.filter(|v| *v > 0.0).unwrap_or(1.0))).into();
             }
             // Keywords scale with the font (Blink's `StyleBuilderConverter`).
             "-webkit-text-stroke-width" => {
@@ -6908,7 +6951,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .map(|f| crate::motion::overshoot(f.easing.unwrap_or(easing)))
                 .fold(0.0, f32::max);
             let lists = lists.iter().map(Vec::as_slice).chain([&sum[..]]);
-            transform_reach(lists, excess)
+            let reach = transform_reach(lists, excess);
+            lumen_common::style::TransformReach {
+                px: reach.px * self.zoom(),
+                ..reach
+            }
         });
         effect
     }
@@ -8524,8 +8571,12 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.s.space = space;
     }
 
-    fn finish(mut self) -> (ComputedStyle, Option<GridNames>) {
+    /// The style before zooming, except that its borders and outline are as
+    /// wide as after it, and how much to zoom it
+    /// ([`ComputedStyle::zoomed_by`]).
+    fn finish(mut self) -> (ComputedStyle, Option<GridNames>, f32) {
         let parent = self.parent;
+        let zoom = self.zoom();
         let isolated = self.f.isolate_parts.iter().any(|&f| f);
         let captured = self.s.texts.is_some()
             && self
@@ -8740,19 +8791,23 @@ impl<'b, 'a> Builder<'b, 'a> {
             if matches!(style, BorderStyle::None | BorderStyle::Hidden) {
                 *w = 0.0;
             } else if *w > 0.0 {
-                *w = ((*w * dpr).floor() / dpr).max(1.0 / dpr);
+                *w = ((*w * zoom * dpr).floor() / dpr).max(1.0 / dpr);
             }
         }
         for (k, _) in self.f.stretch.iter().enumerate().filter(|(_, on)| **on) {
-            stretch_size(s, k);
+            stretch_size(s, k, zoom);
         }
 
         if self.f.outline_color_current {
             s.outline_color = s.color;
             s.set_color_origin(ColorSlot::OutlineColor, color_origin);
         }
+        let whole = |v: f32| ((v.abs() * zoom * dpr).floor() / dpr).max(1.0 / dpr);
         if s.outline_width > 0.0 {
-            s.outline_width = ((s.outline_width * dpr).floor() / dpr).max(1.0 / dpr);
+            s.outline_width = whole(s.outline_width);
+        }
+        if s.outline_offset != 0.0 {
+            s.outline_offset = whole(s.outline_offset).copysign(s.outline_offset) / zoom;
         }
 
         self.s.containment = containment(&self.s);
@@ -8777,7 +8832,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 grid = GridNames::inherit(grid, self.parent_grid, place, tracks.len(), row);
             }
         }
-        (self.s, grid)
+        (self.s, grid, zoom)
     }
 }
 

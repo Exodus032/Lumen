@@ -51,6 +51,8 @@ use crate::tree::{BoxKind, BoxNode, BoxTree, TaffyInput, replaced_size};
 pub(crate) const CARET_WIDTH: f32 = 1.0;
 /// Inline padding of list-box option rows.
 const ROW_PADDING: f32 = 2.0;
+/// The same of those in a group.
+const GROUP_PADDING: f32 = 20.0;
 /// Natural size of checkboxes and radio buttons.
 const CHECK_SIZE: f32 = 13.0;
 /// Natural size of range inputs.
@@ -550,6 +552,7 @@ pub(crate) fn build(
     let doc = cx.doc;
     let state = doc.element_state(id);
     let auto = style.appearance == Appearance::Auto;
+    let zoom = style.zoom();
     let strut = font_info(cx.text, style);
     let line = strut.line_height;
     let mut cb = ControlBox {
@@ -586,7 +589,7 @@ pub(crate) fn build(
                 (true, _) => Widget::Radio { checked },
             };
             cb.natural = if auto {
-                (CHECK_SIZE, CHECK_SIZE)
+                (CHECK_SIZE * zoom, CHECK_SIZE * zoom)
             } else {
                 (0.0, 0.0)
             };
@@ -601,7 +604,7 @@ pub(crate) fn build(
                     fraction: slider_fraction(doc, id, e),
                 };
             }
-            cb.natural = RANGE_SIZE;
+            cb.natural = (RANGE_SIZE.0 * zoom, RANGE_SIZE.1 * zoom);
             if let Some(list) = e.attr("list").and_then(|l| cx.doc.element_by_id(l))
                 && auto
             {
@@ -620,7 +623,7 @@ pub(crate) fn build(
                     .map(|v| (v - min) / (max - min))
                     .collect();
                 // (Below the track.)
-                cb.natural.1 += RANGE_TICKS;
+                cb.natural.1 += RANGE_TICKS * zoom;
             }
             cb.baseline = false;
             cb.lift = Some(0.0);
@@ -660,7 +663,7 @@ pub(crate) fn build(
                     px(w.padding.bottom),
                     px(w.padding.left),
                 ),
-                None => Edges::new(4.0, 2.0, 4.0, 2.0),
+                None => Edges::new(4.0, 2.0, 4.0, 2.0).map(|v| v * zoom),
             };
             let (border, border_color, radius) =
                 match cx.styles.pseudo(id, PseudoElement::ColorSwatch) {
@@ -673,9 +676,9 @@ pub(crate) fn build(
                         s.border_color.top,
                         // Percentages of the swatch are approximated by its
                         // 15 px default height (`50%` → round ends).
-                        s.border_radius[0].x.resolve(15.0),
+                        s.border_radius[0].x.resolve(15.0 * zoom),
                     ),
-                    None => (1.0, Color::rgb(0x77, 0x77, 0x77), 0.0),
+                    None => (zoom, Color::rgb(0x77, 0x77, 0x77), 0.0),
                 };
             cb.widget = Widget::Swatch {
                 color: Color::rgb(r, g, b),
@@ -684,7 +687,7 @@ pub(crate) fn build(
                 border_color,
                 radius,
             };
-            cb.natural = (44.0, 23.0);
+            cb.natural = (44.0 * zoom, 23.0 * zoom);
             cb.baseline = false;
             cb.lift = Some(5.0);
         }
@@ -716,19 +719,19 @@ pub(crate) fn build(
             // chosen", the file name (shortened in the middle) or "N files".
             let vs = inner_style(style, WhiteSpace::Pre);
             let (face, border, text) = button_colors(style.color_scheme);
-            let gap = LengthPercentageAuto::Px(FILE_BUTTON_GAP);
+            let gap = LengthPercentageAuto::Px(FILE_BUTTON_GAP * zoom);
             let mut bs = ComputedStyle::inherit_from(&vs);
             bs.background_color = face;
             bs.color = text;
-            bs.border_width = Edges::all(FILE_BUTTON_BORDER);
+            bs.border_width = Edges::all(FILE_BUTTON_BORDER * zoom);
             bs.border_style = Edges::all(BorderStyle::Solid);
             bs.border_color = Edges::all(border);
             bs.native_frame = auto;
             bs.padding = Edges::new(
-                LengthPercentage::Px(FILE_BUTTON_PADDING.1),
-                LengthPercentage::Px(FILE_BUTTON_PADDING.0),
-                LengthPercentage::Px(FILE_BUTTON_PADDING.1),
-                LengthPercentage::Px(FILE_BUTTON_PADDING.0),
+                LengthPercentage::Px(FILE_BUTTON_PADDING.1 * zoom),
+                LengthPercentage::Px(FILE_BUTTON_PADDING.0 * zoom),
+                LengthPercentage::Px(FILE_BUTTON_PADDING.1 * zoom),
+                LengthPercentage::Px(FILE_BUTTON_PADDING.0 * zoom),
             );
             if cb.rtl {
                 bs.margin.left = gap;
@@ -739,7 +742,7 @@ pub(crate) fn build(
                 // The UA sheet's look is drawn natively, in the colors above.
                 let disabled = doc.element_state(id).contains(ElementState::DISABLED);
                 let native = auto
-                    && own.border_width == Edges::all(FILE_BUTTON_BORDER)
+                    && own.border_width == bs.border_width
                     && own.border_style == Edges::all(BorderStyle::Outset)
                     && (disabled || own.background_color == face)
                     && own.background_image.is_none()
@@ -792,8 +795,7 @@ pub(crate) fn build(
             // Chrome's intrinsic width: 34 "0"s, or the button and the
             // empty label when wider.
             let plain_w = width_of(button)
-                + 2.0 * (FILE_BUTTON_PADDING.0 + FILE_BUTTON_BORDER)
-                + FILE_BUTTON_GAP;
+                + (2.0 * (FILE_BUTTON_PADDING.0 + FILE_BUTTON_BORDER) + FILE_BUTTON_GAP) * zoom;
             let natural = (FILE_WIDTH_CHARS * width_of("0"))
                 .max(plain_w + width_of(NO_FILE_LABEL))
                 .ceil();
@@ -853,11 +855,11 @@ pub(crate) fn build(
                 // Chrome's `PopupInternalPadding*`: 4 px at the start, the
                 // arrow at the end, 1 px above and below the label.
                 cb.widget = Widget::Dropdown;
-                cb.end_reserve = ARROW_AREA;
-                cb.start_reserve = MENU_LIST_START;
+                cb.end_reserve = ARROW_AREA * zoom;
+                cb.start_reserve = MENU_LIST_START * zoom;
                 cb.natural = (
                     widest.floor() + cb.start_reserve + cb.end_reserve,
-                    height + 2.0 * MENU_LIST_BLOCK,
+                    height + 2.0 * MENU_LIST_BLOCK * zoom,
                 );
             }
             if let Some(sel) = selected {
@@ -875,22 +877,20 @@ pub(crate) fn build(
         }
         ControlKind::ListBox => {
             cb.center = false;
-            // (An option's least height and lower padding.)
-            let line = line.max(style.font_size * 1.2) + 1.0;
             cb.baseline = false;
             cb.lift = Some(3.0);
-            let list = build_list(cx, id, style, line);
+            let list = build_list(cx, id, style);
             let widest = list
                 .rows
                 .iter()
-                .map(|r| r.indent + r.shaped.width + ROW_PADDING)
+                .map(|r| r.indent + r.shaped.width + ROW_PADDING * zoom)
                 .fold(0.0, f32::max);
             let rows = if fits {
                 list.rows.len()
             } else {
                 list_box_rows(e) as usize
             };
-            cb.natural = (widest, rows as f32 * line);
+            cb.natural = (widest, rows as f32 * list.row_height);
             cb.list = Some(Box::new(list));
         }
     }
@@ -900,7 +900,7 @@ pub(crate) fn build(
         if e.attr("type")
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("number"))
         {
-            cb.end_reserve = SPIN_BUTTON;
+            cb.end_reserve = SPIN_BUTTON * zoom;
         }
         cb.fits_text = true;
     }
@@ -982,7 +982,8 @@ fn build_date(
     let vs = Arc::new(vs);
     let font = FontDescriptor::from_style(&vs);
     let width_of = |s: &str| cx.text.shape(s, &font).width;
-    let pad = LengthPercentage::Px(datetime::FIELD_PADDING);
+    let field_pad = datetime::FIELD_PADDING * style.zoom();
+    let pad = LengthPercentage::Px(field_pad);
     let field_style = |highlight: bool| {
         let mut s = ComputedStyle::inherit_from(&vs);
         s.padding = Edges::new(pad, pad, pad, pad);
@@ -1009,7 +1010,7 @@ fn build_date(
                     .iter()
                     .map(|s| width_of(s))
                     .fold(width_of(&seg.text), f32::max);
-                natural += widest + 2.0 * datetime::FIELD_PADDING;
+                natural += widest + 2.0 * field_pad;
                 let s = if focused && i == focus && !disabled {
                     &highlighted
                 } else {
@@ -1030,7 +1031,7 @@ fn build_date(
     let (glyph, ipad, margin) = datetime::indicator_metrics(kind, style.font_size);
     let side = glyph + 2.0 * ipad;
     let mut natural_w = (natural - 0.01).ceil();
-    let mut natural_h = line + 2.0 * datetime::FIELD_PADDING;
+    let mut natural_h = line + 2.0 * field_pad;
     if let Some(p) = indicator {
         cb.end_reserve = side + margin;
         natural_w += side + margin;
@@ -1347,14 +1348,20 @@ impl ValuePusher<'_, '_, '_> {
     }
 }
 
-/// Option rows of a list box.
+/// Option rows of a list box, all as high as the highest.
 fn build_list(
     cx: &mut Ctx<'_, '_>,
     id: DomId,
     style: &Arc<ComputedStyle>,
-    row_height: f32,
 ) -> ListBox {
     let doc = cx.doc;
+    // Whatever their `line-height`; with the least height and the lower
+    // padding of an option.
+    let height = |s: &ComputedStyle| {
+        let m = cx.text.font_metrics(&FontDescriptor::from_style(s));
+        (m.ascent + m.descent + m.line_gap).max(s.font_size * 1.2) + s.zoom()
+    };
+    let mut row_height = height(style);
     // Gray while the keyboard is elsewhere.
     let (sel_bg, sel_text) = match style.color_scheme {
         ColorScheme::Light if doc.focused() != Some(id) => {
@@ -1405,7 +1412,8 @@ fn build_list(
             &FontDescriptor::from_style(&row_style),
             row_style.direction,
         );
-        let indent = ROW_PADDING + if in_group { row_style.font_size } else { 0.0 };
+        let indent = row_style.zoom() * if in_group { GROUP_PADDING } else { ROW_PADDING };
+        row_height = row_height.max(height(&row_style));
         rows.push(Row {
             dom: el,
             style: row_style,

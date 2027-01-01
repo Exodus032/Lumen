@@ -184,9 +184,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                         relative: bool|
      -> Vec<f64> {
         let scroller = usize::try_from(raw).ok().map(NodeId::from_index);
-        let to = lumen_common::geom::Point::new(x as f32, y as f32);
-        let found = sh.host.borrow_mut().snap_target(scroller, to, relative);
-        found.map_or(Vec::new(), |p| vec![f64::from(p.x), f64::from(p.y)])
+        let mut host = sh.host.borrow_mut();
+        let zoom = scroller.map_or(1.0, |n| f64::from(host.zoom(n, None)));
+        let to = lumen_common::geom::Point::new((x * zoom) as f32, (y * zoom) as f32);
+        let found = host.snap_target(scroller, to, relative);
+        found.map_or(Vec::new(), |p| {
+            vec![f64::from(p.x) / zoom, f64::from(p.y) / zoom]
+        })
     });
     // A step of the document's view transition: the error or "".
     def!("viewTransition", |sh,

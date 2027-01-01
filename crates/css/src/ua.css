@@ -12,6 +12,7 @@ dialog:not([open]) { display: none; }
 [popover]:not(:popover-open) { display: none; }
 audio:not([controls]) { display: none; }
 select option, select optgroup { display: none; }
+select:not(:-internal-wrapped) :is(option, optgroup) { line-height: normal !important; }
 /* Shadow DOM: slots only pass their assigned nodes through. */
 slot { display: contents; }
 

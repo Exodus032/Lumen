@@ -407,7 +407,8 @@ fn write_subtree(
         if style.is_none() && user.is_some() && file.is_empty() && doc.element(id).is_some() {
             unstyled.borrow_mut().push(id);
         }
-        style
+        // (The picture is zoomed as a whole.)
+        style.map(|s| s.plain())
     };
     let root_color = root.map(|r| r.color);
     let numbers = root.map(|r| r.numbers);
@@ -672,7 +673,7 @@ fn write_subtree(
                 let computed = style
                     .map(|s| {
                         let inherited = parent.and_then(style_of);
-                        presentation(el, s, inherited.map(|p| &**p), is_root)
+                        presentation(el, s, inherited, is_root)
                     })
                     .unwrap_or_default();
                 let own_style = own_style.map(|own| {
@@ -1085,7 +1086,7 @@ pub(crate) fn own_transform(
     node: NodeId,
     root_size: Option<(f32, f32)>,
 ) -> Option<Affine> {
-    let s = styles.get(node)?;
+    let s = styles.get(node)?.plain();
     if s.transform.is_none() && s.transform_matrix.is_none() {
         return None;
     }

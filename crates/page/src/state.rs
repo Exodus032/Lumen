@@ -4633,7 +4633,17 @@ impl ScriptHost for DocState {
             Some(which) => self.styles.pseudo(element, which).cloned(),
         }?;
         // (Not which links were visited.)
-        Some(style.unvisited.clone().unwrap_or(style))
+        Some(style.unvisited.as_ref().unwrap_or(&style).plain_arc())
+    }
+
+    fn zoom(&mut self, element: NodeId, pseudo: Option<PseudoElement>) -> f32 {
+        let style = match pseudo {
+            None => self.styles.get(element),
+            Some(which) => self.styles.pseudo(element, which),
+        };
+        style
+            .filter(|s| !matches!(s.display, Display::None | Display::Contents))
+            .map_or(1.0, |s| s.zoom())
     }
 
     fn view_transition(
@@ -4692,16 +4702,16 @@ impl ScriptHost for DocState {
         self.flush_layout();
         let style = self.styles.get(node);
         let found = self.layout.own_fragment(node, style, &self.geometry);
+        // (Whole px are those of the element itself.)
+        let zoom = style.map_or(1.0, |s| s.zoom());
+        let whole = |r: Rect| if zoom == 1.0 { r.snapped() } else { r };
         let is_inline = found.is_none_or(|i| {
             let f = &self.layout.fragments[i];
             f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
         });
         // An inline element is all its boxes, block-level children included.
         let boxes = if is_inline {
-            self.layout_rects(node)
-                .into_iter()
-                .map(|r| r.snapped())
-                .collect()
+            self.layout_rects(node).into_iter().map(whole).collect()
         } else {
             Vec::new()
         };
@@ -4712,7 +4722,7 @@ impl ScriptHost for DocState {
             return Some((rect, rect));
         };
         let f = &self.layout.fragments[first];
-        let mut rect = self.layout.element_rect(first).snapped();
+        let mut rect = whole(self.layout.element_rect(first));
         let mut padding = rect.deflate(&f.border);
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
@@ -5879,9 +5889,10 @@ fn unscaled_svg_size(doc: &Document, layout: &LayoutTree, svg: NodeId) -> Option
     content_size(layout.first_fragment_for(svg)?)
 }
 
-/// `f`'s content-box size, in 1/64 px steps; `None` when empty.
+/// `f`'s content-box size before zooming, in 1/64 px steps; `None` when empty.
 fn content_size(f: &lumen_common::layout::Fragment) -> Option<(f32, f32)> {
-    let snap = |v: f32| (v * 64.0).round() / 64.0;
+    let zoom = f.style.zoom();
+    let snap = |v: f32| (v / zoom * 64.0).round() / 64.0;
     let w = snap(f.rect.width - f.border.left - f.border.right - f.padding.left - f.padding.right);
     let h = snap(f.rect.height - f.border.top - f.border.bottom - f.padding.top - f.padding.bottom);
     (w > 0.0 && h > 0.0).then_some((w, h))

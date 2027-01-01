@@ -453,12 +453,21 @@ pub trait ScriptHost {
 
     /// Apply pending DOM changes to styles and return the computed style of
     /// `element` (or of its pseudo-element). `None` for nodes without a style
-    /// (detached, inside `display: none`, no such pseudo-element).
+    /// (detached, inside `display: none`, no such pseudo-element). Its
+    /// lengths are the ones before zooming ([`crate::zoom`]).
     fn computed_style(
         &mut self,
         element: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> Option<Arc<ComputedStyle>>;
+
+    /// The `zoom` of `element` (or of its pseudo-element) and its ancestors:
+    /// the methods here give places and sizes as shown, script gets them
+    /// divided by this. Of the styles there are, 1 without a box.
+    fn zoom(&mut self, element: NodeId, pseudo: Option<PseudoElement>) -> f32 {
+        let _ = (element, pseudo);
+        1.0
+    }
 
     /// Where a scroll of `scroller` (`None`: the document) to `to` ends by
     /// scroll snapping; `None` when it does not snap. `relative`: it is a

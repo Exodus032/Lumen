@@ -34,7 +34,7 @@ impl Other {
         !discrete.iter().any(|p| self.name.starts_with(p))
             && !matches!(
                 self.name,
-                "will-change" | "font-feature-settings" | "zoom" | "contain-intrinsic-size"
+                "will-change" | "font-feature-settings" | "contain-intrinsic-size"
             )
             && ["<length", "<number", "<percentage", "<color", "<integer"]
                 .iter()

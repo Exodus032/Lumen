@@ -20,8 +20,8 @@ use crate::style::{
     Visibility,
 };
 
-/// The sizes of an element's box, in CSS px and without transforms; all zero
-/// without a box and for a non-replaced inline one.
+/// The sizes of an element's box, in CSS px before zooming and without
+/// transforms; all zero without a box and for a non-replaced inline one.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BoxSizes {
     /// The content box, its origin from the padding box's.
@@ -281,9 +281,15 @@ impl BoxIndex {
         let dpr = scene.device_pixel_ratio;
         let device =
             |from: f32, length: f32| ((from + length) * dpr).round() - (from * dpr).round();
+        let zoom = f.style.zoom();
         BoxSizes {
-            content,
-            border: border.size(),
+            content: Rect::new(
+                content.x / zoom,
+                content.y / zoom,
+                content.width / zoom,
+                content.height / zoom,
+            ),
+            border: Size::new(border.width / zoom, border.height / zoom),
             device: Size::new(
                 device(border.x + f.border.left + padding.left, content.width),
                 device(border.y + f.border.top + padding.top, content.height),
@@ -341,6 +347,7 @@ impl BoxIndex {
     /// those of the document; `None` when it has none.
     fn root(&self, scene: &Scene<'_>, query: &SightQuery<'_>) -> Option<(Rect, Rect)> {
         let own = Rect::from_origin_size(Point::ZERO, scene.viewport);
+        let mut margin = query.margin;
         let rect = match query.root {
             SightRoot::Tab => {
                 if let Some(frame) = &scene.frame {
@@ -356,6 +363,9 @@ impl BoxIndex {
             SightRoot::Element(node) => {
                 let i = self.get(node)?;
                 let f = &scene.tree.fragments[i];
+                for m in margin.iter_mut().filter(|m| !m.percent) {
+                    m.value *= f.style.zoom();
+                }
                 let clips = f.style.clips_contents() && !scene.is_inline(f);
                 let rect = if clips {
                     match scene.tree.is_scroll_container(i) {
@@ -368,7 +378,7 @@ impl BoxIndex {
                 scene.painted(i, &rect)
             }
         };
-        let rect = grow(&rect, &query.margin);
+        let rect = grow(&rect, &margin);
         Some((rect, rect))
     }
 

@@ -291,7 +291,7 @@ impl DocState {
             let w = self.services.text.shape(&seg.text, &font).width;
             match seg.field {
                 Some(i) => {
-                    let w = w + 2.0 * datetime::FIELD_PADDING;
+                    let w = w + 2.0 * datetime::FIELD_PADDING * style.zoom();
                     fields.push((i, x, x + w));
                     x += w;
                 }
