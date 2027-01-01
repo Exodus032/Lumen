@@ -5610,6 +5610,10 @@ impl ScriptHost for DocState {
         self.place.session_storage()
     }
 
+    fn presses_itself(&self) -> bool {
+        self.cookie_windows.pressing
+    }
+
     fn user_activated(&self) -> bool {
         self.user_activated
     }

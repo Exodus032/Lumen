@@ -965,6 +965,7 @@ impl Nest {
             | EngineCommand::Mute(_)
             | EngineCommand::SetColorScheme(_)
             | EngineCommand::Accessibility(_)
+            | EngineCommand::CookieWindow(_)
             | EngineCommand::ScrollPosition(_)
             | EngineCommand::ReplaceEntry
             | EngineCommand::Stop

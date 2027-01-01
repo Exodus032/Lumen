@@ -1151,6 +1151,12 @@ pub trait ScriptHost {
         Default::default()
     }
 
+    /// The click under way is the browser's own doing: no gesture of the
+    /// user's.
+    fn presses_itself(&self) -> bool {
+        false
+    }
+
     /// The user clicked or typed in this document at some time.
     fn user_activated(&self) -> bool {
         false

@@ -47,6 +47,9 @@ pub(crate) struct Notes {
     /// Everything was restyled: look through the whole document.
     all: bool,
     new: Vec<NodeId>,
+    /// Lumen presses a button: no gesture of the user's, which would let the
+    /// page play sound.
+    pub(crate) pressing: bool,
 }
 
 impl DocState {
@@ -173,14 +176,14 @@ impl Engine {
         new.pause = PAUSE;
         let asked = match self.frame_parent {
             Some(_) => new.told.is_some(),
-            None => self.services.prefs.get().answer_cookie_windows && web,
+            None => web,
         };
         new.over = !asked || self.initial || answered.is_some();
         new.answered = answered;
         st.cookie_windows = Notes {
             on: !new.over,
             all: !new.over,
-            new: Vec::new(),
+            ..Notes::default()
         };
     }
 
@@ -383,7 +386,8 @@ impl Engine {
             return false;
         };
         let url = state.borrow().doc.url.clone();
-        let on = script.switched(&url, PermissionName::CookieWindows, true);
+        let usual = self.services.prefs.get().answer_cookie_windows;
+        let on = script.switched(&url, PermissionName::CookieWindows, usual);
         self.cookie_windows.allowed = on;
         on
     }
@@ -434,14 +438,14 @@ impl Engine {
         }
         match act {
             Act::Refuse(n) | Act::Settings(n) | Act::Interests(n) | Act::Save(n) | Act::Close(n) => {
-                self.synthetic_click(n, Modifiers::default());
+                self.press_itself(n);
             }
             Act::TurnOff(all) => {
                 for node in all {
                     if !state.borrow().doc.is_connected(node) {
                         break;
                     }
-                    self.synthetic_click(node, Modifiers::default());
+                    self.press_itself(node);
                 }
             }
             Act::Script(family) => {
@@ -450,6 +454,13 @@ impl Engine {
                 trace!("{}: {ran:?}", family.name);
             }
         }
+    }
+
+    fn press_itself(&mut self, node: NodeId) {
+        let Some(state) = self.state() else { return };
+        state.borrow_mut().cookie_windows.pressing = true;
+        self.synthetic_click(node, Modifiers::default());
+        state.borrow_mut().cookie_windows.pressing = false;
     }
 
     /// See what the last press did, and do the next.

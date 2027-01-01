@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumen_common::Point;
-use lumen_common::Url;
 use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, Modifiers, MouseButton};
 use lumen_common::net::{Fetcher, Request, Response, Tainting};
 use lumen_common::permissions::{PermissionName, PermissionStore, Setting};
@@ -107,13 +106,13 @@ fn a_refusal_that_loads_the_page_again_counts() {
 fn the_choices_are_opened_turned_off_and_saved() {
     let page = visit(
         "<script>
-        const open = () => { gone(document.querySelector('#w button')); bar(
+        const more = () => { gone(document.querySelector('#w button')); bar(
           `<label><input type=checkbox id=n checked disabled> Necessary</label>
            <label><input type=checkbox id=m checked onchange=\"log.push('m' + this.checked)\"> Marketing</label>
            <button role=switch id=l aria-label='Measurement' aria-checked=true onclick=\"this.setAttribute('aria-checked', 'false');log.push('l')\">x</button>
            <button onclick=\"log.push('all')\">Accept all</button>
            <button onclick=\"log.push('save');gone(this)\">Save settings</button>`, 'c'); };
-        bar('<button onclick=\"log.push(1)\">Accept all</button><button onclick=\"setTimeout(open, 500)\">Cookie settings</button>');
+        bar('<button onclick=\"log.push(1)\">Accept all</button><button onclick=\"setTimeout(more, 500)\">Cookie settings</button>');
         </script>",
     );
     assert!(page.within(LONG, rejected));
@@ -175,6 +174,10 @@ fn off_for_all_or_for_the_site() {
     let site = Page::visit_as(web(&pages), HOME, false, on(), store);
     assert!(!site.within(QUIET, rejected));
     assert_eq!(site.eval("log.length"), "0");
+    let store = PermissionStore::in_memory();
+    store.set("https://shop.test", PermissionName::CookieWindows, Setting::Allow);
+    let site = Page::visit_as(web(&pages), HOME, false, Prefs::default(), store);
+    assert!(site.within(LONG, rejected), "on for this site alone");
 }
 
 #[test]
@@ -242,5 +245,4 @@ fn what_the_page_gets_is_no_gesture() {
     );
     assert!(page.within(LONG, rejected));
     assert_eq!(page.eval("log.join()"), "true,false,false");
-    let _ = Url::parse(HOME);
 }
