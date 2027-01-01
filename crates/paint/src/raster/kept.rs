@@ -303,9 +303,10 @@ impl Planner<'_> {
             self.rest(from..i);
             from = end;
             self.still &= !moves;
-            // (A turned layer is drawn as one; what cuts anew cuts all.)
+            // (A turned or a soft layer is drawn as one; what cuts anew cuts
+            // all.)
             let whole = matches!(item, DisplayItem::PushFilter { ops, .. }
-                if matches!(ops.last(), Some(FilterOp::Map(_))));
+                if matches!(ops.last(), Some(FilterOp::Map(_))) || softness(ops, 1.0).is_some());
             if !opens(item) || !moves || whole {
                 self.steps.push(Step::Draw(i..end));
             } else {

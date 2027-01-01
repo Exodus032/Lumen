@@ -1778,16 +1778,19 @@ impl Ctx<'_> {
                     _ => continue,
                 }
             }
+            if self.moved_layer(&items[i..]) {
+                done = scope_end(items, i) + 1;
+                continue;
+            }
             if let DisplayItem::PushFilter { ops, bounds } = item
-                && let Some(&FilterOp::Map(map)) = ops.last()
+                && let Some(map) = match ops.last() {
+                    Some(&FilterOp::Map(map)) => Some(map),
+                    _ => softness(ops, self.scale).map(|_| Projective::IDENTITY),
+                }
             {
                 let end = scope_end(items, i);
                 self.mapped_layer(&items[i + 1..end], ops, bounds, map);
                 done = end + 1;
-                continue;
-            }
-            if self.moved_layer(&items[i..]) {
-                done = scope_end(items, i) + 1;
                 continue;
             }
             let clip = self.clip();
@@ -2207,8 +2210,18 @@ impl Ctx<'_> {
             (region.y1 - region.y0) as f32,
         );
         let cut = inverse.outline(&whole);
+        let soft = softness(ops, self.scale);
         let source = if cut.len() == 4 {
-            inverse.apply_bounds(&whole).intersection(bounds)
+            // (What lies beside it is blurred into it.)
+            let beside = soft.map_or(0.0, |(_, sigma)| 3.0 * sigma);
+            let shown = inverse.apply_bounds(&whole);
+            let shown = Rect::new(
+                shown.x - beside,
+                shown.y - beside,
+                shown.width + 2.0 * beside,
+                shown.height + 2.0 * beside,
+            );
+            shown.intersection(bounds)
         } else {
             Some(*bounds)
         };
@@ -2226,6 +2239,10 @@ impl Ctx<'_> {
             } else {
                 grown.clamp(0.125, 4.0)
             };
+        // Nothing small is left of a layer with a wide blur: it is made of
+        // fewer pixels.
+        let fewer = softness(ops, scale);
+        scale /= fewer.map_or(1, |(step, _)| step) as f32;
         let most = 4.0 * (self.window.x1 as f32 * self.window.y1 as f32).max(1.0e6);
         let area = source.width * source.height * scale * scale;
         if area > most {
@@ -2283,13 +2300,29 @@ impl Ctx<'_> {
         };
         inner.draw_items(items);
         drop(inner);
-        apply_filters(&mut buf, w, h, ops, scale, (x0 / scale, y0 / scale));
+        let at = (x0 / scale, y0 / scale);
+        filter(&mut buf, (w, h), ops, scale, at, fewer.is_some());
         let mode = ops.iter().find_map(|op| match op {
             FilterOp::Blend(mode) => Some(*mode),
             _ => None,
         });
         // Device px to buffer px.
         let back = device(scale, -x0, -y0).after(&inverse);
+        let [a, b, c, d, e, f, g, k, i] = back.0;
+        let straight = [b, d, g, k] == [0.0; 4] && i == 1.0 && a > 0.0 && e > 0.0;
+        if straight && soft.is_some() && mode.is_none() {
+            let placed = crate::scale::Placed {
+                x0: (-c / a) as f32,
+                y0: (-f / e) as f32,
+                sx: (1.0 / a) as f32,
+                sy: (1.0 / e) as f32,
+                nearest: false,
+                repeat: false,
+            };
+            let rows = self.uncut_rows(clip, region).intersect(region);
+            self.upright(clip, region, rows, &buf, (w, h), placed, 1.0);
+            return;
+        }
         self.draw_mapped(&buf, (w, h), &back, region, mode);
     }
 
@@ -5648,9 +5681,24 @@ pub(crate) fn apply_filters(
     scale: f32,
     at: (f32, f32),
 ) {
+    filter(buf, (w, h), ops, scale, at, false);
+}
+
+/// [`apply_filters`]; `soft`: to a layer drawn with fewer pixels for its wide
+/// blur ([`softness`]).
+fn filter(
+    buf: &mut [u8],
+    (w, h): (usize, usize),
+    ops: &[FilterOp],
+    scale: f32,
+    at: (f32, f32),
+    soft: bool,
+) {
     for op in ops {
         match *op {
             FilterOp::Svg(ref f) => crate::svg_filter::apply(buf, (w, h), f, at, scale),
+            // (The fewer pixels of a soft layer are such averages.)
+            FilterOp::Blur(sigma) if soft => Reduced::of(1, w, h, sigma * scale).apply(buf),
             FilterOp::Blur(sigma) => {
                 if sigma * scale >= 0.5 {
                     blur_rgba(buf, w, h, sigma * scale);
@@ -6052,6 +6100,21 @@ fn color_matrix(op: &FilterOp) -> [[f32; 4]; 3] {
     }
 }
 
+/// How many device pixels of a layer that the filter `ops` leaves nothing
+/// small of can be one, and how far it blurs (the standard deviation, in px).
+fn softness(ops: &[FilterOp], scale: f32) -> Option<(usize, f32)> {
+    let mut widest = 0.0f32;
+    for op in ops {
+        match op {
+            FilterOp::Blur(sigma) => widest = widest.max(*sigma),
+            FilterOp::Svg(_) | FilterOp::DropShadow { .. } => return None,
+            _ => {}
+        }
+    }
+    let step = blur_step(widest * scale);
+    (step > 1).then_some((step, widest))
+}
+
 /// How many pixels per axis [`Reduced`] averages into one: what keeps
 /// at least 4 samples per standard deviation.
 fn blur_step(sigma: f32) -> usize {
@@ -6079,14 +6142,18 @@ impl Reduced {
     /// `None`: the blur is not wide.
     fn new(w: usize, h: usize, sigma: f32) -> Option<Reduced> {
         let step = blur_step(sigma);
-        (step > 1 && w > 0 && h > 0).then(|| Reduced {
+        (step > 1 && w > 0 && h > 0).then(|| Reduced::of(step, w, h, sigma))
+    }
+
+    fn of(step: usize, w: usize, h: usize, sigma: f32) -> Reduced {
+        Reduced {
             w,
             h,
             sigma,
             step,
             width: w.div_ceil(step),
             height: h.div_ceil(step),
-        })
+        }
     }
 
     /// The averages of the blocks that the columns `xs` and rows `ys`, whole
@@ -7088,6 +7155,55 @@ mod tests {
         ];
         frame(&mut scratch, items, 1920, 1004, 1.0);
         assert_eq!(scratch.mask.capacity(), 0);
+    }
+
+    /// A layer with a wide blur is drawn with fewer pixels, which nobody can
+    /// tell, and a part of it as in the whole.
+    #[test]
+    fn soft_layers_look_as_with_all_their_pixels() {
+        let (w, h, sigma) = (240usize, 160usize, 20.0f32);
+        let dot = DisplayItem::Rect {
+            rect: Rect::new(70.0, 50.0, 90.0, 60.0),
+            color: Color::rgba(200, 80, 10, 255),
+            radii: CornerRadii::uniform(30.0),
+        };
+        let layer = |op| {
+            vec![
+                DisplayItem::PushFilter {
+                    ops: [op].into(),
+                    bounds: Rect::new(10.0, -10.0, 210.0, 180.0),
+                },
+                dot.clone(),
+                DisplayItem::PopClip,
+            ]
+        };
+        assert_eq!(softness(&[FilterOp::Blur(sigma)], 1.0).unwrap().0, 4);
+        let soft = pixels(
+            &mut Scratch::default(),
+            layer(FilterOp::Blur(sigma)),
+            w as u32,
+            h as u32,
+        );
+        // The same by hand.
+        let size = (w as u32, h as u32 + 40);
+        let whole = lumen_common::geom::Size::new(w as f32, h as f32);
+        let mut sharp = DisplayList::new(whole, Color::TRANSPARENT);
+        sharp.items.push(dot.clone());
+        let zero = (0.0, 20.0);
+        let text = lumen_text::LumenTextSystem::new();
+        let mut buf = picture(&sharp, &text, size, zero, zero, 1.0).unwrap();
+        blur_rgba(&mut buf, w, h + 40, sigma);
+        for y in 0..h {
+            for x in 0..w {
+                let p = &buf[((y + 20) * w + x) * 4..][..4];
+                let over = |k: usize| u32::from(p[k]) + 255 - u32::from(p[3]);
+                let got = soft[y * w + x];
+                for (k, shift) in [(0, 16), (1, 8), (2, 0)] {
+                    let got = got >> shift & 255;
+                    assert!(got.abs_diff(over(k)) <= 3, "{x},{y}: {got} {}", over(k));
+                }
+            }
+        }
     }
 
     /// A wide blur is computed on averages; it is still the Gaussian (as far
