@@ -94,6 +94,17 @@ impl<'a> Pattern<'a> {
         })
     }
 
+    /// Lumen patch: where the pattern's first pixel is drawn, if each of its
+    /// pixels is one drawn.
+    pub(crate) fn shift(&self) -> Option<(i32, i32)> {
+        let whole = |v: f32| (v.fract() == 0.0 && v.abs() < 1e6).then_some(v as i32);
+        let ts = self.transform;
+        if self.spread_mode != SpreadMode::Pad || !(ts.is_identity() || ts.is_translate()) {
+            return None;
+        }
+        Some((whole(ts.tx)?, whole(ts.ty)?))
+    }
+
     pub(crate) fn push_stages(&self, cs: ColorSpace, p: &mut RasterPipelineBuilder) -> bool {
         let ts = match self.transform.invert() {
             Some(v) => v,

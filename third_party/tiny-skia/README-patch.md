@@ -13,3 +13,6 @@ with far away points wrote beside the row; everything else draws as before.
 - `src/scan/path_aa.rs`: spans are cut to the row at both ends. (The left one
   was made longer by what was cut off.) A panic while a row is open no longer
   causes a second one, which ended the process.
+- `src/pipeline/blitter.rs`, `src/shaders/pattern.rs`: a pixmap drawn over
+  another one without a mask and moved by whole pixels goes there directly
+  instead of through the pipeline of floats (a few percent of its time).
