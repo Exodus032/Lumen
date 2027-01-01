@@ -129,3 +129,26 @@ fn an_element_and_a_background_share_a_picture() {
     assert!(once(image_bytes(&page)), "{}", image_bytes(&page));
     page.close();
 }
+
+/// Chromium's sizes of pictures that had loaded before script inserted them,
+/// asked for in the same task. Without a size of their own they fill the
+/// width, and are for script as large as fits into 300×150.
+#[test]
+fn a_loaded_picture_has_its_size_as_soon_as_it_is_inserted() {
+    let page = Page::open("<!doctype html><div id=box style='width:200px'></div>");
+    let sizes = page.run(
+        r#"const out = [];
+        for (const attributes of ['width="60" height="40"', 'viewBox="0 0 135 48"', 'viewBox="0 0 48 135"', 'viewBox="0 0 48 135" width="20"']) {
+          const i = new Image();
+          i.src = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" ${attributes}/>`);
+          await i.decode();
+          i.style.display = 'block';
+          document.getElementById('box').append(i);
+          const r = i.getBoundingClientRect();
+          out.push([i.naturalWidth, i.naturalHeight, Math.round(r.width), Math.round(r.height)].join('x'));
+        }
+        return out.join()"#,
+    );
+    assert_eq!(sizes, "60x40x60x40,300x107x200x71,53x150x200x563,20x56x20x56");
+    page.close();
+}

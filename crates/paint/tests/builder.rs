@@ -1387,7 +1387,21 @@ fn background_image_follows_size_position_and_repeat() {
         },
         r(0.0, 90.0, 10.0, 10.0),
     );
-    css_images(&mut tb, &[(BG, image)]);
+    // An SVG with just a `viewBox` has no size of its own: it fits.
+    const LOGO: &str = "https://example.com/logo.svg";
+    tb.block(
+        Some(html),
+        ComputedStyle {
+            background_image: Some(url(LOGO)),
+            ..bg(BLUE)
+        },
+        r(0.0, 110.0, 50.0, 20.0),
+    );
+    let logo = Arc::new(DecodedImage {
+        natural_size: false,
+        ..DecodedImage::raster(100, 20, vec![255; 8000])
+    });
+    css_images(&mut tb, &[(BG, image), (LOGO, logo)]);
     let list = tb.build();
     assert_eq!(
         ops(&list),
@@ -1397,6 +1411,8 @@ fn background_image_follows_size_position_and_repeat() {
             Op::Fill(BLUE),
             Op::Tiled(r(0.0, 60.0, 20.0, 20.0)),
             Op::Fill(BLUE),
+            Op::Fill(BLUE),
+            Op::Tiled(r(0.0, 110.0, 50.0, 10.0)),
         ]
     );
     let DisplayItem::TiledImage { tiling, .. } = &list.items[1] else {

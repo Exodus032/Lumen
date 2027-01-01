@@ -1574,6 +1574,7 @@ impl DocState {
     /// normally converges because containers are size-contained).
     pub fn flush_layout(&mut self) {
         self.settle_insertions();
+        self.adopt_loaded_images();
         if !self.layout_dirty {
             return;
         }
@@ -2948,7 +2949,7 @@ impl DocState {
                     let loaded = image.is_some();
                     let event = if loaded { "load" } else { "error" };
                     let srcs = &self.image_srcs;
-                    let size = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
+                    let size = image.as_ref().map_or((0, 0), |i| i.natural());
                     let mut detached: Vec<NodeId> = self
                         .detached_images
                         .iter_mut()
@@ -3259,6 +3260,43 @@ impl DocState {
         }
     }
 
+    /// An `<img>` that loaded before script inserted it has its picture at
+    /// once: galleries measure it in the same task.
+    fn adopt_loaded_images(&mut self) {
+        if self.detached_images.is_empty() || self.image_checks.is_empty() {
+            return;
+        }
+        let ready = |&img: &NodeId| {
+            self.detached_images
+                .get(&img)
+                .is_some_and(|d| d.image.is_some())
+                && self.doc.is_connected(img)
+                && self.styles.get(img).is_some_and(|s| s.is_displayed())
+        };
+        let ready: Vec<NodeId> = self.image_checks.iter().copied().filter(ready).collect();
+        for img in ready {
+            let style = self.services.style.as_ref();
+            let source = images::picture_source(&self.doc, img, &self.media, style);
+            self.doc.set_size_source(img, source);
+            let Some((source, density)) =
+                images::element_source(&self.doc, img, &self.media, style)
+            else {
+                continue;
+            };
+            let held = self.detached_images.get(&img);
+            if held.is_none_or(|d| d.source.as_ref() != Some(&source)) {
+                continue;
+            }
+            if let Some(image) = self.detached_images.remove(&img).and_then(|d| d.image) {
+                self.image_srcs.insert(img, source);
+                self.images.insert(img, image);
+                self.doc.set_image_density(img, density);
+                self.doc.set_image_failed(img, false);
+                self.invalidate_box(img);
+            }
+        }
+    }
+
     /// The connected element `img` selects no source: an `<img>` that names
     /// one (`src=""`) fails, once. `earlier`: its load before it was shown
     /// or connected.
@@ -3365,7 +3403,7 @@ impl DocState {
                     DetachedImage {
                         source: Some(source),
                         loaded: Some(true),
-                        size: (image.width, image.height),
+                        size: image.natural(),
                         image: Some(image),
                     },
                 );
@@ -4609,7 +4647,7 @@ impl ScriptHost for DocState {
             (px(w), px(h), ImageState::Loaded)
         };
         if let Some(image) = self.images.get(&element) {
-            return natural((image.width, image.height));
+            return natural(image.natural());
         }
         if let Some(d) = self.detached_images.get(&element) {
             return match (&d.source, d.loaded) {

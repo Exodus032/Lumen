@@ -3309,10 +3309,16 @@ fn layer_tiling(
         return None;
     }
     let (aw, ah) = (positioning.width, positioning.height);
-    let (w, h) = match geometry.size {
+    // What has only a ratio is as large as fits (PayPal's logo).
+    let auto = LayerSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto);
+    let size = match geometry.size {
+        size if size == auto && !image.natural_size => LayerSize::Contain,
+        size => size,
+    };
+    let (w, h) = match size {
         LayerSize::Cover | LayerSize::Contain => {
             let (sx, sy) = (aw / iw, ah / ih);
-            let s = if geometry.size == LayerSize::Cover {
+            let s = if size == LayerSize::Cover {
                 sx.max(sy)
             } else {
                 sx.min(sy)

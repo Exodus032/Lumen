@@ -1144,6 +1144,48 @@ fn layer_order_for_normal_and_important() {
     assert_eq!(p.z_index, Some(1), "earlier layer wins important");
 }
 
+/// `revert-layer` takes back what its own layer says, nothing else (Chromium's
+/// results; linkedin.com shows boxes again with it that it hid in the same
+/// layer).
+#[test]
+fn revert_layer_rolls_back_one_layer() {
+    let cases = [
+        ("x n", "", "none", 0.3),
+        ("x n r", "", "grid", 0.1),
+        ("x r", "", "grid", 0.1),
+        ("n r", "", "block", 1.0),
+        ("x n r u", "", "grid", 0.5),
+        ("x n r u v", "", "grid", 0.1),
+        ("x n r", "display:flex;opacity:revert-layer", "flex", 0.1),
+        ("x n", "display:revert-layer", "none", 0.3),
+        ("x i", "", "grid", 0.1),
+    ];
+    let doc = page(|b| {
+        cases.iter().enumerate().fold(b, |b, (i, (class, inline, ..))| {
+            let id = format!("e{i}");
+            b.open("div", &[("id", &id), ("class", class), ("style", inline)])
+                .close()
+        })
+    });
+    let s = style(
+        doc,
+        &["@layer a, c;
+            @layer a {.x{display:grid;opacity:.1}}
+            @layer c {.n{display:none;opacity:.3} .r{display:revert-layer;opacity:revert-layer}
+              .i{display:none!important;opacity:.3;display:revert-layer!important;opacity:revert-layer!important}}
+            .u{opacity:.5} .v{opacity:revert-layer}"],
+    );
+    for (i, (class, inline, display, opacity)) in cases.into_iter().enumerate() {
+        let e = s.get(&format!("e{i}"));
+        let shown = format!("{:?}", e.display).to_lowercase();
+        assert_eq!(
+            (shown.as_str(), e.opacity),
+            (display, opacity),
+            "{class:?} {inline:?}"
+        );
+    }
+}
+
 /// `getComputedStyle(el).getPropertyValue('--x')`: inherited and own
 /// custom properties, unset ones are `None`.
 #[test]

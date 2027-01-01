@@ -747,6 +747,9 @@ pub(crate) enum Wide {
     Initial,
     Unset,
     Revert,
+    /// Like [`Wide::Revert`], but to the cascade without the layer it is in;
+    /// [`crate::cascade`] replaces it by what wins there.
+    RevertLayer,
 }
 
 pub(crate) fn parse_wide(input: &mut Parser<'_>) -> PResult<Wide> {
@@ -754,7 +757,8 @@ pub(crate) fn parse_wide(input: &mut Parser<'_>) -> PResult<Wide> {
         "inherit" => Wide::Inherit,
         "initial" => Wide::Initial,
         "unset" => Wide::Unset,
-        "revert" | "revert-layer" => Wide::Revert,
+        "revert" => Wide::Revert,
+        "revert-layer" => Wide::RevertLayer,
         _ => return fail(),
     };
     input.expect_exhausted()?;
