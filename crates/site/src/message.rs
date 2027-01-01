@@ -260,6 +260,9 @@ choice!(Word {
     14 => Answer { frame, id, objects },
     15 => Port { link, news },
 });
+/// A PDF file, and where frames of other processes are missing in it.
+pub type Paged = (Vec<u8>, Vec<Hole>);
+
 choice!(PortNews { 0 => Message(a), 1 => Closed });
 record!(Hole {
     frame,

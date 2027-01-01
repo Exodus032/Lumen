@@ -37,7 +37,7 @@ use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
 use crate::keep::{Got, Keeper, Want};
 use crate::live::{Hold, Shelf};
-use crate::message::{FromSite, Opened, Printed, Settings, ToSite};
+use crate::message::{FromSite, Opened, Paged, Printed, Settings, ToSite};
 use crate::paint::{Easel, Inlay, InlayParams, Look, Memory, News, Pixels, Studio, View};
 use crate::pulse::{Need, Pulse};
 use crate::sites::{Document, Moving, Route, Sites, without_fragment};
@@ -121,7 +121,7 @@ pub struct Process {
     /// Files its pages were given, by the number in their name.
     lent: Mutex<Vec<PathBuf>>,
     /// PDF files on their way.
-    files: Mutex<HashMap<u64, Sender<(Vec<u8>, Vec<Hole>)>>>,
+    files: Mutex<HashMap<u64, Sender<Paged>>>,
     /// Who waits for the answers of its service workers.
     serving: Mutex<HashMap<u64, Sender<Served>>>,
     /// When the user last used a notification of its site: a worker may open

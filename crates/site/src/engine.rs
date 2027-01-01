@@ -7,7 +7,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen_common::disk::{self, Stores};
-use lumen_common::display::{GapSheet, Hole, Rasterizer};
+use lumen_common::display::{GapSheet, Rasterizer};
 use lumen_common::msg::*;
 use lumen_common::net::{Destination, Fetcher, Request};
 use lumen_common::prefs::Prefs;
@@ -24,7 +24,7 @@ use crate::film::Reels;
 use crate::frames::NUMBERS;
 use crate::keep::{self, Remote};
 use crate::live::{Hold, Taps};
-use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
+use crate::message::{FromSite, Opened, Paged, Printed, Settings, ToSite, crosses};
 use crate::paint::Painter;
 use crate::tidy::{self, Clean, Tidy};
 use crate::wire::{Origins, decode, encode};
@@ -63,7 +63,7 @@ pub struct Crew {
     /// Gives memory back to Windows ([`crate::tidy`]).
     pub clean: Clean,
     /// Write a job as a PDF file, with its notes in the margins.
-    pub pdf: Box<dyn Fn(PrintJob) -> (Vec<u8>, Vec<Hole>)>,
+    pub pdf: Box<dyn Fn(PrintJob) -> Paged>,
 }
 
 /// Takes what service workers want from the browser.
