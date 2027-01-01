@@ -10,8 +10,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use crate::geom::{Point, Rect};
 use crate::image::ImageRef;
@@ -63,17 +63,24 @@ pub struct Ground {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cover {
     All,
-    /// In those of 8 × 8 parts of this box (rows of bits).
-    Parts(Rect, u64),
+    /// In these parts of this box.
+    Parts(Rect, Arc<Parts>),
     /// Where the picture drawn over this box is not clear.
     Picture(Rect, ImageRef),
 }
 
-/// The part of `rect` with `p` in it, as [`Cover::Parts`] and [`Look::parts`]
-/// number them.
-pub fn part_at(rect: &Rect, p: Point) -> u32 {
-    let at = |v: f32, size: f32| (v / size.max(1.0) * 8.0).clamp(0.0, 7.0) as u32;
-    at(p.y - rect.y, rect.height) * 8 + at(p.x - rect.x, rect.width)
+/// Parts of a box in each direction.
+pub const PARTS: usize = 32;
+
+/// Which parts of a box are covered: a row of them per number.
+pub type Parts = [u32; PARTS];
+
+/// Whether the part of `rect` with `p` in it is covered.
+pub fn covered(rect: &Rect, parts: &Parts, p: Point) -> bool {
+    let most = PARTS as f32;
+    let at = |v: f32, size: f32| (v / size.max(1.0) * most).clamp(0.0, most - 1.0) as usize;
+    let (row, column) = (at(p.y - rect.y, rect.height), at(p.x - rect.x, rect.width));
+    parts[row] >> column & 1 == 1
 }
 
 // --- colors -----------------------------------------------------------------
@@ -477,6 +484,7 @@ pub enum Pixels {
 pub struct Look {
     pub clear: f32,
     pub dark: f32,
+    pub black: f32,
     pub light: f32,
     /// Light grey, hardly seen on white.
     pub pale: f32,
@@ -485,8 +493,8 @@ pub struct Look {
     pub colors: usize,
     /// Its edge is white: a white ground belongs to it.
     pub plate: bool,
-    /// Those of 8 × 8 parts that are not clear (rows of bits).
-    pub parts: u64,
+    /// Where it is not clear.
+    pub parts: Parts,
 }
 
 fn plain([r, g, b, a]: [u8; 4]) -> [u8; 3] {
@@ -501,22 +509,20 @@ pub fn look(pixels: &[u8], width: usize) -> Look {
     let (sx, sy) = (width.div_ceil(96).max(1), height.div_ceil(96).max(1));
     let (mut all, mut clear, mut drawn) = (0u32, 0u32, 0u32);
     let (mut dark, mut light, mut pale, mut vivid) = (0u32, 0u32, 0u32, 0u32);
-    let (mut edge, mut white) = (0u32, 0u32);
+    let (mut edge, mut white, mut black) = (0u32, 0u32, 0u32);
     let mut seen = [0u64; 64];
-    let mut parts = [[0u16; 2]; 64];
+    let mut parts = [0u32; PARTS];
     for y in (0..height).step_by(sy) {
         for x in (0..width).step_by(sx) {
             let p = pixels[y * width + x];
-            let part = &mut parts[y * 8 / height * 8 + x * 8 / width];
             all += 1;
-            part[0] += 1;
             let at_edge = x == 0 || y == 0 || x + sx >= width || y + sy >= height;
             edge += u32::from(at_edge);
             if p[3] < 24 {
                 clear += 1;
                 continue;
             }
-            part[1] += u16::from(p[3] >= 128);
+            parts[y * PARTS / height] |= u32::from(p[3] >= 128) << (x * PARTS / width);
             drawn += 1;
             let c = plain(p);
             let y = luminance_of(linear(c));
@@ -524,6 +530,7 @@ pub fn look(pixels: &[u8], width: usize) -> Look {
             white += u32::from(at_edge && p[3] > 250 && y > 0.9);
             // (Grey words beside a colored mark are as dark as the mark.)
             dark += u32::from(y < if spread < 24 { 0.19 } else { 0.14 });
+            black += u32::from(y < 0.06);
             light += u32::from(y > 0.6);
             pale += u32::from(y > 0.6 && y < 0.97 && spread < 24);
             vivid += u32::from(y >= 0.05 && spread > 64);
@@ -532,18 +539,16 @@ pub fn look(pixels: &[u8], width: usize) -> Look {
         }
     }
     let of = |n: u32| n as f32 / drawn.max(1) as f32;
-    let covered = |(i, [all, drawn]): (usize, &[u16; 2])| {
-        u64::from(u32::from(*drawn) * 2 > u32::from(*all)) << i
-    };
     Look {
         clear: clear as f32 / all.max(1) as f32,
         dark: of(dark),
+        black: of(black),
         light: of(light),
         pale: of(pale),
         vivid: of(vivid),
         colors: seen.iter().map(|b| b.count_ones() as usize).sum(),
         plate: white * 10 >= edge * 9 && edge > 0,
-        parts: parts.iter().enumerate().map(covered).sum(),
+        parts,
     }
 }
 
@@ -556,9 +561,11 @@ impl Look {
             return Pixels::Leave;
         }
         // Without clear parts it is a picture with a ground of its own;
-        // drawn on white, it was made for white pages.
+        // black on white, it was made for white pages. (Without black it may
+        // be a flag.)
         if self.clear < 0.05 {
-            return match self.plate && self.colors <= 64 && !large {
+            let logo = self.plate && self.colors <= 64 && self.black >= 0.02;
+            return match logo && !large {
                 true => Pixels::Turn,
                 false => Pixels::Leave,
             };
@@ -761,6 +768,7 @@ mod tests {
         };
         assert_eq!(on([255; 4], black), Pixels::Turn);
         assert_eq!(on([0x10, 0x10, 0x10, 255], [255; 4]), Pixels::Leave);
+        assert_eq!(on([255; 4], [0xBC, 0, 0x2D, 255]), Pixels::Leave, "a flag");
         let tile = |x: u32, y: u32| match (x.min(y), disc(x, y)) {
             (0..4, _) => clear,
             (_, true) => [255; 4],

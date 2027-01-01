@@ -224,22 +224,24 @@ fn pictures() {
          <div style='left:500px;top:300px;width:100px;height:50px;background:#111'>\
          <svg width=40 height=40 fill='#fff'><rect width=40 height=40 /></svg></div>\
          <img id=black style='left:0;top:400px;filter:brightness(0)'>\
+         <img id=orange style='left:100px;top:400px;\
+         filter:invert(57%) sepia(33%) saturate(6194%) hue-rotate(333deg) brightness(100%) contrast(90%)'>\
          <script>{PNG}\
-         icon.src=png(c=>{{c.fillRect(16,16,32,32)}});\
+         icon.src=orange.src=png(c=>{{c.fillRect(16,16,32,32)}});\
          black.src=png(c=>{{c.fillStyle='#36c';c.fillRect(16,16,32,32)}});\
          photo.src=png(c=>{{c.fillStyle='#345';c.fillRect(0,0,64,64)}});\
          hero.style.backgroundImage=`url(${{png(c=>{{c.fillStyle='#eda';c.fillRect(0,0,300,200)}},300,200)}})`;\
          const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,100,100);x.fillStyle='#000';x.fillRect(20,20,20,20);\
          </script>"
     ));
-    let loaded = "[icon, photo, black].filter(i => i.complete && i.naturalWidth).length";
+    let loaded = "[icon, photo, black, orange].filter(i => i.complete && i.naturalWidth).length";
     for _ in 0..100 {
-        if page.eval(loaded) == "3" {
+        if page.eval(loaded) == "4" {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!(page.eval(loaded), "3");
+    assert_eq!(page.eval(loaded), "4");
     set_dark(&page, true);
     let seen = Shot::of(&next_list(&page));
     assert!(
@@ -264,6 +266,11 @@ fn pictures() {
     let (button, icon) = (seen.at(590, 340), seen.at(520, 320));
     assert!(contrast(button, icon) > 10.0, "{button:?} {icon:?}");
     assert!(luminance(seen.at(32, 432)) > 0.9, "made black by a filter");
+    let [r, g, b] = seen.at(132, 432);
+    assert!(
+        r > 200 && g < 160 && b < 120,
+        "colored by a filter: {r} {g} {b}"
+    );
     page.close();
 }
 

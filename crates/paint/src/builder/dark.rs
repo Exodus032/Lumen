@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use lumen_common::dark::{
-    Cover, DARK, Ground, Grounds, LIGHT, LOW, Look, Mode, NARROW, Pixels, VIVID, Way,
-    among_ancestors, apply, change, chroma, ink, line, look, luminance, part_at, rgb, surface,
+    Cover, DARK, Ground, Grounds, LIGHT, LOW, Look, Mode, NARROW, PARTS, Parts, Pixels, VIVID, Way,
+    among_ancestors, apply, change, chroma, covered, ink, line, look, luminance, rgb, surface,
 };
 use lumen_common::display::{DisplayItem, ImageTiling};
 use lumen_common::geom::{Point, Rect};
@@ -42,8 +42,7 @@ pub(super) struct Place {
     pub shown: Rect,
     /// Clipped to glyphs or to the shape of an icon: its color is ink.
     pub stencil: bool,
-    /// In a layer whose filter turns it ([`turning_filter`]) or which blends
-    /// with what is below.
+    /// In a layer that has a say in its colors ([`keeps`]).
     pub filtered: bool,
 }
 
@@ -500,40 +499,41 @@ fn picture(image: &mut ImageRef, rect: &Rect, under: Mode) -> Option<Cover> {
     if image.pixels.len() < w * h * 4 || w * h == 0 {
         return None;
     }
-    let solid = |i: usize| {
-        let (x, y) = ((i % 8 * 2 + 1) * w / 16, (i / 8 * 2 + 1) * h / 16);
-        image.pixels[(y * w + x) * 4 + 3] > 128
+    let at = |i: usize, size: usize| (i * 2 + 1) * size / (PARTS * 2);
+    let row = |y: usize| {
+        let solid = |x: usize| image.pixels[(at(y, h) * w + at(x, w)) * 4 + 3] > 128;
+        (0..PARTS).fold(0, |row, x| row | u32::from(solid(x)) << x)
     };
-    let parts = (0..64).fold(0, |m, i| m | u64::from(solid(i)) << i);
-    (parts != 0).then_some(Cover::Parts(*rect, parts))
+    let parts: Parts = std::array::from_fn(row);
+    (parts != [0; PARTS]).then(|| Cover::Parts(*rect, Arc::new(parts)))
+}
+
+/// What `image` consists of; `None` when it cannot be drawn.
+fn seen(image: &ImageRef) -> Option<Look> {
+    known(image, |k| {
+        *k.look.get_or_insert_with(|| match &image.vector {
+            Some(vector) => glance(&**vector),
+            None => image.stored.as_ref().and_then(|stored| {
+                let side = PARTS as f32;
+                let mip = stored.pixels(stored.level_for(side, side))?;
+                Some(look(&mip.pixels, mip.width as usize))
+            }),
+        })
+    })
 }
 
 /// Whether there is something at `p`. Pictures that may have clear parts are
 /// asked only when something lies on them: they may have to be decoded.
 fn covers(cover: &Cover, p: Point) -> bool {
-    let (rect, parts) = match cover {
-        Cover::All => return true,
-        Cover::Parts(rect, parts) => (rect, *parts),
-        Cover::Picture(rect, image) => {
-            let seen = known(image, |k| {
-                *k.look.get_or_insert_with(|| match &image.vector {
-                    Some(vector) => glance(&**vector),
-                    None => image.stored.as_ref().and_then(|stored| {
-                        let side = GLANCE as f32;
-                        let mip = stored.pixels(stored.level_for(side, side))?;
-                        Some(look(&mip.pixels, mip.width as usize))
-                    }),
-                })
-            });
+    match cover {
+        Cover::All => true,
+        Cover::Parts(rect, parts) => covered(rect, parts, p),
+        Cover::Picture(rect, image) => seen(image).is_some_and(|look| {
             // (One on white is turned with its ground.)
-            let turned = |l: &Look| l.clear < 0.05 && l.pixels(false) == Pixels::Turn;
-            match seen.filter(|l| !turned(l)) {
-                Some(look) => (rect, look.parts),
-                None => return false,
-            }
-        }
-    };
-    parts >> part_at(rect, p) & 1 == 1
+            let turned = look.clear < 0.05 && look.pixels(false) == Pixels::Turn;
+            !turned && covered(rect, &look.parts, p)
+        }),
+    }
 }
 
 /// Whether a photograph is among the backgrounds of a box.
@@ -550,33 +550,62 @@ pub(super) fn has_photo(tree: &LayoutTree, style: &ComputedStyle) -> bool {
 /// `invert(1) hue-rotate(180deg)`, added to a filter whose result is dark.
 const TURN: [FilterOp; 2] = [FilterOp::Invert(1.0), FilterOp::HueRotate(180.0)];
 
-/// A filter that made an icon black for a light page, now making it white
-/// for a dark one.
+/// Whether `ops` gives what it is applied to other colors: then the page
+/// wants the result of the filter, not the colors it is made from.
+fn recolors(ops: &[FilterOp]) -> bool {
+    ops.iter().any(|op| match op {
+        FilterOp::Invert(v) | FilterOp::Sepia(v) => *v >= 0.3,
+        FilterOp::Brightness(v) => *v <= 0.3,
+        _ => false,
+    })
+}
+
+/// The luminance of what `ops` makes of a grey.
+fn after(ops: &[FilterOp], grey: f32) -> f32 {
+    let c = ops.iter().fold([grey; 3], |c, op| match op {
+        FilterOp::Grayscale(_)
+        | FilterOp::Sepia(_)
+        | FilterOp::Saturate(_)
+        | FilterOp::HueRotate(_)
+        | FilterOp::Invert(_)
+        | FilterOp::Brightness(_)
+        | FilterOp::Contrast(_) => crate::raster::color_matrix(op)
+            .map(|[r, g, b, k]| (r * c[0] + g * c[1] + b * c[2] + k).clamp(0.0, 1.0)),
+        _ => c,
+    });
+    let [r, g, b] = c.map(|v| (v * 255.0) as u8);
+    luminance(Color::rgb(r, g, b))
+}
+
+/// The filter of an icon that is dark after it, made for a light page: now
+/// the icon is light.
 pub(super) fn turning_filter(
     tree: &LayoutTree,
     i: u32,
     mode: Mode,
     ops: &[FilterOp],
 ) -> Option<Arc<[FilterOp]>> {
-    let blackens = ops.iter().any(|op| match op {
-        FilterOp::Invert(v) => *v >= 0.5,
-        FilterOp::Brightness(v) => *v <= 0.3,
-        _ => false,
-    });
-    let small = {
-        let r = &tree.fragments[i as usize].rect;
-        r.width <= 400.0 && r.height <= 200.0
+    let rect = &tree.fragments[i as usize].rect;
+    if !recolors(ops) || rect.width > 400.0 || rect.height > 200.0 {
+        return None;
+    }
+    let end = super::subtree_end(tree, i) as usize;
+    let picture = |f: &Fragment| match &f.kind {
+        FragmentKind::Image(image) => seen(image),
+        _ => None,
     };
-    (blackens && small && among_ancestors(tree, FragmentId(i), mode) == Mode::Light)
+    let inside = tree.fragments[i as usize..end].iter().take(8);
+    let white = (inside.filter_map(picture).next()).is_some_and(|look| look.light > look.dark);
+    (after(ops, if white { 1.0 } else { 0.0 }) < 0.19
+        && among_ancestors(tree, FragmentId(i), mode) == Mode::Light)
         .then(|| ops.iter().cloned().chain(TURN).collect())
 }
 
 /// Whether the things in a layer with these `ops` keep their colors: the
-/// layer turns them itself ([`turning_filter`]), or they blend and were made
-/// for the colors below them (a white sheet multiplied with pictures does
-/// nothing).
+/// layer gives them others, or they blend and were made for the colors below
+/// them (a white sheet multiplied with pictures does nothing).
 pub(super) fn keeps(ops: &[FilterOp]) -> bool {
-    ops.windows(2).any(|w| *w == TURN) || ops.iter().any(|op| matches!(op, FilterOp::Blend(_)))
+    recolors(ops) || ops.iter().any(|op| matches!(op, FilterOp::Blend(_)))
 }
 
 /// Whether the element `i` does not blend with a page that was turned under

@@ -6021,7 +6021,7 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
 
 /// RGB rows `[r, g, b, offset]` of a color-transform filter function
 /// (Filter Effects §13, on unpremultiplied colors).
-fn color_matrix(op: &FilterOp) -> [[f32; 4]; 3] {
+pub(crate) fn color_matrix(op: &FilterOp) -> [[f32; 4]; 3] {
     match *op {
         FilterOp::Grayscale(a) => {
             let a = 1.0 - a;
