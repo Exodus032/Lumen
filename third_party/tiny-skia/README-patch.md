@@ -16,3 +16,5 @@ with far away points wrote beside the row; everything else draws as before.
 - `src/pipeline/blitter.rs`, `src/shaders/pattern.rs`: a pixmap drawn over
   another one without a mask and moved by whole pixels goes there directly
   instead of through the pipeline of floats (a few percent of its time).
+- `src/pipeline/lowp.rs`: gradients with up to eight stops choose the stops of
+  sixteen pixels at a time instead of one by one; the colors are the same.

@@ -604,6 +604,13 @@ fn gradient(p: &mut Pipeline) {
 
     // N.B. The loop starts at 1 because idx 0 is the color to use before the first stop.
     let t = join(&p.r, &p.g);
+    // Lumen patch: of few stops all are looked at for sixteen pixels at a time.
+    if ctx.len <= 8 {
+        let (r, g, b, a) = gradient_select(ctx, t);
+        round_f32_to_u16(r, g, b, a, &mut p.r, &mut p.g, &mut p.b, &mut p.a);
+        p.next_stage();
+        return;
+    }
     let mut idx = u16x16::splat(0);
     for i in 1..ctx.len {
         let tt = ctx.t_values[i].get();
@@ -629,6 +636,26 @@ fn gradient(p: &mut Pipeline) {
     gradient_lookup(ctx, &idx, t, &mut p.r, &mut p.g, &mut p.b, &mut p.a);
 
     p.next_stage();
+}
+
+/// The colors at `t`, as `gradient_lookup` has them.
+#[inline(always)]
+fn gradient_select(ctx: &super::GradientCtx, t: f32x16) -> (f32x16, f32x16, f32x16, f32x16) {
+    let of = |i: usize| {
+        let (f, b) = (&ctx.factors[i], &ctx.biases[i]);
+        [f.r, f.g, f.b, f.a, b.r, b.g, b.b, b.a]
+    };
+    let mut line = of(0).map(f32x16::splat);
+    for i in 1..ctx.len {
+        let tt = f32x8::splat(ctx.t_values[i].get());
+        let from = f32x16(t.0.cmp_ge(tt), t.1.cmp_ge(tt));
+        let next = of(i);
+        for k in 0..8 {
+            line[k] = from.blend(f32x16::splat(next[k]), line[k]);
+        }
+    }
+    let [fr, fg, fb, fa, br, bg, bb, ba] = line;
+    (mad(t, fr, br), mad(t, fg, bg), mad(t, fb, bb), mad(t, fa, ba))
 }
 
 fn evenly_spaced_2_stop_gradient(p: &mut Pipeline) {

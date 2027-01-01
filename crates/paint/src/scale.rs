@@ -52,31 +52,28 @@ const BITS: u32 = 6;
 /// Weights are parts of 2¹⁵, at most one less.
 const ONE: f32 = 32768.0;
 
-/// Each pixel of `to` becomes that of `new` as far as `cover` says.
-pub(crate) fn fade_to(to: &mut [u8], new: &[u8], cover: &[u8]) {
-    wide(fade_row, (to, new, cover));
-}
-
-#[inline(always)]
-fn fade_row((to, new, cover): (&mut [u8], &[u8], &[u8])) {
-    // Most masks are set or empty but for a few corners.
-    const RUN: usize = 32;
-    let runs = to.chunks_mut(RUN * 4).zip(new.chunks(RUN * 4));
-    for ((to, new), cover) in runs.zip(cover.chunks(RUN)) {
-        if cover.iter().fold(255, |all, &c| all & c) == 255 {
-            to.copy_from_slice(new);
-            continue;
-        }
-        if cover.iter().fold(0, |any, &c| any | c) == 0 {
-            continue;
-        }
-        let to = to.as_chunks_mut::<4>().0.iter_mut();
-        for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
-            let (c, rest) = (u16::from(c), 255 - u16::from(c));
-            *to = std::array::from_fn(|k| {
-                let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
-                ((v + (v >> 8)) >> 8) as u8
-            });
+wide! {
+    /// Each pixel of `to` becomes that of `new` as far as `cover` says.
+    pub(crate) fn fade_to = fade_to_plain(to: &mut [u8], new: &[u8], cover: &[u8]) {
+        // Most masks are set or empty but for a few corners.
+        const RUN: usize = 32;
+        let runs = to.chunks_mut(RUN * 4).zip(new.chunks(RUN * 4));
+        for ((to, new), cover) in runs.zip(cover.chunks(RUN)) {
+            if cover.iter().fold(255, |all, &c| all & c) == 255 {
+                to.copy_from_slice(new);
+                continue;
+            }
+            if cover.iter().fold(0, |any, &c| any | c) == 0 {
+                continue;
+            }
+            let to = to.as_chunks_mut::<4>().0.iter_mut();
+            for ((to, new), &c) in to.zip(new.as_chunks::<4>().0).zip(cover) {
+                let (c, rest) = (u16::from(c), 255 - u16::from(c));
+                *to = std::array::from_fn(|k| {
+                    let v = u16::from(new[k]) * c + u16::from(to[k]) * rest + 128;
+                    ((v + (v >> 8)) >> 8) as u8
+                });
+            }
         }
     }
 }
@@ -102,16 +99,17 @@ fn sample(at: usize, (origin, scale): (f32, f32), len: usize, how: Placed) -> (u
 /// The two source columns of a pixel and the weight of the second.
 type Column = (u32, u32, u32);
 
-/// The source row `src`, sampled at `columns`.
-#[inline(always)]
-fn sample_row((src, columns, out): (&[[u8; 4]], &[Column], &mut [[i16; 4]])) {
-    let (many, few) = columns.as_chunks::<8>();
-    let (many_out, few_out) = out.as_chunks_mut::<8>();
-    for (out, columns) in many_out.iter_mut().zip(many) {
-        sample_some(src, columns, out);
-    }
-    for (out, column) in few_out.iter_mut().zip(few) {
-        sample_some(src, &[*column], std::array::from_mut(out));
+wide! {
+    /// The source row `src`, sampled at `columns`.
+    fn sample_row = sample_row_plain(src: &[[u8; 4]], columns: &[Column], out: &mut [[i16; 4]]) {
+        let (many, few) = columns.as_chunks::<8>();
+        let (many_out, few_out) = out.as_chunks_mut::<8>();
+        for (out, columns) in many_out.iter_mut().zip(many) {
+            sample_some(src, columns, out);
+        }
+        for (out, column) in few_out.iter_mut().zip(few) {
+            sample_some(src, &[*column], std::array::from_mut(out));
+        }
     }
 }
 
@@ -206,12 +204,12 @@ pub(crate) fn draw(
         for (k, row) in [a, b].into_iter().enumerate() {
             if held[k] != row {
                 let src = &src[row * width..(row + 1) * width];
-                wide(sample_row, (src, &columns, &mut rows[k]));
+                sample_row(src, &columns, &mut rows[k]);
                 held[k] = row;
             }
         }
         let [first, second] = &rows;
-        wide(mix, (first, second, w as i16, &mut mixed));
+        mix(first, second, w as i16, &mut mixed);
         fade_all(&mut mixed, fade);
         covered(y, &mut mixed);
         let from = (y * area.width + area.x.start) * 4;
@@ -222,19 +220,20 @@ pub(crate) fn draw(
 /// `row` times `fade` (of 2¹⁵ - 1).
 fn fade_all(row: &mut [[u8; 4]], fade: i16) {
     if fade != i16::MAX {
-        wide(faded, (row, fade));
+        faded(row, fade);
     }
 }
 
-#[inline(always)]
-fn faded((row, fade): (&mut [[u8; 4]], i16)) {
-    let fades = each(fade);
-    let (many, few) = row.as_chunks_mut::<8>();
-    for row in many {
-        fade_some(row, &fades);
-    }
-    for pixel in few {
-        fade_some(std::array::from_mut(pixel), &fades);
+wide! {
+    fn faded = faded_plain(row: &mut [[u8; 4]], fade: i16) {
+        let fades = each(fade);
+        let (many, few) = row.as_chunks_mut::<8>();
+        for row in many {
+            fade_some(row, &fades);
+        }
+        for pixel in few {
+            fade_some(std::array::from_mut(pixel), &fades);
+        }
     }
 }
 
@@ -245,20 +244,21 @@ fn fade_some<const N: usize>(row: &mut [[u8; 4]; N], fades: &[i16; 32]) {
     }
 }
 
-/// `first` and `second` with `weight` (of 2¹⁵) of the latter.
-#[inline(always)]
-fn mix((first, second, weight, out): (&[[i16; 4]], &[[i16; 4]], i16, &mut [[u8; 4]])) {
-    let (first, first_few) = first.as_chunks::<8>();
-    let (second, second_few) = second.as_chunks::<8>();
-    let (out, out_few) = out.as_chunks_mut::<8>();
-    let weights = each(weight);
-    for ((out, a), b) in out.iter_mut().zip(first).zip(second) {
-        mix_some(a, b, &weights, out);
-    }
-    let few = first_few.iter().zip(second_few);
-    for (out, (a, b)) in out_few.iter_mut().zip(few) {
-        let from = std::array::from_ref;
-        mix_some(from(a), from(b), &weights, std::array::from_mut(out));
+wide! {
+    /// `first` and `second` with `weight` (of 2¹⁵) of the latter.
+    fn mix = mix_plain(first: &[[i16; 4]], second: &[[i16; 4]], weight: i16, out: &mut [[u8; 4]]) {
+        let (first, first_few) = first.as_chunks::<8>();
+        let (second, second_few) = second.as_chunks::<8>();
+        let (out, out_few) = out.as_chunks_mut::<8>();
+        let weights = each(weight);
+        for ((out, a), b) in out.iter_mut().zip(first).zip(second) {
+            mix_some(a, b, &weights, out);
+        }
+        let few = first_few.iter().zip(second_few);
+        for (out, (a, b)) in out_few.iter_mut().zip(few) {
+            let from = std::array::from_ref;
+            mix_some(from(a), from(b), &weights, std::array::from_mut(out));
+        }
     }
 }
 
@@ -291,29 +291,26 @@ fn high(a: i16, b: i16) -> i16 {
     ((i32::from(a) * i32::from(b)) >> 16) as i16
 }
 
-/// `src` over `dst`, both premultiplied.
-pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
-    wide(over_all, (dst, src));
-}
-
-#[inline(always)]
-fn over_all((dst, src): (&mut [u8], &[u8])) {
-    let (src, _) = src.as_chunks::<4>();
-    if src.iter().fold(255, |all, p| all & p[3]) == 255 {
-        dst.copy_from_slice(src.as_flattened());
-        return;
-    }
-    let (dst, _) = dst.as_chunks_mut::<4>();
-    let (many, few) = src.as_chunks::<8>();
-    let (many_dst, few_dst) = dst.as_chunks_mut::<8>();
-    for (d, s) in many_dst.iter_mut().zip(many) {
-        // (Snow, a canvas over a page: most of it is nothing.)
-        if s.as_flattened() != [0; 32] {
-            blend(d, s);
+wide! {
+    /// `src` over `dst`, both premultiplied.
+    pub(crate) fn over = over_plain(dst: &mut [u8], src: &[u8]) {
+        let (src, _) = src.as_chunks::<4>();
+        if src.iter().fold(255, |all, p| all & p[3]) == 255 {
+            dst.copy_from_slice(src.as_flattened());
+            return;
         }
-    }
-    for (d, s) in few_dst.iter_mut().zip(few) {
-        blend(std::array::from_mut(d), &[*s]);
+        let (dst, _) = dst.as_chunks_mut::<4>();
+        let (many, few) = src.as_chunks::<8>();
+        let (many_dst, few_dst) = dst.as_chunks_mut::<8>();
+        for (d, s) in many_dst.iter_mut().zip(many) {
+            // (Snow, a canvas over a page: most of it is nothing.)
+            if s.as_flattened() != [0; 32] {
+                blend(d, s);
+            }
+        }
+        for (d, s) in few_dst.iter_mut().zip(few) {
+            blend(std::array::from_mut(d), &[*s]);
+        }
     }
 }
 
