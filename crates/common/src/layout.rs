@@ -1511,7 +1511,9 @@ impl LayoutTree {
         let i = self
             .fragments
             .iter()
-            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
+            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))
+            // (Chrome: an inline box has none.)
+            .filter(|&i| self.fragments[i].style.display != Display::Inline)?;
         let areas = geometry.overflow.get_or_init(|| {
             let fixed = geometry.fixed(self);
             overflow_areas(&self.fragments, fixed, self.root)
@@ -2957,7 +2959,8 @@ pub trait LayoutEngine: Send + Sync {
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree;
 
     /// Lay out the box of `root` (`::view-transition`, which the document's
-    /// own layout leaves out) in a tree of its own over the viewport.
+    /// own layout leaves out, or a `<details>` as if it were open) in a tree
+    /// of its own over the viewport.
     fn layout_overlay(&self, input: &LayoutInput<'_>, root: NodeId) -> LayoutTree {
         let _ = (input, root);
         LayoutTree::default()

@@ -116,6 +116,7 @@ pub mod tracks;
 pub mod trouble;
 pub mod web_storage;
 pub mod webvtt;
+pub mod zoom;
 
 use std::sync::Arc;
 

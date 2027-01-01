@@ -232,7 +232,8 @@ fn run(seed: u64, with_shadow: bool) {
         let selector = complex(&mut r, 0);
         looked_up_as_it_matches(&engine, &doc, &media, &selector);
         let unit = r.pick(&["px", "px", "cqw"]);
-        let rule = format!("{selector} {{ outline-width: {}{unit} }}", i + 1);
+        let zoom = r.pick(&["", "", "", "; zoom: 1.5", "; zoom: 1"]);
+        let rule = format!("{selector} {{ outline-width: {}{unit}{zoom} }}", i + 1);
         rules.push(match r.below(4) {
             0 => format!("@container (min-width: 300px) {{ {rule} }}"),
             _ => rule,

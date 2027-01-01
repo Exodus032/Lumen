@@ -1341,6 +1341,7 @@ struct JSObject {
        have any, so they are not worth a field */
     uint8_t has_weak_ref : 1;
     uint8_t is_node : 1; /* Lumen patch: maybe in a table of nodes (node-table.h) */
+    uint8_t is_named : 2; /* Lumen patch: js_infer_name(); 1, or 2 for a getter and 3 for a setter */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -1795,6 +1796,8 @@ static int js_update_property_flags(JSContext *ctx, JSObject *p,
                                     JSShapeProperty **pprs, int flags);
 static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom);
 static int js_order_props(JSContext *ctx, JSValueConst obj, const char *names);
+static JSAtom js_bytecode_name(JSFunctionBytecode *b);
+static bool js_infer_name(JSContext *ctx, JSObject *p, JSAtom name, int kind);
 static int init_shape_hash(JSRuntime *rt);
 static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
                                        JSValueConst obj);
@@ -7187,9 +7190,11 @@ static JSValue js_new_object_sized(JSContext *ctx, JSShape *sh, JSClassID class_
 {
     JSObject *p;
     bool failed = false;
+    /* (js_make_props()) */
+    bool late = class_id == JS_CLASS_BYTECODE_FUNCTION && !props && sh->prop_count > 0;
     int i;
 
-    js_trigger_gc(ctx->rt, size + sizeof(JSProperty) * sh->prop_size);
+    js_trigger_gc(ctx->rt, size + (late ? 0 : sizeof(JSProperty) * sh->prop_size));
     p = js_malloc(ctx, size);
     if (unlikely(!p))
         goto fail;
@@ -7213,6 +7218,7 @@ static JSValue js_new_object_sized(JSContext *ctx, JSShape *sh, JSClassID class_
     p->is_prototype = 0;
     p->has_weak_ref = 0;
     p->is_node = 0;
+    p->is_named = 0;
     if (size == sizeof(JSObject)) {
         p->u.opaque = NULL;
         p->u.array.typed_array = NULL; /* (its constructor may fail) */
@@ -7220,11 +7226,11 @@ static JSValue js_new_object_sized(JSContext *ctx, JSShape *sh, JSClassID class_
     p->shape = sh;
     if (class_id == JS_CLASS_ARRAY && sh->prop_size <= 1)
         p->prop = js_array_prop(p);
-    else if (sh->prop_size == 0)
+    else if (sh->prop_size == 0 || late)
         p->prop = NULL;
     else
         p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
-    if (unlikely(!p->prop && sh->prop_size > 0)) {
+    if (unlikely(!p->prop && sh->prop_size > 0 && !late)) {
         js_free(ctx, p);
     fail:
         if (props) {
@@ -7587,6 +7593,12 @@ static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
 {
     JSValue name_str;
 
+    if (JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT &&
+        js_infer_name(ctx, JS_VALUE_GET_OBJ(func_obj), name,
+                      flags & JS_PROP_HAS_GET ? 2 : flags & JS_PROP_HAS_SET ? 3 : 1)) {
+        js_method_set_home_object(ctx, func_obj, home_obj);
+        return 0;
+    }
     name_str = js_get_function_name(ctx, name);
     if (flags & JS_PROP_HAS_GET) {
         name_str = JS_ConcatString3(ctx, "get ", name_str, "");
@@ -7910,6 +7922,47 @@ static void free_property(JSRuntime *rt, JSProperty *pr, int prop_flags)
     }
 }
 
+/* Lumen patch: functions js_closure() makes have the shape with `length`,
+   `name` and maybe `prototype`, but no values (`prop` is NULL): pages keep
+   hundreds of thousands of functions nobody asks for these. The values are
+   made here when somebody does, or changes the properties. NULL: no memory. */
+static no_inline JSProperty *js_make_props(JSObject *p)
+{
+    JSContext *realm = js_func_realm(p);
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    JSAtom name = p->is_named ? b->func_name : js_bytecode_name(b);
+    JSProperty *prop;
+
+    assert(p->class_id == JS_CLASS_BYTECODE_FUNCTION && p->shape->prop_count >= 2);
+    prop = js_malloc_rt(realm->rt, sizeof(*prop) * p->shape->prop_size);
+    if (!prop)
+        return NULL;
+    prop[0].u.value = js_int32(b->defined_arg_count);
+    /* (The string of the atom: nothing is allocated.) */
+    prop[1].u.value = JS_AtomToString(realm, name == JS_ATOM_NULL ? JS_ATOM_empty_string : name);
+    if (p->is_named > 1)
+        prop[1].u.value = JS_ConcatString3(realm, p->is_named == 2 ? "get " : "set ",
+                                           prop[1].u.value, "");
+    if (JS_IsException(prop[1].u.value)) {
+        JS_FreeValue(realm, JS_GetException(realm));
+        js_free_rt(realm->rt, prop);
+        return NULL;
+    }
+    if (p->shape->prop_count > 2) {
+        prop[2].u.init.realm_and_id = (uintptr_t)JS_DupContext(realm) |
+            JS_AUTOINIT_ID_PROTOTYPE;
+        prop[2].u.init.opaque = NULL;
+    }
+    p->prop = prop;
+    return prop;
+}
+
+/* false if there is no memory for them */
+static force_inline bool js_has_props(JSObject *p)
+{
+    return likely(p->prop != NULL) || p->shape->prop_count == 0 || js_make_props(p);
+}
+
 static force_inline JSShapeProperty *find_own_property1(JSObject *p, JSAtom atom)
 {
     JSShape *sh;
@@ -7943,6 +7996,8 @@ static force_inline JSShapeProperty *find_own_property_inline(JSProperty **ppr,
     while (h) {
         pr = &prop[h - 1];
         if (likely(pr->atom == atom)) {
+            if (unlikely(!js_has_props(p)))
+                break;
             *ppr = &p->prop[h - 1];
             /* the compiler should be able to assume that pr != NULL here */
             return pr;
@@ -7971,7 +8026,7 @@ static force_inline JSShapeProperty *find_own_property_at(JSRuntime *rt, const u
     JSShape *sh = p->shape;
     JSShapeProperty *prs = get_shape_prop(sh) + i;
 
-    if (likely(i < sh->prop_count && prs->atom == atom)) {
+    if (likely(i < sh->prop_count && prs->atom == atom && p->prop)) {
         *ppr = &p->prop[i];
         return prs;
     }
@@ -8208,7 +8263,7 @@ static void js_for_in_iterator_mark(JSRuntime *rt, JSValueConst val,
 
 static void free_object(JSRuntime *rt, JSObject *p)
 {
-    int i;
+    int i, n;
     JSClassFinalizer *finalizer;
     JSShape *sh;
     JSShapeProperty *pr;
@@ -8222,7 +8277,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
     /* free all the fields */
     sh = p->shape;
     pr = get_shape_prop(sh);
-    for(i = 0; i < sh->prop_count; i++) {
+    n = p->prop ? sh->prop_count : 0; /* (js_make_props()) */
+    for(i = 0; i < n; i++) {
         free_property(rt, &p->prop[i], pr->flags);
         pr++;
     }
@@ -8473,12 +8529,13 @@ static force_inline void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             JSObject *p = (JSObject *)gp;
             JSShapeProperty *prs;
             JSShape *sh;
-            int i;
+            int i, n;
             sh = p->shape;
             mark_func(rt, &sh->header);
             /* mark all the fields */
             prs = get_shape_prop(sh);
-            for(i = 0; i < sh->prop_count; i++) {
+            n = p->prop ? sh->prop_count : 0; /* (js_make_props()) */
+            for(i = 0; i < n; i++) {
                 JSProperty *pr = &p->prop[i];
                 if (prs->atom != JS_ATOM_NULL) {
                     if (prs->flags & JS_PROP_TMASK) {
@@ -13193,6 +13250,10 @@ static JSProperty *add_property(JSContext *ctx,
             ctx->std_array_prototype = false;
         }
     }
+    if (unlikely(!js_has_props(p))) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
     sh = p->shape;
     if (sh->is_hashed) {
         JSShapeTransition *t = NULL;
@@ -13309,6 +13370,10 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
             /* found ! */
             if (!(pr->flags & JS_PROP_CONFIGURABLE))
                 return false;
+            if (unlikely(!js_has_props(p))) {
+                JS_ThrowOutOfMemory(ctx);
+                return -1;
+            }
             /* realloc the shape if needed */
             if (lpr)
                 lpr_idx = lpr - get_shape_prop(sh);
@@ -14720,6 +14785,31 @@ static bool js_object_has_name(JSContext *ctx, JSValue obj)
     return (p->len != 0);
 }
 
+/* Lumen patch: `p` gets its `name`, by 'kind' (JSObject.is_named), without
+   having its properties made (js_make_props()). False if it has them, has a
+   name already or cannot be named so. */
+static bool js_infer_name(JSContext *ctx, JSObject *p, JSAtom name, int kind)
+{
+    JSFunctionBytecode *b;
+
+    if (p->prop || (p->shape != ctx->function_shape && p->shape != ctx->constructor_shape))
+        return false;
+    b = p->u.func.function_bytecode;
+    if (p->is_named || js_bytecode_name(b) != JS_ATOM_NULL)
+        return false;
+    /* (The parser infers none for methods, nor in the browser's own files. It
+       is mostly the same whenever this code runs.) */
+    if (b->func_name == JS_ATOM_NULL && !__JS_AtomIsTaggedInt(name) &&
+        JS_AtomGetKind(ctx, name) == JS_ATOM_KIND_STRING) {
+        b->func_name = JS_DupAtom(ctx, name);
+        b->is_name_inferred = 1;
+    }
+    if (!b->is_name_inferred || b->func_name != name)
+        return false;
+    p->is_named = kind;
+    return true;
+}
+
 static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
                                JSAtom name, int flags)
 {
@@ -14728,7 +14818,14 @@ static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
                flags == JS_PROP_CONFIGURABLE)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (p->shape == ctx->function_shape || p->shape == ctx->constructor_shape) {
-            JSValue val = p->prop[1].u.value;
+            JSValue val;
+            if (js_infer_name(ctx, p, name, 1))
+                return 0;
+            if (!js_has_props(p)) {
+                JS_ThrowOutOfMemory(ctx);
+                return -1;
+            }
+            val = p->prop[1].u.value;
             if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING && JS_VALUE_GET_STRING(val)->len == 0) {
                 p->prop[1].u.value = JS_AtomToString(ctx, name);
                 JS_FreeValue(ctx, val);
@@ -17961,7 +18058,7 @@ static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p)
 
     if (sh) {
         printf("{ ");
-        for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        for(i = 0, prs = get_shape_prop(sh); p->prop && i < sh->prop_count; i++, prs++) {
             if (prs->atom != JS_ATOM_NULL) {
                 pr = &p->prop[i];
                 if (!is_first)
@@ -21219,28 +21316,12 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
     b = JS_VALUE_GET_PTR(bfunc);
     if (likely(b->func_kind == JS_FUNC_NORMAL)) {
         /* Lumen patch: ordinary functions start with their final shape
-           instead of defining 'length', 'name' and 'prototype' one by one */
-        JSProperty props[3];
-        JSShape *sh = ctx->function_shape;
+           instead of defining 'length', 'name' and 'prototype' one by one;
+           js_make_props() gives them their values */
+        JSShape *sh = b->has_prototype ? ctx->constructor_shape : ctx->function_shape;
 
-        props[0].u.value = js_int32(b->defined_arg_count);
-        name_atom = js_bytecode_name(b);
-        if (name_atom == JS_ATOM_NULL)
-            name_atom = JS_ATOM_empty_string;
-        props[1].u.value = JS_AtomToString(ctx, name_atom);
-        if (JS_IsException(props[1].u.value)) {
-            JS_FreeValue(ctx, bfunc);
-            return JS_EXCEPTION;
-        }
-        if (b->has_prototype) {
-            /* delayed instantiation, see below */
-            sh = ctx->constructor_shape;
-            props[2].u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx) |
-                JS_AUTOINIT_ID_PROTOTYPE;
-            props[2].u.init.opaque = NULL;
-        }
         func_obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh),
-                                         JS_CLASS_BYTECODE_FUNCTION, props);
+                                         JS_CLASS_BYTECODE_FUNCTION, NULL);
         if (JS_IsException(func_obj)) {
             JS_FreeValue(ctx, bfunc);
             return JS_EXCEPTION;
@@ -22019,6 +22100,10 @@ static int lumen_sort_members(JSContext *ctx, JSObject *p, bool is_ctor, const c
 
     if (n < 2)
         return 0;
+    if (!js_has_props(p)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
     order = js_malloc(ctx, n * (sizeof(*order) + sizeof(*old) + sizeof(*values) + sizeof(*rank)));
     if (!order)
         return -1;
@@ -22124,6 +22209,10 @@ int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock,
         return 0;
     if (is_ctor && js_class_has_bytecode(p->class_id) && p->is_constructor)
         p->is_member = 1;
+    if (!js_has_props(p)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
     for(i = 0; i < p->shape->prop_count; i++) {
         JSShapeProperty *prs = get_shape_prop(p->shape) + i;
         int flags = prs->flags;
@@ -22624,8 +22713,10 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
     int needed = 0;
 
     /* (Setters are called with their argument.) */
-    if (f->shape->prop_count && get_shape_prop(f->shape)[0].atom == JS_ATOM_length &&
-        JS_VALUE_GET_TAG(f->prop[0].u.value) == JS_TAG_INT)
+    if (!f->prop)
+        needed = f->u.func.function_bytecode->defined_arg_count;
+    else if (f->shape->prop_count && get_shape_prop(f->shape)[0].atom == JS_ATOM_length &&
+             JS_VALUE_GET_TAG(f->prop[0].u.value) == JS_TAG_INT)
         needed = JS_VALUE_GET_INT(f->prop[0].u.value);
     if (f->is_constructor) {
         if (likely(construct && argc >= needed))
@@ -44727,6 +44818,8 @@ static bool lumen_copy_module(JSContext *ctx, JSModuleDef *to, const JSModuleDef
     return true;
 }
 
+JS_EXTERN bool JS_ModuleHasAttributes(JSModuleDef *m);
+
 /* The code of `m`, which was just compiled, for JS_NewModuleOfCode() in other
    realms of the runtime; NULL if they cannot have it. It is a module in no
    realm's list. */
@@ -44734,14 +44827,9 @@ JS_EXTERN JSModuleDef *JS_GetModuleCode(JSContext *ctx, JSModuleDef *m);
 JSModuleDef *JS_GetModuleCode(JSContext *ctx, JSModuleDef *m)
 {
     JSModuleDef *code;
-    int i;
 
-    if (!JS_IsShareableCode(ctx, m->func_obj))
+    if (!JS_IsShareableCode(ctx, m->func_obj) || JS_ModuleHasAttributes(m))
         return NULL;
-    for(i = 0; i < m->req_module_entries_count; i++) {
-        if (!JS_IsUndefined(m->req_module_entries[i].attributes))
-            return NULL;
-    }
     code = js_new_module_def(ctx, JS_DupAtom(ctx, m->module_name));
     if (code) {
         list_del(&code->link);
@@ -46607,6 +46695,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
+            /* Lumen patch: JS_NewModuleOfCode() does. */
+            if (s->blob)
+                continue;
             // Resolves a module either from the cache or by requesting
             // it from the module loader. From cache is not ideal because
             // the module may not be the one it was a time of serialization
@@ -47268,6 +47359,57 @@ JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     return obj;
 }
 
+/* Lumen patch: a module written by JS_WriteObject(), for JS_NewModuleOfCode()
+   or JS_SetModuleCode(): in no realm's list, its imports are not looked for,
+   and its functions are read when they are first called (`buf` and the rest as
+   in JS_ReadObjectLazy()). */
+JS_EXTERN JSModuleDef *JS_ReadModuleCode(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                         void *opaque, void (*free_func)(void *opaque));
+JSModuleDef *JS_ReadModuleCode(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                               void *opaque, void (*free_func)(void *opaque))
+{
+    JSValue obj = JS_ReadObjectLazy(ctx, buf, buf_len, opaque, free_func);
+    JSModuleDef *code;
+
+    if (JS_IsException(obj))
+        return NULL;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_MODULE) {
+        JS_FreeValue(ctx, obj);
+        JS_ThrowSyntaxError(ctx, "not a module");
+        return NULL;
+    }
+    code = JS_VALUE_GET_PTR(obj);
+    list_del(&code->link);
+    init_list_head(&code->link);
+    JS_FreeValue(ctx, obj);
+    return code;
+}
+
+/* Lumen patch: `m`, which was just compiled and is not linked yet, runs the
+   functions of `code`, its own written and read again (`code` is freed). */
+JS_EXTERN void JS_SetModuleCode(JSContext *ctx, JSModuleDef *m, JSModuleDef *code);
+void JS_SetModuleCode(JSContext *ctx, JSModuleDef *m, JSModuleDef *code)
+{
+    JSValue compiled = m->func_obj;
+
+    m->func_obj = code->func_obj;
+    code->func_obj = JS_UNDEFINED;
+    js_free_module_def(ctx, code);
+    JS_FreeValue(ctx, compiled);
+}
+
+/* Lumen patch: whether JS_WriteObject() leaves out something of `m`. */
+JS_EXTERN bool JS_ModuleHasAttributes(JSModuleDef *m);
+bool JS_ModuleHasAttributes(JSModuleDef *m)
+{
+    int i;
+    for(i = 0; i < m->req_module_entries_count; i++) {
+        if (!JS_IsUndefined(m->req_module_entries[i].attributes))
+            return true;
+    }
+    return false;
+}
+
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                       int flags)
 {
@@ -47547,6 +47689,10 @@ static int js_order_props(JSContext *ctx, JSValueConst obj, const char *names)
     int i, n, count;
     bool ordered = true;
 
+    if (!js_has_props(p)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
     if (js_shape_prepare_update(ctx, p, NULL))
         return -1;
     if (p->shape->deleted_prop_count > 0 && compact_properties(ctx, p))

@@ -104,6 +104,8 @@ pub(crate) struct Builder<'a> {
     hoisted: Vec<DomId>,
     /// The boxes of the layout before that can stay ([`crate::keep`]).
     keep: Option<&'a Keeper<'a>>,
+    /// The `<details>` whose contents are wanted though it is closed.
+    opened: Option<DomId>,
     /// The element whose box is wanted: built in any case.
     wanted: Option<DomId>,
     /// The last converted styles, by address.
@@ -419,6 +421,7 @@ impl<'a> Builder<'a> {
             viewport,
             hoisted: Vec::new(),
             keep: None,
+            opened: None,
             wanted: None,
             recent: Vec::new(),
             quotes_restart: false,
@@ -510,6 +513,7 @@ impl<'a> Builder<'a> {
         if !style.is_displayed() {
             return None;
         }
+        self.opened = Some(el);
         let around = Arc::new(ComputedStyle {
             display: Display::Block,
             position: Position::Relative,
@@ -686,7 +690,7 @@ impl<'a> Builder<'a> {
     fn svg_fonts(&self, id: DomId) -> (f32, f32) {
         let font = |n: Option<DomId>| {
             n.and_then(|n| self.styles.get(n))
-                .map_or(16.0, |s| s.font_size)
+                .map_or(16.0, |s| s.plain().font_size)
         };
         (font(Some(id)), font(self.doc.document_element()))
     }
@@ -952,6 +956,7 @@ impl<'a> Builder<'a> {
         parent: ParentKind,
     ) -> NodeId {
         let value = control::slider_fraction(self.doc, id, e);
+        let range = control::RANGE_SIZE.0 * style.zoom();
         let part = |b: &Self, which: PseudoElement| match b.pseudo(id, which) {
             Some(s) => (*s).clone(),
             None => ComputedStyle {
@@ -967,8 +972,9 @@ impl<'a> Builder<'a> {
             None => {
                 let mut s = part(self, PseudoElement::SliderThumb);
                 if own(self).is_none() {
-                    s.width = LengthPercentageAuto::Px(control::SLIDER_THUMB);
-                    s.height = LengthPercentageAuto::Px(control::SLIDER_THUMB);
+                    let side = control::SLIDER_THUMB * style.zoom();
+                    s.width = LengthPercentageAuto::Px(side);
+                    s.height = LengthPercentageAuto::Px(side);
                 }
                 s.background_color = control::slider_accent(self.doc, id, style);
                 s.background_gradients = Arc::from([]);
@@ -1012,7 +1018,7 @@ impl<'a> Builder<'a> {
                 ts.flex_basis = taffy::Dimension::length(0.0);
                 ts.min_size.width = taffy::LengthPercentageAuto::length(0.0);
                 // What a slider of a percentage width asks its parent for.
-                ts.size.width = taffy::Dimension::length(control::RANGE_SIZE.0);
+                ts.size.width = taffy::Dimension::length(range);
                 // (Margins of the thumb stay inside.)
                 ts.contain = taffy::Contain::LAYOUT;
             }
@@ -1036,7 +1042,7 @@ impl<'a> Builder<'a> {
                 BoxSizing::ContentBox => 0.0,
                 BoxSizing::BorderBox => style.border_width.left + style.border_width.right,
             };
-            ts.size.width = taffy::Dimension::length(control::RANGE_SIZE.0 + sides);
+            ts.size.width = taffy::Dimension::length(range + sides);
         }
         let mut node = BoxNode::new(BoxKind::Flex, Some(id), style.clone(), ts);
         node.children = children;
@@ -1052,6 +1058,7 @@ impl<'a> Builder<'a> {
         what: Fallback,
     ) -> NodeId {
         let is_img = self.doc.element(id).is_some_and(|e| e.is("img"));
+        let side = fallback::ICON_SIZE * style.zoom();
         let mut s = (**style).clone();
         let icon = |b: &mut Self| {
             let ts = b.taffy_style(
@@ -1065,7 +1072,7 @@ impl<'a> Builder<'a> {
             b.tree.push(BoxNode::new(
                 BoxKind::Replaced(Replaced {
                     image: Some(fallback::icon()),
-                    natural: Some((fallback::ICON_SIZE, fallback::ICON_SIZE)),
+                    natural: Some((side, side)),
                     ratio: None,
                     video: None,
                     controls: ControlsBar::None,
@@ -1105,7 +1112,7 @@ impl<'a> Builder<'a> {
                 let ts = self.taffy_style(&s, Inner::Flow, role);
                 let kind = BoxKind::Replaced(Replaced {
                     image: Some(fallback::icon()),
-                    natural: Some((fallback::ICON_SIZE, fallback::ICON_SIZE)),
+                    natural: Some((side, side)),
                     ratio: None,
                     video: None,
                     controls: ControlsBar::None,
@@ -1204,8 +1211,10 @@ impl<'a> Builder<'a> {
             replaced: true,
         };
         let ts = self.taffy_style(style, Inner::Flow, role);
+        let mut rep = self.content_replaced(url);
+        rep.grow(style.zoom());
         self.tree.push(BoxNode::new(
-            BoxKind::Replaced(self.content_replaced(url)),
+            BoxKind::Replaced(rep),
             Some(el),
             style.clone(),
             ts,
@@ -1565,6 +1574,7 @@ impl<'a> Builder<'a> {
             return self.build_fallback(id, style, parent, f);
         }
         if let Some(mut rep) = self.replaced(id, e, style) {
+            rep.grow(style.zoom());
             if self.mode.is_vertical() {
                 rep.natural = rep.natural.map(|(w, h)| (h, w));
                 rep.ratio = rep.ratio.map(|r| 1.0 / r);
@@ -1587,7 +1597,7 @@ impl<'a> Builder<'a> {
                 let v = e.attr(name)?;
                 if e.namespace == Namespace::Svg {
                     Some(match svg_length(v, font, root_font)? {
-                        Ok(px) => taffy::Dimension::length(px),
+                        Ok(px) => taffy::Dimension::length(px * style.zoom()),
                         Err(p) => taffy::Dimension::percent(p),
                     })
                 } else {
@@ -2223,9 +2233,9 @@ impl<'a> Builder<'a> {
         s.width = LengthPercentageAuto::Px(w);
         s.height = LengthPercentageAuto::Px(h);
         // Chrome's distance to the text.
-        const GAP: f32 = 7.0;
-        let before = LengthPercentageAuto::Px(if outside { -(w + GAP) } else { 0.0 });
-        let after = LengthPercentageAuto::Px(GAP);
+        let gap = 7.0 * style.zoom();
+        let before = LengthPercentageAuto::Px(if outside { -(w + gap) } else { 0.0 });
+        let after = LengthPercentageAuto::Px(gap);
         (s.margin.left, s.margin.right) = match style.direction {
             Direction::Ltr => (before, after),
             Direction::Rtl => (after, before),
@@ -2729,11 +2739,12 @@ impl<'a> Builder<'a> {
         match &doc.node(child).data {
             // (Its elements are hidden by the user agent sheet.)
             NodeData::Text(_)
-                if doc
-                    .node(child)
-                    .parent()
-                    .and_then(|p| doc.element(p))
-                    .is_some_and(|p| p.is("details") && !p.has_attr("open")) => {}
+                if doc.node(child).parent() != self.opened
+                    && doc
+                        .node(child)
+                        .parent()
+                        .and_then(|p| doc.element(p))
+                        .is_some_and(|p| p.is("details") && !p.has_attr("open")) => {}
             NodeData::Text(t) => {
                 if let Some(p) = self.first_letter.clone()
                     && flow.run.as_ref().is_none_or(RunBuilder::is_empty)

@@ -717,7 +717,7 @@ impl StreamParser {
                 Found::Frame(..) => return Err("another audio format".to_owned()),
             }
         }
-        self.pending.drain(..at);
+        crate::segment::consumed(&mut self.pending, at);
         Ok(out)
     }
 }

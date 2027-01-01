@@ -349,7 +349,7 @@ EXTRA.HTMLLegendElement = p => getters(p, { form() { const f = this.parentNode; 
 const loadingOf = el => (/^(lazy|eager)$/i.exec(attrOf(el, 'loading') ?? '')?.[1] ?? 'auto').toLowerCase();
 EXTRA.HTMLImageElement = p => {
   // Where the image's box is in the document, 0 without one.
-  const size = (key, i) => [function () { const r = N.rects(nid(this)); if (r.length) return Math.round(r[i + 2]); const v = parseUnsigned(attrOf(this, key)); return isNaN(v) ? N.imgState(nid(this))[i] : v; }, unsigned(key, 0, true)[1]];
+  const size = (key, i) => [function () { const r = N.rects(nid(this)); if (r.length) return Math.round(r[i + 2] / N.zoom(this[ID])); const v = parseUnsigned(attrOf(this, key)); return isNaN(v) ? N.imgState(nid(this))[i] : v; }, unsigned(key, 0, true)[1]];
   getters(p, { width: size('width', 0), height: size('height', 1) });
   const place = i => function () { const r = N.rects(nid(this)); return r.length ? Math.round(r[i]) : 0; };
   getters(p, { x: place(0), y: place(1) });
@@ -366,7 +366,7 @@ EXTRA.HTMLOutputElement = p => {
   I.outputReset = el => { const s = own(el); if (s.initial !== undefined) { el.textContent = s.initial; s.initial = undefined; } };
 };
 EXTRA.HTMLInputElement = p => {
-  const rendered = (key, i) => [function () { const r = N.rects(nid(this)); return this.type === 'image' && r.length ? Math.round(r[i]) : 0; }, unsigned(key, 0, true)[1]];
+  const rendered = (key, i) => [function () { const r = N.rects(nid(this)); return this.type === 'image' && r.length ? Math.round(r[i] / N.zoom(this[ID])) : 0; }, unsigned(key, 0, true)[1]];
   getters(p, {
     width: rendered('width', 2), height: rendered('height', 3),
     size: [function () { return parseUnsigned(attrOf(this, 'size')) || 20; }, function (v) {

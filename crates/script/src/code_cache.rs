@@ -1,4 +1,4 @@
-//! On-disk cache of compiled bytecode for large classic scripts (Chrome's
+//! On-disk cache of compiled bytecode for large scripts and modules (Chrome's
 //! code cache): compiling a multi-megabyte app bundle (YouTube's 10 MiB
 //! `kevlar_base`) costs QuickJS about a second, every time the page loads —
 //! including the reload right after a cookie consent. A hit reads the
@@ -123,16 +123,21 @@ pub(crate) fn load(key: u64) -> Option<Vec<u8>> {
 }
 
 /// Store `bytecode` for `key` (in the background).
-pub(crate) fn store(key: u64, bytecode: &[u8]) {
+pub(crate) fn store<B>(key: u64, bytecode: B)
+where
+    B: std::ops::Deref<Target: AsRef<[u8]>> + Send + 'static,
+{
     let Some(dir) = dir() else { return };
-    let mut data = Vec::with_capacity(HEADER + bytecode.len());
-    data.extend_from_slice(MAGIC);
-    data.extend_from_slice(&key.to_le_bytes());
-    data.extend_from_slice(&checksum(bytecode).to_le_bytes());
-    data.extend_from_slice(bytecode);
     let _ = std::thread::Builder::new()
         .name("lumen-code-cache".into())
         .spawn(move || {
+            let bytes = (*bytecode).as_ref();
+            let mut data = Vec::with_capacity(HEADER + bytes.len());
+            data.extend_from_slice(MAGIC);
+            data.extend_from_slice(&key.to_le_bytes());
+            data.extend_from_slice(&checksum(bytes).to_le_bytes());
+            data.extend_from_slice(bytes);
+            drop(bytecode);
             if disk().write(&path_of(dir, key), &data).is_ok() && disk().is_whole() {
                 evict(dir);
             }

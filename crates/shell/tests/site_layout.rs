@@ -345,3 +345,205 @@ fn animations_advance_between_tasks_and_finish() {
     assert_eq!(done, "2");
     page.close();
 }
+
+/// `min-width: fit-content` and the like beside a `width` of its own
+/// (apple.com's galleries are as wide as their cards so).
+#[test]
+fn widths_limited_by_the_content() {
+    let words = "some words to wrap around here in this box which are long enough to need several lines of text";
+    let cases = [
+        ("width:100px;min-width:fit-content", 960, 400),
+        ("width:100px;min-width:min-content", 960, 120),
+        ("width:100px;min-width:max-content", 960, 695),
+        ("width:600px;max-width:fit-content", 620, 400),
+        ("width:600px;max-width:min-content", 620, 73),
+        ("min-width:max-content", 960, 695),
+        ("width:100px;min-width:fit-content;display:flex", 960, 400),
+        (
+            "width:100px;min-width:fit-content;display:inline-block",
+            960,
+            400,
+        ),
+        ("width:100px;min-width:fit-content;float:left", 960, 400),
+        (
+            "width:100px;min-width:fit-content;box-sizing:border-box",
+            960,
+            400,
+        ),
+        ("width:50px;min-width:fit-content;zoom:2", 1920, 400),
+    ];
+    let body: String = (cases.iter().enumerate())
+        .map(|(i, (style, ..))| {
+            format!(
+                "<div class=s><div id=a{i} style='{style}'><ul><li><li><li></ul></div></div>\
+                 <div class=s><div id=b{i} style='{style}'>{words}</div></div>"
+            )
+        })
+        .collect();
+    let page = page(
+        "body{font:16px Arial}.s{width:400px;overflow-x:auto;scrollbar-width:none}.s>*{padding:0 10px}\
+         ul{display:grid;grid-auto-flow:column;column-gap:20px;margin:0;padding:0}li{width:300px;height:10px;list-style:none}",
+        &format!(
+            "{body}<div style='display:flex;width:400px'><div id=c style='width:10px;min-width:max-content'>some words</div>\
+             <div style='width:50px;max-width:max-content'><div id=d style='width:10px;min-width:max-content'>some words</div></div></div>"
+        ),
+    );
+    for (i, (style, list, text)) in cases.iter().enumerate() {
+        let width = |id: &str| page.eval(&format!("box('{id}{i}').split(',')[2]"));
+        assert_eq!(width("a"), list.to_string(), "{style}");
+        assert_eq!(width("b"), text.to_string(), "{style}, words");
+    }
+    check(
+        &page,
+        &[("box('c').split(',')[2] + box('d').split(',')[2]", "8686")],
+    );
+    page.close();
+}
+
+/// The rows of a list box are as high as the highest option, whatever the
+/// `line-height`; those in a group are indented by 20 px.
+#[test]
+fn rows_of_list_boxes() {
+    let page = page(
+        "select{vertical-align:top}",
+        "<select id=a size=3 style='font:20px/30px Arial'><option style='line-height:40px'>A<option>B</select>\
+         <select id=b size=3 style='line-height:30px'><option>A<option>B</select>\
+         <select id=c size=3 style='font:20px Arial'><option>A<option style='font-size:40px'>B</select>\
+         <select id=d size=3 style='zoom:2'><option>A</select>\
+         <select id=e size=3><optgroup label=x><option id=f>One</optgroup></select>",
+    );
+    check(
+        &page,
+        &[
+            (
+                "['a','b','c','d'].map(i => box(i).split(',')[3]).join()",
+                "77,53,149,106",
+            ),
+            (
+                "getComputedStyle(document.querySelector('option')).lineHeight",
+                "normal",
+            ),
+            ("box('e').split(',')[2]", "49"),
+        ],
+    );
+    page.close();
+}
+
+const HIDDEN: &str = "<details id=d><summary>S</summary>loose text<p id=p>Hidden <b id=b>bold</b></p>\
+     <details id=e><summary id=es>In</summary><p id=ep>Deep</p></details><p id=q style='display:none'>no</p></details>\
+     <p id=after>After</p><div id=cv style='content-visibility:hidden;width:200px;padding:5px'><div id=c style='height:30px'>cv text</div></div>\
+     <details id=w style='width:50%;margin:10px;zoom:2'><summary>S</summary><div id=wp style='padding:3px'>x</div></details>\
+     <div id=sc style='height:50px;overflow:scroll;scrollbar-width:none;transform:translate(7px,0)'><div style='height:30px'></div><details><summary>S</summary><div id=sp>x</div></details><div style='height:200px'></div></div>";
+
+/// What a closed `<details>` or `content-visibility: hidden` hides has places
+/// and sizes for scripts, and takes no room.
+#[test]
+fn hidden_contents_are_measured() {
+    let page = page("", HIDDEN);
+    let of = |id: &str| {
+        format!(
+            "(x => [box('{id}'), getComputedStyle(x).display, getComputedStyle(x).width, x.offsetWidth, x.offsetHeight, x.offsetTop, x.clientWidth, x.scrollHeight, x.checkVisibility(), x.getClientRects().length].join(' '))(document.getElementById('{id}'))"
+        )
+    };
+    let cases = [
+        ("d", "0,0,600,20 block 600px 600 20 0 600 20 true 1"),
+        ("p", "0,56,600,20 block 600px 600 20 56 600 20 false 1"),
+        ("b", "55,57,34,17 inline auto 34 17 57 0 0 false 1"),
+        ("e", "0,92,600,20 block 600px 600 20 92 600 20 false 1"),
+        ("ep", "0,128,600,20 block 600px 600 20 128 600 20 false 1"),
+        ("q", "0,0,0,0 none auto 0 0 0 0 0 false 0"),
+        ("c", "5,77,200,30 block 200px 200 30 5 200 30 false 1"),
+        ("wp", "20,142,300,52 block 144px 150 26 71 150 26 false 1"),
+        ("sp", "7,212,600,20 block 600px 600 20 50 600 20 false 1"),
+    ];
+    for (id, want) in cases {
+        assert_eq!(page.eval(&of(id)), want, "{id}");
+    }
+    check(
+        &page,
+        &[
+            (
+                "JSON.stringify([d.innerText, p.innerText, cv.innerText]).replaceAll('\"', '')",
+                "[S,,]",
+            ),
+            (
+                "(p.firstChild.data = 'x', p.style.height = '40px', box('p') + ' ' + box('ep'))",
+                "0,56,600,40 0,148,600,20",
+            ),
+            (
+                "(d.open = true, box('p') + ' ' + box('ep') + ' ' + box('after'))",
+                "0,56,600,40 0,148,600,20 0,148,600,20",
+            ),
+            (
+                "(d.open = false, box('p') + ' ' + box('after'))",
+                "0,56,600,40 0,36,600,20",
+            ),
+        ],
+    );
+    page.close();
+}
+
+/// The edges of subgrids in subgrids count in the tracks they are at, whether
+/// an item is there or not, and lines are found by name through all of them
+/// (apple.com's banner cards).
+#[test]
+fn edges_and_names_of_nested_subgrids() {
+    let set = |id: &str, place: &str, item: &str| {
+        format!(
+            "<ul class=set id={id}><li class=sub><div class='sub wrap'><div class='sub row'>\
+             <div class=cc style='{place}'><div class=fc style='{item}'></div></div></div></div></ul>"
+        )
+    };
+    let named = "grid-row:content;grid-column:content";
+    let page = page(
+        "ul,li{margin:0;padding:0;list-style:none}.set{display:grid;width:400px;grid-template-rows:[content-start badge] min-content [flow] min-content [content-end asset] auto [end]}\
+         .sub{display:grid;grid-template-rows:subgrid;grid-row:1/-1}.wrap{grid-template-columns:[content] 100%}.row{grid-template-columns:subgrid;grid-column:1/-1}\
+         .cc{display:grid;grid-template-rows:subgrid;padding-top:56px;margin-bottom:452px}.fc{height:140px}",
+        &[
+            set("a", named, "grid-row:flow"),
+            set("b", "grid-row:1/3", "grid-row:2"),
+            set("c", "grid-row:1/3", "grid-row:1"),
+        ]
+        .concat(),
+    );
+    check(
+        &page,
+        &[
+            (
+                "['a','b','c'].map(i => box(i).split(',')[3]).join()",
+                "648,648,648",
+            ),
+            (
+                "['a','b','c'].map(i => document.getElementById(i).querySelector('.cc').offsetHeight).join()",
+                "196,196,196",
+            ),
+            (
+                "['a','b','c'].map(i => getComputedStyle(document.getElementById(i)).gridTemplateRows.replace(/\\[.*?\\] ?/g, '').trim()).join()",
+                "56px 592px 0px,56px 592px 0px,196px 452px 0px",
+            ),
+        ],
+    );
+    page.close();
+}
+
+/// `scroll-padding: calc(50% - 300px)` (apple.com's galleries rest beside the
+/// edge).
+#[test]
+fn scroll_padding_is_calculated() {
+    let page = page(
+        "#s{width:800px;height:50px;overflow-x:scroll;scrollbar-width:none;scroll-snap-type:x mandatory;scroll-padding:calc(50% - 300px)}\
+         #s>div{display:flex;width:2000px;padding:0 100px}i{flex:0 0 400px;height:20px;scroll-snap-align:start}",
+        "<div id=s><div><i></i><i id=b></i><i></i></div></div>",
+    );
+    check(
+        &page,
+        &[
+            ("(s => s.scrollLeft)(document.getElementById('s'))", "0"),
+            (
+                "(s => (s.scrollTo(380, 0), s.scrollLeft))(document.getElementById('s'))",
+                "400",
+            ),
+        ],
+    );
+    page.close();
+}

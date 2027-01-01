@@ -3294,6 +3294,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
     });
+    // Whether only scripts see the boxes of a node.
+    def!("concealed", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        Ok(sh.host.borrow_mut().concealed(id))
+    });
     // `rects` of UTF-16 units `from..to` of a text node.
     def!("textRects", |sh,
                        ctx: Ctx<'js>,
@@ -3480,6 +3485,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             return Ok(String::new());
         };
         let prop = prop.to_ascii_lowercase();
+        let zoom = sh.host.borrow_mut().zoom(id, pseudo);
         let rect = if matches!(
             css::canonical(&prop),
             "width"
@@ -3505,6 +3511,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             None
         };
+        let rect = rect.map(|r| crate::offsets::over(r, zoom));
         // (Inline boxes keep their specified margins, as in Chrome.)
         let edges = if pseudo.is_none()
             && style.display != lumen_common::style::Display::Inline
@@ -3516,6 +3523,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             None
         };
+        let edges = edges.map(|(m, p)| (m.map(|v| v / zoom), p.map(|v| v / zoom)));
         let tracks = match prop.as_str() {
             "grid-template-columns" | "grid-template-rows" if pseudo.is_none() => {
                 sh.host.borrow_mut().grid_tracks(id)
@@ -3532,6 +3540,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             None
         };
+        let insets = insets.map(|i| i.map(|v| v.map(|v| v / zoom)));
         let replaced = rect.is_some() && pseudo.is_none() && sh.with_doc(|d| d.is_replaced(id));
         let value = match tracks {
             Some(t) if prop == "grid-template-columns" => {
@@ -3593,6 +3602,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Some(which) => sh.host.borrow_mut().pseudo_rect(id, which),
             None => sh.host.borrow_mut().layout_box(id),
         };
+        let zoom = sh.host.borrow_mut().zoom(id, pseudo);
+        let rect = rect.map(|r| crate::offsets::over(r, zoom));
         let item = flex_or_grid_item(&sh, id);
         let edges = match pseudo {
             None if style.display != lumen_common::style::Display::Inline => {
@@ -3600,6 +3611,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
             _ => None,
         };
+        let edges = edges.map(|(m, p)| (m.map(|v| v / zoom), p.map(|v| v / zoom)));
         let tracks = match pseudo {
             None => sh.host.borrow_mut().grid_tracks(id),
             _ => None,
@@ -3610,6 +3622,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
             _ => None,
         };
+        let insets = insets.map(|i| i.map(|v| v.map(|v| v / zoom)));
         let replaced = rect.is_some() && pseudo.is_none() && sh.with_doc(|d| d.is_replaced(id));
         Ok(css::COMPUTED
             .iter()
@@ -3893,27 +3906,46 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let (v, imp) = sh.services.style.cssom_value(&css_decls(flat), &name);
         vec![v, if imp { "1" } else { "" }.to_owned()]
     });
+    // The product of the zooms from the root to an element; 1 without a box.
+    def!("zoom", |sh, ctx: Ctx<'js>, raw: u32| -> Result<f64> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let mut host = sh.host.borrow_mut();
+        // (Brings the styles up to date.)
+        host.computed_style(id, None);
+        // (As written: 1.1 is no f32.)
+        Ok(host.zoom(id, None).to_string().parse().unwrap_or(1.0))
+    });
     def!("scrollTo", |sh, x: f64, y: f64| {
         sh.host
             .borrow_mut()
             .emit(EngineEvent::ScrollTo(Point::new(x as f32, y as f32)));
     });
     // `[scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth,
-    // clientHeight]` of an inner scroll container (empty for non-containers).
+    // clientHeight]` of an inner scroll container (empty for non-containers)
+    // in its own px, the offsets whole as shown.
     def!("scrollInfo", |sh,
                         ctx: Ctx<'js>,
                         raw: u32|
      -> Result<Vec<f64>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        let info = sh.host.borrow_mut().element_scroll(id);
+        let mut host = sh.host.borrow_mut();
+        let info = host.element_scroll(id);
+        let zoom = f64::from(host.zoom(id, None));
+        // (Script rounds the others.)
+        let offset = |v: f32| match zoom {
+            1.0 => f64::from(v),
+            zoom => f64::from(v).round() / zoom,
+        };
+        let size = |v: f32| f64::from(v) / zoom;
         Ok(match info {
             Some(e) => vec![
-                e.offset.x as f64,
-                e.offset.y as f64,
-                e.scroll.width as f64,
-                e.scroll.height as f64,
-                e.client.width as f64,
-                e.client.height as f64,
+                offset(e.offset.x),
+                offset(e.offset.y),
+                size(e.scroll.width),
+                size(e.scroll.height),
+                size(e.client.width),
+                size(e.client.height),
+                zoom,
             ],
             None => Vec::new(),
         })
@@ -4170,8 +4202,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                           raw: u32|
      -> Result<Vec<f32>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        let size = sh.host.borrow_mut().overflow_size(id);
-        Ok(size.map_or(Vec::new(), |s| vec![s.width.round(), s.height.round()]))
+        let mut host = sh.host.borrow_mut();
+        let size = host.overflow_size(id);
+        let zoom = host.zoom(id, None);
+        let px = |v: f32| (v / zoom).round();
+        Ok(size.map_or(Vec::new(), |s| vec![px(s.width), px(s.height)]))
     });
     // Set an inner scroll container's offsets; returns the applied
     // `[scrollLeft, scrollTop]` (empty when it does not scroll).
@@ -4182,12 +4217,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                        y: f64|
      -> Result<Vec<f64>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        let point = sh
-            .host
-            .borrow_mut()
-            .set_element_scroll(id, x as f32, y as f32);
+        let mut host = sh.host.borrow_mut();
+        let zoom = f64::from(host.zoom(id, None));
+        let shown = |v: f64| (v * zoom) as f32;
+        let point = host.set_element_scroll(id, shown(x), shown(y));
         Ok(match point {
-            Some(p) => vec![p.x as f64, p.y as f64],
+            Some(p) => vec![f64::from(p.x) / zoom, f64::from(p.y) / zoom],
             None => Vec::new(),
         })
     });

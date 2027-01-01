@@ -12,6 +12,7 @@ dialog:not([open]) { display: none; }
 [popover]:not(:popover-open) { display: none; }
 audio:not([controls]) { display: none; }
 select option, select optgroup { display: none; }
+select:not(:-internal-wrapped) :is(option, optgroup) { line-height: normal !important; }
 /* Shadow DOM: slots only pass their assigned nodes through. */
 slot { display: contents; }
 
@@ -72,7 +73,7 @@ ol { list-style-type: decimal; }
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* A closed <details> shows only its summary. */
-details:not([open]):not(:-internal-wrapped) > :not(summary:first-of-type) { display: none !important; }
+details:not([open]):not(:-internal-wrapped) > :-internal-concealed:not(summary:first-of-type) { display: none !important; }
 ::details-content { display: block; }
 details:not([open])::details-content { content-visibility: hidden; }
 /* Pseudo-elements that are boxes of their own (crates/page/src/boxes.rs). */

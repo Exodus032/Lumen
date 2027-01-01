@@ -519,6 +519,11 @@ back when no function waits for it any more. For that the format (`BC_VERSION`
 its length. Functions with a tagged template are read at once: the collector
 and `JS_IsShareableCode()` have to know the template's object.
 
+`JS_ReadModuleCode()` does this to a whole module, without looking for its
+imports (`JS_ReadObject()` would load them while it reads).
+`JS_NewModuleOfCode()` makes a module of it, and `JS_SetModuleCode()` gives its
+functions to the module it was written from.
+
 ## The wrappers of a document's nodes
 
 `node-table.h` has a class of its own for the objects script sees for nodes, by
@@ -531,6 +536,17 @@ all that die until it runs. This replaces a `Map`, `WeakRef`s and a
 A computed member whose name is a symbol has a cached place like a named one
 (`find_own_symbol_at()`): the browser's scripts keep their state there.
 `JS_GetString8()` lends the characters of a flat 8-bit string.
+
+## Functions without property values
+
+`js_closure()` gives an ordinary function the shape with `length`, `name` and
+maybe `prototype`, but no values (`JSObject.prop` is NULL): pages keep hundreds
+of thousands of functions nobody asks for these, and they were two fifths of
+each. `js_make_props()` makes the values when somebody finds, adds or deletes a
+property; whoever reads `prop[i]` of an object that may be a function calls
+`js_has_props()` first. `js_infer_name()` names methods and assigned functions
+by their bytecode's name. Pinned by
+`crates/script/tests/script.rs::functions_nobody_asks_are_small`.
 
 ## When to collect
 

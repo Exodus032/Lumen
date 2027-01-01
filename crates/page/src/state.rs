@@ -91,7 +91,7 @@ const LAYOUT_STATES: ElementState = ElementState::CHECKED
 /// whole document's.
 const MAX_DIRTY_SUBTREES: usize = 128;
 
-const PSEUDOS: [PseudoElement; 6] = [
+pub(crate) const PSEUDOS: [PseudoElement; 6] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -341,6 +341,10 @@ pub(crate) struct DocState {
     /// Pixels were decoded for script or a print since the last
     /// `Engine::review_pictures`.
     pub(crate) pictures_used: bool,
+    /// What was hidden and laid out for script last ([`crate::reveal`]), and
+    /// whether `styles`, `layout` and `geometry` are that now.
+    pub(crate) revealed: Option<Box<crate::reveal::Revealed>>,
+    pub(crate) revealing: bool,
     /// Layout is out of date. Write through [`Self::invalidate_layout`],
     /// [`Self::invalidate_subtree`] and [`Self::invalidate_control`].
     pub layout_dirty: bool,
@@ -913,6 +917,8 @@ impl DocState {
             viewer: None,
             icons: crate::icons::Icons::new(),
             layout_epoch: 0,
+            revealed: None,
+            revealing: false,
             moves: Default::default(),
             geometry_epoch: 0,
             observed: Default::default(),
@@ -1095,12 +1101,16 @@ impl DocState {
 
     /// `asked`: for a question from script instead of a frame.
     fn restyle(&mut self, asked: Option<Asked>) {
+        if self.revealing {
+            return;
+        }
         if asked.is_some() {
             self.fit_frame();
         }
         if self.at_rest(asked) {
             return;
         }
+        self.revealed = None;
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
         let why = (*crate::engine::TRACE_ENGINE).then(|| {
@@ -1585,6 +1595,9 @@ impl DocState {
     /// first pass assumes every condition is false, and a second pass
     /// normally converges because containers are size-contained).
     pub fn flush_layout(&mut self) {
+        if self.revealing {
+            return;
+        }
         self.settle_insertions();
         self.adopt_loaded_images();
         if !self.layout_dirty {
@@ -3610,7 +3623,7 @@ impl DocState {
     }
 
     /// The style of an element inside `display: none`.
-    fn undisplayed_style(&mut self, element: NodeId) -> Option<Arc<ComputedStyle>> {
+    pub(crate) fn undisplayed_style(&mut self, element: NodeId) -> Option<Arc<ComputedStyle>> {
         if !self.doc.node(element).is_element() {
             return None;
         }
@@ -4033,10 +4046,17 @@ pub(crate) fn scroll_sides(s: &ComputedStyle, kind: &str, port: Size) -> EdgeSiz
             .iter()
             .find_map(|side| {
                 let v = s.property_text(&format!("scroll-{kind}-{side}"))?;
-                match v.strip_suffix('%') {
+                let one = |v: &str| match v.strip_suffix('%') {
                     Some(p) => p.parse::<f32>().ok().map(|p| p / 100.0 * whole),
                     None => v.strip_suffix("px")?.parse().ok(),
-                }
+                };
+                // (As computed: `calc(50% - 560px)`.)
+                let Some(sum) = v.strip_prefix("calc(").and_then(|v| v.strip_suffix(')')) else {
+                    return one(v);
+                };
+                let mut words = sum.split(' ');
+                let (a, sign, b) = (one(words.next()?)?, words.next()?, one(words.next()?)?);
+                Some(if sign == "-" { a - b } else { a + b })
             })
             .unwrap_or(0.0)
     };
@@ -4729,14 +4749,30 @@ impl ScriptHost for DocState {
             return None;
         }
         let style = match pseudo {
-            None => self.styles.get(element).cloned().or_else(|| {
+            None => match self.styles.get(element) {
+                Some(style) if !self.doc.in_closed_details(element) => Some(style.clone()),
                 // Inside `display: none`: computed on demand, like Chrome.
-                self.undisplayed_style(element)
-            }),
+                _ => self.undisplayed_style(element),
+            },
             Some(which) => self.styles.pseudo(element, which).cloned(),
         }?;
         // (Not which links were visited.)
-        Some(style.unvisited.clone().unwrap_or(style))
+        Some(style.unvisited.as_ref().unwrap_or(&style).plain_arc())
+    }
+
+    fn zoom(&mut self, element: NodeId, pseudo: Option<PseudoElement>) -> f32 {
+        let boxed =
+            |s: &&Arc<ComputedStyle>| !matches!(s.display, Display::None | Display::Contents);
+        let style = match pseudo {
+            None => self.styles.get(element),
+            Some(which) => self.styles.pseudo(element, which),
+        };
+        if let Some(style) = style.filter(boxed) {
+            return style.zoom();
+        }
+        let hidden = pseudo.is_none() && self.concealer(element).is_some();
+        let style = hidden.then(|| self.undisplayed_style(element)).flatten();
+        style.as_ref().filter(boxed).map_or(1.0, |s| s.zoom())
     }
 
     fn view_transition(
@@ -4756,14 +4792,45 @@ impl ScriptHost for DocState {
             return self.layout_box(node).into_iter().collect();
         }
         self.flush_layout();
-        self.rects_now(node)
+        let rects = self.rects_now(node);
+        if !rects.is_empty() {
+            return rects;
+        }
+        let Some(mut rects) = self.revealed(node, |st| Some(st.rects_now(node))) else {
+            return rects;
+        };
+        let moved = self.concealer_moved(node);
+        for r in &mut rects {
+            (r.x, r.y) = (r.x + moved.x, r.y + moved.y);
+        }
+        rects
+    }
+
+    fn concealed(&mut self, node: NodeId) -> bool {
+        self.update_node_style(node);
+        self.concealer(node).is_some()
     }
 
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
         self.update_node_style(node);
         self.flush_layout();
-        self.layout
-            .document_text_rects(node, bytes, self.viewport.scroll, &self.geometry)
+        let scroll = self.viewport.scroll;
+        let ask = |st: &DocState| {
+            st.layout
+                .document_text_rects(node, bytes.clone(), scroll, &st.geometry)
+        };
+        let rects = ask(self);
+        if !rects.is_empty() {
+            return rects;
+        }
+        let Some(mut rects) = self.revealed(node, |st| Some(ask(st))) else {
+            return rects;
+        };
+        let moved = self.concealer_moved(node);
+        for r in &mut rects {
+            (r.x, r.y) = (r.x + moved.x, r.y + moved.y);
+        }
+        rects
     }
 
     fn layout_edges(
@@ -4772,8 +4839,11 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_node_style(node);
         self.flush_layout();
-        self.layout
-            .used_edges(node, self.styles.get(node), &self.geometry)
+        let ask = |st: &mut DocState| {
+            st.layout
+                .used_edges(node, st.styles.get(node), &st.geometry)
+        };
+        ask(self).or_else(|| self.revealed(node, ask))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
@@ -4785,9 +4855,11 @@ impl ScriptHost for DocState {
             return Some(tree.element_rect(i));
         }
         self.flush_layout();
-        let style = self.styles.get(node);
-        let i = self.layout.own_fragment(node, style, &self.geometry)?;
-        Some(self.layout.element_rect(i))
+        let ask = |st: &mut DocState| {
+            let i = (st.layout).own_fragment(node, st.styles.get(node), &st.geometry)?;
+            Some(st.layout.element_rect(i))
+        };
+        ask(self).or_else(|| self.revealed(node, ask))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
@@ -4795,27 +4867,29 @@ impl ScriptHost for DocState {
         self.flush_layout();
         let style = self.styles.get(node);
         let found = self.layout.own_fragment(node, style, &self.geometry);
+        // (Whole px are those of the element itself.)
+        let zoom = style.map_or(1.0, |s| s.zoom());
+        let whole = |r: Rect| if zoom == 1.0 { r.snapped() } else { r };
         let is_inline = found.is_none_or(|i| {
             let f = &self.layout.fragments[i];
             f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
         });
         // An inline element is all its boxes, block-level children included.
         let boxes = if is_inline {
-            self.layout_rects(node)
-                .into_iter()
-                .map(|r| r.snapped())
-                .collect()
+            self.layout_rects(node).into_iter().map(whole).collect()
         } else {
             Vec::new()
         };
         let all = boxes.iter().copied().reduce(|a, b| a.union(&b));
         let Some(first) = found else {
-            let all = all?;
+            let Some(all) = all else {
+                return self.revealed(node, |st| st.offset_box(node));
+            };
             let rect = Rect::new(boxes[0].x, boxes[0].y, all.width, all.height);
             return Some((rect, rect));
         };
         let f = &self.layout.fragments[first];
-        let mut rect = self.layout.element_rect(first).snapped();
+        let mut rect = whole(self.layout.element_rect(first));
         let mut padding = rect.deflate(&f.border);
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
@@ -4846,7 +4920,8 @@ impl ScriptHost for DocState {
     fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
         self.update_style_query();
         self.flush_layout();
-        self.layout.overflow_size(node, &self.geometry)
+        let ask = |st: &mut DocState| st.layout.overflow_size(node, &st.geometry);
+        ask(self).or_else(|| self.revealed(node, ask))
     }
 
     fn focus_target(&mut self, node: NodeId, kind: bool) -> Option<NodeId> {
@@ -5985,9 +6060,10 @@ fn unscaled_svg_size(doc: &Document, layout: &LayoutTree, svg: NodeId) -> Option
     content_size(layout.first_fragment_for(svg)?)
 }
 
-/// `f`'s content-box size, in 1/64 px steps; `None` when empty.
+/// `f`'s content-box size before zooming, in 1/64 px steps; `None` when empty.
 fn content_size(f: &lumen_common::layout::Fragment) -> Option<(f32, f32)> {
-    let snap = |v: f32| (v * 64.0).round() / 64.0;
+    let zoom = f.style.zoom();
+    let snap = |v: f32| (v / zoom * 64.0).round() / 64.0;
     let w = snap(f.rect.width - f.border.left - f.border.right - f.padding.left - f.padding.right);
     let h = snap(f.rect.height - f.border.top - f.border.bottom - f.padding.top - f.padding.bottom);
     (w > 0.0 && h > 0.0).then_some((w, h))
