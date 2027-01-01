@@ -15,7 +15,8 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-pub(crate) const MAGIC: [u8; 8] = *b"LumenB\x00\x01";
+/// The last byte counts the forms this file has had.
+pub(crate) const MAGIC: [u8; 8] = *b"LumenB\x00\x02";
 
 /// A table, or [`Section::Names`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

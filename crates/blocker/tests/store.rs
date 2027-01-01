@@ -79,18 +79,30 @@ fn what_came_stays_until_something_better_comes() {
     assert!(blocker.list().is_none());
 
     answer(200, "a1", list("EasyList", 25_000, "first.test"));
-    answer(200, "b1", list("EasyPrivacy", 12_000, "spy.test"));
+    let spies = list("EasyPrivacy", 11_999, "spy.test") + "/log?format=\n";
+    answer(200, "b1", spies);
     blocker.refresh(&server).unwrap();
     assert!(blocks(&blocker, "first.test") && blocks(&blocker, "a.spy.test"));
     assert!(!blocks(&blocker, "second.test"));
     let status = blocker.status();
-    assert!(status.updated.is_some() && status.rules == 37_002 && status.problem.is_none());
+    assert!(status.updated.is_some() && status.rules == 37_003 && status.problem.is_none());
 
     // The next start has them at once.
     drop(blocker);
     let blocker = Blocker::open(folder.0.clone());
     assert!(blocks(&blocker, "first.test"));
-    assert_eq!(blocker.status().rules, 37_002);
+    // Google's cookie page does not work without its log.
+    for (page, verdict) in [
+        ("https://consent.google.de/c/o?x=1", Verdict::Goes),
+        ("https://consent.youtube.com/m", Verdict::Goes),
+        ("https://www.google.de/", Verdict::Blocked),
+    ] {
+        let page = Url::parse(page).unwrap();
+        let url = Url::parse("https://play.google.com/log?format=json").unwrap();
+        let list = blocker.list().unwrap();
+        assert_eq!(list.check(&url, kind::XHR, &page, &page), verdict, "{page}");
+    }
+    assert_eq!(blocker.status().rules, 37_003);
 
     // Nothing new.
     server.asked.lock().unwrap().clear();

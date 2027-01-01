@@ -98,6 +98,9 @@ impl Shield {
             None => Verdict::Goes,
         };
         if verdict != Verdict::Goes {
+            if *crate::LOG_REQUESTS {
+                eprintln!("net blocked {url} by {page}");
+            }
             self.count(top);
         }
         match verdict {

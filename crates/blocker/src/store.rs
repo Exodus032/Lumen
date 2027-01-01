@@ -42,6 +42,14 @@ pub const SOURCES: [Source; 2] = [
     },
 ];
 
+/// Our own exceptions, for pages that do not work with the lists. Who changes
+/// them raises the number in [`crate::file::MAGIC`], so that everyone's file
+/// is made again.
+///
+/// Google's question about cookies takes an answer only when its log did.
+const CORRECTIONS: &str = "\
+    @@||play.google.com/log?$domain=consent.google.*|consent.youtube.com\n";
+
 const LARGEST: usize = 24 << 20;
 const DAY: u64 = 24 * 3600;
 /// Tried again after this, then four times as long each time.
@@ -350,7 +358,8 @@ impl Blocker {
         if texts.is_empty() {
             return Ok(());
         }
-        let (bytes, counts) = compile(&texts.iter().map(|t| &**t).collect::<Vec<_>>());
+        let lists = texts.iter().map(|t| &**t).chain([CORRECTIONS]);
+        let (bytes, counts) = compile(&lists.collect::<Vec<_>>());
         drop(texts);
         let mut number = now();
         while dir.join(format!("rules-{number}.bin")).exists() {
