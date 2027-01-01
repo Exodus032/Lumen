@@ -65,7 +65,7 @@ impl PermissionName {
     ];
 
     /// The switches the settings and the page information show.
-    pub const SWITCHES: &[PermissionName] = &[PermissionName::CookieWindows];
+    pub const SWITCHES: &[PermissionName] = &[PermissionName::Ads, PermissionName::CookieWindows];
 
     /// What Lumen does by itself on a site, not what the site may do.
     pub fn is_switch(self) -> bool {
@@ -139,7 +139,7 @@ impl PermissionName {
             PermissionName::Microphone => "Microphone",
             PermissionName::ClipboardRead => "Clipboard",
             PermissionName::PersistentStorage => "Storage",
-            PermissionName::Ads => "Block ads",
+            PermissionName::Ads => "Block ads and trackers",
             PermissionName::CookieWindows => "Reject cookie windows",
             PermissionName::DarkPages => "Dark pages",
         }

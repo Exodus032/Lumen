@@ -317,6 +317,10 @@ impl NetFetcher {
         self
     }
 
+    pub fn blocker(&self) -> Option<&Arc<lumen_blocker::Blocker>> {
+        self.shield.as_ref().map(|s| s.blocker())
+    }
+
     /// How many requests the blocker stopped on the page at `url` since it
     /// loaded.
     pub fn blocked_on(&self, url: &Url) -> u32 {

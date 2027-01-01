@@ -66,6 +66,16 @@ fn main() {
     let script_available = !options.no_javascript;
     prefs.javascript &= script_available;
     let prefs = Arc::new(EnginePrefs::new(prefs));
+    // Site permission decisions (`permissions.tsv`, next to the cookies);
+    // `about:settings` lists and resets them.
+    let permissions = lumen_common::permissions::PermissionStore::default_path().map_or_else(
+        lumen_common::permissions::PermissionStore::in_memory,
+        lumen_common::permissions::PermissionStore::load,
+    );
+    let blocker = lumen_blocker::Blocker::open(
+        lumen_blocker::Blocker::default_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("lumen-filter-lists")),
+    );
     let painter = Arc::new(lumen_paint::Painter::new());
     // The concrete fetcher is kept so cookie imports can be persisted.
     let fetcher = Arc::new(
@@ -74,6 +84,7 @@ fn main() {
                 .unwrap_or_else(|| std::env::temp_dir().join("lumen-cookies.tsv")),
         )
         .with_prefs(prefs.clone())
+        .with_blocker(blocker, permissions.clone())
         .with_cache_dir(
             std::env::var_os("LOCALAPPDATA")
                 .map_or_else(std::env::temp_dir, PathBuf::from)
@@ -105,13 +116,10 @@ fn main() {
     // local profile data, like Chrome's `User Data` directory.
     let site_storage =
         std::env::var_os("LOCALAPPDATA").map(|d| Path::new(&d).join("Lumen").join("Storage"));
-    // Site permission decisions (`permissions.tsv`, next to the cookies);
-    // `about:settings` lists and resets them.
-    let permissions = lumen_common::permissions::PermissionStore::default_path().map_or_else(
-        lumen_common::permissions::PermissionStore::in_memory,
-        lumen_common::permissions::PermissionStore::load,
-    );
     pages.set_permissions(permissions.clone());
+    if let Some(blocker) = fetcher.blocker() {
+        pages.set_blocker(blocker.clone());
+    }
     let script_engine: Option<Arc<lumen_script::ScriptEngine>> = script_available.then(|| {
         Arc::new(
             lumen_script::ScriptEngine::new()

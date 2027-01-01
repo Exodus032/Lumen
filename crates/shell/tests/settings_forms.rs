@@ -106,6 +106,7 @@ fn custom() -> Settings {
         javascript: false,
         block_third_party_cookies: true,
         do_not_track: false,
+        block_ads: false,
         global_privacy_control: true,
         answer_cookie_windows: false,
         download_pdfs: true,
@@ -213,6 +214,7 @@ fn each_section_applies_only_its_fields() {
                 expected.answer_cookie_windows = target.answer_cookie_windows;
                 expected.download_pdfs = target.download_pdfs;
             }
+            "ads" => expected.block_ads = target.block_ads,
             "downloads" => {
                 expected.download_folder = target.download_folder.clone();
                 expected.ask_download = target.ask_download;

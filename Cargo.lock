@@ -1789,6 +1789,7 @@ name = "lumen-shell"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "lumen-blocker",
  "lumen-common",
  "lumen-css",
  "lumen-gpu",

@@ -47,6 +47,8 @@ pub enum Step {
     Is(String),
     /// Those with this text in them.
     Text(Text),
+    /// On to the element right after, if it matches.
+    Next(String),
     /// Those from which these steps lead somewhere.
     Has(Vec<Step>),
     /// On to what is so many levels above.
@@ -216,7 +218,11 @@ fn push_css(out: &mut Vec<Step>, css: &str, inner: bool) -> Option<()> {
         }
         Step::Find(trimmed.to_owned())
     } else if beside {
-        return None;
+        let next = trimmed.strip_prefix('+')?.trim();
+        if out.is_empty() || next.contains([' ', '>', '+', '~']) && !next.contains('[') {
+            return None;
+        }
+        Step::Next(next.to_owned())
     } else if combines || out.is_empty() || css.starts_with(' ') {
         Step::Find(format!(":scope {trimmed}"))
     } else {
@@ -257,12 +263,16 @@ mod tests {
             shown(":has-text(a):upward(2):upward(.b)"),
             r#"[Find("*"), Text(Part("a")), Above(2), Closest(".b")]"#
         );
+        assert_eq!(
+            shown("h2:has-text(a) + ul"),
+            r#"[Find("h2"), Text(Part("a")), Next("ul")]"#
+        );
         for odd in [
             "p:not(:has-text(a))",
             "p:has-text(a",
             "p:has-text()",
             "> p:has-text(a)",
-            "p:has-text(a) + b",
+            "p:has-text(a) ~ b",
             "a:has-text(x), b",
             "p:xpath(//a)",
             "p:upward(0):has-text(a)",

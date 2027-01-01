@@ -381,6 +381,12 @@ impl App {
                 }
                 Some(cleared_notice(what))
             }
+            Request::AdsUpdate => {
+                if let Some(blocker) = self.fetcher.blocker() {
+                    blocker.update();
+                }
+                None
+            }
             Request::Refresh => {
                 self.update_memory_view();
                 self.tabs.request_memory();
@@ -503,6 +509,14 @@ impl App {
             }
             EngineEvent::Memory(_) | EngineEvent::TitleChanged(_) | EngineEvent::Exited => true,
             _ => false,
+        }
+    }
+
+    /// An attempt to fetch the filter lists ended: the settings say how.
+    pub(super) fn filter_lists_changed(&mut self) {
+        let shown = |t: &Tab| t.is_live() && is_settings_page(t.url());
+        if self.tabs.reload_where(shown) {
+            self.request_redraw();
         }
     }
 

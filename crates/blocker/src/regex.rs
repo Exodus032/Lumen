@@ -66,6 +66,13 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// The bytes of `c`.
+fn literal(c: char) -> Node {
+    let mut buffer = [0; 4];
+    let bytes = c.encode_utf8(&mut buffer).bytes();
+    Node::Seq(bytes.map(Node::Byte).collect())
+}
+
 /// The set `\c` stands for.
 fn class(c: u8) -> Option<[u64; 4]> {
     let mut set = [0; 4];
@@ -137,7 +144,7 @@ impl Parser<'_> {
                     }
                     Node::Set(Box::new(set))
                 }
-                b'[' => Node::Set(Box::new(self.brackets()?)),
+                b'[' => self.brackets()?,
                 b'(' => {
                     let node = if self.eat(b'?') {
                         match self.peek()? {
@@ -178,12 +185,13 @@ impl Parser<'_> {
             b'b' => Node::Edge(true),
             b'B' => Node::Edge(false),
             // (References and Unicode.)
+            b'u' => literal(self.code_point()?),
             b'1'..=b'9' | b'k' | b'p' | b'P' | b'c' => return None,
             b => self.byte(self.escaped(b)?),
         })
     }
 
-    /// The character `\b` stands for; `\x` and `\u` are not supported.
+    /// The character `\b` stands for; `\x` is not supported.
     fn escaped(&self, b: u8) -> Option<u8> {
         Some(match b {
             b'n' => b'\n',
@@ -197,64 +205,86 @@ impl Parser<'_> {
         })
     }
 
-    fn brackets(&mut self) -> Option<[u64; 4]> {
+    /// The next character in brackets; `Err` for a class like `\\d`.
+    fn member(&mut self) -> Option<Result<char, [u64; 4]>> {
+        let rest = std::str::from_utf8(&self.text[self.at..]).ok()?;
+        let c = rest.chars().next()?;
+        self.at += c.len_utf8();
+        if c != '\\' {
+            return Some(Ok(c));
+        }
+        let e = self.peek()?;
+        self.at += 1;
+        if let Some(set) = class(e) {
+            return Some(Err(set));
+        }
+        Some(Ok(match e {
+            b'b' => '\u{8}',
+            b'u' => self.code_point()?,
+            e => char::from(self.escaped(e)?),
+        }))
+    }
+
+    /// The four digits after `\u`.
+    fn code_point(&mut self) -> Option<char> {
+        let digits = std::str::from_utf8(self.text.get(self.at..self.at + 4)?).ok()?;
+        let c = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32)?;
+        self.at += 4;
+        Some(c)
+    }
+
+    fn brackets(&mut self) -> Option<Node> {
+        /// Most members that are not ASCII.
+        const WIDE: u32 = 256;
         let not = self.eat(b'^');
         let mut set = [0; 4];
-        loop {
-            let mut b = self.peek()?;
-            self.at += 1;
-            match b {
-                b']' => break,
-                b'\\' => {
-                    let e = self.peek()?;
-                    self.at += 1;
-                    if let Some(c) = class(e) {
-                        for (to, from) in set.iter_mut().zip(c) {
-                            *to |= from;
-                        }
-                        continue;
+        let mut wide: Vec<Node> = Vec::new();
+        while !self.eat(b']') {
+            let first = match self.member()? {
+                Ok(c) => c,
+                Err(class) => {
+                    for (to, from) in set.iter_mut().zip(class) {
+                        *to |= from;
                     }
-                    b = if e == b'b' { 8 } else { self.escaped(e)? };
+                    continue;
                 }
-                _ => {}
+            };
+            let mut last = first;
+            if self.peek() == Some(b'-') && self.text.get(self.at + 1).is_some_and(|&b| b != b']') {
+                self.at += 1;
+                last = self.member()?.ok()?;
             }
-            // (Bytes of a longer character say nothing alone.)
-            if !b.is_ascii() {
+            if last < first || u32::from(last) - u32::from(first) > WIDE {
                 return None;
             }
-            let mut last = b;
-            if self.peek() == Some(b'-')
-                && let Some(&next) = self.text.get(self.at + 1)
-                && next != b']'
-            {
-                self.at += 2;
-                last = match next {
-                    b'\\' => {
-                        let e = self.peek()?;
-                        self.at += 1;
-                        if class(e).is_some() {
-                            return None;
-                        }
-                        self.escaped(e)?
-                    }
-                    next => next,
+            for c in first..=last {
+                let Ok(b) = u8::try_from(c).map_err(drop).and_then(|b| {
+                    if b.is_ascii() { Ok(b) } else { Err(()) }
+                }) else {
+                    wide.push(literal(c));
+                    continue;
                 };
-                if last < b || !last.is_ascii() {
-                    return None;
-                }
-            }
-            for c in b..=last {
-                bit(&mut set, c);
+                bit(&mut set, b);
                 if self.fold {
-                    bit(&mut set, c.to_ascii_lowercase());
-                    bit(&mut set, c.to_ascii_uppercase());
+                    bit(&mut set, b.to_ascii_lowercase());
+                    bit(&mut set, b.to_ascii_uppercase());
                 }
             }
         }
         if not {
             set.iter_mut().for_each(|word| *word = !*word);
         }
-        Some(set)
+        let set = Node::Set(Box::new(set));
+        Some(match wide.len() {
+            0 => set,
+            // (Which bytes are none of them, no set can say.)
+            _ if not => return None,
+            n if n as u32 > WIDE => return None,
+            _ => {
+                wide.push(set);
+                Node::Or(wide)
+            }
+        })
     }
 
     fn repeated(&mut self, node: Node) -> Option<Node> {

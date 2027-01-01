@@ -208,6 +208,8 @@ pub enum UserEvent {
     /// A tab started or stopped using a camera or microphone
     /// (`capture_use`).
     Capture(TabId),
+    /// The filter lists were asked for: they came, or they did not.
+    FilterLists,
     /// Something outside of any page does not work (`lumen_common::trouble`).
     Trouble(String),
     /// Screen sharing: from its worker threads and sources (`app_share.rs`).
@@ -4596,6 +4598,9 @@ impl App {
             return;
         }
         if self.page_places(tab, epoch, &event) {
+            return;
+        }
+        if self.blocks_popup(tab, &event) {
             return;
         }
         let memory_view = self.settings_engine_event(&event);

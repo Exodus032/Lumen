@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use lumen_common::msg::{self, DownloadRequest, TabId};
+use lumen_common::msg::{self, Disposition, DownloadRequest, EngineEvent, TabId};
 use lumen_common::net::{Client, Initiator};
 use lumen_common::permissions::{PermissionName, switch_key};
 use lumen_common::{Point, Rect, Url};
@@ -137,11 +137,47 @@ impl App {
                     _ => usual.answer_cookie_windows,
                 };
                 let on = script.permissions().switched(&url, name, usual);
-                menus::Switch::new(name, on, usual)
+                let mut switch = menus::Switch::new(name, on, usual);
+                if name == PermissionName::Ads && on {
+                    switch.news = Some(self.ads_news(&url));
+                }
+                switch
             })
             .collect();
         let entries = menus::site(&url, connection, origin.as_deref(), &decisions, &switches);
         self.open_menu_below(entries, self.layout().site_icon(), false);
+    }
+
+    /// What the blocker did on the page at `url`.
+    fn ads_news(&self, url: &Url) -> String {
+        let here = self.fetcher.blocker().is_some_and(|b| b.list().is_some());
+        match self.fetcher.blocked_on(url) {
+            _ if !here => "Filter lists are not here yet".to_owned(),
+            0 => "No ads or trackers on this page".to_owned(),
+            1 => "1 request blocked on this page".to_owned(),
+            n => format!("{n} requests blocked on this page"),
+        }
+    }
+
+    /// Whether `event` of `tab` is a window with an advert, which is not
+    /// opened.
+    pub(super) fn blocks_popup(&mut self, tab: TabId, event: &EngineEvent) -> bool {
+        let url = match event {
+            EngineEvent::OpenPopup { url: Some(url), .. } => url,
+            EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::NewForegroundTab,
+                initiator: Initiator::Origin(_),
+                ..
+            } => url,
+            _ => return false,
+        };
+        let opener = self.tabs.tabs().iter().find(|t| t.id() == tab);
+        let blocked = opener.is_some_and(|t| self.fetcher.blocks_popup(url, t.url()));
+        if blocked && automation_enabled() {
+            eprintln!("lumen-blocked-popup: {url}");
+        }
+        blocked
     }
 
     /// A right click on the browser's own parts at `p`.
@@ -197,6 +233,11 @@ impl App {
             } => {
                 if let Some(script) = &self.script {
                     script.permissions().set(&origin, name, setting);
+                    // (What was left out is asked for now, or the other way
+                    // round.)
+                    if name == PermissionName::Ads {
+                        self.run_action(Action::Reload);
+                    }
                 }
             }
             MenuAction::ResetPermissions(origin) => {

@@ -158,8 +158,7 @@ impl<'a> Hide<'a> {
             return None;
         }
         let domains = domain_list(domains, ',')?;
-        let sited = domains.iter().any(|d| d.1);
-        let hide = |kind, text: Cow<'a, str>| {
+        let hide = |domains, kind, text: Cow<'a, str>| {
             Some(Hide {
                 exception,
                 kind,
@@ -169,24 +168,52 @@ impl<'a> Hide<'a> {
         };
         if let Some(call) = text.strip_prefix("+js(") {
             let call = call.strip_suffix(')')?;
-            return hide(HideKind::Script, call.into());
+            return hide(domains, HideKind::Script, call.into());
         }
         // (`##^`: filters of the source text.)
-        if text.starts_with(['^', '+']) || text.contains(['{', '}']) {
+        if text.starts_with(['^', '+']) {
+            return None;
+        }
+        // Adblock Plus' way to give an element a style, or to remove it.
+        if let Some((selector, style)) = text.strip_suffix('}').and_then(|t| t.split_once('{')) {
+            let selector = selector.trim_end();
+            if style.trim() == "remove:true;" {
+                return Hide::parse_selector(exception, domains, selector);
+            }
+            let style = declarations(style, true)?;
+            let plain = !selector.is_empty() && !crate::procedural::needed(selector);
+            return plain
+                .then(|| hide(domains, HideKind::Style, format!("{selector}{{{style}}}").into()))?;
+        }
+        if text.contains(['{', '}']) {
             return None;
         }
         if text.ends_with(')')
             && let Some((selector, style)) = text.rsplit_once(":style(")
         {
-            let style = style[..style.len() - 1].trim_end_matches(';');
-            // (A style that loads something is not harmless.)
-            let lower = style.to_ascii_lowercase();
-            let loads = lower.contains("url(") || lower.contains("image") || lower.contains('\\');
-            if loads || selector.is_empty() || crate::procedural::needed(selector) {
+            let style = declarations(&style[..style.len() - 1], false)?;
+            if selector.is_empty() || crate::procedural::needed(selector) {
                 return None;
             }
-            return hide(HideKind::Style, format!("{selector}{{{style}}}").into());
+            return hide(domains, HideKind::Style, format!("{selector}{{{style}}}").into());
         }
+        Hide::parse_selector(exception, domains, text)
+    }
+
+    fn parse_selector(
+        exception: bool,
+        domains: Vec<(Cow<'a, str>, bool)>,
+        text: &'a str,
+    ) -> Option<Hide<'a>> {
+        let sited = domains.iter().any(|d| d.1);
+        let hide = |domains, kind, text| {
+            Some(Hide {
+                exception,
+                kind,
+                domains,
+                text,
+            })
+        };
         let text = match text.contains(":-abp-has(") {
             true => Cow::Owned(text.replace(":-abp-has(", ":has(")),
             false => Cow::Borrowed(text),
@@ -198,14 +225,35 @@ impl<'a> Hide<'a> {
             {
                 return None;
             }
-            return hide(HideKind::Procedural, text);
+            return hide(domains, HideKind::Procedural, text);
         }
-        hide(HideKind::Selector, text)
+        hide(domains, HideKind::Selector, text)
     }
+}
+
+/// The declarations of a list, if they are harmless: one that loads something
+/// is not. `strong`: they win over the page's.
+fn declarations(text: &str, strong: bool) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("url(") || lower.contains("image(") || text.contains(['\\', '{', '}', '@']) {
+        return None;
+    }
+    let mut out = String::new();
+    for one in text.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+        out.push_str(one);
+        if strong && !one.ends_with("!important") {
+            out.push_str(" !important");
+        }
+        out.push(';');
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// A host as it stands in addresses.
 fn host(name: &str) -> Option<Cow<'_, str>> {
+    if name.starts_with('[') && name.ends_with(']') {
+        return Some(Cow::Borrowed(name));
+    }
     if name.is_empty() || name.contains(['/', ' ', '*', ':', '%', '@', '?']) {
         return None;
     }
@@ -311,6 +359,8 @@ impl<'a> Network<'a> {
         // (`*` alone would block everything.)
         let bounded = !rule.pattern.is_empty()
             || rule.domains.iter().any(|d| d.1)
+            || rule.third_party.is_some()
+            || rule.kinds != kind::REQUESTS
             || matches!(rule.action, Action::Policy(_));
         bounded.then_some(rule)
     }

@@ -263,7 +263,6 @@ impl Blocker {
                     } else {
                         u64::MAX
                     };
-                    state.asked &= wanted();
                     state.running = due == 0;
                     due
                 };

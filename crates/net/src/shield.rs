@@ -41,6 +41,10 @@ impl Shield {
         }
     }
 
+    pub fn blocker(&self) -> &Arc<Blocker> {
+        &self.blocker
+    }
+
     /// Whether the user wants it on the site of `top`.
     fn is_on(&self, top: &Url) -> bool {
         let usual = self.prefs.get().block_ads;

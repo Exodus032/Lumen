@@ -237,6 +237,17 @@ fn walk(
             Step::Has(inner) => {
                 nodes.retain(|&n| !walk(style, doc, inner, vec![n]).is_empty());
             }
+            Step::Next(selector) => {
+                let next = |n| {
+                    let mut after = std::iter::successors(doc.node(n).next_sibling(), |&n| {
+                        doc.node(n).next_sibling()
+                    });
+                    after
+                        .find(|&n| doc.element(n).is_some())
+                        .filter(|&n| style.matches(doc, n, selector).unwrap_or(false))
+                };
+                nodes = nodes.into_iter().filter_map(next).collect();
+            }
             Step::Above(levels) => {
                 let above = |n| doc.ancestors(n).nth(*levels as usize - 1);
                 nodes = nodes.into_iter().filter_map(above).collect();

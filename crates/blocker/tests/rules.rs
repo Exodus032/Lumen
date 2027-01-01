@@ -234,14 +234,14 @@ fn hidden_elements() {
          @@||quiet.test^$generichide\nquiet.test##.quiet\n@@||all.test^$elemhide\nall.test##.x\n\
          example.com#?#li:-abp-has(> .ad)\nexample.com#?#li:has-text(Ad)\n#?#li:has-text(Ad)\n\
          example.com##body:style(overflow: auto !important;)\nexample.com##body:style(background: url(x))\n\
-         example.com##+js(set, a.b, true)\nexample.com#$#abort x\nexample.com##.x{color:red}",
+         example.com##+js(set, a.b, true)\nexample.com#$#abort x\nexample.com##.x {color:red; top: 0 !important}\nexample.com##.gone {remove:true;}\nexample.com##.y {background:url(x)}",
     );
     let hidden = |page: &str| l.0.hidden(&url(page), &url(page));
     let h = hidden("https://www.example.com/");
-    for has in [".own{", ".not-a{", ".any{", "li:has(> .ad){display:none!important}", "body{overflow: auto !important}"] {
+    for has in [".own{", ".not-a{", ".any{", "li:has(> .ad){display:none!important}", "body{overflow: auto !important;}", ".x{color:red !important;top: 0 !important;}", ".gone{display:none"] {
         assert!(h.css.contains(has), "{has} in {}", h.css);
     }
-    assert!(!h.css.contains("url(") && !h.css.contains("color"));
+    assert!(!h.css.contains("url("));
     assert_eq!(h.steps, ["li:has-text(Ad)"]);
     assert!(h.script.contains(r#"["set","a.b","true"]"#));
     assert!(h.everywhere.is_some() && h.lifted.is_empty());
@@ -273,7 +273,7 @@ fn hidden_elements() {
 
 #[test]
 fn what_is_not_understood_blocks_nothing() {
-    let odd = "! comment\n[Adblock Plus 2.0]\n\n*\n||\n|\n@@\n$script\n||a.test^$unknown\n||a.test^$removeparam=x\n\
+    let odd = "! comment\n[Adblock Plus 2.0]\n\n*\n||\n|\n@@\n||a.test^$unknown\n||a.test^$removeparam=x\n\
         ||a.test^$header=x:y\n||a.test^$sitekey=abc\n/(/\n/a**/\n||a.test^$domain=\n||a.test^$domain=/x/\n##\n#@#\na.test##\na.test##^script";
     let (_, counts) = compile(&[odd]);
     assert_eq!((counts.network, counts.hiding), (0, 0));
@@ -295,6 +295,8 @@ fn regular_expressions() {
         (r"x{2,3}y", "xxy", "xy"),
         (r"a{,2}", "a{,2}", "aa"),
         (r"[a-f,0-9]{8,10}$", "0123abcd", "0123abcz"),
+        (r"^Ad[\u200B-\u200D\uFEFF]*$", "Ad\u{200c}\u{feff}", "Ad\u{200e}"),
+        ("^An[uú]ncio$", "Anúncio", "Anncio"),
         (r"\.(php|j$)", "a.j", "a.js"),
     ] {
         let regex = Regex::parse(source, false).unwrap();
