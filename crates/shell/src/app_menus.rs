@@ -159,10 +159,38 @@ impl App {
         }
     }
 
-    /// Whether `event` of `tab` is a window with an advert, which is not
-    /// opened.
+    /// Whether `event` of `tab` is a window with an advert: it is not opened,
+    /// or closed again if it began empty.
     pub(super) fn blocks_popup(&mut self, tab: TabId, event: &EngineEvent) -> bool {
+        let web = |url: &Url| matches!(url.scheme(), "http" | "https");
         let url = match event {
+            EngineEvent::OpenPopup { url, window, .. } if !url.as_ref().is_some_and(web) => {
+                let opener = self.tabs.tabs().iter().find(|t| t.id() == tab);
+                if let Some(opener) = opener.map(|t| t.url().clone()) {
+                    self.empty_windows.retain(|(t, _)| self.tabs.has_tab(*t));
+                    self.empty_windows.push((window.tab, opener));
+                }
+                return false;
+            }
+            EngineEvent::LoadStarted { url }
+            | EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+                ..
+            } if web(url) => {
+                let Some(i) = self.empty_windows.iter().position(|(t, _)| *t == tab) else {
+                    return false;
+                };
+                let (_, opener) = self.empty_windows.swap_remove(i);
+                let blocked = self.fetcher.blocks_popup(url, &opener);
+                if blocked && let Some(i) = self.tabs.tabs().iter().position(|t| t.id() == tab) {
+                    if automation_enabled() {
+                        eprintln!("lumen-blocked-popup: {url}");
+                    }
+                    self.close_tab(i);
+                }
+                return blocked;
+            }
             EngineEvent::OpenPopup { url: Some(url), .. } => url,
             EngineEvent::OpenUrl {
                 url,

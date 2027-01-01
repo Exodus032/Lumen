@@ -139,7 +139,7 @@ impl Parser<'_> {
                 b'$' => Node::End,
                 b'.' => {
                     let mut set = [!0; 4];
-                    for b in [b'\n', b'\r'] {
+                    for b in *b"\n\r" {
                         set[0] &= !(1 << b);
                     }
                     Node::Set(Box::new(set))

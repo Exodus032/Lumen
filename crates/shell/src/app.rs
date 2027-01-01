@@ -427,6 +427,9 @@ struct App {
     zoom_wheel: f64,
     /// Site permission prompts of this window's tabs.
     prompts: app_permissions::PromptUi,
+    /// Windows pages opened without an address, with that of the page: where
+    /// the window goes first may be an advert.
+    empty_windows: Vec<(TabId, Url)>,
     /// What was open when Lumen did not end properly, on offer.
     restore: app_session::RestoreUi,
     /// What was open the last time (the first window, until it opens).
@@ -646,6 +649,7 @@ impl App {
             zoom_pressed: false,
             zoom_wheel: 0.0,
             prompts: app_permissions::PromptUi::default(),
+            empty_windows: Vec::new(),
             restore: app_session::RestoreUi::default(),
             last_windows: None,
             sharing: app_share::ShareUi::default(),
