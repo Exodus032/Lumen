@@ -8259,7 +8259,7 @@ static void js_for_in_iterator_mark(JSRuntime *rt, JSValueConst val,
 
 static void free_object(JSRuntime *rt, JSObject *p)
 {
-    int i;
+    int i, n;
     JSClassFinalizer *finalizer;
     JSShape *sh;
     JSShapeProperty *pr;
@@ -8273,7 +8273,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
     /* free all the fields */
     sh = p->shape;
     pr = get_shape_prop(sh);
-    for(i = 0; p->prop && i < sh->prop_count; i++) {
+    n = p->prop ? sh->prop_count : 0; /* (js_make_props()) */
+    for(i = 0; i < n; i++) {
         free_property(rt, &p->prop[i], pr->flags);
         pr++;
     }
@@ -8524,12 +8525,13 @@ static force_inline void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             JSObject *p = (JSObject *)gp;
             JSShapeProperty *prs;
             JSShape *sh;
-            int i;
+            int i, n;
             sh = p->shape;
             mark_func(rt, &sh->header);
             /* mark all the fields */
             prs = get_shape_prop(sh);
-            for(i = 0; p->prop && i < sh->prop_count; i++) {
+            n = p->prop ? sh->prop_count : 0; /* (js_make_props()) */
+            for(i = 0; i < n; i++) {
                 JSProperty *pr = &p->prop[i];
                 if (prs->atom != JS_ATOM_NULL) {
                     if (prs->flags & JS_PROP_TMASK) {
