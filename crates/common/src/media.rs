@@ -426,6 +426,9 @@ pub trait MediaPlayer {
     fn current_time(&self) -> f64;
     fn state(&self) -> PlayerState;
     fn take_events(&mut self) -> Vec<PlayerEvent>;
+    /// Called, on any thread, when there is an event to take. (Else whoever
+    /// wants them looks now and then while the player is [`Self::active`].)
+    fn set_event_waker(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
     /// Loading/playing/seeking or events pending → script keeps polling.
     fn active(&self) -> bool;
     /// Playing, has audio, not muted, volume > 0.

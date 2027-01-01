@@ -227,6 +227,21 @@ fn push_unit(out: &mut Vec<u8>, unit: &[u8]) {
     out.extend_from_slice(unit);
 }
 
+/// The length-prefixed NAL units of a sample.
+pub(crate) fn units(data: &[u8], nal_len: u8) -> impl Iterator<Item = &[u8]> {
+    let mut left = data;
+    std::iter::from_fn(move || {
+        let (prefix, rest) = left.split_at_checked(usize::from(nal_len))?;
+        let len = prefix.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        if len == 0 {
+            return None;
+        }
+        let (unit, after) = rest.split_at_checked(len)?;
+        left = after;
+        Some(unit)
+    })
+}
+
 /// The length-prefixed NAL units of a sample with start codes, after
 /// `headers` (which have them), unless the sample has headers of its own:
 /// `is_header` knows one by its first byte. (Those may say it differently, and
@@ -238,19 +253,7 @@ pub(crate) fn to_annexb(
     nal_len: u8,
     is_header: fn(u8) -> bool,
 ) -> Vec<u8> {
-    let units = || {
-        let mut left = data;
-        std::iter::from_fn(move || {
-            let (prefix, rest) = left.split_at_checked(usize::from(nal_len))?;
-            let len = prefix.iter().fold(0, |n, b| n << 8 | usize::from(*b));
-            if len == 0 {
-                return None;
-            }
-            let (unit, after) = rest.split_at_checked(len)?;
-            left = after;
-            Some(unit)
-        })
-    };
+    let units = || units(data, nal_len);
     let mut out = Vec::with_capacity(headers.len() + data.len() + 64);
     if !headers.is_empty() && !units().any(|unit| is_header(unit[0])) {
         out.extend_from_slice(headers);

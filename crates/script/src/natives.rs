@@ -676,13 +676,18 @@ fn is_plain_text(doc: &Document, id: NodeId, markup: &str) -> bool {
 
 /// Detach all children of `id`, recycling those subtrees nothing refers to.
 fn clear_children(s: &Rc<Shared>, id: NodeId) {
-    crate::leave::removing(s, &s.with_doc(|d| d.children(id).collect::<Vec<_>>()));
-    let removed: Vec<NodeId> = s.with_doc_mut(|d| {
-        let c: Vec<NodeId> = d.children(id).collect();
+    let mut children: Vec<NodeId> = s.with_doc(|d| d.children(id).collect());
+    if children.is_empty() {
+        return;
+    }
+    crate::leave::removing(s, &children);
+    s.with_doc_mut(|d| {
+        // (The frames among them may have run script as they left.)
+        children.clear();
+        children.extend(d.children(id));
         d.remove_children(id);
-        c
     });
-    for c in removed {
+    for c in children {
         s.recycle_if_unreferenced(c);
     }
 }
