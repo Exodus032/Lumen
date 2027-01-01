@@ -1617,8 +1617,7 @@ impl Document {
         let frame = |id: NodeId| self.element(id).is_some_and(ElementData::may_be_frame);
         let mut found: Vec<Vec<NodeId>> = Vec::new();
         for &id in self.frame_like.iter().filter(|&&id| frame(id)) {
-            let mut path: Vec<NodeId> =
-                std::iter::once(id).chain(self.ancestors(id)).collect();
+            let mut path: Vec<NodeId> = std::iter::once(id).chain(self.ancestors(id)).collect();
             if path.last() == Some(&NodeId::ROOT) {
                 path.reverse();
                 found.push(path);
@@ -1750,6 +1749,23 @@ impl Document {
         self.nodes[parent.index()].last_child = Some(child);
         self.record_child(parent, child, was_empty);
         self.record(DomChange::Inserted { node: child });
+    }
+
+    /// Create a node as the last child of `parent`, which is in no document
+    /// yet: what a parser makes is reported when its top is inserted.
+    pub fn append_new(&mut self, parent: NodeId, data: NodeData) -> NodeId {
+        debug_assert!(!self.is_connected(parent));
+        let id = self.create_node(data);
+        let last = self.nodes[parent.index()].last_child.replace(id);
+        match last {
+            Some(last) => self.nodes[last.index()].next_sibling = Some(id),
+            None => self.nodes[parent.index()].first_child = Some(id),
+        }
+        let node = &mut self.nodes[id.index()];
+        node.parent = Some(parent);
+        node.prev_sibling = last;
+        self.tree_version += 1;
+        id
     }
 
     /// Insert `child` into `parent` right before `reference` (which must be a

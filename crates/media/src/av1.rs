@@ -10,6 +10,7 @@ use lumen_av1::{Decoder, Layout, Picture, Settings};
 use lumen_common::Error;
 
 use crate::convert::{Crop, FrameData, Nv12Frame};
+use crate::decode::SAME;
 use crate::mp4::Colour;
 use crate::reduce::{Reducer, Rows, Shape, Sum, add_pairs, add_row};
 
@@ -26,7 +27,11 @@ enum Job {
         dur: f64,
         /// How many times smaller its frames are wanted.
         shrink: u32,
+        /// [`Av1Decoder::skip_to`]
+        from: f64,
     },
+    /// No more samples follow.
+    End,
     /// The bytes of a frame that was shown.
     Reuse(Vec<u8>),
 }
@@ -52,6 +57,7 @@ pub struct Av1Decoder {
     draining: bool,
     colour: Colour,
     shrink: u32,
+    from: f64,
 }
 
 impl Av1Decoder {
@@ -69,7 +75,14 @@ impl Av1Decoder {
             draining: false,
             colour: Colour::default(),
             shrink: 1,
+            from: 0.0,
         })
+    }
+
+    /// Of the frames in front of `from` only the last one comes out, and that
+    /// only if the next one is later than `from`: they are not worth copying.
+    pub fn skip_to(&mut self, from: f64) {
+        self.from = from;
     }
 
     /// The frames of the next samples are shown so many times smaller.
@@ -91,6 +104,7 @@ impl Av1Decoder {
                 pts,
                 dur,
                 shrink: self.shrink,
+                from: self.from,
             })
             .map_err(|_| gone())
     }
@@ -122,7 +136,9 @@ impl Av1Decoder {
     }
 
     pub fn signal_eos(&mut self) {
-        self.draining = true;
+        if !std::mem::replace(&mut self.draining, true) && self.jobs.send(Job::End).is_ok() {
+            self.under_way += 1;
+        }
     }
 
     /// What the stream says about the colours of the last frame.
@@ -150,12 +166,22 @@ fn run(jobs: &Receiver<Job>, reports: &Sender<Report>) {
         all_layers: false,
     };
     let mut decoder = Decoder::new(&settings);
-    let mut spare = Reducer::default();
+    let mut out = Out {
+        reports,
+        spare: Reducer::default(),
+        before: None,
+    };
     while let Ok(job) = jobs.recv() {
         let result = match (job, &mut decoder) {
             (Job::Reuse(data), _) => {
-                spare.spare = data;
+                out.spare.spare = data;
                 continue;
+            }
+            (Job::End, _) => {
+                if let Some(picture) = out.before.take() {
+                    out.send(&picture, 1);
+                }
+                Ok(())
             }
             (
                 Job::Sample {
@@ -163,9 +189,10 @@ fn run(jobs: &Receiver<Job>, reports: &Sender<Report>) {
                     pts,
                     dur,
                     shrink,
+                    from,
                 },
                 Ok(decoder),
-            ) => decode(decoder, &data, (pts, dur), shrink, &mut spare, reports),
+            ) => decode(decoder, &data, (pts, dur), shrink, from, &mut out),
             (Job::Sample { .. }, Err(error)) => Err(error.clone()),
         };
         if reports.send(Report::Done(result)).is_err() {
@@ -174,26 +201,47 @@ fn run(jobs: &Receiver<Job>, reports: &Sender<Report>) {
     }
 }
 
-fn decode(
-    decoder: &mut Decoder,
-    data: &[u8],
-    (pts, dur): (f64, f64),
-    shrink: u32,
-    spare: &mut Reducer,
-    reports: &Sender<Report>,
-) -> Result<(), Error> {
-    decoder.push(data, micros(pts), micros(dur))?;
-    while let Some(picture) = decoder.pull()? {
+/// Where the thread's pictures go.
+struct Out<'a> {
+    reports: &'a Sender<Report>,
+    spare: Reducer,
+    /// The last one in front of the position that is wanted.
+    before: Option<Picture>,
+}
+
+impl Out<'_> {
+    /// `false`: nobody is there any more.
+    fn send(&mut self, picture: &Picture, shrink: u32) -> bool {
         let stated = picture.colour;
         let codes = [stated.primaries, stated.transfer, stated.matrix];
         let colour = Colour::from_codes(codes, Some(stated.full_range));
         let picture = Nv12Frame {
             pts: picture.time as f64 / 1e6,
             dur: picture.duration as f64 / 1e6,
-            ..frame_of(&picture, shrink, spare)
+            ..frame_of(picture, shrink, &mut self.spare)
         };
         let frame = Frame { picture, colour };
-        if reports.send(Report::Frame(frame)).is_err() {
+        self.reports.send(Report::Frame(frame)).is_ok()
+    }
+}
+
+fn decode(
+    decoder: &mut Decoder,
+    data: &[u8],
+    (pts, dur): (f64, f64),
+    shrink: u32,
+    from: f64,
+    out: &mut Out,
+) -> Result<(), Error> {
+    decoder.push(data, micros(pts), micros(dur))?;
+    while let Some(picture) = decoder.pull()? {
+        let time = picture.time as f64 / 1e6;
+        if time + SAME < from {
+            out.before = Some(picture);
+            continue;
+        }
+        let before = out.before.take().filter(|_| time > from + SAME);
+        if before.is_some_and(|before| !out.send(&before, shrink)) || !out.send(&picture, shrink) {
             break;
         }
     }

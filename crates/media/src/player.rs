@@ -8,7 +8,7 @@ mod hls;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,21 @@ const CONTROLS_PERIOD: Duration = Duration::from_millis(250);
 
 /// Decrypted packets in a row without a sound: they had another key.
 const MAX_UNHEARD: usize = 16;
+
+/// A position this far (seconds) behind its keyframe is worth a decoder of its
+/// own ([`VideoDecoder::hasty`]), if the pictures have at least so many pixels.
+const FAR: f64 = 0.25;
+const FAR_PIXELS: u64 = 640 * 360;
+/// So much faster it is at least.
+const HASTE: f64 = 3.0;
+/// A seek may go on so long although another position is wanted by now: whoever
+/// drags the position wants to see pictures on the way. Then only the newest
+/// wish counts.
+const FINISH: Duration = Duration::from_millis(300);
+/// The same as long as nothing of the position has arrived.
+const ARRIVE: Duration = Duration::from_millis(150);
+/// No wish, no seek.
+const NONE: u64 = u64::MAX;
 
 const NO_DECODER: &str = "no decoder for the video codec";
 
@@ -174,8 +189,16 @@ struct Shared {
     seek_generation: AtomicU64,
     seek_ack: AtomicU64,
     seek_target_us: AtomicU64,
+    /// Where to seek next, while a seek is under way ([`FINISH`]); or
+    /// [`NONE`]. Changes while `events` is locked.
+    wish_us: AtomicU64,
+    /// The seek the reading thread works for: it stops waiting for the network
+    /// when there is a newer one. [`NONE`]: it does not.
+    reading: AtomicU64,
     events: Mutex<Vec<PlayerEvent>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Who takes the events ([`MediaPlayer::set_event_waker`]).
+    event_waker: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// `captureStream()`: the pictures and the sound also go here.
     capture: Mutex<Capture>,
     /// The element is on screen ([`MediaPlayer::set_visible`]).
@@ -252,8 +275,11 @@ impl Shared {
             seek_generation: AtomicU64::new(0),
             seek_ack: AtomicU64::new(0),
             seek_target_us: AtomicU64::new(0),
+            wish_us: AtomicU64::new(NONE),
+            reading: AtomicU64::new(NONE),
             events: Mutex::new(Vec::new()),
             waker,
+            event_waker: OnceLock::new(),
             capture: Mutex::default(),
             visible: AtomicBool::new(true),
             resting: AtomicBool::new(false),
@@ -265,6 +291,16 @@ impl Shared {
 
     fn clock(&self) -> f64 {
         us_to_secs(self.clock_us.load(Ordering::Acquire))
+    }
+
+    /// What the page is told: where it wants to be.
+    fn position(&self) -> f64 {
+        self.wish().unwrap_or_else(|| self.clock())
+    }
+
+    fn wish(&self) -> Option<f64> {
+        let us = self.wish_us.load(Ordering::Acquire);
+        (us != NONE).then(|| us_to_secs(us))
     }
 
     fn set_clock(&self, seconds: f64) {
@@ -322,8 +358,28 @@ impl Shared {
         }
     }
 
-    fn ack_seek(&self, generation: u64) {
+    /// The seek `generation` is done, unless there is a newer wish to follow.
+    fn finish_seek(&self, generation: u64) {
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if self.wish().is_some() {
+            drop(events);
+            return self.follow_wish();
+        }
+        events.push(PlayerEvent::Seeked);
         self.seek_ack.store(generation, Ordering::Release);
+        drop(events);
+        self.tell();
+    }
+
+    /// Whether the reading thread is to leave what it does.
+    fn read_in_vain(&self) -> bool {
+        let reading = self.reading.load(Ordering::Acquire);
+        self.stop() || (reading != NONE && reading != self.seek_generation())
+    }
+
+    /// The reading thread works for seek `generation` from now on.
+    fn read_for(&self, generation: u64) {
+        self.reading.store(generation, Ordering::Release);
     }
 
     fn set_audio_clock(&self, seconds: f64) {
@@ -398,6 +454,15 @@ impl Shared {
     fn push_event(&self, event: PlayerEvent) {
         let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
         events.push(event);
+        drop(events);
+        self.tell();
+    }
+
+    /// There is something in `events`.
+    fn tell(&self) {
+        if let Some(wake) = self.event_waker.get() {
+            wake();
+        }
     }
 
     fn take_events(&self) -> Vec<PlayerEvent> {
@@ -416,7 +481,7 @@ impl Shared {
             idle: false,
             paused: !self.playing() || self.ended.load(Ordering::Acquire),
             muted: self.muted.load(Ordering::Acquire),
-            position: self.clock(),
+            position: self.position(),
             duration: match self.duration_opt() {
                 // (It has begun without one: it is live.)
                 None if self.metadata_ready.load(Ordering::Acquire) => f64::INFINITY,
@@ -544,13 +609,37 @@ impl Shared {
         self.ready.store(next as u8, Ordering::Release);
         events.push(PlayerEvent::ReadyState(next));
         drop(events);
+        self.tell();
         self.wake();
+    }
+
+    /// Seek to `target`, at once or after the seek under way (the decoding
+    /// thread decides).
+    fn seek(&self, target: f64) {
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seek_ack.load(Ordering::Acquire) == self.seek_generation() {
+            self.begin_seek(target, &mut events);
+        } else {
+            self.wish_us.store(secs_to_us(target), Ordering::Release);
+        }
+    }
+
+    /// Leave the seek under way for the newest wish.
+    fn follow_wish(&self) {
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = self.wish() {
+            self.wish_us.store(NONE, Ordering::Release);
+            self.begin_seek(target, &mut events);
+        }
     }
 
     /// A new position: nothing of it is there yet (Chrome, also when it is
     /// buffered).
-    fn begin_seek(&self, target: f64) {
-        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+    fn begin_seek(&self, target: f64, events: &mut Vec<PlayerEvent>) {
+        self.begin_audio_wait(self.playing());
+        self.ended.store(false, Ordering::Release);
+        self.audio_done.store(false, Ordering::Release);
+        self.video_done.store(false, Ordering::Release);
         self.seek_target_us
             .store(secs_to_us(target), Ordering::Release);
         self.set_clock(target);
@@ -578,6 +667,48 @@ type Tracks = Arc<Mutex<Vec<TrackSlot>>>;
 
 fn find_slot(tracks: &mut [TrackSlot], kind: Kind) -> Option<&mut TrackSlot> {
     tracks.iter_mut().find(|slot| slot.kind == kind)
+}
+
+/// Go on with the buffers a file was read into, if they have all of `target`,
+/// where seek `generation` leads: nothing is read again. (Whichever thread
+/// hears of the seek first.)
+fn keep(tracks: &mut [TrackSlot], generation: u64, target: f64) -> bool {
+    let files = || {
+        tracks.iter().filter_map(|slot| match &slot.buffer {
+            Buffer::File(buffer) => Some(buffer),
+            Buffer::Script(_) => None,
+        })
+    };
+    if files().next().is_none() {
+        return false;
+    }
+    if files().all(|buffer| buffer.generation == Some(generation)) {
+        return true;
+    }
+    if !files().all(|buffer| buffer.covers(target, PREROLL)) {
+        return false;
+    }
+    for slot in tracks.iter_mut() {
+        let buffer = slot.buffer.file();
+        buffer.generation = Some(generation);
+        buffer.playhead = target;
+        if buffer.kind == Kind::Audio {
+            buffer.seek(target);
+        }
+    }
+    true
+}
+
+/// The reading thread lost what comes next: no seek goes on with these buffers.
+fn forget(tracks: &mut [TrackSlot]) {
+    for slot in tracks {
+        let buffer = slot.buffer.file();
+        *buffer = TrackBuffer {
+            codec: buffer.codec.take(),
+            generation: Some(NONE),
+            ..TrackBuffer::new(buffer.kind, buffer.quota)
+        };
+    }
 }
 
 /// What every track has (`HTMLMediaElement.buffered`). At the end of the
@@ -920,7 +1051,7 @@ impl MediaPlayer for Player {
         self.shared.surface.0.touch();
         let duration = self.shared.duration_opt();
         if self.shared.ended.load(Ordering::Acquire)
-            || duration.is_some_and(|d| self.shared.clock() + 0.001 >= d)
+            || duration.is_some_and(|d| self.shared.position() + 0.001 >= d)
         {
             self.seek(0.0);
         }
@@ -951,11 +1082,7 @@ impl MediaPlayer for Player {
                 None => seconds.max(0.0),
             }
         };
-        self.shared.begin_seek(target);
-        self.shared.begin_audio_wait(self.shared.playing());
-        self.shared.ended.store(false, Ordering::Release);
-        self.shared.audio_done.store(false, Ordering::Release);
-        self.shared.video_done.store(false, Ordering::Release);
+        self.shared.seek(target);
         self.shared.sync_controls();
         self.shared.wake();
         self.signal.notify();
@@ -1001,7 +1128,7 @@ impl MediaPlayer for Player {
     }
 
     fn current_time(&self) -> f64 {
-        self.shared.clock()
+        self.shared.position()
     }
 
     fn state(&self) -> PlayerState {
@@ -1016,7 +1143,7 @@ impl MediaPlayer for Player {
             }
         };
         PlayerState {
-            current_time: self.shared.clock(),
+            current_time: self.shared.position(),
             duration: self.shared.duration(),
             buffered,
             video_size: self.shared.video_size(),
@@ -1031,6 +1158,11 @@ impl MediaPlayer for Player {
 
     fn take_events(&mut self) -> Vec<PlayerEvent> {
         self.shared.take_events()
+    }
+
+    fn set_event_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        // (One for its life.)
+        let _ = self.shared.event_waker.set(wake);
     }
 
     fn active(&self) -> bool {
@@ -1577,6 +1709,12 @@ fn run_decode(
     let mut skipped: Option<Decoded> = None;
     // A seek is done when there is something to show or hear.
     let mut seeking: Option<u64> = None;
+    // When it began, and whether the decoder got something for it.
+    let (mut began, mut decoding) = (Instant::now(), false);
+    // The decoder goes on from what is on the screen, and no picture in front
+    // of this time comes out of it any more.
+    let mut stays = false;
+    let mut reached = f64::NEG_INFINITY;
     let mut eos_sent = false;
     let mut drained = false;
     let mut ended = false;
@@ -1592,10 +1730,15 @@ fn run_decode(
         if shared.stop() {
             break;
         }
+        let patience = if decoding { FINISH } else { ARRIVE };
+        if shared.wish().is_some() && began.elapsed() >= patience {
+            shared.follow_wish();
+        }
         let generation = shared.seek_generation();
         if generation != seen_seek {
             seen_seek = generation;
             let target = shared.seek_target();
+            (began, decoding) = (Instant::now(), false);
             // A loop that nobody sees starts again without a decoder.
             let unseen = ended && !shared.visible.load(Ordering::Acquire);
             clock = target;
@@ -1603,12 +1746,39 @@ fn run_decode(
             anchor_wall = Instant::now();
             shared.started.store(false, Ordering::Release);
             shared.set_clock(target);
-            if !decoder.as_mut().is_some_and(|decoder| decoder.flush()) {
-                decoder = None;
-                decoder_codec = None;
+            stays = {
+                let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                // (An audio file's reader starts again.)
+                if video && shared.has_video.load(Ordering::Acquire) {
+                    keep(&mut tracks, generation, target);
+                }
+                let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                slot.is_some_and(|slot| {
+                    let goes_on = target >= reached
+                        && !eos_sent
+                        && !until_key
+                        && !slot.buffer.stale(generation)
+                        && decoder.as_ref().is_some_and(|decoder| {
+                            let fast = decoder.is_hasty() || decoder.claim().is_some();
+                            let whole = slot.buffer.key_time(target).map(|key| target - key);
+                            fast || whole.is_some_and(|all| (target - reached) * HASTE < all + FAR)
+                        })
+                        && slot.buffer.go_on(target);
+                    if !goes_on {
+                        slot.buffer.seek(target);
+                    }
+                    goes_on
+                })
+            };
+            if !stays {
+                if !decoder.as_mut().is_some_and(|decoder| decoder.flush()) {
+                    decoder = None;
+                    decoder_codec = None;
+                }
+                queue.clear();
+                skipped = None;
+                reached = f64::NEG_INFINITY;
             }
-            queue.clear();
-            skipped = None;
             if !unseen {
                 resting = false;
                 idle = Idle::default();
@@ -1618,12 +1788,6 @@ fn run_decode(
             eos_sent = false;
             drained = false;
             ended = false;
-            {
-                let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                for slot in tracks.iter_mut().filter(|s| s.kind == Kind::Video) {
-                    slot.buffer.seek(target);
-                }
-            }
             stalled = !in_order;
             seeking = Some(generation);
             shared.sync_controls();
@@ -1778,6 +1942,7 @@ fn run_decode(
                         playing,
                         ended,
                         wanted: Permit::wanted(now),
+                        hasty: decoder.as_ref().is_some_and(VideoDecoder::is_hasty),
                         visible: shared.visible.load(Ordering::Acquire),
                         read: shared.surface.0.read_recently(READ_MS)
                             || shared.captured(|c| &c.video).is_some(),
@@ -1849,14 +2014,15 @@ fn run_decode(
             }
         } else if has_video {
             let track_turn;
-            let next_is_key;
+            let next_key;
             let (track_codec, finished, buffered_end, full) = {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 let mut slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
                 track_turn = slot.as_ref().map_or(turn, |slot| slot.turn);
-                next_is_key = slot.as_mut().is_some_and(|slot| {
-                    !slot.buffer.stale(generation)
-                        && slot.buffer.peek().is_some_and(|sample| sample.keyframe)
+                next_key = slot.as_mut().and_then(|slot| {
+                    let fresh = !slot.buffer.stale(generation);
+                    let next = slot.buffer.peek().filter(|_| fresh);
+                    next.filter(|sample| sample.keyframe).map(|s| s.pts)
                 });
                 match slot {
                     Some(slot) if slot.buffer.stale(generation) => {
@@ -1900,10 +2066,21 @@ fn run_decode(
             };
             let buffered_ahead = (buffered_end - clock).max(0.0);
 
+            let (width, height) = shared.video_size().unwrap_or_default();
+            let pixels = u64::from(width) * u64::from(height);
+            let far = pixels >= FAR_PIXELS
+                && next_key.is_some_and(|key| drop_until - key > FAR)
+                && track_codec.as_ref().is_some_and(VideoDecoder::can_hurry);
+            if far
+                && decoder
+                    .as_ref()
+                    .is_some_and(|d| !d.is_hasty() && d.claim().is_none())
+            {
+                decoder = None;
+                decoder_codec = None;
+            }
             waits = false;
             if decoder.is_none() && permit.is_none() && track_codec.is_some() {
-                let (width, height) = shared.video_size().unwrap_or_default();
-                let pixels = u64::from(width) * u64::from(height);
                 permit = Permit::take(now, pixels, shared.surface.shared().awaited());
                 waits = permit.is_none();
             }
@@ -1912,7 +2089,11 @@ fn run_decode(
                 && let Some(codec) = &track_codec
             {
                 let made = card.open(&shared, codec);
-                match made.map_or_else(|| VideoDecoder::new(codec), Ok) {
+                let make = || match far {
+                    true => VideoDecoder::hasty(codec),
+                    false => VideoDecoder::new(codec),
+                };
+                match made.map_or_else(make, Ok) {
                     Ok(created) => {
                         stated = stated_colour(codec);
                         turn = track_turn;
@@ -1940,12 +2121,19 @@ fn run_decode(
                     .zip(track_codec.as_ref())
                     .is_some_and(|(decoder, codec)| card.moves(&shared, decoder, codec));
             queue.bridges = moves;
+            // The hasty one takes more memory than playing needs.
+            let moves = moves
+                || !eos_sent
+                    && playing
+                    && drop_until == 0.0
+                    && decoder.as_ref().is_some_and(VideoDecoder::is_hasty);
             passed_key &= moves;
             // Too few pictures to bridge the change: at the next keyframe,
             // then in any case.
-            let mut passes_key = moves && next_is_key && playing && !queue.full() && !passed_key;
+            let mut passes_key =
+                moves && next_key.is_some() && playing && !queue.full() && !passed_key;
             passed_key |= passes_key;
-            if (moves && next_is_key && !passes_key)
+            if (moves && next_key.is_some() && !passes_key)
                 || decoder_codec.as_ref() != track_codec.as_ref()
             {
                 // `changeType` or another quality: the next samples need a new
@@ -1989,6 +2177,8 @@ fn run_decode(
             // Drain decoder output into the frame queue.
             if let Some(decoder) = decoder.as_mut() {
                 decoder.show_at(shrink_wanted(&shared));
+                decoder.skip_to(drop_until);
+                reached = reached.max(drop_until);
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
@@ -2022,20 +2212,34 @@ fn run_decode(
                 let mut fed = 0;
                 let keys = shared.keys();
                 while !queue.full() && fed < 16 && decoder.takes_more() {
+                    if shared.wish().is_some() && began.elapsed() >= FINISH {
+                        break;
+                    }
                     let mut sample = {
                         let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                         let slot = tracks
                             .iter_mut()
                             .find(|s| s.kind == Kind::Video && !s.buffer.stale(generation));
                         match slot {
-                            Some(slot) => match slot.buffer.peek() {
-                                // (The next decoder's.)
-                                Some(sample) if moves && sample.keyframe && !passes_key => None,
-                                Some(sample) if sample.dts <= horizon && keys.open(sample) => {
-                                    slot.buffer.take(clock)
+                            Some(slot) => {
+                                // (Nobody would see them.)
+                                while drop_until > 0.0
+                                    && slot.buffer.next_is_needless(drop_until)
+                                    && let Some(sample) = slot.buffer.peek()
+                                    && let Some(codec) = &decoder_codec
+                                    && mp4::is_disposable(codec, &sample.data)
+                                {
+                                    slot.buffer.pass_video(clock);
                                 }
-                                _ => None,
-                            },
+                                match slot.buffer.peek() {
+                                    // (The next decoder's.)
+                                    Some(sample) if moves && sample.keyframe && !passes_key => None,
+                                    Some(sample) if sample.dts <= horizon && keys.open(sample) => {
+                                        slot.buffer.take(clock)
+                                    }
+                                    _ => None,
+                                }
+                            }
                             None => None,
                         }
                     };
@@ -2043,6 +2247,7 @@ fn run_decode(
                         break;
                     };
                     fed += 1;
+                    decoding = true;
                     passes_key &= !sample.keyframe;
                     if until_key && !sample.keyframe {
                         continue;
@@ -2140,7 +2345,18 @@ fn run_decode(
             // A track that starts after the position: its first picture shows
             // from the beginning.
             if chosen.is_none() && skipped.is_none() && !shared.started.load(Ordering::Acquire) {
-                chosen = queue.pop();
+                if stays && (!queue.is_empty() || (eos_sent && drained)) {
+                    // Nothing lies between what is on the screen and the next
+                    // picture: it shows here too.
+                    shared.started.store(true, Ordering::Release);
+                    anchor_clock = clock;
+                    anchor_wall = Instant::now();
+                    drop_until = 0.0;
+                    shared.frames_presented.fetch_add(1, Ordering::AcqRel);
+                    shared.wake();
+                } else if !stays {
+                    chosen = queue.pop();
+                }
             }
             // (Frames in front of a position are no dropped ones.)
             if due > 1 && drop_until == 0.0 {
@@ -2149,6 +2365,7 @@ fn run_decode(
                     .fetch_add((due - 1) as u32, Ordering::AcqRel);
             }
             if let Some(frame) = chosen {
+                reached = reached.max(frame.frame.pts);
                 if frame.frame.pts + 0.002 < drop_until {
                     reuse(&mut decoder, skipped.replace(frame));
                 } else {
@@ -2182,6 +2399,12 @@ fn run_decode(
                 }
                 reuse(&mut decoder, present(&shared, &mut converter, frame));
                 drop_until = 0.0;
+            }
+
+            if shared.wish().is_some() && shared.started.load(Ordering::Acquire) {
+                // (One picture on the way to the newest position.)
+                shared.follow_wish();
+                continue;
             }
 
             video_done = eos_sent && drained && queue.is_empty();
@@ -2247,8 +2470,7 @@ fn run_decode(
             && !(seeking.is_some() && in_order && shared.duration_opt().is_some_and(beyond))
             && let Some(generation) = seeking.take()
         {
-            shared.push_event(PlayerEvent::Seeked);
-            shared.ack_seek(generation);
+            shared.finish_seek(generation);
             shared.wake();
         }
 
@@ -2485,6 +2707,7 @@ fn run_audio(
             audio_base = shared.seek_target();
             device_failed = false;
             done = false;
+            shared.audio_done.store(false, Ordering::Release);
             shared.set_audio_clock_active(false);
             let target = shared.seek_target();
             let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -2983,7 +3206,7 @@ fn fetch_loop(
     let whole = (request.clone(), fetcher.clone());
     let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone(), {
         let shared = shared.clone();
-        move || shared.stop()
+        move || shared.read_in_vain()
     });
     // Sniff the container before looking for MP4 boxes: a WebM file starts
     // with the EBML magic (`1A 45 DF A3`).
@@ -3107,10 +3330,19 @@ fn fetch_loop(
         let generation = shared.seek_generation();
         if generation != seen_seek {
             seen_seek = generation;
+            shared.read_for(generation);
+            let target = shared.seek_target();
+            if keep(
+                &mut tracks.lock().unwrap_or_else(|e| e.into_inner()),
+                generation,
+                target,
+            ) {
+                signal.notify();
+                continue;
+            }
             // Played samples left the buffers: restart each track at its sync
             // sample at or before the target and refetch from there (a
             // backward seek or `loop` restart sat at 0:00 forever).
-            let target = shared.seek_target();
             for cursor in &mut cursors {
                 let video = cursor.track.kind == Kind::Video;
                 let mut start = 0;
@@ -3216,10 +3448,10 @@ fn fetch_loop(
             ));
         }
         let crypt = match &cursors[track_index].track.crypts {
-            Some(table) => sample_crypt(table, sample_index, &mut loader)?,
+            Some(table) => read!(shared, sample_crypt(table, sample_index, &mut loader)),
             None => None,
         };
-        let data = loader.read(entry.offset, entry.size as usize)?;
+        let data = read!(shared, loader.read(entry.offset, entry.size as usize));
         if data.len() != entry.size as usize {
             return Err(lumen_common::Error::Network(
                 "short read from media range".to_owned(),
@@ -3243,7 +3475,7 @@ fn fetch_loop(
                 .find(|s| s.kind == cursors[track_index].track.kind)
             {
                 let buffer = slot.buffer.file();
-                buffer.playhead = shared.clock();
+                shared.advance(buffer);
                 buffer
                     .insert([sample])
                     .map_err(|_| lumen_common::Error::Other("media buffer quota".to_owned()))?;
@@ -3263,6 +3495,18 @@ fn fetch_loop(
         signal.notify();
     }
 }
+
+/// What a reading loop waited for; the loop starts again when it was for a
+/// position that is not wanted any more.
+macro_rules! read {
+    ($shared:expr, $result:expr) => {
+        match $result {
+            Err(lumen_common::Error::Cancelled) if !$shared.stop() => continue,
+            result => result?,
+        }
+    };
+}
+use read;
 
 /// Auxiliary encryption data of a file read at once.
 const MAX_AUX: u64 = 8 << 20;
@@ -3386,7 +3630,16 @@ fn fetch_fragments(
         let generation = shared.seek_generation();
         if generation != seen_seek {
             seen_seek = generation;
+            shared.read_for(generation);
             let time = shared.seek_target();
+            if keep(
+                &mut tracks.lock().unwrap_or_else(|e| e.into_inner()),
+                generation,
+                time,
+            ) {
+                signal.notify();
+                continue;
+            }
             target = Some(time);
             at_end = false;
             let known = index.iter().rfind(|(t, _)| *t <= time + 1e-3);
@@ -3425,7 +3678,7 @@ fn fetch_fragments(
             continue;
         }
 
-        let head = loader.read(cursor, 16)?;
+        let head = read!(shared, loader.read(cursor, 16));
         let header = mp4::boxes::read_header(&head, 0);
         let end = header.map_or(cursor, |h| cursor + h.size);
         let Some(header) = header else {
@@ -3444,7 +3697,7 @@ fn fetch_fragments(
         };
         match &header.kind {
             b"moof" if header.size <= MAX_MOOV => {
-                let moof = loader.read(cursor, header.size as usize)?;
+                let moof = read!(shared, loader.read(cursor, header.size as usize));
                 let start = mp4::fragment::start_time(&moof, &init);
                 if let Some(start) = start
                     && index.last().is_none_or(|&(_, last)| cursor > last)
@@ -3476,10 +3729,23 @@ fn fetch_fragments(
                 // (Samples play as they arrive: a fragment may take seconds.)
                 let mut at = cursor;
                 while at < end {
-                    if shared.stop() || shared.seek_generation() != seen_seek {
-                        continue 'boxes;
+                    if shared.stop() {
+                        return Ok(());
                     }
-                    let bytes = loader.read(at, (end - at).min(FRAGMENT_PIECE) as usize)?;
+                    let generation = shared.seek_generation();
+                    if generation != seen_seek {
+                        let time = shared.seek_target();
+                        let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                        if !keep(&mut slots, generation, time) {
+                            forget(&mut slots);
+                            continue 'boxes;
+                        }
+                        // (In the middle of the fragment.)
+                        seen_seek = generation;
+                        shared.read_for(generation);
+                    }
+                    let piece = (end - at).min(FRAGMENT_PIECE) as usize;
+                    let bytes = read!(shared, loader.read(at, piece));
                     if bytes.is_empty() {
                         break;
                     }
@@ -3681,7 +3947,16 @@ fn fetch_webm(
         let generation = shared.seek_generation();
         if generation != seen_seek {
             seen_seek = generation;
+            shared.read_for(generation);
             let target = shared.seek_target();
+            if keep(
+                &mut tracks.lock().unwrap_or_else(|e| e.into_inner()),
+                generation,
+                target,
+            ) {
+                signal.notify();
+                continue;
+            }
             at_end = false;
             video_floor = (target - 2.0).max(0.0);
             audio_floor = target;
@@ -3756,7 +4031,7 @@ fn fetch_webm(
             continue;
         }
 
-        let step = read_webm(&mut loader, header, video_number, place)?;
+        let step = read!(shared, read_webm(&mut loader, header, video_number, place));
         let first = step.frames.iter().find(|frame| match video_number {
             Some(number) => frame.track == number,
             None => audio_number == Some(frame.track),
@@ -4044,6 +4319,7 @@ fn fetch_audio(
         let generation = shared.seek_generation();
         if generation != seen_seek {
             seen_seek = generation;
+            shared.read_for(generation);
             let target = shared.seek_target();
             {
                 let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -4055,7 +4331,7 @@ fn fetch_audio(
                     });
                 }
             }
-            file.seek(&mut loader, target)?;
+            read!(shared, file.seek(&mut loader, target));
             if at_end {
                 at_end = false;
                 shared.loading.store(true, Ordering::Release);
@@ -4083,7 +4359,7 @@ fn fetch_audio(
             continue;
         }
 
-        let samples = file.next(&mut loader)?;
+        let samples = read!(shared, file.next(&mut loader));
         // The media is as long as what there is to play.
         let end = file.end_time();
         if shared

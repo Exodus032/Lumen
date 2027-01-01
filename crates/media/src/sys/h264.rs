@@ -19,7 +19,7 @@ use windows::core::GUID;
 use super::card::Reader;
 use super::com::ComGuard;
 use super::nv12::{
-    Geometry, OutputBuffer, limit_memory, make_sample, read_frame, seconds_to_100ns, select_output,
+    Geometry, OutputBuffer, make_sample, read_frame, seconds_to_100ns, select_output, set_threads,
 };
 use crate::convert::{Crop, Nv12Frame};
 use crate::mp4::hevc::to_annexb;
@@ -45,7 +45,12 @@ pub struct H264Decoder {
 
 impl H264Decoder {
     pub fn new(sps: &[Vec<u8>], pps: &[Vec<u8>], nal_len: u8) -> Result<H264Decoder, Error> {
-        H264Decoder::with(sps, pps, nal_len, None)
+        H264Decoder::with(sps, pps, nal_len, None, false)
+    }
+
+    /// One that gets to a picture far ahead soon ([`set_threads`]).
+    pub fn hasty(sps: &[Vec<u8>], pps: &[Vec<u8>], nal_len: u8) -> Result<H264Decoder, Error> {
+        H264Decoder::with(sps, pps, nal_len, None, true)
     }
 
     /// One that decodes on the graphics card, or an error.
@@ -55,7 +60,7 @@ impl H264Decoder {
         nal_len: u8,
         card: Arc<Reader>,
     ) -> Result<H264Decoder, Error> {
-        H264Decoder::with(sps, pps, nal_len, Some(card))
+        H264Decoder::with(sps, pps, nal_len, Some(card), false)
     }
 
     fn with(
@@ -63,6 +68,7 @@ impl H264Decoder {
         pps: &[Vec<u8>],
         nal_len: u8,
         card: Option<Arc<Reader>>,
+        hasty: bool,
     ) -> Result<H264Decoder, Error> {
         let com = ComGuard::new();
         // SAFETY: COM factory call with a static CLSID; the MFT is used only
@@ -73,7 +79,7 @@ impl H264Decoder {
 
         let size = sps.first().and_then(|sps| parse_sps(sps));
         let pixels = size.map_or(0, |of| u64::from(of.width) * u64::from(of.height));
-        limit_memory(&transform, pixels);
+        set_threads(&transform, pixels, hasty);
         if card.as_ref().is_some_and(|card| !card.attach(&transform)) {
             return Err(Error::Decode("H.264 decoder without the card".to_owned()));
         }

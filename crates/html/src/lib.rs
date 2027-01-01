@@ -16,12 +16,15 @@
 //!   the caller's document; `serialize` is the fragment serialization
 //!   algorithm.
 //!
+//! Plain fragments do not need the tree builder (`quick.rs`).
+//!
 //! RAM: the input is decoded in fixed 16 KiB chunks that are fed to the
 //! tokenizer one at a time, so no full decoded copy of the page is held.
 
 #![forbid(unsafe_code)]
 
 mod encoding;
+mod quick;
 mod serialize;
 mod sink;
 
@@ -69,7 +72,8 @@ impl HtmlParser for Html5everParser {
             },
             ..ParseOpts::default()
         };
-        let mut sink = DomSink::new(url, scripting);
+        let mut doc = Document::new(url.clone());
+        let mut sink = DomSink::new(&mut doc, scripting);
         // (ASCII in every encoding pages come in.)
         let has = |tag: &[u8]| {
             let mut rest = bytes.split(|&b| b == b'<').skip(1);
@@ -93,7 +97,8 @@ impl HtmlParser for Html5everParser {
                 break;
             }
         }
-        parser.finish()
+        parser.finish();
+        doc
     }
 
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {
@@ -133,27 +138,29 @@ impl HtmlParser for Html5everParser {
 /// document itself) parses as if it were `<body>`. `shadows`: with the shadow
 /// roots it declares.
 fn fragment(doc: &mut Document, context: NodeId, html: &str, shadows: bool) -> Vec<NodeId> {
+    quick::parse(doc, context, html).unwrap_or_else(|| whole(doc, context, html, shadows))
+}
+
+/// [`fragment`] by all the rules.
+fn whole(doc: &mut Document, context: NodeId, html: &str, shadows: bool) -> Vec<NodeId> {
     let quirks_mode = match doc.quirks_mode {
         dom::QuirksMode::Quirks => QuirksMode::Quirks,
         dom::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
         dom::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
     };
-    let url = doc.url.clone();
-    let mut taken = std::mem::replace(doc, Document::new(url));
-    let stand_in = match taken.element(context) {
+    let stand_in = match doc.element(context) {
         Some(_) => None,
-        None => Some(taken.create_element("body", Vec::new())),
+        None => Some(doc.create_element("body", Vec::new())),
     };
     let context = stand_in.unwrap_or(context);
     let form = std::iter::once(context)
-        .chain(taken.ancestors(context))
+        .chain(doc.ancestors(context))
         .find(|&id| {
-            taken
-                .element(id)
+            doc.element(id)
                 .is_some_and(|e| e.namespace == dom::Namespace::Html && e.is("form"))
         });
 
-    let mut sink = DomSink::for_fragment(taken, shadows);
+    let mut sink = DomSink::for_fragment(doc, shadows);
     sink.instructions = html.contains("<?") && !html.contains("<!--?");
     let placeholder = sink.document();
     let (context, form) = (sink.existing(context), form.map(|f| sink.existing(f)));
@@ -171,7 +178,7 @@ fn fragment(doc: &mut Document, context: NodeId, html: &str, shadows: bool) -> V
         },
     };
     let parser = parse_fragment_for_element(sink, opts, context, true, form);
-    *doc = parser.one(StrTendril::from_slice(html));
+    parser.one(StrTendril::from_slice(html));
 
     // The tree builder put an `<html>` root under the placeholder; the
     // fragment is that root's children.
