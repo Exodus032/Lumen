@@ -13,23 +13,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::Win32::System::Threading::TlsAlloc;
 
-/// 8, 24, 40, … bytes: what blocks of the heap hold (16 less 8 for its own).
+/// 16, 32, 48, … bytes: what blocks of the segment heap hold, which the
+/// browser's manifest asks for. (Other sizes, as the older heap has them, made
+/// a page 6 MB larger.)
 const SIZES: usize = 16;
 const LARGEST: usize = size(SIZES - 1);
 
 const fn size(class: usize) -> usize {
-    class * 16 + 8
+    class * 16 + 16
 }
 
 /// How many of a size are kept.
 const fn most(class: usize) -> u8 {
-    if size(class) <= 72 { 32 } else { 12 }
+    if size(class) <= 64 { 32 } else { 12 }
 }
 
 /// The size of the block for `bytes`; `None`: no pocket takes it.
 #[inline(always)]
 pub fn class(bytes: usize, align: usize) -> Option<usize> {
-    (bytes <= LARGEST && align <= 16).then(|| (bytes + 7) / 16)
+    (bytes <= LARGEST && align <= 16).then(|| bytes.saturating_sub(1) / 16)
 }
 
 /// The layout the heap is asked for.
@@ -119,9 +121,8 @@ pub fn close() {
     }
 }
 
-/// Give back what is in the pocket. A block that a resting thread keeps also
-/// keeps its surroundings: two hundred of them held 9 MB of a page that had
-/// just been laid out.
+/// Give back what is in the pocket. (A block that a resting thread keeps also
+/// keeps its surroundings.)
 pub fn empty() {
     let Some(pocket) = mine() else { return };
     // SAFETY: this thread's alone; `put` left whole blocks there.
