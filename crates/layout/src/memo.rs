@@ -229,7 +229,8 @@ impl Memo {
     /// Replace the records of the elements `gone`, whose fragments are, by
     /// `new`. `root`: the element whose content was laid out alone; its own
     /// record stays valid (what its parent computed did not change), but
-    /// for what may be in it now and in everything around it.
+    /// for what may be in it now and in everything around it. Once all
+    /// records of a pass are in: [`Self::compact`].
     pub fn update(&mut self, doc: &Document, gone: &[DomId], root: Option<DomId>, new: Records) {
         let mut at = root.filter(|_| new.passed != 0);
         while let Some(n) = at {
@@ -245,7 +246,6 @@ impl Memo {
             }
         }
         self.add(new);
-        self.compact();
     }
 
     pub fn record(&self, el: DomId) -> Option<&Record> {
@@ -261,8 +261,9 @@ impl Memo {
         self.record(el).is_some_and(|r| r.flags & flags::ALONE != 0)
     }
 
-    /// Drop orphaned calls once they outnumber the live ones.
-    fn compact(&mut self) {
+    /// Drop orphaned calls once they outnumber the live ones. This numbers
+    /// them anew: [`Entry::kept`] records not added yet would be lost.
+    pub fn compact(&mut self) {
         if self.calls.len() >= 2 * self.compacted + 1024 {
             self.rebuild();
         }

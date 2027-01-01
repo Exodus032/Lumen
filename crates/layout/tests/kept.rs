@@ -379,3 +379,54 @@ fn moved_boxes_are_measured_as_with_all() {
     }
     assert!(alone > 30, "{alone}");
 }
+
+/// Two places change at once, for so long that the recorded calls are
+/// compacted between them: what was kept in the second still finds its own.
+#[test]
+fn two_changes_at_once_for_a_long_time() {
+    const KEPT: usize = 6;
+    let engine = TaffyLayout::new();
+    let images = ImageMap::new();
+    let url = Url::parse("https://example.com/").unwrap();
+    // (Padding in percent: moved by half a pixel a box is laid out at its
+    // new place, and its record written again.)
+    let part = |i: usize| {
+        let kept: String = (0..KEPT)
+            .map(|k| {
+                let more = "<br>line".repeat(k);
+                format!(
+                    r#"<div style="padding: 1% 0"><p id="p{i}-{k}">0</p><p>text{more}</p></div>"#
+                )
+            })
+            .collect();
+        let top = i * 1950;
+        format!(
+            r#"<div style="position: absolute; top: {top}px; left: 0; width: 400px; height: 1900px"><div id="c{i}" style="height: 10px"></div>{kept}</div>"#
+        )
+    };
+    let html = format!("<!doctype html><body>{}{}{}", part(0), part(1), part(2));
+    let mut doc = Html5everParser::new().parse(html.as_bytes(), None, &url, false);
+    let mut tree = engine.layout(&input(&doc, &styled(&doc, &[]), &images));
+    for step in 0..900usize {
+        let height = 10.0 + (step % 7 + 1) as f32 * 0.5;
+        let (mut roots, mut touched) = (Vec::new(), Vec::new());
+        for i in 0..3 {
+            // One box is built anew, and among those kept in the next step.
+            let text = doc.element_by_id(&format!("p{i}-{}", step % KEPT)).unwrap();
+            doc.append_text(text, if step % 30 < 15 { "1" } else { "" });
+            let first = doc.element_by_id(&format!("c{i}")).unwrap();
+            doc.set_attribute(first, "style", format!("height: {height}px"));
+            touched.extend([text, first]);
+            roots.push(doc.node(first).parent().unwrap());
+        }
+        let styles = styled(&doc, &[]);
+        let input = input(&doc, &styles, &images);
+        let dirty = LayoutDirty {
+            roots: &roots,
+            touched: Some(&touched),
+        };
+        let done = engine.relayout_subtrees(&input, &mut tree, dirty);
+        assert!(matches!(done, Relayout::Within(_)), "step {step}: {done:?}");
+        assert!(tree == engine.layout(&input), "step {step}");
+    }
+}

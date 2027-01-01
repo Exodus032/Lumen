@@ -439,6 +439,7 @@ fn relayout(
         memo.boxes = page.boxes;
         let (records, gone) = page.install(tree, input.viewport);
         memo.update(doc, &gone, None, records);
+        memo.compact();
         return Relayout::Moved;
     };
     let bx = Boundaries::new(input);
@@ -470,6 +471,7 @@ fn relayout(
         same = old.is_some_and(|old| old.iter().zip(&tree.fragments[range]).all(alike));
         memo.update(doc, &gone, Some(el), records);
     }
+    memo.compact();
     if same {
         return Relayout::Same;
     }
