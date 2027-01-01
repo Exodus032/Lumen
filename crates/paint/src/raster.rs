@@ -916,14 +916,75 @@ impl RoundedShape {
             let full0 = full0.clamp(area.x0, area.x1);
             let full1 = full1.clamp(full0, area.x1);
             let row = y as usize * stride;
-            for x in (area.x0..full0).chain(full1..area.x1) {
-                let m = &mut data[row + x as usize];
-                if *m != 0 {
-                    *m = (f32::from(*m) * self.coverage(x, y + oy) + 0.5) as u8;
+            let data = &mut data[row..row + area.x1 as usize];
+            let mut each = |xs: Range<i32>| {
+                for x in xs {
+                    let m = &mut data[x as usize];
+                    if *m != 0 {
+                        *m = (f32::from(*m) * self.coverage(x, y + oy) + 0.5) as u8;
+                    }
                 }
-            }
+            };
+            let Some((left, right)) = self.one_curve_a_side(y + oy) else {
+                each(area.x0..full0);
+                each(full1..area.x1);
+                continue;
+            };
+            // Out from the middle it covers less and less.
+            let (left, right) = (left.clamp(area.x0, full0), right.clamp(full1, area.x1));
+            let inner = first(area.x0..left, |x| self.coverage(x, y + oy) >= 1.0);
+            let outer = first(area.x0..inner, |x| self.coverage(x, y + oy) > 0.0);
+            each(outer..inner);
+            each(left..full0);
+            each(full1..right);
+            let some = first(right..area.x1, |x| self.coverage(x, y + oy) < 1.0);
+            let none = first(some..area.x1, |x| self.coverage(x, y + oy) <= 0.0);
+            each(some..none);
+            data[area.x0 as usize..outer as usize].fill(0);
+            data[none as usize..].fill(0);
         }
     }
+
+    /// The columns before the first and from the second on have, on row `y`,
+    /// at most one curve each. `None`: too small a shape to tell, or a row
+    /// on its edge.
+    fn one_curve_a_side(&self, y: i32) -> Option<(i32, i32)> {
+        let r = &self.r;
+        let middle = y as f32 + 0.5;
+        if middle < r.y0 || middle > r.y1 {
+            return None;
+        }
+        let [tl, tr, br, bl] = self.radii;
+        let side = |top: (f32, f32), bottom: (f32, f32)| {
+            let (rx, ry) = match middle {
+                m if m < r.y0 + top.1 => top,
+                m if m > r.y1 - bottom.1 => bottom,
+                _ => return Some(0.0),
+            };
+            (rx >= 4.0 && ry >= 4.0).then_some(rx)
+        };
+        let (left, right) = (r.x0 + side(tl, bl)?, r.x1 - side(tr, br)?);
+        // (Pixels whose middle is beyond the other curve's are left out.)
+        (left <= right).then(|| {
+            (
+                clamp_i32((left - 0.5).floor()),
+                clamp_i32((right + 0.5).ceil()),
+            )
+        })
+    }
+}
+
+/// The first of `xs` from which on `is` holds, or their end.
+fn first(xs: Range<i32>, is: impl Fn(i32) -> bool) -> i32 {
+    let (mut from, mut to) = (xs.start, xs.end.max(xs.start));
+    while from < to {
+        let middle = from + (to - from) / 2;
+        match is(middle) {
+            true => to = middle,
+            false => from = middle + 1,
+        }
+    }
+    from
 }
 
 /// Coverage of a pixel whose center is at (`dx`, `dy`) from the center of an
@@ -2246,10 +2307,13 @@ impl Ctx<'_> {
         let clip = self.clip();
         let rounded = clip.shapes > 0;
         let mut coverage = vec![255u8; if rounded { region.x1 as usize } else { 0 }];
-        let [a, b, c, d, e, f, g, k, i] = back.0;
         let stride = self.pixmap.width() as usize * 4;
         let data = self.pixmap.data_mut();
+        let (x0, x1) = (region.x0 as usize, region.x1 as usize);
+        let mut line = vec![[0u8; 4]; x1 - x0];
+        let (buf, _) = buf.as_chunks::<4>();
         for y in region.y0..region.y1 {
+            crate::turned::row(buf, (w, h), &back.0, (region.x0, y), &mut line);
             if rounded {
                 coverage.fill(255);
                 let row = IRect {
@@ -2259,47 +2323,25 @@ impl Ctx<'_> {
                     y1: 1,
                 };
                 for shape in &self.shapes[..clip.shapes as usize] {
-                    shape.apply(&mut coverage, region.x1 as usize, row, y);
+                    shape.apply(&mut coverage, x1, row, y);
                 }
+                crate::scale::cut(&mut line, &coverage[x0..]);
             }
-            let py = f64::from(y) + 0.5;
-            for x in region.x0..region.x1 {
-                let px = f64::from(x) + 0.5;
-                let q = g * px + k * py + i;
-                // Behind the viewer.
-                if q <= 0.0 {
-                    continue;
-                }
-                let sx = ((a * px + b * py + c) / q - 0.5) as f32;
-                let sy = ((d * px + e * py + f) / q - 0.5) as f32;
-                if !(sx > -1.0 && sy > -1.0 && sx < w as f32 && sy < h as f32) {
-                    continue;
-                }
-                let mut px = sample(buf, (w, h), sx, sy);
-                if rounded {
-                    let c = u32::from(coverage[x as usize]);
-                    px = px.map(|v| div255(u32::from(v) * c) as u8);
-                }
-                if px[3] == 0 {
-                    continue;
-                }
-                let at = y as usize * stride + x as usize * 4;
-                let under = &mut data[at..at + 4];
+            let row = &mut data[y as usize * stride..][x0 * 4..x1 * 4];
+            let Some(mode) = mode else {
+                crate::scale::over(row, line.as_flattened());
+                continue;
+            };
+            for (under, px) in row.as_chunks_mut::<4>().0.iter_mut().zip(&line) {
                 match mode {
-                    None if px[3] == 255 => under.copy_from_slice(&px),
-                    Some(BlendMode::PlusLighter) => {
+                    _ if px[3] == 0 => {}
+                    BlendMode::PlusLighter => {
                         for k in 0..4 {
                             under[k] = under[k].saturating_add(px[k]);
                         }
                     }
-                    Some(mode) if under[3] != 0 => blend_pixel(mode, &px, under),
-                    _ => {
-                        let inv = 255 - u32::from(px[3]);
-                        for k in 0..4 {
-                            under[k] = (u32::from(px[k]) + div255(u32::from(under[k]) * inv))
-                                .min(255) as u8;
-                        }
-                    }
+                    _ if under[3] == 0 => *under = *px,
+                    mode => blend_pixel(mode, px, under),
                 }
             }
         }
@@ -6397,7 +6439,7 @@ fn means<T: Copy, S: Sum<T>, const L: usize, const N: usize>(
 
 /// The premultiplied `buf` (`w`×`h`, nothing around it) at `(x, y)`, more
 /// than −1 each and below its size, between the four pixels there.
-fn sample(buf: &[u8], (w, h): (usize, usize), x: f32, y: f32) -> [u8; 4] {
+pub(crate) fn sample(buf: &[u8], (w, h): (usize, usize), x: f32, y: f32) -> [u8; 4] {
     // (Rounded down, without a call.)
     let low = |v: f32| v as i32 - i32::from(v < 0.0);
     let (ix, iy) = (low(x), low(y));
@@ -7316,6 +7358,45 @@ mod tests {
                 let mut out = [[0; 4]];
                 between(&[a, b], &[(0, 1, t)], &mut out);
                 assert_eq!(out, [std::array::from_fn(one)]);
+            }
+        }
+    }
+
+    /// Only the pixels on the curves are looked at one by one; the mask is the
+    /// same.
+    #[test]
+    fn rounded_shapes_cover_what_their_pixels_say() {
+        let r = |x0: f32, y0: f32, x1: f32, y1: f32| FRect { x0, y0, x1, y1 };
+        let even = |rx: f32, ry: f32| [(rx, ry); 4];
+        for (rect, radii) in [
+            (r(3.0, 2.0, 83.0, 62.0), even(40.0, 30.0)),
+            (r(3.3, 2.7, 82.4, 61.1), even(20.0, 11.0)),
+            (
+                r(-9.5, 0.0, 95.0, 50.0),
+                [(70.0, 9.0), (34.0, 40.0), (5.0, 9.0), (0.0, 0.0)],
+            ),
+            (r(10.0, 10.0, 24.0, 60.0), even(7.0, 25.0)),
+            (r(10.0, 10.0, 70.0, 13.0), even(1.5, 1.5)),
+        ] {
+            let shape = RoundedShape::new(rect, radii);
+            let (w, h) = (90i32, 70i32);
+            let mut mask = vec![200u8; (w * h) as usize];
+            let area = IRect {
+                x0: 2,
+                y0: 0,
+                x1: w - 1,
+                y1: h,
+            };
+            shape.apply(&mut mask, w as usize, area, 0);
+            for y in 0..h {
+                let (full0, full1) = shape.full_span(y);
+                for x in area.x0..area.x1 {
+                    let full = (full0..full1).contains(&x);
+                    let cover = if full { 1.0 } else { shape.coverage(x, y) };
+                    let expected = (200.0 * cover + 0.5) as u8;
+                    let got = mask[(y * w + x) as usize];
+                    assert_eq!(got, expected, "{x},{y} of {rect:?}");
+                }
             }
         }
     }

@@ -62,6 +62,7 @@ use crate::wide::u32x8;
 mod blitter;
 #[rustfmt::skip] mod highp;
 #[rustfmt::skip] mod lowp;
+mod whole_gradient;
 
 const MAX_STAGES: usize = 32; // More than enough.
 
@@ -260,6 +261,8 @@ pub struct Context {
     pub limit_x: TileCtx,
     pub limit_y: TileCtx,
     pub transform: Transform,
+    /// Lumen patch: the stages it replaces.
+    pub whole_gradient: whole_gradient::WholeGradient,
 }
 
 #[derive(Copy, Clone, Default, Debug)]
@@ -392,7 +395,7 @@ impl RasterPipelineBuilder {
         self.ctx.uniform_color = ctx;
     }
 
-    pub fn compile(self) -> RasterPipeline {
+    pub fn compile(mut self) -> RasterPipeline {
         if self.stages.is_empty() {
             return RasterPipeline {
                 kind: RasterPipelineKind::High {
@@ -446,11 +449,21 @@ impl RasterPipelineBuilder {
                 ctx: self.ctx,
             }
         } else {
-            let mut functions: ArrayVec<_, MAX_STAGES> = self
-                .stages
-                .iter()
-                .map(|stage| lowp::STAGES[*stage as usize] as lowp::StageFn)
-                .collect();
+            // Lumen patch: the color of a gradient in one go.
+            let mut functions: ArrayVec<_, MAX_STAGES> = ArrayVec::new();
+            let replaced = whole_gradient::WholeGradient::new(&self.stages, &self.ctx);
+            #[cfg(test)]
+            let replaced = replaced.filter(|_| !lowp::SINGLE_STAGES.with(|s| s.get()));
+            let first = replaced.map_or(0, |(gradient, stages)| {
+                self.ctx.whole_gradient = gradient;
+                functions.push(whole_gradient::stage as lowp::StageFn);
+                stages
+            });
+            functions.extend(
+                self.stages[first..]
+                    .iter()
+                    .map(|stage| lowp::STAGES[*stage as usize] as lowp::StageFn),
+            );
             functions.push(lowp::just_return as lowp::StageFn);
 
             // See above.

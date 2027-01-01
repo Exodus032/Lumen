@@ -26,6 +26,7 @@ mod raster;
 #[cfg(windows)]
 pub mod remote;
 mod scale;
+mod turned;
 mod svg_filter;
 
 use std::fmt;

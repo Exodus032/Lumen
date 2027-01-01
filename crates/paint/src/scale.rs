@@ -34,7 +34,7 @@ pub(crate) struct Cover<'a> {
 }
 
 /// `row` times what `cover` leaves of it.
-fn cut(row: &mut [[u8; 4]], cover: &[u8]) {
+pub(crate) fn cut(row: &mut [[u8; 4]], cover: &[u8]) {
     for (pixel, &c) in row.iter_mut().zip(cover) {
         // (Mostly all or nothing.)
         if c < 255 {

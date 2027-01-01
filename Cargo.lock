@@ -3368,6 +3368,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
+ "lumen-wide",
  "png",
  "tiny-skia-path 0.12.0",
 ]
