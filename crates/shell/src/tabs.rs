@@ -4489,6 +4489,19 @@ mod tests {
     }
 
     #[test]
+    fn an_answered_cookie_window_is_told_of_its_page_only() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        assert!(!h.mgr.tabs()[0].cookies_rejected());
+        page_event(&mut h, 0, EngineEvent::CookieWindow(CookieWindowEvent::Rejected));
+        assert!(h.mgr.tabs()[0].cookies_rejected());
+        h.mgr.navigate(Url::parse("https://b.test/").unwrap());
+        h.loaded();
+        assert!(!h.mgr.tabs()[0].cookies_rejected());
+    }
+
+    #[test]
     fn a_hidden_page_without_memory_loads_again_when_shown() {
         let mut h = harness();
         for i in 0..2 {

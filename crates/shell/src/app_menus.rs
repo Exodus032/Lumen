@@ -176,6 +176,7 @@ impl App {
         match action {
             MenuAction::Run(action) => self.run_action(action),
             MenuAction::OpenSettings => self.open_settings(),
+            MenuAction::SiteInformation => self.open_site_info(),
             MenuAction::SiteSettings => {
                 let url = Url::parse(&format!("{SETTINGS_URL}#sites")).expect("static URL");
                 self.tabs.open_tab(url, OpenMode::Foreground, None, now);

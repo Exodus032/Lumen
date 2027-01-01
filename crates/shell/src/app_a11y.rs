@@ -79,6 +79,7 @@ impl App {
             } else {
                 p.value_field(bar, which, name, &self.url_text(), layout.omnibox);
             }
+            p.button(bar, (Part::Toolbar, 8), "View site information", layout.site_icon());
             if let Some(starred) = self.star_state() {
                 let name = match starred {
                     true => "Edit bookmark for this tab",
@@ -231,6 +232,11 @@ impl App {
                 let node = p.node(item);
                 node.states.set(States::CLICKABLE, true);
                 node.states.set(States::DISABLED, !on);
+                if let Some((value, turned)) = entry.switched() {
+                    node.value = Some(value.to_owned());
+                    node.states.set(States::TOGGLES, true);
+                    node.states.set(States::ON, turned);
+                }
                 if menu.highlighted() == Some(i) {
                     p.focus(item);
                 }

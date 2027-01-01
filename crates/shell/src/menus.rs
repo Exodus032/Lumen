@@ -38,6 +38,7 @@ pub fn app(web: bool, closed: bool) -> Vec<MenuEntry> {
         run("Print\u{2026}", Some("Ctrl+P"), Action::Print),
         MenuEntry::item("Save as PDF\u{2026}", None, MenuAction::SavePdf),
         run("Save page as\u{2026}", Some("Ctrl+S"), Action::SavePage).enabled(web),
+        MenuEntry::item("Site information", None, MenuAction::SiteInformation).enabled(web),
         MenuEntry::Separator,
         run(
             "Clear browsing data\u{2026}",
@@ -342,5 +343,32 @@ mod tests {
             &site(&url, Connection::of(&url), None, &[], &[]),
             "Site settings"
         ));
+    }
+
+    #[test]
+    fn a_switch_says_what_it_is_and_goes_back_to_the_usual() {
+        let url = Url::parse("http://a.test/x").unwrap();
+        let of = |on, usual| Switch::new(PermissionName::CookieWindows, on, usual);
+        for (on, usual, turned) in [
+            (true, true, Setting::Block),
+            (false, true, Setting::Ask),
+            (true, false, Setting::Ask),
+            (false, false, Setting::Allow),
+        ] {
+            assert_eq!(of(on, usual).turned, turned, "{on} {usual}");
+        }
+        let mut switch = of(true, true);
+        switch.news = Some("Cookie window answered: rejected".to_owned());
+        let entries = site(&url, Connection::of(&url), Some("http://a.test"), &[], &[switch]);
+        assert_eq!(
+            labels(&entries)[3..],
+            [
+                "Cookie window answered: rejected",
+                "Reject cookie windows",
+                "Site settings"
+            ]
+        );
+        let row = entries.iter().find_map(MenuEntry::switched);
+        assert_eq!(row, Some(("On", true)));
     }
 }
