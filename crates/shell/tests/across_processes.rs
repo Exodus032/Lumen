@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use lumen_common::fakes::MapFetcher;
 use lumen_common::forms::SelectedFile;
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, FileDragPhase, InputEvent, Modifiers, MouseButton,
+    EngineCommand, EngineEvent, FileDragPhase, InputEvent, LoadKind, Modifiers, MouseButton,
     PictureInPictureNews, PrintSettings,
 };
-use lumen_common::{Point, rtc};
+use lumen_common::net::{Fetcher, Initiator, Request, Response};
+use lumen_common::{Point, Url, rtc};
 use support::Page;
 
 #[test]
@@ -123,6 +124,103 @@ fn frames_with_nothing_in_them_get_no_process() {
         of(page.residents())[1],
         "Web(\"https://page.test\"): https://page.test/ https://page.test/"
     );
+    page.close();
+}
+
+/// The page of a frame goes on to nothing of another site: its process does
+/// not say that it shows that.
+#[test]
+fn frames_go_on_to_nothing_elsewhere() {
+    let html = "<!doctype html><script>let loads = 0</script>\
+        <iframe onload=loads++ src=https://b.test/></iframe>";
+    let leaves = "<script>onmessage = () => location = 'https://empty.test/'</script>";
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", html)
+        .with("https://b.test/", "text/html", leaves)
+        .with("https://empty.test/", "text/html", "");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    assert_eq!(page.eval("loads"), "1");
+    let gone = page.run(
+        "const f = document.querySelector('iframe');
+         return await new Promise(r => {
+             f.onload = () => r('there'); setTimeout(r, 5000, 'not there');
+             frames[0].postMessage(0, '*');
+         });",
+    );
+    assert_eq!(gone, "there");
+    let sites = page.residents();
+    assert!(
+        sites
+            .iter()
+            .any(|(_, s)| s.contains("empty.test\"): https")),
+        "{sites:?}"
+    );
+    page.close();
+}
+
+/// The server of `b.test` takes its time.
+struct Slow(MapFetcher);
+
+impl Fetcher for Slow {
+    fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        if request.url.host_str() == Some("b.test") {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.0.fetch(request)
+    }
+}
+
+/// What is asked while the tab is on its way to another site, the page there
+/// answers: the one that leaves no longer does.
+#[test]
+fn questions_outlive_a_change_of_processes() {
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", "<!doctype html>")
+        .with("https://b.test/", "text/html", "<!doctype html>");
+    let page = Page::visit_apart(Arc::new(Slow(web)), "https://a.test/");
+    page.send(EngineCommand::Navigate {
+        url: Url::parse("https://b.test/").unwrap(),
+        kind: LoadKind::Normal,
+        post: None,
+        initiator: Initiator::Browser,
+    });
+    assert_eq!(page.eval("location.host"), "b.test");
+    page.close();
+}
+
+/// A page that has not loaded yet is loaded again: the end of the first load
+/// is not that of the second. (Pages do that themselves when they have set
+/// their first cookies.)
+#[test]
+fn pages_load_again_while_they_load() {
+    let html = "<!doctype html><img src=https://b.test/>";
+    let web = MapFetcher::new().with("https://a.test/", "text/html", html);
+    let page = Page::visit_apart(Arc::new(Slow(web)), "https://a.test/");
+    for _ in 0..2 {
+        page.send(EngineCommand::Navigate {
+            url: Url::parse("https://a.test/").unwrap(),
+            kind: LoadKind::Normal,
+            post: None,
+            initiator: Initiator::Browser,
+        });
+        page.until(|e| matches!(e, EngineEvent::NavigationCommitted { .. }));
+    }
+    page.until(|e| matches!(e, EngineEvent::LoadFinished));
+    assert_eq!(page.eval("document.images.length"), "1");
+    page.close();
+}
+
+/// A frame of a frame of a page, each in its process, answers automation.
+#[test]
+fn frames_in_frames_elsewhere_are_asked() {
+    let holds = |site| format!("<!doctype html><iframe src=https://{site}.test/></iframe>");
+    let web = MapFetcher::new()
+        .with("https://a.test/", "text/html", holds("b"))
+        .with("https://b.test/", "text/html", holds("c"))
+        .with("https://c.test/", "text/html", "<!doctype html>");
+    let page = Page::visit_apart(Arc::new(web), "https://a.test/");
+    assert_eq!(page.eval("@frame 0 @frame 0 location.host"), "c.test");
+    assert_eq!(page.eval("@frame 0 location.host"), "b.test");
     page.close();
 }
 

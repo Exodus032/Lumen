@@ -663,7 +663,17 @@ fn forward(st: &mut State, mut waiting: Waiting) {
         let message = PostedMessage::linked(text, links);
         say(st, &link, PortNews::Message(message));
         // (What cannot leave the process ends here.)
+        stays(&wire.tickets);
         st.trash.push(wire);
+    }
+}
+
+/// Pictures of canvases, frames of films, shared memory and compiled modules
+/// do not get to other processes.
+fn stays(tickets: &[String]) {
+    if !tickets.is_empty() {
+        let number = tickets.len();
+        eprintln!("lumen: {number} things in a message do not leave their process");
     }
 }
 
@@ -726,7 +736,9 @@ impl PortLinks for Links {
     fn ship(&self, message: PostedMessage, send: &mut dyn FnMut(PostedMessage)) {
         self.0.with(|st| {
             let mut waiting = Waiting::new();
-            let links = leave(st, &mut tickets_of(message.json()), &mut waiting);
+            let mut tickets = tickets_of(message.json());
+            let links = leave(st, &mut tickets, &mut waiting);
+            stays(&tickets);
             send(PostedMessage::linked(message.json().to_owned(), links));
             forward(st, waiting);
         });
