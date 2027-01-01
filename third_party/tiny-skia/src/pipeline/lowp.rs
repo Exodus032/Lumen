@@ -38,29 +38,35 @@ pub const STAGE_WIDTH: usize = 16;
 
 pub type StageFn = fn(p: &mut Pipeline);
 
+#[cfg(test)]
+std::thread_local! {
+    /// Lumen patch: gradients go through their stages (for a comparison).
+    pub static SINGLE_STAGES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 pub struct Pipeline<'a, 'b: 'a> {
     index: usize,
     functions: &'a [StageFn],
     pixmap: &'a mut SubPixmapMut<'b>,
     mask_ctx: super::MaskCtx<'a>,
     aa_mask_ctx: super::AAMaskCtx,
-    ctx: &'a mut super::Context,
-    r: u16x16,
-    g: u16x16,
-    b: u16x16,
-    a: u16x16,
+    pub(super) ctx: &'a mut super::Context,
+    pub(super) r: u16x16,
+    pub(super) g: u16x16,
+    pub(super) b: u16x16,
+    pub(super) a: u16x16,
     dr: u16x16,
     dg: u16x16,
     db: u16x16,
     da: u16x16,
     tail: usize,
-    dx: usize,
-    dy: usize,
+    pub(super) dx: usize,
+    pub(super) dy: usize,
 }
 
 impl Pipeline<'_, '_> {
     #[inline(always)]
-    fn next_stage(&mut self) {
+    pub(super) fn next_stage(&mut self) {
         let next: fn(&mut Self) = self.functions[self.index];
         self.index += 1;
         next(self);

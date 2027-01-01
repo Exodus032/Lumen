@@ -1,0 +1,8 @@
+[package]
+name = "lumen-wide"
+description = "Loops over pixels compiled for processors with AVX2 as well."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
