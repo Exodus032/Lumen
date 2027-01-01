@@ -10,7 +10,7 @@ use tiny_skia_path::{PathStroker, Scalar, SCALAR_MAX};
 
 use crate::geom::ScreenIntRect;
 use crate::mask::SubMaskRef;
-use crate::pipeline::{RasterPipelineBlitter, RasterPipelineBuilder};
+use crate::pipeline::RasterPipelineBlitter;
 use crate::pixmap::SubPixmapMut;
 use crate::scan;
 
@@ -521,23 +521,32 @@ impl PixmapMut<'_> {
             return;
         }
 
-        // Just a dummy.
-        let pixmap_src = PixmapRef::from_bytes(&[0, 0, 0, 0], 1, 1).unwrap();
+        // Lumen patch: the sums of the pipeline, eight pixels at a time.
+        keep_covered(self.data_mut(), mask.data());
+    }
+}
 
-        let mut p = RasterPipelineBuilder::new();
-        p.push(pipeline::Stage::LoadMaskU8);
-        p.push(pipeline::Stage::LoadDestination);
-        p.push(pipeline::Stage::DestinationIn);
-        p.push(pipeline::Stage::Store);
-        let mut p = p.compile();
-        let rect = self.size().to_screen_int_rect(0, 0);
-        p.run(
-            &rect,
-            pipeline::AAMaskCtx::default(),
-            mask.as_submask().mask_ctx(),
-            pixmap_src,
-            &mut self.as_subpixmap(),
-        );
+lumen_wide::wide! {
+    /// Each pixel times its coverage.
+    fn keep_covered = keep_covered_plain(pixels: &mut [u8], cover: &[u8]) {
+        let (many, few) = pixels.as_chunks_mut::<32>();
+        let (covers, few_covers) = cover.as_chunks::<8>();
+        for (pixels, cover) in many.iter_mut().zip(covers) {
+            if *cover == [0; 8] {
+                *pixels = [0; 32];
+            } else if *cover != [255; 8] {
+                let mut covers = [0u16; 32];
+                for (i, c) in covers.iter_mut().enumerate() {
+                    *c = u16::from(cover[i / 4]);
+                }
+                for (v, c) in pixels.iter_mut().zip(covers) {
+                    *v = ((u16::from(*v) * c + 255) >> 8) as u8;
+                }
+            }
+        }
+        for (pixel, &c) in few.as_chunks_mut::<4>().0.iter_mut().zip(few_covers) {
+            *pixel = pixel.map(|v| ((u16::from(v) * u16::from(c) + 255) >> 8) as u8);
+        }
     }
 }
 
@@ -731,5 +740,33 @@ mod tests {
             ScreenIntRect::from_xywh(MAX_DIM, MAX_DIM, 10000 - MAX_DIM, 10000 - MAX_DIM)
         );
         assert_eq!(iter.next(), None);
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use crate::*;
+
+    /// Lumen patch: a mask keeps of each pixel what it says.
+    #[test]
+    fn masks_keep_what_they_cover() {
+        let (w, h) = (45u32, 9u32);
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        pixmap.fill(Color::from_rgba8(200, 90, 7, 180));
+        let before = pixmap.pixels()[0];
+        let cover = |i: u32| match i / 30 {
+            1 => 0,
+            2 => 255,
+            _ => (i * 37 % 256) as u8,
+        };
+        let data = (0..w * h).map(cover).collect();
+        let mask = Mask::from_vec(data, IntSize::from_wh(w, h).unwrap()).unwrap();
+        pixmap.apply_mask(&mask);
+        for (i, p) in pixmap.pixels().iter().enumerate() {
+            let c = u32::from(cover(i as u32));
+            let of = |v: u8| ((u32::from(v) * c + 255) / 256) as u8;
+            let expected = [before.red(), before.green(), before.blue(), before.alpha()].map(of);
+            assert_eq!([p.red(), p.green(), p.blue(), p.alpha()], expected, "{i}");
+        }
     }
 }

@@ -36,11 +36,28 @@ pub trait Job<A> {
     fn run(args: A);
 }
 
+/// Whether the processor has AVX2. `LUMEN_NARROW=1` says it has not, in debug
+/// builds: what every other processor draws can be tested with it.
+#[inline]
+pub fn avx2_here() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        static NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NARROW.get_or_init(|| std::env::var_os("LUMEN_NARROW").is_some_and(|v| v == "1")) {
+            return false;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 #[doc(hidden)]
 #[inline]
 pub fn run<J: Job<A>, A>(args: A) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if avx2_here() {
         // SAFETY: the processor has AVX2; the function has no other condition.
         #[allow(unsafe_code)]
         return unsafe { avx2::<J, A>(args) };

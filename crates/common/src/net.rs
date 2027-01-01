@@ -150,8 +150,11 @@ pub fn user_agent_for(url: &Url) -> &'static str {
 /// processed in script, ~2.3 s each), ebay, hm.com (and its consent banner
 /// host hmgroup.com) and tesco.com (Akamai "Access Denied"), itv.com, asos.com and its asos-media.com images (the connection stalls),
 /// expedia.co.uk (bot check), instagram.com, facebook.com and netflix.com (a
-/// plainer page), bing.com (no feed) and bilibili.com (whoever
-/// names WebKit but none of its browsers is told to get a newer one). Not
+/// plainer page), bing.com (no feed), bilibili.com (whoever
+/// names WebKit but none of its browsers is told to get a newer one) and
+/// fonts.googleapis.com (whole uncompressed TrueType files, one for each
+/// weight and ten times as large, instead of WOFF2 subsets and variable fonts:
+/// on every page with its fonts). Not
 /// duckduckgo.com: html.duckduckgo.com, the default search, answers the Chrome
 /// name without results. Not a default: Cloudflare challenges a
 /// Chrome UA whose fingerprint is not quite Chrome's (chess.com, lichess.org
@@ -181,6 +184,7 @@ const BOT_WALLED_DOMAINS: &[&str] = &[
     "instagram.com",
     "facebook.com",
     "netflix.com",
+    "fonts.googleapis.com",
 ];
 
 fn is_bot_walled_host(host: &str) -> bool {
@@ -1460,6 +1464,7 @@ mod tests {
             "https://www.facebook.com/",
             "https://www.netflix.com/",
             "https://www.bilibili.com/",
+            "https://fonts.googleapis.com/css2?family=Roboto",
         ] {
             assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");
         }

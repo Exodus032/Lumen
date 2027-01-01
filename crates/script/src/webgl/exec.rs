@@ -834,7 +834,7 @@ impl<'a> Machine<'a> {
     #[allow(unsafe_code)]
     pub fn run(&mut self, mask: Mask) -> Mask {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if lumen_wide::avx2_here() {
             // SAFETY: the processor has AVX2.
             return unsafe { self.run_avx2(mask) };
         }

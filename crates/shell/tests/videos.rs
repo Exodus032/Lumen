@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use lumen_common::display::{DisplayItem, FrameBufferMut, RasterParams, Rasterizer};
 use lumen_common::fakes::MapFetcher;
 use lumen_common::media::VideoSurfaceRef;
-use lumen_common::msg::{EngineCommand, EngineEvent, Frame, LoadKind, TabId};
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, Frame, InputEvent, LoadKind, Modifiers, MouseButton, TabId,
+};
 use lumen_common::{EngineServices, Point, Rect, Size, Url};
 use lumen_paint::Painter;
 
@@ -116,6 +118,29 @@ impl Page {
         match self.until(|e| matches!(e, EngineEvent::EvalResult(_))) {
             EngineEvent::EvalResult(result) => result.unwrap(),
             _ => unreachable!(),
+        }
+    }
+
+    /// The user clicks beside the film.
+    fn click(&self) {
+        let (pos, button, modifiers) = (
+            Point::new(380.0, 290.0),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        for event in [
+            InputEvent::MouseDown {
+                pos,
+                button,
+                modifiers,
+            },
+            InputEvent::MouseUp {
+                pos,
+                button,
+                modifiers,
+            },
+        ] {
+            self.tx.send(EngineCommand::Input(event)).unwrap();
         }
     }
 
@@ -301,6 +326,46 @@ fn muted_autoplay_plays_only_on_screen() {
     page.eval("films.top.play(); films.top.style.display = 'none'; 0");
     page.wait("hidden", |p| p.eval("films.top.offsetHeight") == "0");
     shows("top,below,script", "unmanaged and hidden", "top play");
+}
+
+/// Chromium again: what the user did does not make silent films play that
+/// nobody sees (cnn.com after its cookie window), and a film that could start
+/// only because it was silent stops when script gives it a voice.
+#[test]
+fn a_voice_ends_what_silence_allowed() {
+    let setup = "window.films = {}; window.states = {};
+         for (const [name, top, attributes] of [['top', 0, 'autoplay muted'], ['below', 3000, 'autoplay muted'], ['loud', 3100, 'autoplay'], ['quiet', 0, 'autoplay']]) {
+           const d = document.createElement('div');
+           d.style.cssText = `position:absolute;left:0;top:${top}px`;
+           d.innerHTML = `<video ${attributes} loop src=late.mp4 style='width:300px;height:100px;display:block'></video>`;
+           const v = films[name] = d.firstChild;
+           if (name === 'quiet') v.volume = 0;
+           v.addEventListener('canplay', () => { states[name] ??= v.readyState; });
+           v.addEventListener('play', () => { if (v.readyState !== 4) states[name] = 'early'; });
+           document.body.append(d);
+         }
+         window.playing = () => Object.keys(films).filter(n => !films[n].paused).join(); 0";
+    let plays = |page: &Page, what: &str, names: &str| {
+        page.wait(what, |p| {
+            p.eval("Object.values(films).every(f => f.readyState === 4)") == "true"
+                && p.eval("playing()").trim_matches('"') == names
+        });
+    };
+
+    let page = Page::open("src=late.mp4");
+    page.eval(setup);
+    plays(&page, "silent", "top,quiet");
+    assert_eq!(page.eval("Object.values(states).join('')"), "\"4444\"");
+    page.eval("films.top.muted = false; films.quiet.volume = 1; 0");
+    plays(&page, "refused a voice", "");
+
+    let page = Page::open("src=late.mp4");
+    page.click();
+    page.eval(setup);
+    plays(&page, "after a click", "top,loud,quiet");
+    page.eval("films.top.muted = false; scrollTo(0, 3000); 0");
+    // (The one with a voice goes on out of sight.)
+    plays(&page, "scrolled", "top,below,loud");
 }
 
 #[test]

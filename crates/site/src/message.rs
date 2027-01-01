@@ -210,6 +210,7 @@ record!(Window {
     name,
     origin,
     policy,
+    used,
     corner,
     history
 });

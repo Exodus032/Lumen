@@ -1320,6 +1320,7 @@ impl Engine {
     /// script context).
     pub fn install(&mut self, mut state: DocState, marks: Arc<Mutex<FragmentMarks>>) {
         state.activated_before = std::mem::take(&mut self.activated_before);
+        self.place.set_used(state.activated_before);
         self.last_list = None;
         self.gc_at = None;
         self.gc_cost = Duration::ZERO;
@@ -1917,6 +1918,7 @@ impl Engine {
             st.user_activated = true;
             let origin = st.doc.origin();
             drop(st);
+            self.place.set_used(true);
             self.activate_frames(&origin);
             for id in self.place.beyond_foreign(&origin) {
                 let there = self.host.engine(id);

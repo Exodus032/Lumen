@@ -33,16 +33,35 @@ pub(crate) struct Cover<'a> {
     pub top: usize,
 }
 
-/// `row` times what `cover` leaves of it.
-pub(crate) fn cut(row: &mut [[u8; 4]], cover: &[u8]) {
-    for (pixel, &c) in row.iter_mut().zip(cover) {
-        // (Mostly all or nothing.)
-        if c < 255 {
-            *pixel = pixel.map(|v| {
-                let v = u16::from(v) * u16::from(c) + 128;
-                ((v + (v >> 8)) >> 8) as u8
-            });
+wide! {
+    /// `row` times what `cover` leaves of it.
+    pub(crate) fn cut = cut_plain(row: &mut [[u8; 4]], cover: &[u8]) {
+        let (many, few) = row.as_chunks_mut::<8>();
+        let (covers, few_covers) = cover.as_chunks::<8>();
+        for (row, cover) in many.iter_mut().zip(covers) {
+            // (Mostly all or nothing.)
+            if *cover == [0; 8] {
+                *row = [[0; 4]; 8];
+            } else if *cover != [255; 8] {
+                cut_some(row, cover);
+            }
         }
+        for (pixel, cover) in few.iter_mut().zip(few_covers) {
+            cut_some(std::array::from_mut(pixel), std::array::from_ref(cover));
+        }
+    }
+}
+
+#[inline(always)]
+fn cut_some<const N: usize>(row: &mut [[u8; 4]; N], cover: &[u8; N]) {
+    let mut covers = [[0u16; 4]; N];
+    for (four, &c) in covers.iter_mut().zip(cover) {
+        *four = [u16::from(c); 4];
+    }
+    let row = row.as_flattened_mut().iter_mut();
+    for (v, &c) in row.zip(covers.as_flattened()) {
+        let product = u16::from(*v) * c + 128;
+        *v = ((product + (product >> 8)) >> 8) as u8;
     }
 }
 
@@ -348,6 +367,31 @@ mod tests {
             out.extend([color(), color(), color(), a]);
         }
         out
+    }
+
+    /// Eight pixels at a time are cut like each by itself.
+    #[test]
+    fn covers_cut_every_pixel() {
+        let pixels = noise(300, false);
+        let (pixels, _) = pixels.as_chunks::<4>();
+        let cover: Vec<u8> = (0..300u32)
+            .map(|i| match i / 40 {
+                1 => 0,
+                2 => 255,
+                _ => (i * 37 % 256) as u8,
+            })
+            .collect();
+        let (mut row, mut plain) = (pixels.to_vec(), pixels.to_vec());
+        cut(&mut row, &cover);
+        cut_plain(&mut plain, &cover);
+        for (i, got) in row.iter().enumerate() {
+            let of = |v: u8| (f32::from(v) * f32::from(cover[i]) / 255.0).round() as u8;
+            assert_eq!(
+                (*got, plain[i]),
+                (pixels[i].map(of), pixels[i].map(of)),
+                "{i}"
+            );
+        }
     }
 
     /// As tiny-skia draws the same, but for rounding.

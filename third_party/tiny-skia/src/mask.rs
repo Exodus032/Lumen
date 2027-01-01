@@ -43,6 +43,15 @@ pub struct Mask {
     size: IntSize,
 }
 
+lumen_wide::wide! {
+    /// Lumen patch: the alphas of the pixels, in a loop over all of them.
+    fn alphas = alphas_plain(pixels: &[u8], out: &mut [u8]) {
+        for (p, a) in pixels.as_chunks::<4>().0.iter().zip(out) {
+            *a = p[3];
+        }
+    }
+}
+
 impl Mask {
     /// Creates a new mask, allocating a buffer of the given size.
     pub fn new(width: u32, height: u32) -> Option<Self> {
@@ -64,12 +73,14 @@ impl Mask {
         // TODO: optimize
         match mask_type {
             MaskType::Alpha => {
-                for (p, a) in pixmap.pixels().iter().zip(mask.data.as_mut_slice()) {
-                    *a = p.alpha();
-                }
+                alphas(pixmap.data(), &mut mask.data);
             }
             MaskType::Luminance => {
                 for (p, ma) in pixmap.pixels().iter().zip(mask.data.as_mut_slice()) {
+                    // Lumen patch: most of a mask is nothing.
+                    if p.alpha() == 0 {
+                        continue;
+                    }
                     // Normalize.
                     let mut r = f32::from(p.red()) / 255.0;
                     let mut g = f32::from(p.green()) / 255.0;
