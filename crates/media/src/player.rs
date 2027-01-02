@@ -195,7 +195,8 @@ struct Shared {
     /// [`NONE`]. Changes while `events` is locked.
     wish_us: AtomicU64,
     /// The seek the reading thread works for: it stops waiting for the network
-    /// when there is a newer one. [`NONE`]: it does not.
+    /// when there is a newer one. [`NONE`]: it does not, for it reads what the
+    /// file begins with.
     reading: AtomicU64,
     events: Mutex<Vec<PlayerEvent>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -3366,6 +3367,7 @@ fn fetch_loop(
     let mut loaded = false;
     let mut last_progress = 0u64;
     let mut seen_seek = 0;
+    shared.read_for(seen_seek);
     loop {
         if shared.stop() {
             return Ok(());
@@ -3666,6 +3668,7 @@ fn fetch_fragments(
     let mut seen_seek = 0;
     let mut at_end = false;
     let mut last_progress = 0;
+    shared.read_for(seen_seek);
     'boxes: loop {
         if shared.stop() {
             return Ok(());
@@ -3741,11 +3744,19 @@ fn fetch_fragments(
         match &header.kind {
             b"moof" if header.size <= MAX_MOOV => {
                 let moof = read!(shared, loader.read(cursor, header.size as usize));
-                let start = mp4::fragment::start_time(&moof, &init);
+                let times = mp4::fragment::times(&moof, &init);
+                let start = times.map(|(start, _)| start);
                 if let Some(start) = start
                     && index.last().is_none_or(|&(_, last)| cursor > last)
                 {
                     index.push((start, cursor));
+                }
+                if let Some(time) = target
+                    && times.is_some_and(|(start, end)| (start..end).contains(&time))
+                {
+                    // It is this one. (The next one may be long in coming.)
+                    target = None;
+                    parser.jump(cursor);
                 }
                 if let Some(time) = target {
                     if start.is_none_or(|s| s <= time + 1e-3) {
@@ -3983,6 +3994,7 @@ fn fetch_webm(
     let mut at_end = false;
     let mut last_progress = 0u64;
 
+    shared.read_for(seen_seek);
     loop {
         if shared.stop() {
             return Ok(());
@@ -4355,6 +4367,7 @@ fn fetch_audio(
     let mut at_end = false;
     let mut last_progress = 0u64;
     let mut seen_seek = 0;
+    shared.read_for(seen_seek);
     loop {
         if shared.stop() {
             return Ok(());

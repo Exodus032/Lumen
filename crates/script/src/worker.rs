@@ -32,7 +32,7 @@ use lumen_common::Url;
 use lumen_common::csp::{Csp, Directive};
 use lumen_common::msg::TabId;
 use lumen_common::net::is_told;
-use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
+use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request, Source};
 use lumen_common::text::FontScope;
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
@@ -662,7 +662,10 @@ fn worker_client(url: &Url, creator: Client) -> Client {
     Client {
         url: url.clone(),
         initiator: if url.scheme() == "data" {
-            Initiator::Origin(Origin::new_opaque().into())
+            Initiator::Origin(Source {
+                secure: creator.initiator.is_secure(),
+                ..Origin::new_opaque().into()
+            })
         } else {
             creator.initiator
         },

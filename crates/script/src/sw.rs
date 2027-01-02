@@ -1241,6 +1241,12 @@ impl ServiceWorkers {
         let Some(reg) = self.registration_for_request(request) else {
             return Ok(None);
         };
+        // (Nor does it see an address nobody asks for.)
+        let upgraded = lumen_common::fetch::secured(request, &request.url).map(|url| Request {
+            url,
+            ..request.clone()
+        });
+        let request = upgraded.as_ref().unwrap_or(request);
         // (A worker must not see what the document's policies refuse.)
         request.check_policies()?;
         let Some(runtime) = reg.ensure_runtime() else {
@@ -1444,13 +1450,6 @@ impl Registration {
     fn active_or_installed(&self) -> bool {
         let state = self.state();
         state.active || state.phase == Phase::Activating
-    }
-
-    /// `registration.active` is there: from the worker's `activate` event on.
-    /// (Which it may be in before it is known here.)
-    fn has_active_worker(&self) -> bool {
-        let state = self.state();
-        state.active || matches!(state.phase, Phase::Installed | Phase::Activating)
     }
 }
 
