@@ -11553,7 +11553,7 @@ I.docOpen = () => {
   heldScript = -1;
   replaceChildrenWith(0, () => N.docOpen());
   // Listeners and handlers of the document and window go too.
-  for (const t of [document, G]) for (const k of [I.LS, Symbol.for('lumen.handlers')]) if (t[k]) t[k].clear();
+  for (const t of [document, G]) for (const k of [I.LS, Symbol.for('lumen.handlers', 'lumen.own')]) if (t[k]) t[k].clear();
 };
 I.docWrite = (s, open) => {
   if (open) I.docOpen();
@@ -11648,7 +11648,7 @@ I.frameTaken = id => {
 // object was `last`: in browsers they have one window, so what script put
 // there is still there (a loader prepares `contentWindow` and sets `src`).
 I.keepWindow = last => {
-  for (const k of [I.LS, Symbol.for('lumen.handlers')]) {
+  for (const k of [I.LS, Symbol.for('lumen.handlers', 'lumen.own')]) {
     if (last[k] && !G[k]) Object.defineProperty(G, k, { value: last[k], configurable: true });
   }
   for (const k of Reflect.ownKeys(last)) {

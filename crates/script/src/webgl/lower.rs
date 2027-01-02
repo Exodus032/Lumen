@@ -881,6 +881,7 @@ impl Lower<'_> {
         let Some(from) = self.end_block(Term::Branch(cond, NONE, NONE)) else {
             return Ok(());
         };
+        self.copied += (self.state.len() + self.stack.len()) as u64;
         act.pending.entry(to).or_default().push(Edge {
             from,
             other: !when,

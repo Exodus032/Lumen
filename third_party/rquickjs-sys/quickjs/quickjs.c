@@ -464,6 +464,9 @@ struct JSRuntime {
     JSValue *kept_objects;
     int kept_count, kept_size;
     uint32_t kept_epoch;
+    /* Lumen patch: the frame that called the page's bound function which runs
+       (lumen_called_directly) */
+    struct JSStackFrame *bound_caller;
     /* Lumen patch: which prototypes lead to which others (lumen_implements).
        Entries of another epoch are void. */
     struct {
@@ -1076,6 +1079,7 @@ typedef struct JSBoundFunction {
     JSValue func_obj;
     JSValue this_val;
     int argc;
+    bool is_platform; /* Lumen patch: the browser made it */
     JSValue argv[];
 } JSBoundFunction;
 
@@ -1117,6 +1121,7 @@ typedef struct JSProxyData {
     uint8_t is_func;
     uint8_t is_revoked;
     uint8_t link_kind; /* Lumen patch: see lumen_through_link() */
+    uint8_t is_platform; /* Lumen patch: the browser made it (`<form>`, lists) */
     uint32_t node_id, node_doc; /* Lumen patch: where it is in a table of nodes */
 } JSProxyData;
 
@@ -1526,6 +1531,7 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
 
 static bool lumen_called_by_platform(JSContext *ctx);
+static bool lumen_called_directly(JSContext *ctx);
 static int js_keep_during_job(JSContext *ctx, struct JSWeakRefData *wrd);
 static no_inline void lumen_keep_member(JSContext *ctx, JSShapeProperty *prs, JSProperty *pr);
 static int js_is_assignable_global(JSContext *ctx, JSAtom prop);
@@ -9765,6 +9771,10 @@ static JSValue lumen_own_data(JSObject *p, JSAtom atom)
     return pr->u.value;
 }
 
+/* Lumen patch: longest prototype chain looked at where nothing can interrupt:
+   one that leads through a page's proxy can be a circle */
+#define LUMEN_LONGEST_CHAIN 10000
+
 static const char *lumen_generator_name(JSContext *ctx, JSObject *p);
 
 /* V8's constructor name of a receiver (JSReceiver::GetConstructorName):
@@ -9959,7 +9969,7 @@ static JSAtom lumen_method_name(JSContext *ctx, JSTraceFrame *f)
     JSValue v;
     JSAtom name, found = JS_ATOM_NULL;
     const char *s, *key;
-    int i, n = 0;
+    int i, n = 0, depth = 0;
 
     switch (JS_VALUE_GET_TAG(f->this_obj)) {
     case JS_TAG_OBJECT: first = JS_VALUE_GET_OBJ(f->this_obj); break;
@@ -9988,7 +9998,8 @@ static JSAtom lumen_method_name(JSContext *ctx, JSTraceFrame *f)
             key += 4;
         name = *key ? JS_NewAtom(ctx, key) : JS_ATOM_NULL;
         JS_FreeCString(ctx, s);
-        for (o = first; o && name != JS_ATOM_NULL && o->class_id != JS_CLASS_PROXY; o = js_next_proto(o)) {
+        for (o = first; o && name != JS_ATOM_NULL && o->class_id != JS_CLASS_PROXY && depth++ < LUMEN_LONGEST_CHAIN;
+             o = js_next_proto(o)) {
             JSProperty *pr;
             JSShapeProperty *prs = find_own_property(&pr, o, name);
             if (prs) {
@@ -9999,7 +10010,8 @@ static JSAtom lumen_method_name(JSContext *ctx, JSTraceFrame *f)
         }
         JS_FreeAtom(ctx, name);
     }
-    for (o = first; o && o->class_id != JS_CLASS_PROXY; o = js_next_proto(o)) {
+    for (o = first, depth = 0; o && o->class_id != JS_CLASS_PROXY && depth++ < LUMEN_LONGEST_CHAIN;
+         o = js_next_proto(o)) {
         JSShapeProperty *prs = get_shape_prop(o->shape);
         for (i = 0; i < o->shape->prop_count; i++, prs++) {
             if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) ||
@@ -10433,7 +10445,8 @@ static JSValue js_get_string_prop(JSContext *ctx, JSValueConst obj, JSAtom prop,
 static JSValue js_peek_string_prop(JSContext *ctx, JSValueConst obj, JSAtom prop, JSAtom def)
 {
     JSObject *o = JS_VALUE_GET_OBJ(obj);
-    for (; o && o->class_id != JS_CLASS_PROXY; o = js_next_proto(o)) {
+    int depth = 0;
+    for (; o && o->class_id != JS_CLASS_PROXY && depth++ < LUMEN_LONGEST_CHAIN; o = js_next_proto(o)) {
         JSValue v = lumen_own_data(o, prop);
         if (JS_IsString(v))
             return js_dup(v);
@@ -10635,7 +10648,8 @@ static bool js_is_noted_throw(JSContext *ctx, JSValueConst v)
 /* a data property of the object or its prototypes if it is a string, else "" */
 static JSValue js_error_part(JSContext *ctx, JSObject *p, JSAtom prop)
 {
-    for (; p; p = js_next_proto(p)) {
+    int depth = 0;
+    for (; p && depth++ < LUMEN_LONGEST_CHAIN; p = js_next_proto(p)) {
         JSProperty *pr;
         JSShapeProperty *prs = p->class_id == JS_CLASS_PROXY ? NULL : find_own_property(&pr, p, prop);
         if (prs) {
@@ -10913,7 +10927,8 @@ static void js_put_atom(JSContext *ctx, DynBuf *d, JSAtom atom)
 /* a data property of 'p' or of its prototypes */
 static JSValueConst js_peek_prop(JSContext *ctx, JSObject *p, JSAtom prop)
 {
-    for (; p && p->class_id != JS_CLASS_PROXY; p = js_next_proto(p)) {
+    int depth = 0;
+    for (; p && p->class_id != JS_CLASS_PROXY && depth++ < LUMEN_LONGEST_CHAIN; p = js_next_proto(p)) {
         JSProperty *pr;
         JSShapeProperty *prs = find_own_property(&pr, p, prop);
         if (prs) {
@@ -11773,6 +11788,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
             proto = JS_VALUE_GET_OBJ(link);
             proto->is_link = 1;
             proto->u.proxy_data->link_kind = sh->proto->u.proxy_data->link_kind;
+            proto->u.proxy_data->is_platform = sh->proto->u.proxy_data->is_platform;
         } else {
             js_dup(proto_val);
         }
@@ -13545,7 +13561,10 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
         }
         set_value(ctx, &p->prop[0].u.value, js_uint32(cur_len));
         if (unlikely(cur_len > len)) {
-            return js_throw_delete(ctx, flags, JS_MKPTR(JS_TAG_OBJECT, p), JS_NewAtomUInt32(ctx, cur_len - 1));
+            JSAtom last = JS_NewAtomUInt32(ctx, cur_len - 1);
+            int ret = js_throw_delete(ctx, flags, JS_MKPTR(JS_TAG_OBJECT, p), last);
+            JS_FreeAtom(ctx, last);
+            return ret;
         }
     }
     return true;
@@ -21075,7 +21094,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
 
     gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
     /* Lumen patch: the browser's own copies keep its hidden symbols */
-    if (lumen_called_by_platform(ctx))
+    if (lumen_called_directly(ctx))
         gpn_flags |= JS_GPN_PRIVATE_MASK;
     ret = js_copy_plain_properties(ctx, JS_VALUE_GET_OBJ(target), p, pexcl, setprop, gpn_flags);
     if (ret)
@@ -21665,6 +21684,8 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
     JSObject *p;
     JSBoundFunction *bf;
     JSValueConst *arg_buf, new_target;
+    JSStackFrame *bound_caller = ctx->rt->bound_caller;
+    JSValue ret;
     int arg_count, i;
 
     p = JS_VALUE_GET_OBJ(func_obj);
@@ -21679,16 +21700,20 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
     for(i = 0; i < argc; i++) {
         arg_buf[bf->argc + i] = argv[i];
     }
+    if (!bf->is_platform)
+        ctx->rt->bound_caller = ctx->rt->current_stack_frame;
     if (flags & JS_CALL_FLAG_CONSTRUCTOR) {
         new_target = this_obj;
         if (js_same_value(ctx, func_obj, new_target))
             new_target = bf->func_obj;
-        return JS_CallConstructor2(ctx, bf->func_obj, new_target,
-                                   arg_count, arg_buf);
+        ret = JS_CallConstructor2(ctx, bf->func_obj, new_target,
+                                  arg_count, arg_buf);
     } else {
-        return JS_Call(ctx, bf->func_obj, bf->this_val,
-                       arg_count, arg_buf);
+        ret = JS_Call(ctx, bf->func_obj, bf->this_val,
+                      arg_count, arg_buf);
     }
+    ctx->rt->bound_caller = bound_caller;
+    return ret;
 }
 
 /* argument of OP_special_object */
@@ -21839,6 +21864,41 @@ static bool lumen_called_by_platform(JSContext *ctx)
     return true;
 }
 
+/* Lumen patch: whether a function of a `lumen:` file itself runs or called the
+   native function that runs. Stricter than lumen_called_by_platform(), for what
+   the page must never get: it can have the browser, or a job, call a native
+   function for it (`Promise.resolve(x).then(Object.assign.bind(null, {}))`). */
+static bool lumen_called_directly(JSContext *ctx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *p;
+
+    if (!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(sf->cur_func);
+    if (!js_class_has_bytecode(p->class_id)) {
+        sf = sf->prev_frame;
+        if (!sf || sf == ctx->rt->bound_caller || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+            return false;
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+    }
+    return js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode->is_platform;
+}
+
+/* Lumen patch: whether a function of a `lumen:` file asks for the browser's
+   hidden symbols, with "lumen.own" as the second argument: without it they
+   would also go to a page that hands over the native function itself as a
+   callback whose result it gets. */
+static bool lumen_asks_for_own(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    JSString *s;
+
+    if (argc < 2 || JS_VALUE_GET_TAG(argv[1]) != JS_TAG_STRING)
+        return false;
+    s = JS_VALUE_GET_STRING(argv[1]);
+    return !s->is_wide_char && s->len == 9 && !memcmp(str8(s), "lumen.own", 9) && lumen_called_directly(ctx);
+}
+
 /* Lumen patch: the realm of the page's function that called the browser
    (NULL: none did). */
 JS_EXTERN JSContext *JS_GetCallerRealm(JSContext *ctx);
@@ -21969,9 +22029,11 @@ static JSValue lumen_clone_function(JSContext *ctx, JSObject *f)
         JS_REF_COUNT(p->u.func.var_refs[i])++;
     }
     for(i = 0; i < countof(names); i++) {
-        JSValue v = JS_GetProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, f), names[i]);
-        if (JS_IsException(v) ||
-            JS_DefinePropertyValue(ctx, obj, names[i], v, JS_PROP_CONFIGURABLE) < 0)
+        /* (The page may have put a getter there, and our caller is amid the
+           properties of an object.) */
+        JSValueConst v = lumen_own_data(f, names[i]);
+        if (!JS_IsUndefined(v) &&
+            JS_DefinePropertyValue(ctx, obj, names[i], js_dup(v), JS_PROP_CONFIGURABLE) < 0)
             goto fail;
     }
     return obj;
@@ -22122,8 +22184,12 @@ static int lumen_sort_members(JSContext *ctx, JSObject *p, bool is_ctor, const c
             uint32_t k = order[j - 1];
             int c = (int)rank[k] - (int)rank[i];
             if (c == 0 && rank[i] == (3 << 10 | 511)) {
-                JSString *a = ctx->rt->atom_array[prs[k].atom], *b = ctx->rt->atom_array[prs[i].atom];
-                c = js_string_compare(a, b);
+                JSAtom a = prs[k].atom, b = prs[i].atom;
+                /* (A page may have put a member named by a number there.) */
+                if (__JS_AtomIsTaggedInt(a) || __JS_AtomIsTaggedInt(b))
+                    c = __JS_AtomIsTaggedInt(b) - __JS_AtomIsTaggedInt(a);
+                else
+                    c = js_string_compare(ctx->rt->atom_array[a], ctx->rt->atom_array[b]);
             }
             if (c <= 0)
                 break;
@@ -22421,27 +22487,16 @@ JSValue JS_IllegalConstructor(JSContext *ctx)
 /* Lumen patch: whether `p` is a proxy the browser made (`<form>`, lists). */
 static bool lumen_is_platform_proxy(JSObject *p)
 {
-    JSObject *h, *f;
-    uint32_t i;
-
-    if (!p->u.proxy_data || JS_VALUE_GET_TAG(p->u.proxy_data->handler) != JS_TAG_OBJECT)
-        return false;
-    h = JS_VALUE_GET_OBJ(p->u.proxy_data->handler);
-    for(i = 0; i < h->shape->prop_count; i++) {
-        if ((get_shape_prop(h->shape)[i].flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
-            JS_VALUE_GET_TAG(h->prop[i].u.value) != JS_TAG_OBJECT)
-            continue;
-        f = JS_VALUE_GET_OBJ(h->prop[i].u.value);
-        return js_class_has_bytecode(f->class_id) && f->u.func.function_bytecode->is_platform;
-    }
-    return false;
+    return p->u.proxy_data && p->u.proxy_data->is_platform;
 }
 
 /* Lumen patch: whether the interface with prototype `home` is on the
    prototype chain of `p`. */
 static no_inline bool lumen_leads_to(JSObject *p, JSObject *home)
 {
-    for(;;) {
+    int depth;
+
+    for(depth = 0; depth < LUMEN_LONGEST_CHAIN; depth++) {
         /* (a change of one starts a new epoch) */
         p->is_prototype = 1;
         if (unlikely(p->class_id == JS_CLASS_PROXY)) {
@@ -22456,6 +22511,7 @@ static no_inline bool lumen_leads_to(JSObject *p, JSObject *home)
         if (p == home)
             return true;
     }
+    return false;
 }
 
 static force_inline bool lumen_implements(JSRuntime *rt, JSObject *p, JSObject *home)
@@ -22716,6 +22772,7 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
     if (!f->prop)
         needed = f->u.func.function_bytecode->defined_arg_count;
     else if (f->shape->prop_count && get_shape_prop(f->shape)[0].atom == JS_ATOM_length &&
+             (get_shape_prop(f->shape)[0].flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
              JS_VALUE_GET_TAG(f->prop[0].u.value) == JS_TAG_INT)
         needed = JS_VALUE_GET_INT(f->prop[0].u.value);
     if (f->is_constructor) {
@@ -48150,7 +48207,7 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
         return -1;
     p = JS_VALUE_GET_OBJ(props);
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK |
-                                       (lumen_called_by_platform(ctx) ? JS_GPN_PRIVATE_MASK : 0)) < 0)
+                                       (lumen_called_directly(ctx) ? JS_GPN_PRIVATE_MASK : 0)) < 0)
         goto exception;
     // XXX: ECMA specifies that all descriptions should be validated before
     //      modifying the object. This would require allocating an array
@@ -48557,7 +48614,7 @@ static JSValue js_object_getOwnPropertySymbols(JSContext *ctx, JSValueConst this
 {
     return JS_GetOwnPropertyNames2(ctx, argv[0],
                                    JS_GPN_SYMBOL_MASK |
-                                   (lumen_called_by_platform(ctx) ? JS_GPN_PRIVATE_MASK : 0),
+                                   (lumen_asks_for_own(ctx, argc, argv) ? JS_GPN_PRIVATE_MASK : 0),
                                    JS_ITERATOR_KIND_KEY);
 }
 
@@ -49545,6 +49602,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
     bf->func_obj = js_dup(this_val);
     bf->this_val = js_dup(argv[0]);
     bf->argc = arg_count;
+    bf->is_platform = lumen_called_directly(ctx);
     for(i = 0; i < arg_count; i++) {
         bf->argv[i] = js_dup(argv[i + 1]);
     }
@@ -56371,8 +56429,10 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
                                   sizeof(error_msg), str, len, re_flags, ctx);
     JS_FreeCString(ctx, str);
     if (!re_bytecode_buf) {
-        JSValueConst f = JS_IsUndefined(flags) ? JS_AtomToString(ctx, JS_ATOM_empty_string) : flags;
-        return js_throw_msg(ctx, JS_SYNTAX_ERROR, "Invalid regular expression: /%V/%V: %s", pattern, f, error_msg);
+        JSValue f = JS_IsUndefined(flags) ? js_empty_string(ctx->rt) : js_dup(flags);
+        js_throw_msg(ctx, JS_SYNTAX_ERROR, "Invalid regular expression: /%V/%V: %s", pattern, f, error_msg);
+        JS_FreeValue(ctx, f);
+        return JS_EXCEPTION;
     }
 
     ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
@@ -60391,6 +60451,7 @@ JSValue JS_NewProxy(JSContext *ctx, JSValueConst target, JSValueConst handler)
     s->is_func = JS_IsFunction(ctx, target);
     s->is_revoked = false;
     s->link_kind = 0;
+    s->is_platform = false;
     s->node_id = s->node_doc = 0;
     JS_SetOpaqueInternal(obj, s);
     JS_SetConstructorBit(ctx, obj, JS_IsConstructor(ctx, target));
@@ -60400,7 +60461,10 @@ JSValue JS_NewProxy(JSContext *ctx, JSValueConst target, JSValueConst handler)
 static JSValue js_proxy_constructor(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
 {
-    return JS_NewProxy(ctx, argv[0], argv[1]);
+    JSValue obj = JS_NewProxy(ctx, argv[0], argv[1]);
+    if (!JS_IsException(obj) && lumen_called_directly(ctx))
+        JS_VALUE_GET_OBJ(obj)->u.proxy_data->is_platform = true;
+    return obj;
 }
 
 static JSValue js_proxy_revoke(JSContext *ctx, JSValueConst this_val,
@@ -60546,7 +60610,7 @@ static JSValue js_symbol_constructor(JSContext *ctx, JSValueConst new_target,
             return JS_EXCEPTION;
         p = JS_VALUE_GET_STRING(str);
     }
-    return JS_NewSymbolInternal(ctx, p, lumen_called_by_platform(ctx) ?
+    return JS_NewSymbolInternal(ctx, p, lumen_called_directly(ctx) ?
                                 JS_ATOM_TYPE_PRIVATE : JS_ATOM_TYPE_SYMBOL);
 }
 
@@ -60620,7 +60684,7 @@ static JSValue js_symbol_for(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(str))
         return JS_EXCEPTION;
     if (JS_VALUE_GET_TAG(str) == JS_TAG_STRING &&
-        lumen_platform_name(JS_VALUE_GET_STRING(str)) && !lumen_called_by_platform(ctx))
+        lumen_platform_name(JS_VALUE_GET_STRING(str)) && !lumen_asks_for_own(ctx, argc, argv))
         return JS_NewSymbolInternal(ctx, JS_VALUE_GET_STRING(str), JS_ATOM_TYPE_SYMBOL);
     return JS_NewSymbolInternal(ctx, JS_VALUE_GET_STRING(str), JS_ATOM_TYPE_GLOBAL_SYMBOL);
 }
@@ -62525,6 +62589,13 @@ static JSValue js_sync_dispose_wrapper(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+static JSValue js_dispose_no_function(JSContext *ctx, JSValue method)
+{
+    js_throw_msg(ctx, JS_TYPE_ERROR, "%S is not a function", method);
+    JS_FreeValue(ctx, method);
+    return JS_EXCEPTION;
+}
+
 static JSValue js_get_dispose_method(JSContext *ctx, JSValueConst value, int hint)
 {
     JSValue method;
@@ -62535,10 +62606,8 @@ static JSValue js_get_dispose_method(JSContext *ctx, JSValueConst value, int hin
         if (JS_IsException(method))
             return JS_EXCEPTION;
         if (!JS_IsUndefined(method) && !JS_IsNull(method)) {
-            if (!JS_IsFunction(ctx, method)) {
-                JS_FreeValue(ctx, method);
-                return js_throw_msg(ctx, JS_TYPE_ERROR, "%S is not a function", method);
-            }
+            if (!JS_IsFunction(ctx, method))
+                return js_dispose_no_function(ctx, method);
             return method;
         }
         JS_FreeValue(ctx, method);
@@ -62547,12 +62616,8 @@ static JSValue js_get_dispose_method(JSContext *ctx, JSValueConst value, int hin
         method = JS_GetProperty(ctx, value, JS_ATOM_Symbol_dispose);
         if (JS_IsException(method))
             return JS_EXCEPTION;
-        if (JS_IsUndefined(method) || JS_IsNull(method))
-            return js_throw_msg(ctx, JS_TYPE_ERROR, "%S is not a function", method);
-        if (!JS_IsFunction(ctx, method)) {
-            JS_FreeValue(ctx, method);
-            return js_throw_msg(ctx, JS_TYPE_ERROR, "%S is not a function", method);
-        }
+        if (!JS_IsFunction(ctx, method))
+            return js_dispose_no_function(ctx, method);
 
         {
             JSValue data[1], wrapped;
@@ -62568,12 +62633,8 @@ static JSValue js_get_dispose_method(JSContext *ctx, JSValueConst value, int hin
     method = JS_GetProperty(ctx, value, JS_ATOM_Symbol_dispose);
     if (JS_IsException(method))
         return JS_EXCEPTION;
-    if (JS_IsUndefined(method) || JS_IsNull(method))
-        return js_throw_msg(ctx, JS_TYPE_ERROR, "%S is not a function", method);
-    if (!JS_IsFunction(ctx, method)) {
-        JS_FreeValue(ctx, method);
-        return js_throw_msg(ctx, JS_TYPE_ERROR, "%S is not a function", method);
-    }
+    if (!JS_IsFunction(ctx, method))
+        return js_dispose_no_function(ctx, method);
     return method;
 }
 
@@ -65725,8 +65786,9 @@ static JSValue JS_ToBigIntCtorFree(JSContext *ctx, JSValue val)
     case JS_TAG_NULL:
     case JS_TAG_UNDEFINED:
     default:
+        js_throw_msg(ctx, JS_TYPE_ERROR, "Cannot convert %V to a BigInt", val);
         JS_FreeValue(ctx, val);
-        return js_throw_msg(ctx, JS_TYPE_ERROR, "Cannot convert %V to a BigInt", val);
+        return JS_EXCEPTION;
     }
     return val;
 }

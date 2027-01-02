@@ -1302,7 +1302,7 @@ impl Fixture {
     /// keeps on it: Rust must hold out even against a page that has them.
     pub fn reveal_state(&mut self) {
         self.ctx.run_classic(
-            "globalThis.hidden = o => Object.getOwnPropertySymbols(o);",
+            "globalThis.hidden = o => Object.getOwnPropertySymbols(o, 'lumen.own');",
             &Url::parse("lumen:test").unwrap(),
             None,
         );
@@ -1319,7 +1319,7 @@ impl Fixture {
         let id = "s => String(s) === 'Symbol(lumen.id)'";
         self.eval_as(
             "lumen:test",
-            &format!("(o => o[Object.getOwnPropertySymbols(o).find({id})])({expr})"),
+            &format!("(o => o[Object.getOwnPropertySymbols(o, 'lumen.own').find({id})])({expr})"),
         )
         .parse()
         .unwrap()

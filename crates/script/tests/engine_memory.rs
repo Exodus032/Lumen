@@ -340,3 +340,51 @@ fn buffers_from_outside_are_collected_in_time() {
     });
     assert!((1..40).contains(&most), "{most} MB were held");
 }
+
+/// An array that cannot become shorter: the name of its last element went
+/// with the error for good.
+#[test]
+fn refused_lengths_leave_no_names() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let names = |times: u32| {
+        context.with(|ctx| {
+            ctx.eval::<(), _>(format!(
+                "for (let i = 0; i < {times}; i++) {{
+                   const a = [];
+                   Object.defineProperty(a, 4294960000 - i, {{ value: 1 }});
+                   try {{ a.length = 0; }} catch {{}}
+                 }}"
+            ))
+            .unwrap();
+        });
+        runtime.run_gc();
+        runtime.memory_usage().atom_count
+    };
+    let before = names(1);
+    assert!(names(2000) < before + 100);
+}
+
+/// A message that names a key twice: the first value is gone when a
+/// reference to it comes.
+#[test]
+fn references_to_replaced_values_hold() {
+    unsafe extern "C" {
+        fn JS_PlainRead(ctx: *mut qjs::JSContext, wire: qjs::JSValue) -> qjs::JSValue;
+    }
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    context.with(|ctx| {
+        let wire: rquickjs::Value = ctx
+            .eval(r#"["o",[["a",["o",[["k","v"]]]],["a",1],["b",["ref",1]]]]"#)
+            .unwrap();
+        // SAFETY: a live context and value; the result is an owned value.
+        let read = unsafe {
+            let read = JS_PlainRead(ctx.as_raw().as_ptr(), wire.as_raw());
+            rquickjs::Value::from_raw(ctx.clone(), read)
+        };
+        ctx.globals().set("read", read).unwrap();
+        let text: String = ctx.eval("JSON.stringify(read)").unwrap();
+        assert_eq!(text, r#"{"a":1,"b":{"k":"v"}}"#);
+    });
+}

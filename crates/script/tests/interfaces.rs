@@ -659,6 +659,36 @@ fn prototype_chains_are_those_of_web_idl() {
     );
 }
 
+/// The browser calls what a page hands it; a native function among that works
+/// for the page, not for the browser.
+#[test]
+fn callbacks_get_no_hidden_symbols() {
+    let mut f = fixture();
+    f.run(
+        "const el = document.createElement('div'), seen = []; el.onclick = () => {};
+         const say = p => p.then(v => seen.push(Array.isArray(v) ? v.length : typeof v === 'symbol' ? typeof el[v] : Object.getOwnPropertyDescriptors(v) && Reflect.ownKeys(v).length));
+         say(navigator.locks.request('a', Object.getOwnPropertySymbols));
+         say(Promise.resolve(el).then(Object.getOwnPropertySymbols));
+         say(Promise.resolve('lumen.id').then(Symbol.for));
+         say(Promise.resolve('lumen.own').then(Symbol.for.bind(null, 'lumen.id')));
+         const proxied = [];
+         const proxy = new Proxy({}, { defineProperty(t, k) { proxied.push(String(k)); return true; } });
+         say(Promise.resolve(el).then(Object.assign.bind(null, proxy)));
+         Lock.prototype.toString = () => 'lumen.id';
+         say(navigator.locks.request('b', Symbol.for));
+         // The engine asks nothing of a page's proxy that stands for a node.
+         const asked = [], get = Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get;
+         const node = new Proxy(el, { get, has(t, k) { asked.push(String(k)); return k in t; } });
+         try { get.call(node); } catch {}
+         try { document.body.appendChild(node); } catch {}",
+    );
+    for _ in 0..5 {
+        f.ctx.run_pending(std::time::Instant::now());
+    }
+    assert_eq!(f.eval("seen.sort().join()"), "0,0,0,undefined,undefined,undefined");
+    assert_eq!(f.eval("[proxied, asked].join(';')"), ";");
+}
+
 /// Platform objects have as own properties what Web IDL says, not the state
 /// Lumen keeps on them, which freezing them does not touch either (expected
 /// values: Chromium's).

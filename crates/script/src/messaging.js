@@ -48,7 +48,7 @@ const isObject = v => v !== null && typeof v === 'object';
 const privateState = v => {
   const k = v[KEY];
   if (k !== undefined || W.isProxy(v)) return k;
-  const symbols = P.getOwnPropertySymbols(v);
+  const symbols = P.getOwnPropertySymbols(v, 'lumen.own');
   for (let i = 0; i < symbols.length; i++) if (apply(P.description, symbols[i], []) === 'key') return v[symbols[i]];
   return undefined;
 };

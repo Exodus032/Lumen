@@ -422,7 +422,7 @@ JSValue JS_PlainClone(JSContext *ctx, JSValueConst v)
 
 typedef struct {
     JSContext *ctx;
-    JSObject **objs; /* borrowed: the root owns them */
+    JSObject **objs; /* (a key that comes twice would free the first value) */
     int size, count;
 } PlainRead;
 
@@ -490,7 +490,7 @@ static int plain_read(PlainRead *r, JSValueConst wire, JSValue *out)
         if (JS_IsException(*out))
             return PLAIN_ERROR;
         q = JS_VALUE_GET_OBJ(*out);
-        r->objs[r->count++] = q;
+        r->objs[r->count++] = JS_VALUE_GET_OBJ(js_dup(*out));
         for (i = 0; i < l->u.array.count; i++) {
             ret = plain_read(r, l->u.array.u.values[i], &q->u.array.u.values[i]);
             if (ret != PLAIN_OK)
@@ -503,7 +503,7 @@ static int plain_read(PlainRead *r, JSValueConst wire, JSValue *out)
     *out = JS_NewObject(ctx);
     if (JS_IsException(*out))
         return PLAIN_ERROR;
-    r->objs[r->count++] = JS_VALUE_GET_OBJ(*out);
+    r->objs[r->count++] = JS_VALUE_GET_OBJ(js_dup(*out));
     for (i = 0; i < l->u.array.count; i++) {
         JSValueConst pair = l->u.array.u.values[i];
         JSObject *e;
@@ -539,8 +539,10 @@ JSValue JS_PlainRead(JSContext *ctx, JSValueConst wire)
 {
     PlainRead r = { ctx };
     JSValue out;
-    int ret = plain_read(&r, wire, &out);
+    int i, ret = plain_read(&r, wire, &out);
 
+    for (i = 0; i < r.count; i++)
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, r.objs[i]));
     js_free(ctx, r.objs);
     if (ret == PLAIN_OK)
         return out;

@@ -78,3 +78,58 @@ fn members_survive_misuse() {
         .join()
         .unwrap();
 }
+
+/// What a page can put where the engine's own checks look: each ended the
+/// tab, hung it or showed what lies in its memory.
+#[test]
+fn the_engine_checks_what_pages_replace() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let mut f = fixture();
+            f.run(
+                "window.said = f => { try { return String(f()); } catch (e) { return e.message; } };
+                 // A prototype chain that is a circle: its proxy hides that.
+                 window.circle = () => { const p = {}, o = Object.create(new Proxy(p, {})); Object.setPrototypeOf(p, o); return o; };",
+            );
+            for (js, want) in [
+                // Errors that tell what was freed before they were made.
+                (
+                    "said(() => new DisposableStack().use({ get [Symbol.dispose]() { return 'text' + 1; } }))",
+                    "string \"text1\" is not a function",
+                ),
+                (
+                    "said(() => BigInt({ [Symbol.toPrimitive]: () => Symbol('s' + 1) }))",
+                    "Cannot convert Symbol(s1) to a BigInt",
+                ),
+                // A `length` that is no number, but a getter.
+                (
+                    "(() => { const f = Node.prototype.contains; Object.defineProperty(f, 'length', { get() { return 1; }, configurable: true });
+                       return said(() => document.body.contains()).includes('argument') ; })()",
+                    "false",
+                ),
+                (
+                    "said(() => Node.prototype.appendChild.call(new Proxy({}, function() {})))",
+                    "Illegal invocation",
+                ),
+                // Members of a built-in interface that are named by numbers.
+                (
+                    "(() => { for (let i = 9; i > 2; i--) HTMLElement.prototype[i] = {}; return typeof Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onclick'); })()",
+                    "object",
+                ),
+                (
+                    "(() => { const o = circle(), f = function() { return new Error('x').stack; }; return typeof f.call(o); })()",
+                    "string",
+                ),
+                (
+                    "said(() => Node.prototype.appendChild.call(circle()))",
+                    "Illegal invocation",
+                ),
+            ] {
+                assert_eq!(f.eval(js), want, "{js}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

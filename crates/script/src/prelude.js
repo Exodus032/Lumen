@@ -29,20 +29,21 @@ const G = globalThis;
 delete G.SharedArrayBuffer;
 // (QuickJS's own.)
 delete G.InternalError;
-const ID = Symbol.for('lumen.id');
+const ID = Symbol.for('lumen.id', 'lumen.own');
 /// This realm's document id (same-runtime same-origin frames have distinct ids).
 const DOCID = N.docId();
 /// The wrapper's owner document id (set on every wrapper; cross-document
 /// adoption re-keys it).
-const OWNER = Symbol.for('lumen.owner');
+const OWNER = Symbol.for('lumen.owner', 'lumen.own');
 // Listeners, handlers and private state move with a node adopted into
 // another realm of this runtime, and events dispatch across realms
 // (numbered symbols are the same in all realms of a runtime).
-// Script sees no property named by a symbol of `Symbol()`.
-const LS = Symbol.for('lumen.listeners');
-const HS = Symbol.for('lumen.handlers');
-const EV = Symbol.for('lumen.event');
-const ST = Symbol.for('lumen.state');
+// Script sees no property named by a symbol of `Symbol()`, nor by these, which
+// it gets from nobody (`lumen.own`, the vendored QuickJS).
+const LS = Symbol.for('lumen.listeners', 'lumen.own');
+const HS = Symbol.for('lumen.handlers', 'lumen.own');
+const EV = Symbol.for('lumen.event', 'lumen.own');
+const ST = Symbol.for('lumen.state', 'lumen.own');
 const LIVE = Symbol('live');
 const CACHE = Symbol('cache');
 // (`make` gets `o`, so that a getter that runs often needs no closure. It may

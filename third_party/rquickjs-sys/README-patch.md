@@ -456,8 +456,17 @@ a callback of another window is that window's to report (`reportIn`). Pinned by
 realms share, make private names: `Reflect.ownKeys`, `getOwnPropertySymbols`,
 `Object.assign` and `Object.freeze` pass them by, and they can be added to
 objects script has frozen. Script gets a symbol of its own from
-`Symbol.for('lumen.…')`. Pinned by `crates/script/tests/interfaces.rs`
-(`platform_objects_have_no_foreign_properties`).
+`Symbol.for('lumen.…')`.
+
+"Called by a `lumen:` file" means by its own code, without a function in
+between that the page bound (`lumen_called_directly()`): script can have the
+browser, or a job, call a native function for it, as in
+`Promise.resolve(x).then(Object.assign.bind(null, {}))`. Where the symbols
+themselves would be the result (`Symbol.for`, `getOwnPropertySymbols`), the
+browser's own files ask for them with a second argument, `'lumen.own'`: a
+page's callback, which may be the native function itself, gets other arguments.
+Pinned by `crates/script/tests/interfaces.rs`
+(`platform_objects_have_no_foreign_properties`, `callbacks_get_no_hidden_symbols`).
 
 ## Members of interfaces check their calls (`JS_FixInterface`, `JS_MarkMember`)
 
@@ -477,6 +486,8 @@ The members of an interface are also brought into Blink's order: attributes as
 defined, constants, operations by name, `constructor`, symbols, with the
 exceptions of `crates/script/src/order.txt`. A page-made proxy has none of the
 browser's private symbols, so it is no platform object as an argument either.
+Whose proxy it is stands in the proxy (`JSProxyData.is_platform`); its handler
+may be anything a page likes.
 Pinned by `crates/script/tests/interfaces.rs` (`calls_are_checked_like_web_idl`,
 `members_come_in_chromes_order`).
 
