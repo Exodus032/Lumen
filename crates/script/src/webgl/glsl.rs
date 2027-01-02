@@ -77,8 +77,11 @@ fn preprocess(source: &str) -> Result<(String, u32), String> {
         return Err("the shader source is too long".to_string());
     }
     // Line splicing first, then comments (so a comment cannot hide a splice).
-    let spliced = source.replace("\\\r\n", "").replace("\\\n", "");
-    let stripped = strip_comments(&spliced);
+    let stripped = if source.contains('\\') {
+        strip_comments(&source.replace("\\\r\n", "").replace("\\\n", ""))
+    } else {
+        strip_comments(source)
+    };
     let version = stripped
         .lines()
         .map(str::trim)

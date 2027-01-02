@@ -2163,13 +2163,10 @@ impl<'a> Traversal<'a> {
         };
         self.pseudo_motion(id, el, tree, (style, aux), (&old, &new), styles);
         let same = old.len() == new.len()
-            && old
-                .iter()
-                .zip(&new)
-                .all(|((k1, a), (k2, b))| {
-                    let moved = || self.ctx.pseudos_moved.borrow().iter().any(|(k, _)| k == k1);
-                    k1 == k2 && (Arc::ptr_eq(a, b) || !moved() && **a == **b)
-                });
+            && old.iter().zip(&new).all(|((k1, a), (k2, b))| {
+                let moved = || self.ctx.pseudos_moved.borrow().iter().any(|(k, _)| k == k1);
+                k1 == k2 && (Arc::ptr_eq(a, b) || !moved() && **a == **b)
+            });
         if same {
             return;
         }
@@ -10445,7 +10442,11 @@ mod tests {
             scripting: false,
             print: false,
         };
-        for more in ["", "html { --a: 1px }", "@property --n { syntax: '*'; inherits: false; initial-value: 1 }"] {
+        for more in [
+            "",
+            "html { --a: 1px }",
+            "@property --n { syntax: '*'; inherits: false; initial-value: 1 }",
+        ] {
             advance(0);
             let (engine, doc, sheets, x) = motion_fixture(&format!("{css} {more}"));
             let input = motion_input(&doc, &sheets, &media);

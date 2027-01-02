@@ -3159,8 +3159,16 @@ fn masks_nothing(gradient: &Gradient, tiling: &ImageTiling) -> bool {
     };
     !gradient.stops.is_empty()
         && gradient.stops.iter().all(|s| s.color.a == 255)
-        && fills(tiling.repeat_x, [area.x, area.max_x()], [tile.x, tile.max_x()])
-        && fills(tiling.repeat_y, [area.y, area.max_y()], [tile.y, tile.max_y()])
+        && fills(
+            tiling.repeat_x,
+            [area.x, area.max_x()],
+            [tile.x, tile.max_x()],
+        )
+        && fills(
+            tiling.repeat_y,
+            [area.y, area.max_y()],
+            [tile.y, tile.max_y()],
+        )
 }
 
 /// The fragment's mask layer (masks are positioned in and clipped to the

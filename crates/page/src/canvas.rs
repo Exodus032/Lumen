@@ -63,7 +63,11 @@ impl CanvasEntry {
             && last.is_some_and(|last| {
                 service.is_still(self.handle, (last.width, last.height), &last.pixels)
             });
-        self.changes = if still { 0 } else { self.changes.wrapping_add(1) };
+        self.changes = if still {
+            0
+        } else {
+            self.changes.wrapping_add(1)
+        };
         still
     }
 
@@ -159,18 +163,14 @@ impl DocState {
             let old = entry.handle;
             self.services.canvas.release(old);
             let handle = self.services.canvas.create(width, height, alpha)?;
-            self.canvases.insert(
-                element,
-                CanvasEntry::new(handle, alpha),
-            );
+            self.canvases
+                .insert(element, CanvasEntry::new(handle, alpha));
             self.repaint_all();
             return Some(handle);
         }
         let handle = self.services.canvas.create(width, height, alpha)?;
-        self.canvases.insert(
-            element,
-            CanvasEntry::new(handle, alpha),
-        );
+        self.canvases
+            .insert(element, CanvasEntry::new(handle, alpha));
         self.repaint_all();
         Some(handle)
     }
@@ -184,10 +184,8 @@ impl DocState {
         }
         match self.services.canvas.create(width, height, alpha) {
             Some(handle) => {
-                self.canvases.insert(
-                    element,
-                    CanvasEntry::new(handle, alpha),
-                );
+                self.canvases
+                    .insert(element, CanvasEntry::new(handle, alpha));
                 self.repaint_all();
                 Some(handle)
             }
