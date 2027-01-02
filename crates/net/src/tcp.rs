@@ -13,9 +13,10 @@
 //!   pool and ureq's attempt reports [`UseHttp2`] so the caller re-sends
 //!   over HTTP/2.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -101,11 +102,24 @@ pub(crate) const H1_PER_HOST: usize = 6;
 /// Whose HTTP/1.1 exchanges are counted together: scheme, host and port.
 type H1Key = (String, String, u16);
 
-/// How many HTTP/1.1 exchanges each server has.
+/// The HTTP/1.1 exchanges with each server.
 #[derive(Default)]
-pub(crate) struct H1Slots {
-    used: Mutex<HashMap<H1Key, usize>>,
-    freed: Condvar,
+pub(crate) struct H1Slots(Mutex<HashMap<H1Key, H1Host>>);
+
+/// A server's exchanges, and who waits for a place, first come first served:
+/// scripts are asked for before pictures, and in the order they run.
+#[derive(Default)]
+struct H1Host {
+    used: usize,
+    waiting: VecDeque<Arc<Turn>>,
+}
+
+/// Tells one that waits that a place was handed over.
+#[derive(Default)]
+struct Turn {
+    /// (Changes under the lock of [`H1Slots`].)
+    come: AtomicBool,
+    told: Condvar,
 }
 
 impl H1Slots {
@@ -117,12 +131,23 @@ impl H1Slots {
             url.host_str().unwrap_or_default().to_owned(),
             url.port_or_known_default().unwrap_or_default(),
         );
-        let full =
-            |used: &mut HashMap<H1Key, usize>| used.get(&key).is_some_and(|n| *n >= H1_PER_HOST);
-        let waited = self.freed.wait_timeout_while(lock(&self.used), limit, full);
-        let (mut used, _) = waited.unwrap_or_else(PoisonError::into_inner);
-        *used.entry(key.clone()).or_default() += 1;
-        drop(used);
+        let mut hosts = lock(&self.0);
+        let host = hosts.entry(key.clone()).or_default();
+        if host.used < H1_PER_HOST {
+            host.used += 1;
+        } else {
+            let turn = Arc::<Turn>::default();
+            host.waiting.push_back(turn.clone());
+            let waits = |_: &mut HashMap<_, _>| !turn.come.load(Ordering::Relaxed);
+            let waited = turn.told.wait_timeout_while(hosts, limit, waits);
+            let (mut hosts, late) = waited.unwrap_or_else(PoisonError::into_inner);
+            if late.timed_out()
+                && let Some(host) = hosts.get_mut(&key)
+            {
+                host.waiting.retain(|w| !Arc::ptr_eq(w, &turn));
+                host.used += 1;
+            }
+        }
         H1Slot {
             slots: self.clone(),
             key,
@@ -138,15 +163,22 @@ pub(crate) struct H1Slot {
 
 impl Drop for H1Slot {
     fn drop(&mut self) {
-        let mut used = lock(&self.slots.used);
-        if let Some(n) = used.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                used.remove(&self.key);
-            }
+        let mut hosts = lock(&self.slots.0);
+        let Some(host) = hosts.get_mut(&self.key) else {
+            return;
+        };
+        // (More are in use after somebody waited too long.)
+        if host.used <= H1_PER_HOST
+            && let Some(next) = host.waiting.pop_front()
+        {
+            next.come.store(true, Ordering::Relaxed);
+            next.told.notify_one();
+            return;
         }
-        drop(used);
-        self.slots.freed.notify_all();
+        host.used -= 1;
+        if host.used == 0 {
+            hosts.remove(&self.key);
+        }
     }
 }
 
@@ -859,12 +891,43 @@ impl<S: Stream> Transport for StreamTransport<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use rustls::compress::{CertCompressor, CertDecompressor, CompressionFailed, CompressionLevel};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     use super::*;
+
+    /// Whoever asks first for a place at an HTTP/1.1 server gets it first.
+    #[test]
+    fn places_go_to_who_came_first() {
+        let slots = Arc::<H1Slots>::default();
+        let url = Url::parse("http://a.test/").unwrap();
+        let long = Duration::from_secs(30);
+        let mut held: Vec<H1Slot> = (0..H1_PER_HOST).map(|_| slots.take(&url, long)).collect();
+        let (tell, told) = std::sync::mpsc::channel();
+        let waiting = || {
+            lock(&slots.0)
+                .values()
+                .map(|h| h.waiting.len())
+                .sum::<usize>()
+        };
+        for i in 0..40 {
+            let (slots, url, tell) = (slots.clone(), url.clone(), tell.clone());
+            std::thread::spawn(move || tell.send((i, slots.take(&url, long))));
+            while waiting() <= i {
+                std::thread::yield_now();
+            }
+        }
+        for i in 0..40 {
+            drop(held.pop());
+            let (who, slot) = told.recv_timeout(long).unwrap();
+            assert_eq!(who, i);
+            held.insert(0, slot);
+        }
+        drop(held);
+        assert!(lock(&slots.0).is_empty());
+    }
 
     #[test]
     fn names_below_localhost_are_this_computer() {

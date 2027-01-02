@@ -31,9 +31,10 @@ use crate::worker::PageEvent;
 pub(crate) const CONSOLE_PER_SECOND: u32 = 100;
 /// Longest console message in bytes.
 pub(crate) const CONSOLE_MAX_BYTES: usize = 4096;
-/// Concurrent network helper threads per context, which mostly wait. (Servers
-/// without HTTP/2 get no more than six connections: the fetcher sees to that.)
-pub(crate) const MAX_PARALLEL_FETCHES: usize = 32;
+/// Concurrent network helper threads per context, which mostly wait: as many
+/// as an HTTP/2 server takes. (Servers without HTTP/2 get no more than six
+/// connections: the fetcher sees to that.)
+pub(crate) const MAX_PARALLEL_FETCHES: usize = 128;
 /// Poll interval while network requests are in flight.
 pub(crate) const NET_POLL: Duration = Duration::from_millis(10);
 /// Poll interval while a media player is loading/playing/seeking.
