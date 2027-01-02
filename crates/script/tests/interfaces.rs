@@ -1391,3 +1391,30 @@ fn host_objects_answer_like_objects() {
         "true,",
     );
 }
+
+/// A page whose guard stands before the functions of `Object` (Akamai's, on
+/// expedia.co.uk) reaches the interfaces that are defined at their first use:
+/// defining them went through the guard, which asked for them again, until
+/// the stack was full.
+#[test]
+fn interfaces_come_through_replaced_functions_of_object() {
+    let mut f = fixture();
+    f.run(
+        "for (const k of ['defineProperty', 'defineProperties', 'getOwnPropertyDescriptor', 'getOwnPropertyNames', 'keys', 'setPrototypeOf'])
+           Object[k] = new Proxy(Object[k], { apply(to, self, args) { return to.apply(self, args); } });
+         const value = { value: 1, configurable: true }, define = Object.defineProperty;
+         const at = f => { try { return String(f()); } catch (e) { return e.name; } };",
+    );
+    let said = f.eval(
+        "[
+           at(() => HTMLTableElement.name),
+           at(() => (define(window, 'HTMLFormElement', value), HTMLFormElement)),
+           at(() => Object.getOwnPropertyDescriptor(window, 'HTMLFrameElement').value.name),
+           at(() => window.hasOwnProperty('HTMLDListElement')),
+           at(() => (define(HTMLElement.prototype, 'onclick', value), document.body.onclick)),
+           at(() => (define(HTMLImageElement.prototype, 'src', value), document.createElement('img').src)),
+           at(() => Object.getOwnPropertyNames(window).length > 500),
+         ].join()",
+    );
+    assert_eq!(said, "HTMLTableElement,1,HTMLFrameElement,true,1,1,true");
+}

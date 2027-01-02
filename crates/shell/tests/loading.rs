@@ -779,6 +779,31 @@ fn imports_fetched_ahead_obey_the_import_map() {
     );
 }
 
+/// As many files are on their way at once as HTTP/2 servers take (a hundred):
+/// with less, a page of many small files waits for round trip after round trip
+/// (the demo of Shaka Player has 480 scripts).
+#[test]
+fn a_hundred_files_are_on_their_way_at_once() {
+    let names: Vec<String> = (0..100).map(|i| format!("{i}.js")).collect();
+    let imports: String = names.iter().map(|n| format!("import './{n}';")).collect();
+    for how in [
+        "<script>for (let i = 0; i < 100; i++) { const s = document.createElement('script');
+         s.async = false; s.src = i + '.js'; document.head.append(s) }</script>",
+        "<script>for (let i = 0; i < 100; i++) fetch(i + '.js')</script>",
+        &format!("<script type=module>{imports}</script>"),
+    ] {
+        let mut pages = vec![("", "text/html", how)];
+        pages.extend(names.iter().map(|n| (n.as_str(), "text/javascript", "")));
+        let closed: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tab = Tab::open(&pages, &closed);
+        for name in &names {
+            tab.until_asked(&format!("/{name}"));
+        }
+        tab.gates.closed.lock().unwrap().clear();
+        tab.gates.opened.notify_all();
+    }
+}
+
 #[test]
 fn load_waits_for_scripts_that_scripts_insert() {
     let mut tab = Tab::open(

@@ -934,10 +934,7 @@ impl Place {
 
     pub fn info(&self, id: u32) -> Option<ContextInfo> {
         let nodes = self.group.lock();
-        // (A window that closes keeps everything until its documents have
-        // been told; a frame that is removed is out at once.)
-        let leaves = |n: &Node| n.parent.is_none() && Arc::ptr_eq(&n.tab, &self.tab);
-        if line(&nodes, id).any(|n| n.closed && !leaves(n)) {
+        if line(&nodes, id).any(|n| n.closed && !self.leaves(&nodes, n)) {
             return None;
         }
         let own = node(&nodes, id)?;
@@ -949,6 +946,20 @@ impl Place {
             opener: own.opener.filter(there),
             frames: frames.map(|n| (n.id, n.name.clone())).collect(),
         })
+    }
+
+    /// Whether `n`, which is closed, still has everything for this document: a
+    /// window that closes does until its documents have been told, and so does
+    /// a frame around this document that another thread took out. Its scripts
+    /// run until that is heard here, and expect to have a parent.
+    fn leaves(&self, nodes: &[Node], n: &Node) -> bool {
+        match n.parent {
+            None => Arc::ptr_eq(&n.tab, &self.tab),
+            Some(parent) => {
+                node(nodes, parent).is_none_or(|parent| parent.host != n.host)
+                    && line(nodes, self.id).any(|around| around.id == n.id)
+            }
+        }
     }
 
     pub fn closed(&self, id: u32) -> bool {
@@ -1420,6 +1431,37 @@ mod tests {
         let second = two.claim(&c, false).expect("the same one");
         assert!(first.link() == second.link());
         assert!(one.claim(&c, false).is_none(), "it is there");
+    }
+
+    /// Another thread took the frame out of its document: what runs in it
+    /// before it hears of that has its parent still, all others miss it.
+    #[test]
+    fn a_removed_frame_keeps_its_parent_until_it_is_told() {
+        let top = tab("https://a.test/");
+        let left = frame(&top, "left", "https://b.test/");
+        let host = top
+            .group
+            .lock()
+            .iter()
+            .find(|n| n.id == left.id)
+            .unwrap()
+            .host
+            .clone();
+        let inner = left.of_frame("inner", Origin::new_opaque(), waker(), host.clone());
+        let beside = left.of_frame("beside", Origin::new_opaque(), waker(), host);
+        top.detach(left.id);
+        for place in [&left, &inner] {
+            let info = place.info(place.id).unwrap();
+            assert_eq!(info.top, top.id);
+            assert_eq!(place.info(left.id).unwrap().parent, Some(top.id));
+        }
+        assert!(top.info(left.id).is_none() && top.info(inner.id).is_none());
+        assert!(top.info(top.id).unwrap().frames.is_empty());
+        // (A frame on the thread that removes it knows at once.)
+        left.detach(beside.id);
+        assert!(beside.info(beside.id).is_none());
+        left.leave();
+        assert!(left.info(left.id).is_none());
     }
 
     #[test]

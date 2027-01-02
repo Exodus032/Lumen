@@ -39,9 +39,11 @@ use crate::state::{DocState, Task};
 use crate::vitals::LONG_TASK;
 
 /// Most subresource fetches running at once per document, each on a thread of
-/// its own that mostly waits. (Servers without HTTP/2 get no more than six
-/// connections: the fetcher sees to that.)
-pub(crate) const MAX_PARALLEL: usize = 32;
+/// its own that mostly waits. HTTP/2 servers take a hundred or more at once
+/// and Chromium sends them that many: with fewer, a page of 500 small scripts
+/// waits for one round trip after the other. (Servers without HTTP/2 get no
+/// more than six connections: the fetcher sees to that.)
+pub(crate) const MAX_PARALLEL: usize = 128;
 
 /// The frame shows text, an image or an embedded frame: the first such frame
 /// is `first-contentful-paint` (backgrounds alone are only first paint).
