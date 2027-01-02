@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,10 +164,10 @@ fn the_newest_wish_counts() {
     }
 }
 
-/// Answers ranges, but none from `held` on until that is over.
+/// Answers ranges, but none that begins in `held` until that is over.
 struct Stuck {
     files: FixtureFetcher,
-    held: Mutex<Option<usize>>,
+    held: Mutex<Option<Range<usize>>>,
     asked: Mutex<Vec<usize>>,
     over: Condvar,
 }
@@ -178,10 +179,92 @@ impl Fetcher for Stuck {
         let from: usize = from.unwrap_or(0);
         self.asked.lock().unwrap().push(from);
         let held = self.held.lock().unwrap();
-        let wait = |held: &mut Option<usize>| held.is_some_and(|held| from >= held);
+        let wait = |held: &mut Option<Range<usize>>| held.as_ref().is_some_and(|h| h.contains(&from));
         drop(self.over.wait_while(held, wait).unwrap());
         self.files.fetch(request)
     }
+}
+
+impl Stuck {
+    fn new(data: Vec<u8>, held: Range<usize>) -> Arc<Stuck> {
+        Arc::new(Stuck {
+            files: FixtureFetcher {
+                data,
+                calls: Mutex::new(0),
+            },
+            held: Mutex::new(Some(held)),
+            asked: Mutex::default(),
+            over: Condvar::new(),
+        })
+    }
+
+    /// Until somebody waits for what is held.
+    fn wait(&self) {
+        let start = Instant::now();
+        let held = self.held.lock().unwrap().clone().unwrap();
+        while !self.asked.lock().unwrap().iter().any(|at| held.contains(at)) {
+            assert!(start.elapsed() < Duration::from_secs(20), "never asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// `count.mp4` with each half second, which begins with a keyframe, `GAP` from
+/// the one before, and where those are.
+fn spread() -> (Vec<u8>, [usize; 6]) {
+    const GAP: usize = 3 << 20;
+    let mut data = fixture("count.mp4");
+    let find = |data: &[u8], kind: &[u8]| data.windows(4).position(|w| w == kind).unwrap() - 4;
+    let word = |data: &[u8], at: usize| u32::from_be_bytes(*data[at..].first_chunk().unwrap());
+    let media = data.split_off(find(&data, b"mdat") + 8);
+    let sizes = find(&data, b"stsz") + 20;
+    let size = |i: usize| word(&data, sizes + 4 * i) as usize;
+    let mut places = [0; 6];
+    let mut spread = Vec::new();
+    let mut from = 0;
+    for (half, place) in places.iter_mut().enumerate() {
+        let len: usize = (30 * half..30 * (half + 1)).map(size).sum();
+        *place = data.len() + spread.len();
+        spread.extend_from_slice(&media[from..from + len]);
+        spread.resize(spread.len() + GAP, 0);
+        from += len;
+    }
+    // A chunk of 30 samples each; the longer table takes its room from `udta`.
+    let chunks = find(&data, b"stsc") + 20;
+    data[chunks..chunks + 4].copy_from_slice(&30u32.to_be_bytes());
+    let (table, rest) = (find(&data, b"stco"), find(&data, b"udta"));
+    let more = 4 * (places.len() - 1);
+    let mut offsets = [&(16 + 4 * 6u32).to_be_bytes()[..], b"stco", &[0; 4], &[0, 0, 0, 6]].concat();
+    offsets.extend(places.iter().flat_map(|&at| (at as u32).to_be_bytes()));
+    let room = word(&data, rest) as usize - more;
+    offsets.extend_from_slice(&(room as u32).to_be_bytes());
+    offsets.extend_from_slice(b"free");
+    offsets.resize(offsets.len() + room - 8, 0);
+    data.splice(table..rest + room + more, offsets);
+    for around in [&b"trak"[..], b"mdia", b"minf", b"stbl"] {
+        let at = find(&data, around);
+        let size = word(&data, at) + more as u32;
+        data[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    let at = data.len() - 8;
+    data[at..at + 4].copy_from_slice(&(spread.len() as u32 + 8).to_be_bytes());
+    data.extend(spread);
+    (data, places)
+}
+
+/// What is read before anybody seeks is left for a seek as well.
+#[test]
+fn a_seek_does_not_wait_for_the_beginning() {
+    let (data, places) = spread();
+    let server = Stuck::new(data, places[1]..places[1] + 1);
+    let mut player = Player::open(request("film"), server.clone(), true, None);
+    player.set_volume(0.0, true);
+    until(&mut player, |e| matches!(e, PlayerEvent::Duration(_)));
+    server.wait();
+    seek(&mut player, 155, 0);
+    *server.held.lock().unwrap() = None;
+    server.over.notify_all();
+    seek(&mut player, 40, 0);
 }
 
 /// A seek to a place that the server does not send is left for the next one.
@@ -201,27 +284,16 @@ fn a_seek_that_waits_for_the_network_is_left() {
     let header = data.windows(4).position(|w| w == b"mvhd").unwrap() + 16;
     let scale = u32::from_be_bytes(*data[header..].first_chunk().unwrap());
     data[header + 4..header + 8].copy_from_slice(&(3 * scale).to_be_bytes());
-    let server = Arc::new(Stuck {
-        files: FixtureFetcher {
-            data,
-            calls: Mutex::new(0),
-        },
-        held: Mutex::new(Some(second + (6 << 20))),
-        asked: Mutex::default(),
-        over: Condvar::new(),
-    });
+    let server = Stuck::new(data, second + (6 << 20)..usize::MAX);
     let mut player = Player::open(request("film"), server.clone(), true, None);
     player.set_volume(0.0, true);
     until(&mut player, |e| matches!(e, PlayerEvent::Duration(_)));
     let late = LATE;
     seek(&mut player, 10, late);
     player.seek(2.5);
-    let start = Instant::now();
-    while !server.asked.lock().unwrap().iter().any(|&at| at > second) {
-        assert!(start.elapsed() < Duration::from_secs(10), "never asked");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    server.wait();
     std::thread::sleep(Duration::from_millis(50));
+    // (Nor does a place that is there wait for what follows it.)
     seek(&mut player, 30, late);
     *server.held.lock().unwrap() = None;
     server.over.notify_all();
