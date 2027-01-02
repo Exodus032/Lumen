@@ -542,6 +542,12 @@ impl CanvasService for PaintCanvas {
         surface.snapshot(room)
     }
 
+    fn is_still(&self, handle: u32, size: (u32, u32), pixels: &[u8]) -> bool {
+        let store = self.lock();
+        let bitmap = store.surfaces.get(&handle).and_then(|s| s.pixmap.as_ref());
+        bitmap.is_some_and(|p| (p.width(), p.height()) == size && p.data() == pixels)
+    }
+
     fn pass_over(&self, handle: u32) {
         if let Some(surface) = self.lock().surfaces.get_mut(&handle) {
             surface.shown = surface.revision;

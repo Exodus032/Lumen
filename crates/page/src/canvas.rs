@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumen_common::canvas::{ElementImage, ElementPixels};
+use lumen_common::canvas::{CanvasService, ElementImage, ElementPixels};
 use lumen_common::display::Repaint;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
@@ -35,6 +35,8 @@ pub(crate) struct CanvasEntry {
     past: Vec<Arc<DecodedImage>>,
     /// When the last one was taken.
     taken: Option<Instant>,
+    /// So many in a row were other pictures than the one before.
+    changes: u32,
 }
 
 /// The one the page shows, the one the window still draws, and the next.
@@ -48,7 +50,21 @@ impl CanvasEntry {
             revision: u64::MAX,
             past: Vec::new(),
             taken: None,
+            changes: 0,
         }
+    }
+
+    /// Whether the surface shows what `last` does: many pages draw the same
+    /// picture again and again. (Of a canvas that changes all the time only
+    /// now and then a picture is looked at.)
+    fn is_still(&mut self, last: Option<&ImageRef>, service: &dyn CanvasService) -> bool {
+        let looks = self.changes < 4 || self.changes.is_multiple_of(16);
+        let still = looks
+            && last.is_some_and(|last| {
+                service.is_still(self.handle, (last.width, last.height), &last.pixels)
+            });
+        self.changes = if still { 0 } else { self.changes.wrapping_add(1) };
+        still
     }
 
     /// The pixels of a snapshot that nobody else has any more.
@@ -219,11 +235,19 @@ impl DocState {
                 self.unseen_until.get_or_insert(now + UNSEEN);
             }
         }
-        for node in &changed {
-            if let Some(entry) = self.canvases.get_mut(node) {
-                entry.revision = self.services.canvas.revision(entry.handle);
+        changed.retain(|node| {
+            let Some(entry) = self.canvases.get_mut(node) else {
+                return false;
+            };
+            let service = &*self.services.canvas;
+            let first = entry.revision == u64::MAX;
+            entry.revision = service.revision(entry.handle);
+            let still = !first && entry.is_still(self.images.get(node), service);
+            if still {
+                service.pass_over(entry.handle);
             }
-        }
+            !still
+        });
         let (mut drawn, mut dirty) = (Vec::new(), false);
         for node in changed {
             let shown = self.doc.is_connected(node)

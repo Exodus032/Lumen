@@ -197,6 +197,10 @@ pub trait CanvasService: Send + Sync {
     /// counts as shown.
     fn pass_over(&self, handle: u32);
 
+    /// Whether the bitmap is `pixels`, of this size: what the page shows
+    /// already.
+    fn is_still(&self, handle: u32, size: (u32, u32), pixels: &[u8]) -> bool;
+
     /// The newest revision of the surface a page showed (0: none yet). A
     /// WebGL drawing buffer is cleared once its frame was shown.
     fn shown(&self, handle: u32) -> u64;

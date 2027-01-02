@@ -473,6 +473,9 @@ struct DocCache {
     /// Styles found for elements that are not displayed ([`Mode::Probe`])
     /// since the last change of anything.
     probed: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// The custom properties around the root, one map for all passes:
+    /// whether an element sees others than before is asked by address.
+    initial: Arc<CustomMap>,
 }
 
 impl DocCache {
@@ -497,6 +500,7 @@ impl DocCache {
             has_answers: HasAnswers::default(),
             known: KnownStyles::default(),
             facts: RuleFacts::default(),
+            initial: Arc::default(),
             matches: QuickMap::default(),
             probed: HashMap::default(),
         }
@@ -873,6 +877,7 @@ pub(crate) fn run(
         mut facts,
         mut matches,
         mut probed,
+        initial,
     } = cache;
     if force_all {
         matches.clear();
@@ -982,12 +987,15 @@ pub(crate) fn run(
         .filter(|p| !p.inherits)
         .map(|p| (p.name.clone(), p.initial.clone()))
         .collect();
-    let empty_customs = Arc::new(
-        registered
-            .values()
-            .filter_map(|p| Some((p.name.clone(), p.initial.clone()?)))
-            .collect::<CustomMap>(),
-    );
+    let own_customs: CustomMap = registered
+        .values()
+        .filter_map(|p| Some((p.name.clone(), p.initial.clone()?)))
+        .collect();
+    let empty_customs = match own_customs.fingerprint() == initial.fingerprint() {
+        true => initial,
+        false => Arc::new(own_customs),
+    };
+    let initial = empty_customs.clone();
     let typed_customs: Vec<&crate::sheet::PropertyRule> = registered
         .values()
         .copied()
@@ -1171,6 +1179,7 @@ pub(crate) fn run(
         facts,
         matches,
         probed,
+        initial,
     }));
     damage
 }
@@ -6276,6 +6285,8 @@ impl<'b, 'a> Builder<'b, 'a> {
     }
 
     fn build_only(&mut self, matched: &[Matched<'_>]) {
+        #[cfg(test)]
+        BUILT.with(|c| c.set(c.get() + 1));
         let flow = self.flow_of(matched);
         let mut first = cascade(matched, 3, flow);
         let motion = self.motion_values(&first);
@@ -9190,6 +9201,8 @@ thread_local! {
     static STYLED: Cell<usize> = const { Cell::new(0) };
     /// Those of them that rules were matched for.
     static MATCHED: Cell<usize> = const { Cell::new(0) };
+    /// Styles made from all their declarations.
+    static BUILT: Cell<usize> = const { Cell::new(0) };
     static MOTION_NOW: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -10415,6 +10428,41 @@ mod tests {
             assert!(class == "part" || stepped.0.opacity > 0.9 && stepped.0.transform.is_some());
             // Over: what is left is the style with the last keyframe.
             assert_eq!(at(&[500, 400, 200, 100]), at(&[1200]), "{class}");
+        }
+    }
+
+    /// Elements that move, in others that do, go on from the style they have
+    /// without that: nothing is cascaded again, with custom properties or
+    /// without.
+    #[test]
+    fn frames_of_nested_movers_cascade_nothing() {
+        let css = "@keyframes go { to { transform: translateY(99px); opacity: .2 } } \
+             body, #x, #x::before { animation: go 1s linear infinite } #x::before { content: 'a' }";
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        for more in ["", "html { --a: 1px }", "@property --n { syntax: '*'; inherits: false; initial-value: 1 }"] {
+            advance(0);
+            let (engine, doc, sheets, x) = motion_fixture(&format!("{css} {more}"));
+            let input = motion_input(&doc, &sheets, &media);
+            let mut map = engine.compute_styles(&input);
+            for _ in 0..2 {
+                advance(50);
+                engine.tick_motion(&input, &mut map, None);
+            }
+            BUILT.set(0);
+            for _ in 0..5 {
+                advance(100);
+                engine.tick_motion(&input, &mut map, None);
+            }
+            assert_eq!(BUILT.get(), 0, "{more}");
+            for style in [map.get(x), map.pseudo(x, PseudoElement::Before)] {
+                assert!((style.unwrap().opacity - 0.52).abs() < 1e-4, "{more}");
+            }
         }
     }
 

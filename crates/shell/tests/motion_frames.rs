@@ -305,6 +305,24 @@ fn clipped_animations_take_frames_where_they_show() {
     }
 }
 
+/// A canvas whose script draws the same picture again and again is at rest.
+#[test]
+fn a_canvas_with_the_same_picture_takes_no_frames() {
+    for (color, moves) in [("red", false), ("`rgb(${n%200},0,0)`", true)] {
+        let color = color.replace("red", "'red'");
+        let (tx, rx) = open(&format!(
+            "<canvas id=x></canvas><script>let n=0;const c=x.getContext('2d');\
+             (function f(){{n++;c.clearRect(0,0,300,150);c.fillStyle={color};\
+             c.fillRect(9,9,90,90);requestAnimationFrame(f)}})()</script>"
+        ));
+        match moves {
+            true => assert!(moving(&rx), "{color}"),
+            false => assert!(still(&rx), "{color}"),
+        }
+        let _ = tx.send(EngineCommand::Shutdown);
+    }
+}
+
 /// What script changes in every frame far outside of the view is painted
 /// twice a second, and at once when it comes into view.
 #[test]
