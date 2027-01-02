@@ -885,12 +885,6 @@ phf_shared 0.14.0
   Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
   Texts: [3] MIT License
 
-pico-args 0.5.0
-  MIT
-  https://github.com/RazrFalcon/pico-args
-  Copyright (c) 2019 Yevhenii Reizner
-  Texts: [3] MIT License
-
 pin-project-lite 0.2.18
   Apache-2.0 OR MIT
   https://github.com/taiki-e/pin-project-lite

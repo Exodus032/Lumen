@@ -226,7 +226,6 @@ phf_codegen 0.14.0 build
 phf_generator 0.14.0 build
 phf_macros 0.14.0 build
 phf_shared 0.14.0 linked
-pico-args 0.5.0 linked
 pin-project 1.2.0 unused
 pin-project-internal 1.2.0 unused
 pin-project-lite 0.2.18 linked
