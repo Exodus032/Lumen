@@ -565,6 +565,31 @@ fn webgl2_texture_formats_and_buffer_copies() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// Programs compiled to WebAssembly hand over all of their memory from the
+/// picture on: only the picture is read, however it lies there.
+#[test]
+fn uploads_read_no_more_than_the_picture() {
+    let mut f = ctx2_setup(4, 4);
+    let out = f.eval(
+        "(() => { const heap = new Uint8Array(64 << 20); \
+         heap.set([9,9,9,9, 10,20,30,255, 9,9,9,9, 9,9,9,9, 40,50,60,255], 4096); \
+         gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); \
+         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); \
+         gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 3); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 1); \
+         const start = Date.now(); \
+         for (let i = 0; i < 400; i++) \
+           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, heap, 4096); \
+         const quick = Date.now() - start < 2000; \
+         gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer()); \
+         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0); \
+         const o = new Uint8Array(8); gl.readPixels(0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, o); \
+         const fine = gl.getError(); \
+         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, heap, heap.length - 16); \
+         return [o.join(','), fine, gl.getError(), quick].join('|'); })()",
+    );
+    assert_eq!(out, "10,20,30,255,40,50,60,255|0|1282|true");
+}
+
 /// Integer uniforms, attributes, textures, targets and transform feedback
 /// keep all 32 bits, and calls of the wrong type or size fail; the expected
 /// text is Chrome's.

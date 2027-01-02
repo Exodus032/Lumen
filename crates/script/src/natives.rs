@@ -1294,8 +1294,14 @@ impl<'js> FromJs<'js> for Numbers {
 }
 
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
-#[allow(unsafe_code)]
 pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
+    js_bytes_up_to(value, usize::MAX)
+}
+
+/// The first `most` of [`js_bytes`].
+#[allow(unsafe_code)]
+pub(crate) fn js_bytes_up_to(value: Value<'_>, most: usize) -> Option<Vec<u8>> {
+    let copy = |all: &[u8]| all[..all.len().min(most)].to_vec();
     if value.is_null() || value.is_undefined() {
         return None;
     }
@@ -1309,7 +1315,7 @@ pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
         let pending = ctx.has_exception();
         let bytes = ArrayBuffer::from_value(value.clone())
             // SAFETY: no JavaScript runs while the slice is copied.
-            .and_then(|ab| unsafe { ab.as_bytes() }.map(<[u8]>::to_vec));
+            .and_then(|ab| unsafe { ab.as_bytes() }.map(copy));
         // A detached buffer throws without producing bytes; drop that
         // exception instead of letting it leak into the next native call.
         if !pending && bytes.is_none() && ctx.has_exception() {
@@ -1319,7 +1325,7 @@ pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
     }
     if let Ok(ta) = TypedArray::<u8>::from_value(value.clone()) {
         // SAFETY: no JavaScript runs while the slice is copied.
-        return Some(unsafe { ta.as_slice() }.to_vec());
+        return Some(copy(unsafe { ta.as_slice() }));
     }
     // Float32Array/etc: read the underlying buffer through its view fields
     // (used by WebGL buffer and texture uploads).
@@ -1331,7 +1337,7 @@ pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
             // SAFETY: no JavaScript runs while the slice is copied.
             let bytes = unsafe { buffer.as_bytes() }?;
             if offset <= bytes.len() && length <= bytes.len() - offset {
-                return Some(bytes[offset..offset + length].to_vec());
+                return Some(copy(&bytes[offset..offset + length]));
             }
         }
     }
