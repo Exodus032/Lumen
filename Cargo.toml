@@ -279,6 +279,9 @@ rav1d = { path = "third_party/rav1d" }
 kurbo = { path = "third_party/kurbo" }
 # Paths with far away points; see third_party/tiny-skia/README-patch.md.
 tiny-skia = { path = "third_party/tiny-skia" }
+# Vector images that lead too deep or draw too much; see README-patch.md there.
+usvg = { path = "third_party/usvg" }
+resvg = { path = "third_party/resvg" }
 
 [profile.dev]
 # Keep our own crates fast to compile but make heavy deps (text shaping,

@@ -1075,6 +1075,7 @@ relative-path 2.0.3
 resvg 0.50.0
   Apache-2.0 OR MIT
   https://github.com/linebender/resvg
+  Changed for Lumen, see third_party/resvg/README-patch.md in its source.
   Copyright 2017 the Resvg Authors
   Copyright 2019 the Resvg Authors
   Copyright 2023 the Resvg Authors
@@ -1564,6 +1565,7 @@ url 2.5.9
 usvg 0.50.0
   Apache-2.0 OR MIT
   https://github.com/linebender/resvg
+  Changed for Lumen, see third_party/usvg/README-patch.md in its source.
   Copyright 2017 the Resvg Authors
   Copyright 2018 the Resvg Authors
   Copyright 2023 the Resvg Authors

@@ -63,6 +63,10 @@ note = "Changed for Lumen, see third_party/html5ever/README-patch.md in its sour
 note = "Changed for Lumen, see third_party/kurbo/README-patch.md in its source."
 [crate.tiny-skia]
 note = "Changed for Lumen, see third_party/tiny-skia/README-patch.md in its source."
+[crate.usvg]
+note = "Changed for Lumen, see third_party/usvg/README-patch.md in its source."
+[crate.resvg]
+note = "Changed for Lumen, see third_party/resvg/README-patch.md in its source."
 [crate.rav1d]
 note = "Changed for Lumen, see third_party/rav1d/README-patch.md in its source."
 [crate.rustls]

@@ -411,6 +411,84 @@ fn endless_arcs_end() {
     }
 }
 
+/// The pixels (RGBA) of a 40×40 image, drawn by a thread that decodes pictures.
+fn drawn_svg(content: String) -> Vec<u8> {
+    let svg =
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>{content}</svg>");
+    std::thread::Builder::new()
+        .stack_size(4 << 20)
+        .spawn(move || {
+            let image = ImageCodec::new().decode(svg.as_bytes(), None);
+            let vector = image.expect("an image").vector.expect("a vector image");
+            vector.render(40, 40).expect("pixels")
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// References that lead to references: each was a call in the one before, and
+/// what two of them use is drawn twice.
+#[test]
+fn references_come_to_an_end() {
+    let square = "<rect width='40' height='40'";
+    let links = |kind: &str, attributes: &str, content: &dyn Fn(usize) -> String, n: usize| {
+        (1..=n)
+            .map(|i| {
+                let attributes = attributes.replace('#', &format!("#r{}", i + 1));
+                format!("<{kind} id='r{i}' {attributes}>{}</{kind}>", content(i + 1))
+            })
+            .collect::<String>()
+    };
+    let plain = |_: usize| format!("{square} fill='#fff'/>");
+    let size = "width='40' height='40' patternUnits='userSpaceOnUse'";
+    let filled = |i: usize| format!("{square} fill='url(#r{i})'/>");
+    let twice = |i: usize| filled(i).repeat(2);
+    for (content, used) in [
+        (links("mask", "mask='url(#)'", &plain, 20_000), "mask"),
+        (
+            links("clipPath", "clip-path='url(#)'", &plain, 20_000),
+            "clip-path",
+        ),
+        (links("pattern", size, &filled, 20_000), "fill"),
+        (links("pattern", size, &twice, 64), "fill"),
+    ] {
+        drawn_svg(format!("{content}{square} {used}='url(#r1)'/>"));
+    }
+    // (A short chain is drawn to its end.)
+    let content = links("pattern", size, &filled, 20) + &links("pattern", size, &plain, 0);
+    let last = format!("<pattern id='r21' {size}>{}</pattern>", plain(0));
+    let pixels = drawn_svg(format!("{content}{last}{square} fill='url(#r1)'/>"));
+    assert_eq!(pixels, [255; 40 * 40 * 4]);
+}
+
+/// Filters whose numbers only make them take longer.
+#[test]
+fn filters_with_large_numbers_end() {
+    let filtered = |filter: &str| {
+        drawn_svg(format!(
+            "<filter id='f' x='0' y='0' width='40' height='40' filterUnits='userSpaceOnUse' color-interpolation-filters='sRGB'>{filter}</filter>\
+             <g filter='url(#f)'><path d='M0 0H40V40H0z' fill='none'/><rect x='10' y='20' width='1' height='1'/></g>"
+        ))
+    };
+    let noise = |n| filtered(&format!("<feTurbulence baseFrequency='.1' numOctaves='{n}'/>"));
+    assert_eq!(noise("2000000000"), noise("24"));
+    let black = |filter: &str| {
+        let pixels = filtered(filter);
+        let at = |(x, y): &(usize, usize)| pixels[(y * 40 + x) * 4 + 3] == 255;
+        let all = (0..40).flat_map(|y| (0..40).map(move |x| (x, y)));
+        let found: Vec<_> = all.filter(at).collect();
+        (found.len(), found.first().copied(), found.last().copied())
+    };
+    let wider = |r: &str| black(&format!("<feMorphology operator='dilate' radius='{r}'/>"));
+    assert_eq!(wider("3 2"), (7 * 5, Some((7, 18)), Some((13, 22))));
+    assert_eq!(wider("12 1"), (23 * 3, Some((0, 19)), Some((22, 21))));
+    let back = "<feMorphology operator='dilate' radius='5'/><feMorphology radius='3'/>";
+    assert_eq!(black(back), (25, Some((8, 18)), Some((12, 22))));
+    let slow = "<feMorphology operator='dilate' radius='1e6'/>".repeat(2000);
+    assert_eq!(black(&slow).0, 1600);
+}
+
 /// The BMP files of `fixtures/bitmaps.bin` (see `bitmaps.rs`).
 fn bitmaps() -> Vec<Vec<u8>> {
     let mut rest = &include_bytes!("fixtures/bitmaps.bin")[..];
