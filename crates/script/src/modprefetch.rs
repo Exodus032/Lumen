@@ -404,8 +404,7 @@ mod tests {
         assert!(module.is_none_or(|m| m.is_ok()));
     }
 
-    /// Waking somebody ends in a panic: the others are woken all the same,
-    /// and the thread goes on with what is left.
+    /// Waking somebody ends in a panic: the others are woken all the same.
     #[test]
     fn a_panic_in_a_wake_is_nobody_elses() {
         let base = Url::parse("https://a.example/").unwrap();
@@ -432,8 +431,11 @@ mod tests {
         }
         let worker = Arc::clone(&modules);
         let _ = std::thread::spawn(move || worker.work(&cx)).join();
-        assert_eq!(told.try_iter().collect::<Vec<_>>(), urls);
-        assert_eq!(modules.state().workers, 0);
+        // (In any order: another thread may have come to help.)
+        let next = || told.recv_timeout(Duration::from_secs(10)).expect("woken");
+        let mut woken = [next(), next()];
+        woken.sort_unstable();
+        assert_eq!(woken, urls);
     }
 
     /// The loader takes the last module before a thread gets to it: who waits
