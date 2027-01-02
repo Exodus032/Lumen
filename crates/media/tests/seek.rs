@@ -179,7 +179,8 @@ impl Fetcher for Stuck {
         let from: usize = from.unwrap_or(0);
         self.asked.lock().unwrap().push(from);
         let held = self.held.lock().unwrap();
-        let wait = |held: &mut Option<Range<usize>>| held.as_ref().is_some_and(|h| h.contains(&from));
+        let wait =
+            |held: &mut Option<Range<usize>>| held.as_ref().is_some_and(|h| h.contains(&from));
         drop(self.over.wait_while(held, wait).unwrap());
         self.files.fetch(request)
     }
@@ -202,7 +203,13 @@ impl Stuck {
     fn wait(&self) {
         let start = Instant::now();
         let held = self.held.lock().unwrap().clone().unwrap();
-        while !self.asked.lock().unwrap().iter().any(|at| held.contains(at)) {
+        while !self
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|at| held.contains(at))
+        {
             assert!(start.elapsed() < Duration::from_secs(20), "never asked");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -234,7 +241,13 @@ fn spread() -> (Vec<u8>, [usize; 6]) {
     data[chunks..chunks + 4].copy_from_slice(&30u32.to_be_bytes());
     let (table, rest) = (find(&data, b"stco"), find(&data, b"udta"));
     let more = 4 * (places.len() - 1);
-    let mut offsets = [&(16 + 4 * 6u32).to_be_bytes()[..], b"stco", &[0; 4], &[0, 0, 0, 6]].concat();
+    let mut offsets = [
+        &(16 + 4 * 6u32).to_be_bytes()[..],
+        b"stco",
+        &[0; 4],
+        &[0, 0, 0, 6],
+    ]
+    .concat();
     offsets.extend(places.iter().flat_map(|&at| (at as u32).to_be_bytes()));
     let room = word(&data, rest) as usize - more;
     offsets.extend_from_slice(&(room as u32).to_be_bytes());
