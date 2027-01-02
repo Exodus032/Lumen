@@ -18,7 +18,7 @@ use super::state::{
 use super::tex::{self, Image, Texels, e};
 use super::vm::{Base, Dim, Sampler, Stage};
 use super::{Realm, Store, bc};
-use crate::natives::js_bytes;
+use crate::natives::{js_bytes, js_bytes_up_to};
 
 /// Op codes for the generic `call` native. Mirrored in `webgl.js`.
 pub mod op {
@@ -508,20 +508,29 @@ pub fn tex_data(
         ctx.set_error(g::INVALID_OPERATION);
         return false;
     }
-    // Source bytes.
+    // Source bytes: no more than are read. (Programs compiled to WebAssembly
+    // hand over their whole memory from some place on.)
+    let most = match tex::pixel_bytes(format, ty) {
+        _ if dom => usize::MAX,
+        Some(bpp) => ctx.state.unpack.required(w, h, d, bpp),
+        None => 0,
+    };
     let bytes: Option<Vec<u8>> = match &pixels {
         Some(v) if v.is_number() => {
             let off = v.as_number().unwrap_or(0.0).max(0.0) as usize;
             let pbo = ctx.state.pixel_unpack_buffer;
             match ctx.buffers.get(&pbo) {
-                Some(b) if pbo != 0 => Some(b.data.get(off..).unwrap_or(&[]).to_vec()),
+                Some(b) if pbo != 0 => {
+                    let rest = b.data.get(off..).unwrap_or(&[]);
+                    Some(rest[..rest.len().min(most)].to_vec())
+                }
                 _ => {
                     ctx.set_error(g::INVALID_OPERATION);
                     return false;
                 }
             }
         }
-        Some(v) => js_bytes(v.clone()),
+        Some(v) => js_bytes_up_to(v.clone(), most),
         None => None,
     };
     if bytes.is_some()

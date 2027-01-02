@@ -600,6 +600,14 @@ impl<'a> Builder<'a> {
                 image,
                 tiling: map_tiling(&xf, tiling),
             }),
+            // `radial-gradient(#fff, #000)`, which once made browsers round the
+            // corners of a film: it shows everything.
+            Some(MaskLayer::Gradient(gradient, tiling)) if masks_nothing(&gradient, &tiling) => {
+                Some(ClipKind::Rect {
+                    rect: xf.apply_rect(&tiling.area),
+                    radii: CornerRadii::ZERO,
+                })
+            }
             Some(MaskLayer::Gradient(gradient, tiling)) => Some(ClipKind::GradientMask {
                 gradient,
                 tiling: map_tiling(&xf, tiling),
@@ -3141,6 +3149,26 @@ fn composition_line(text: &TextFragment) -> (f32, f32) {
         thickness
     };
     (text.baseline + offset, thickness)
+}
+
+/// Whether the mask is opaque all over its area.
+fn masks_nothing(gradient: &Gradient, tiling: &ImageTiling) -> bool {
+    let (area, tile) = (&tiling.area, &tiling.tile);
+    let fills = |repeats: bool, a: [f32; 2], t: [f32; 2]| {
+        t[1] > t[0] && (repeats || t[0] <= a[0] && t[1] >= a[1])
+    };
+    !gradient.stops.is_empty()
+        && gradient.stops.iter().all(|s| s.color.a == 255)
+        && fills(
+            tiling.repeat_x,
+            [area.x, area.max_x()],
+            [tile.x, tile.max_x()],
+        )
+        && fills(
+            tiling.repeat_y,
+            [area.y, area.max_y()],
+            [tile.y, tile.max_y()],
+        )
 }
 
 /// The fragment's mask layer (masks are positioned in and clipped to the

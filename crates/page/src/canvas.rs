@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use lumen_common::canvas::{ElementImage, ElementPixels};
+use lumen_common::canvas::{CanvasService, ElementImage, ElementPixels};
 use lumen_common::display::Repaint;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
@@ -21,6 +21,7 @@ use lumen_common::script::ScriptHost;
 use lumen_common::tracks::{PixelFormat, VideoFrame};
 
 use crate::images;
+use crate::motion::UNSEEN;
 use crate::state::DocState;
 
 /// One canvas element's surface. `revision` is the service revision the last
@@ -29,9 +30,78 @@ pub(crate) struct CanvasEntry {
     pub handle: u32,
     pub alpha: bool,
     pub revision: u64,
+    /// The latest snapshots, with their pixels' memory for the next ones: a
+    /// canvas that fills the window and moves takes 500 MB a second.
+    past: Vec<Arc<DecodedImage>>,
+    /// When the last one was taken.
+    taken: Option<Instant>,
+    /// So many in a row were other pictures than the one before.
+    changes: u32,
+}
+
+/// The one the page shows, the one the window still draws, and the next.
+const SNAPSHOTS: usize = 3;
+
+impl CanvasEntry {
+    fn new(handle: u32, alpha: bool) -> CanvasEntry {
+        CanvasEntry {
+            handle,
+            alpha,
+            revision: u64::MAX,
+            past: Vec::new(),
+            taken: None,
+            changes: 0,
+        }
+    }
+
+    /// Whether the surface shows what `last` does: many pages draw the same
+    /// picture again and again. (Of a canvas that changes all the time only
+    /// now and then a picture is looked at.)
+    fn is_still(&mut self, last: Option<&ImageRef>, service: &dyn CanvasService) -> bool {
+        let looks = self.changes < 4 || self.changes.is_multiple_of(16);
+        let still = looks
+            && last.is_some_and(|last| {
+                service.is_still(self.handle, (last.width, last.height), &last.pixels)
+            });
+        self.changes = if still {
+            0
+        } else {
+            self.changes.wrapping_add(1)
+        };
+        still
+    }
+
+    /// The pixels of a snapshot that nobody else has any more.
+    fn room(&mut self) -> Vec<u8> {
+        let free = (self.past.iter_mut()).position(|image| Arc::get_mut(image).is_some());
+        free.and_then(|i| Arc::into_inner(self.past.swap_remove(i)))
+            .map_or(Vec::new(), |image| image.pixels)
+    }
+
+    fn keep(&mut self, image: &Arc<DecodedImage>) {
+        if self.past.len() == SNAPSHOTS {
+            self.past.remove(0);
+        }
+        self.past.push(Arc::clone(image));
+        self.taken = Some(Instant::now());
+    }
 }
 
 impl DocState {
+    /// Let go of the spare snapshots of canvases at rest for `rest`; when to
+    /// look again.
+    pub(crate) fn rest_canvases(&mut self, now: Instant, rest: Duration) -> Option<Instant> {
+        let waiting = self.canvases.values_mut().filter_map(|entry| {
+            let due = entry.taken? + rest;
+            if due > now {
+                return Some(due);
+            }
+            (entry.past, entry.taken) = (Vec::new(), None);
+            None
+        });
+        waiting.min()
+    }
+
     /// Every canvas by its surface: whether any of it shows in `view` (of
     /// the document), `None` when it is not in the document.
     pub(crate) fn canvas_views(&mut self, view: Rect) -> Vec<(u32, Option<bool>)> {
@@ -93,26 +163,14 @@ impl DocState {
             let old = entry.handle;
             self.services.canvas.release(old);
             let handle = self.services.canvas.create(width, height, alpha)?;
-            self.canvases.insert(
-                element,
-                CanvasEntry {
-                    handle,
-                    alpha,
-                    revision: u64::MAX,
-                },
-            );
+            self.canvases
+                .insert(element, CanvasEntry::new(handle, alpha));
             self.repaint_all();
             return Some(handle);
         }
         let handle = self.services.canvas.create(width, height, alpha)?;
-        self.canvases.insert(
-            element,
-            CanvasEntry {
-                handle,
-                alpha,
-                revision: u64::MAX,
-            },
-        );
+        self.canvases
+            .insert(element, CanvasEntry::new(handle, alpha));
         self.repaint_all();
         Some(handle)
     }
@@ -126,14 +184,8 @@ impl DocState {
         }
         match self.services.canvas.create(width, height, alpha) {
             Some(handle) => {
-                self.canvases.insert(
-                    element,
-                    CanvasEntry {
-                        handle,
-                        alpha,
-                        revision: u64::MAX,
-                    },
-                );
+                self.canvases
+                    .insert(element, CanvasEntry::new(handle, alpha));
                 self.repaint_all();
                 Some(handle)
             }
@@ -147,40 +199,69 @@ impl DocState {
     }
 
     /// Refresh the painting snapshots of every canvas whose surface changed
-    /// since the last rendering update.
-    pub(crate) fn sync_canvases(&mut self) {
+    /// since the last rendering update. Those out of view wait until they
+    /// are near it, or for what else waits there, unless `all` are wanted.
+    pub(crate) fn sync_canvases(&mut self, all: bool) {
+        self.canvases_behind = false;
         if self.canvases.is_empty() {
             return;
         }
-        let mut changed: Vec<NodeId> = Vec::new();
-        for (&node, entry) in &mut self.canvases {
-            let revision = self.services.canvas.revision(entry.handle);
-            if revision != entry.revision {
-                entry.revision = revision;
-                changed.push(node);
-            }
-        }
+        let service = &self.services.canvas;
+        let newer = |entry: &CanvasEntry| service.revision(entry.handle) != entry.revision;
+        let mut changed: Vec<NodeId> = (self.canvases.iter())
+            .filter(|(_, entry)| newer(entry))
+            .map(|(&node, _)| node)
+            .collect();
         if changed.is_empty() {
             return;
         }
+        let now = Instant::now();
+        let all = all || !self.viewport.visible || self.unseen_until.is_some_and(|t| t <= now);
+        if !all {
+            let mut parents = Vec::new();
+            changed.retain(|node| {
+                let entry = &self.canvases[node];
+                // (A first picture may decide about the layout.)
+                let waits = entry.revision != u64::MAX && self.out_of_view(*node, &mut parents);
+                if waits {
+                    self.services.canvas.pass_over(entry.handle);
+                    self.canvases_behind = true;
+                }
+                !waits
+            });
+            if self.canvases_behind {
+                self.unseen_until.get_or_insert(now + UNSEEN);
+            }
+        }
+        changed.retain(|node| {
+            let Some(entry) = self.canvases.get_mut(node) else {
+                return false;
+            };
+            let service = &*self.services.canvas;
+            let first = entry.revision == u64::MAX;
+            entry.revision = service.revision(entry.handle);
+            let still = !first && entry.is_still(self.images.get(node), service);
+            if still {
+                service.pass_over(entry.handle);
+            }
+            !still
+        });
         let (mut drawn, mut dirty) = (Vec::new(), false);
         for node in changed {
-            let handle = self.canvases.get(&node).map(|e| e.handle);
-            let shown = handle.is_some()
-                && self.doc.is_connected(node)
+            let shown = self.doc.is_connected(node)
                 && self
                     .styles
                     .get(node)
                     .is_some_and(|style| style.is_displayed());
-            let image = shown
-                .then(|| {
-                    handle
-                        .and_then(|h| self.services.canvas.compose(h))
-                        .map(|img| {
-                            Arc::new(DecodedImage::raster(img.width, img.height, img.pixels))
-                        })
-                })
-                .flatten();
+            let entry = self.canvases.get_mut(&node).filter(|_| shown);
+            let image = entry.and_then(|entry| {
+                let room = entry.room();
+                let made = self.services.canvas.compose(entry.handle, room)?;
+                let image = DecodedImage::raster(made.width, made.height, made.pixels);
+                let image = Arc::new(image);
+                entry.keep(&image);
+                Some(image)
+            });
             match image {
                 Some(image) => {
                     self.images.insert(node, Arc::clone(&image));

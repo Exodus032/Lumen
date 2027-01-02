@@ -28,7 +28,7 @@ fn open(body: &str) -> (Sender<EngineCommand>, Events) {
         images: lumen_shell::isolate::images(env!("CARGO_BIN_EXE_lumen")),
         script: Some(Arc::new(lumen_script::ScriptEngine::new())),
         media: Arc::new(lumen_common::fakes::NoMedia),
-        canvas: Arc::new(lumen_common::fakes::NoCanvas),
+        canvas: Arc::new(lumen_paint::PaintCanvas::new()),
         visited: Arc::new(Never),
         prefs: Arc::default(),
     };
@@ -273,14 +273,68 @@ fn svg_animations_take_frames_in_sight() {
     assert!(still(&rx));
 }
 
+/// What moves inside a box that clips it shows there only: snow over a banner
+/// that is scrolled away, however far it falls.
+#[test]
+fn clipped_animations_take_frames_where_they_show() {
+    let snow = |clip: &str| {
+        format!(
+            "<style>@keyframes fall{{to{{transform:translateY(3000px)}}}}</style>\
+             <div style='position:relative;height:300px;{clip}'>\
+             <div style='position:absolute;inset:0'>\
+             <div id=x style='position:absolute;animation:fall 20s linear infinite'></div></div></div>\
+             <div style='height:4000px'></div>"
+        )
+    };
+    for clip in ["overflow:hidden", "contain:paint"] {
+        let (tx, rx) = open(&snow(clip));
+        assert!(moving(&rx), "{clip}: in view");
+        scroll_to(&tx, 1500.0);
+        assert!(still(&rx), "{clip}: scrolled away");
+        scroll_to(&tx, 0.0);
+        assert!(moving(&rx), "{clip}: back again");
+        let _ = tx.send(EngineCommand::Shutdown);
+    }
+    // Without a clip, or past one that is not around its containing block, it
+    // falls into view.
+    for clip in ["", "position:static;overflow:hidden"] {
+        let (tx, rx) = open(&snow(clip));
+        scroll_to(&tx, 1500.0);
+        assert!(moving(&rx), "{clip}: falls through the view");
+        let _ = tx.send(EngineCommand::Shutdown);
+    }
+}
+
+/// A canvas whose script draws the same picture again and again is at rest.
+#[test]
+fn a_canvas_with_the_same_picture_takes_no_frames() {
+    for (color, moves) in [("red", false), ("`rgb(${n%200},0,0)`", true)] {
+        let color = color.replace("red", "'red'");
+        let (tx, rx) = open(&format!(
+            "<canvas id=x></canvas><script>let n=0;const c=x.getContext('2d');\
+             (function f(){{n++;c.clearRect(0,0,300,150);c.fillStyle={color};\
+             c.fillRect(9,9,90,90);requestAnimationFrame(f)}})()</script>"
+        ));
+        match moves {
+            true => assert!(moving(&rx), "{color}"),
+            false => assert!(still(&rx), "{color}"),
+        }
+        let _ = tx.send(EngineCommand::Shutdown);
+    }
+}
+
 /// What script changes in every frame far outside of the view is painted
 /// twice a second, and at once when it comes into view.
 #[test]
 fn changes_that_nobody_sees_are_painted_together() {
-    for change in ["opacity=n%2?'.5':'.6'", "transform=`translateX(${n%90}px)`"] {
+    for change in [
+        "style.opacity=n%2?'.5':'.6'",
+        "style.transform=`translateX(${n%90}px)`",
+        "title;c.fillRect(0,0,n%90,9)",
+    ] {
         let (tx, rx) = open(&format!(
-            "<div style='height:3000px'></div><div id=x></div><div style='height:3000px'></div>\
-             <script>let n=0;(function f(){{n++;x.style.{change};requestAnimationFrame(f)}})()</script>"
+            "<div style='height:3000px'></div><canvas id=x></canvas><div style='height:3000px'></div>\
+             <script>let n=0;const c=x.getContext('2d');(function f(){{n++;x.{change};requestAnimationFrame(f)}})()</script>"
         ));
         let frames = |from: Duration| {
             rx.try_iter().for_each(drop);

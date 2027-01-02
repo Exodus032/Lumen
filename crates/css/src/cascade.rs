@@ -58,7 +58,7 @@ use crate::motion::{
 
 use crate::color_fns::Interpolation;
 use crate::customs::{CustomMap, NameSet, SharedPairs};
-use crate::deps::{D_SELF, D_SUBTREE, HasAnswers, Invalidation, invalidate};
+use crate::deps::{D_PSEUDO, D_SELF, D_SUBTREE, HasAnswers, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
 use crate::hints::{meta_color_scheme_key, presentational_hints};
@@ -473,6 +473,9 @@ struct DocCache {
     /// Styles found for elements that are not displayed ([`Mode::Probe`])
     /// since the last change of anything.
     probed: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// The custom properties around the root, one map for all passes:
+    /// whether an element sees others than before is asked by address.
+    initial: Arc<CustomMap>,
 }
 
 impl DocCache {
@@ -497,6 +500,7 @@ impl DocCache {
             has_answers: HasAnswers::default(),
             known: KnownStyles::default(),
             facts: RuleFacts::default(),
+            initial: Arc::default(),
             matches: QuickMap::default(),
             probed: HashMap::default(),
         }
@@ -546,12 +550,18 @@ struct Matches {
     customs: Option<(Arc<CustomMap>, Arc<CustomMap>)>,
     /// The style without the animations, if only these change it.
     before: Option<Arc<Before>>,
+    /// The same of its pseudo-elements.
+    befores: Vec<(PseudoElement, Arc<Before>)>,
 }
 
-/// An element whose animations set nothing but [`moves_only`]: its style as
-/// far as it is without them, for the next frame, and what it was made of.
+/// An element or pseudo-element whose animations set nothing but
+/// [`moves_only`]: its style as far as it is without them, for the next frame,
+/// and what it was made of.
 struct Before {
     parent: Option<Arc<ComputedStyle>>,
+    /// What `parent` was made of, if that moves as well and nothing of it is
+    /// inherited.
+    of: Option<Arc<Before>>,
     above: Aux,
     customs: Arc<CustomMap>,
     aux: Aux,
@@ -563,6 +573,9 @@ struct Before {
     flags: Flags,
     /// What values of the keyframes, by address (`runs` holds them), come to.
     values: Known,
+    /// The last style made from this one: as long as the element has it, the
+    /// next one differs in nothing but [`moves_only`] ([`moved`]).
+    last: std::sync::Mutex<Option<Arc<ComputedStyle>>>,
 }
 
 type Known = std::sync::Mutex<Vec<(usize, Option<MotionValue>)>>;
@@ -809,9 +822,9 @@ pub(crate) fn run(
                 return StyleDamage::None;
             }
             let mut marks = vec![0u8; doc.len()];
-            for id in dirty {
-                if let Some(m) = marks.get_mut(id.index()) {
-                    *m |= D_SELF;
+            for of in dirty {
+                if let Some(m) = marks.get_mut(of.node.index()) {
+                    *m |= of.pseudo.map_or(D_SELF, |_| D_PSEUDO);
                 }
             }
             mark_containers(doc, &old, input, &mut marks);
@@ -864,6 +877,7 @@ pub(crate) fn run(
         mut facts,
         mut matches,
         mut probed,
+        initial,
     } = cache;
     if force_all {
         matches.clear();
@@ -973,12 +987,15 @@ pub(crate) fn run(
         .filter(|p| !p.inherits)
         .map(|p| (p.name.clone(), p.initial.clone()))
         .collect();
-    let empty_customs = Arc::new(
-        registered
-            .values()
-            .filter_map(|p| Some((p.name.clone(), p.initial.clone()?)))
-            .collect::<CustomMap>(),
-    );
+    let own_customs: CustomMap = registered
+        .values()
+        .filter_map(|p| Some((p.name.clone(), p.initial.clone()?)))
+        .collect();
+    let empty_customs = match own_customs.fingerprint() == initial.fingerprint() {
+        true => initial,
+        false => Arc::new(own_customs),
+    };
+    let initial = empty_customs.clone();
     let typed_customs: Vec<&crate::sheet::PropertyRule> = registered
         .values()
         .copied()
@@ -1034,6 +1051,8 @@ pub(crate) fn run(
         reuse: Cell::new(false),
         keep: Cell::new(false),
         quick: Cell::new(false),
+        moved: Cell::new(None),
+        pseudos_moved: RefCell::default(),
         conditional: Cell::new(false),
     };
     if incremental
@@ -1160,6 +1179,7 @@ pub(crate) fn run(
         facts,
         matches,
         probed,
+        initial,
     }));
     damage
 }
@@ -1775,7 +1795,26 @@ impl<'a> Traversal<'a> {
             let mut child_force = f.force || mark & D_SUBTREE != 0;
             // (Pseudo-elements that are nodes match with their element.)
             let mut generated_force = need && doc.has_flat_tree();
-            let style = if need {
+            let style = if let Some(old) = old.as_ref().filter(|o| {
+                let clean = !f.force && !f.parent_changed && !reads;
+                self.tick
+                    && mark == D_PSEUDO
+                    && clean
+                    && o.display != Display::None
+                    && self.ctx.matches.borrow().contains_key(&id)
+            }) {
+                // Its own style is as it was.
+                let old = old.clone();
+                generated_force = false;
+                let aux = self.aux_of(id);
+                self.ctx.reads.set(NameSet::NONE);
+                self.ctx.size_dep.set(false);
+                self.ctx.has_starting.set(false);
+                self.ctx.reuse.set(true);
+                self.ctx.keep.set(true);
+                self.update_pseudo(id, el, f.tree, &old, &aux, styles);
+                old
+            } else if need {
                 let paux = match parent {
                     Some(p) => self.aux_of(p),
                     None => self.ctx.empty.clone(),
@@ -1800,7 +1839,7 @@ impl<'a> Traversal<'a> {
                     &paux,
                     visited,
                 );
-                let quick = self.ctx.quick.get();
+                let (quick, damage) = (self.ctx.quick.get(), self.ctx.moved.get());
                 generated_force &= !quick;
                 if let Some(old) = old.as_ref().filter(|_| new.display == Display::None)
                     && hides_later(id, old, &new, &mut motion.borrow_mut())
@@ -1872,17 +1911,26 @@ impl<'a> Traversal<'a> {
                     transition_starts(id.into(), &before, &new, &mut motion.borrow_mut());
                 }
                 let style = match old {
-                    Some(o) if Arc::ptr_eq(&o, &new) || *o == *new => o,
+                    Some(o)
+                        if match damage {
+                            _ if Arc::ptr_eq(&o, &new) => true,
+                            Some(damage) => damage == StyleDamage::None,
+                            None => *o == *new,
+                        } =>
+                    {
+                        o
+                    }
                     Some(o) => {
                         motion_starts(id.into(), Some(&o), &new, &mut motion.borrow_mut());
-                        let damage = classify(&o, &new);
+                        let alike = damage.is_some();
+                        let damage = damage.unwrap_or_else(|| classify(&o, &new));
                         self.bump(damage);
                         self.hidden |= new.display == Display::None && o.display != Display::None;
                         styles.replace(id, new.clone(), damage);
                         // A change to non-inherited properties alone
                         // (opacity/transform/`top`/colors) is not visible to
                         // the children: they inherit nothing new.
-                        changed = inherited_changed(&o, &new);
+                        changed = !alike && inherited_changed(&o, &new);
                         // Container queries see its size before zooming.
                         child_force |=
                             o.zoom() != new.zoom() && new.container_type != ContainerType::Normal;
@@ -2115,17 +2163,20 @@ impl<'a> Traversal<'a> {
         };
         self.pseudo_motion(id, el, tree, (style, aux), (&old, &new), styles);
         let same = old.len() == new.len()
-            && old
-                .iter()
-                .zip(&new)
-                .all(|((k1, a), (k2, b))| k1 == k2 && (Arc::ptr_eq(a, b) || **a == **b));
+            && old.iter().zip(&new).all(|((k1, a), (k2, b))| {
+                let moved = || self.ctx.pseudos_moved.borrow().iter().any(|(k, _)| k == k1);
+                k1 == k2 && (Arc::ptr_eq(a, b) || !moved() && **a == **b)
+            });
         if same {
             return;
         }
         if old.len() == new.len() && old.iter().zip(&new).all(|((a, _), (b, _))| a == b) {
             for ((k, o), (_, s)) in old.into_iter().zip(new) {
                 if !Arc::ptr_eq(&o, &s) {
-                    let damage = classify(&o, &s);
+                    let moved = (self.ctx.pseudos_moved.borrow().iter())
+                        .find(|(m, _)| *m == k)
+                        .map(|m| m.1);
+                    let damage = moved.unwrap_or_else(|| classify(&o, &s));
                     self.bump(damage);
                     styles.replace_pseudo(id, k, s, damage);
                 }
@@ -3210,6 +3261,39 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     StyleDamage::Relayout
 }
 
+/// Whether a pseudo-element with the rules `matched` may take a value of
+/// [`moves_only`] from its element.
+fn inherits_moves(matched: &[Matched<'_>]) -> bool {
+    matched.iter().flat_map(|m| m.block.decls.iter()).any(|d| {
+        motion_prop_for(d.prop).is_some_and(moves_only)
+            && match &d.value {
+                Value::Wide(w) => !matches!(w, Wide::Initial),
+                Value::Unparsed(u) => ["inherit", "unset", "revert"]
+                    .iter()
+                    .any(|w| u.text.to_ascii_lowercase().contains(w)),
+                _ => false,
+            }
+    })
+}
+
+/// [`classify`] for two styles that differ in nothing but [`moves_only`].
+fn moved(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage {
+    let damage = if old.transform.is_some() != new.transform.is_some()
+        || old.space.is_some() != new.space.is_some()
+    {
+        classify(old, new)
+    } else if old.transform != new.transform || old.transform_matrix != new.transform_matrix {
+        StyleDamage::Transform
+    } else if old.opacity != new.opacity || old.space != new.space || old.isolate != new.isolate {
+        StyleDamage::Repaint
+    } else {
+        StyleDamage::None
+    };
+    debug_assert_eq!(damage, classify(old, new));
+    debug_assert!(!inherited_changed(old, new));
+    damage
+}
+
 /// Unmodelled properties ([`crate::other`]) that layout reads.
 const LAYOUT_TEXTS: [&str; 6] = [
     "anchor-scope",
@@ -3302,6 +3386,11 @@ struct Ctx<'a> {
     keep: Cell<bool>,
     /// The style of the element at hand came from its [`Before`].
     quick: Cell<bool>,
+    /// … and the element's present style was made so as well: how the two
+    /// differ ([`moved`]).
+    moved: Cell<Option<StyleDamage>>,
+    /// The same of its pseudo-elements.
+    pseudos_moved: RefCell<Vec<(PseudoElement, StyleDamage)>>,
     /// Whether a rule matches that was looked at depends on more than what
     /// marks an element when it changes: on custom properties around it, on
     /// what is in the top layer.
@@ -3894,6 +3983,7 @@ impl<'a> Ctx<'a> {
         self.has_starting.set(false);
         self.tree_dep.set(false);
         self.quick.set(false);
+        self.moved.set(None);
         if self.keep.get()
             && !self.starting.get()
             && let Some(found) = self.moved_on(id, el, styles, parent, paux)
@@ -3929,6 +4019,7 @@ impl<'a> Ctx<'a> {
                         starting: self.has_starting.get(),
                         customs: None,
                         before: None,
+                        befores: Vec::new(),
                     };
                     self.matches.borrow_mut().insert(id, matches);
                 }
@@ -4016,6 +4107,10 @@ impl<'a> Ctx<'a> {
             grid_parent,
             cq,
         );
+        if keep && let Some(m) = self.matches.borrow_mut().get_mut(&id) {
+            // (What it was made of is not so any more.)
+            m.before = None;
+        }
         builder.keep = runs.is_some();
         builder.build_only(&matched);
         let before = builder.before.take();
@@ -4101,21 +4196,29 @@ impl<'a> Ctx<'a> {
         if let (Some(runs), Some(before)) = (runs, before)
             && !self.tree_dep.get()
             && (style.anchor.is_none() || self.tries.is_empty())
-            && let Some(m) = self.matches.borrow_mut().get_mut(&id)
         {
-            let (style, flags) = *before;
-            m.before = Some(Arc::new(Before {
+            let (unmoved, flags) = *before;
+            let mut matches = self.matches.borrow_mut();
+            let of = parent_element(self.doc, id)
+                .filter(|_| !inherits_moves(&matched))
+                .and_then(|of| matches.get(&of)?.before.clone());
+            let before = Before {
                 parent: parent.cloned(),
+                of,
                 above: paux.clone(),
                 customs: own_customs,
                 aux: aux.clone(),
                 cq,
                 runs,
                 size_dep: self.size_dep.get(),
-                style,
+                style: unmoved,
                 flags,
                 values: Known::default(),
-            }));
+                last: std::sync::Mutex::new(Some(style.clone())),
+            };
+            if let Some(m) = matches.get_mut(&id) {
+                m.before = Some(Arc::new(before));
+            }
         }
         (style, aux)
     }
@@ -4156,18 +4259,92 @@ impl<'a> Ctx<'a> {
         paux: &Aux,
     ) -> Option<(Arc<ComputedStyle>, Aux)> {
         let before = self.matches.borrow().get(&id)?.before.clone()?;
+        let fits = match (&before.parent, parent) {
+            (Some(a), Some(b)) => {
+                let of = || parent_element(self.doc, id);
+                Arc::ptr_eq(a, b) || of().is_some_and(|of| self.only_moved(&before, of, b))
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !fits {
+            return None;
+        }
+        let above = parent.map_or(initial_style(), |p| p.told());
+        let old = styles.get(id);
+        let (style, moved) = self.step(&before, id.into(), el, old, above, paux, styles)?;
+        self.reads.set(NameSet::ALL);
+        self.size_dep.set(before.size_dep);
+        self.quick.set(true);
+        self.moved.set(moved);
+        Some((style, before.aux.clone()))
+    }
+
+    /// [`Self::moved_on`] for the pseudo-element `which` of an element with
+    /// `style`.
+    #[allow(clippy::too_many_arguments)]
+    fn pseudo_moved_on(
+        &self,
+        id: NodeId,
+        which: PseudoElement,
+        el: &ElementData,
+        styles: &StyleMap,
+        style: &Arc<ComputedStyle>,
+        aux: &Aux,
+    ) -> Option<(Arc<ComputedStyle>, Option<StyleDamage>)> {
+        let before = {
+            let matches = self.matches.borrow();
+            let mut all = matches.get(&id)?.befores.iter();
+            all.find(|(k, _)| *k == which)?.1.clone()
+        };
+        let same = |a: &Arc<ComputedStyle>| Arc::ptr_eq(a, style);
+        if !before.parent.as_ref().is_some_and(same) && !self.only_moved(&before, id, style) {
+            return None;
+        }
+        let old = styles.pseudo(id, which);
+        let subject = Subject {
+            node: id,
+            pseudo: Some(which),
+        };
+        let made = self.step(&before, subject, el, old, style.told(), aux, styles)?;
+        self.size_dep.set(self.size_dep.get() || before.size_dep);
+        Some(made)
+    }
+
+    /// Whether `style`, which `parent` has now, differs from the one `before`
+    /// was made with in nothing that `before` has of it.
+    fn only_moved(&self, before: &Before, parent: NodeId, style: &Arc<ComputedStyle>) -> bool {
+        let matches = self.matches.borrow();
+        let now = matches.get(&parent).and_then(|m| m.before.as_ref());
+        before.of.as_ref().zip(now).is_some_and(|(of, now)| {
+            let last = now.last.lock();
+            Arc::ptr_eq(of, now)
+                && last.is_ok_and(|last| last.as_ref().is_some_and(|last| Arc::ptr_eq(last, style)))
+        })
+    }
+
+    /// The style `before` is one of with the animations of `subject` as they
+    /// are now, if it was made for these: that of `old`, if it looks the
+    /// same. And how it differs from `old`, if that was made so as well.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &self,
+        before: &Before,
+        subject: Subject,
+        el: &ElementData,
+        old: Option<&Arc<ComputedStyle>>,
+        above: &ComputedStyle,
+        paux: &Aux,
+        styles: &StyleMap,
+    ) -> Option<(Arc<ComputedStyle>, Option<StyleDamage>)> {
         let same = |a: &Option<Arc<GridNames>>, b: &Option<Arc<GridNames>>| match (a, b) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        let cq = self.cq_ref(styles, id);
-        let (runs, trans) = self.runs(id.into())?;
-        let fits = match (&before.parent, parent) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        } && Arc::ptr_eq(&before.above.customs, &paux.customs)
+        let cq = self.cq_ref(styles, subject.node);
+        let (runs, trans) = self.runs(subject)?;
+        let fits = Arc::ptr_eq(&before.above.customs, &paux.customs)
             && same(&before.above.grid, &paux.grid)
             && before.cq == cq
             && before.runs.1 == trans
@@ -4176,16 +4353,16 @@ impl<'a> Ctx<'a> {
         if !fits {
             return None;
         }
-        let above = parent.map_or(initial_style(), |p| p.told());
         let mut b = Builder {
             parent: above.plain(),
             zoom_above: above.zoom(),
-            is_root: self.doc.node(id).parent() == Some(NodeId::ROOT),
+            is_root: subject.pseudo.is_none()
+                && self.doc.node(subject.node).parent() == Some(NodeId::ROOT),
             ctx: self,
             customs: &before.customs,
-            id,
+            id: subject.node,
             el,
-            pseudo: None,
+            pseudo: subject.pseudo,
             parent_grid: paux.grid.as_deref(),
             s: before.style.clone(),
             f: before.flags.clone(),
@@ -4198,11 +4375,17 @@ impl<'a> Ctx<'a> {
         };
         let playing = b.playing();
         b.apply_motion(&playing);
-        self.reads.set(NameSet::ALL);
-        self.size_dep.set(before.size_dep);
-        self.quick.set(true);
         let (style, _, zoom) = b.finish();
-        Some((Arc::new(style.zoomed_by(zoom)), before.aux.clone()))
+        let style = style.zoomed_by(zoom);
+        let mut last = before.last.lock().ok()?;
+        let alike = old.filter(|old| last.as_ref().is_some_and(|last| Arc::ptr_eq(last, old)));
+        let moved = alike.map(|old| moved(old, &style));
+        let style = match (moved, alike) {
+            (Some(StyleDamage::None), Some(old)) => old.clone(),
+            _ => Arc::new(style),
+        };
+        *last = Some(style.clone());
+        Some((style, moved))
     }
 
     /// Pseudo-element styles of `id` that exist per the `StyleMap`
@@ -4218,11 +4401,13 @@ impl<'a> Ctx<'a> {
         aux: &Aux,
     ) -> Vec<(PseudoElement, Arc<ComputedStyle>)> {
         *self.query_customs.borrow_mut() = aux.customs.clone();
+        self.pseudos_moved.borrow_mut().clear();
         let rules = self.rules;
         let (reuse, keep) = match self.starting.get() {
             true => (false, false),
             false => (self.reuse.get(), self.keep.get()),
         };
+        let keep_moving = keep;
         let kept = |matches: &QuickMap<NodeId, Matches>| {
             let m = matches.get(&id)?;
             Some((m.pseudos.clone()?, m.starting))
@@ -4354,6 +4539,15 @@ impl<'a> Ctx<'a> {
                 node: id,
                 pseudo: Some(which),
             });
+            if animated
+                && keep
+                && let Some((s, moved)) = self.pseudo_moved_on(id, which, el, styles, style, aux)
+            {
+                let mut all = self.pseudos_moved.borrow_mut();
+                all.extend(moved.map(|moved| (which, moved)));
+                out.push((which, s));
+                continue;
+            }
             let s = match self.pseudo_cache.get(&key).filter(|_| !animated) {
                 Some((hit, sized)) => {
                     self.size_dep.set(self.size_dep.get() || *sized);
@@ -4372,9 +4566,17 @@ impl<'a> Ctx<'a> {
                         };
                         self.motion_customs(subject, &mut customs, Some(style), cq);
                     }
+                    let subject = Subject {
+                        node: id,
+                        pseudo: Some(which),
+                    };
+                    let runs = (animated && keep && style.unvisited.is_none())
+                        .then(|| self.runs(subject))
+                        .flatten();
                     let build = |parent, only_colors| {
                         let mut b = Builder {
                             only_colors,
+                            keep: runs.is_some(),
                             ..Builder::new(
                                 parent,
                                 false,
@@ -4389,10 +4591,11 @@ impl<'a> Ctx<'a> {
                         };
                         b.build_only(&matched);
                         let used_attr = b.used_attr.get();
+                        let before = b.before.take();
                         let (s, _, zoom) = b.finish();
-                        (s, zoom, used_attr)
+                        (s, zoom, used_attr, before)
                     };
-                    let (mut s, zoom, used_attr) = build(style.told(), false);
+                    let (mut s, zoom, used_attr, unmoved) = build(style.told(), false);
                     if style.unvisited.is_some() {
                         s = recolored(s, &build(style, true).0);
                     }
@@ -4407,6 +4610,30 @@ impl<'a> Ctx<'a> {
                     if !used_attr && !animated && !self.tree_dep.get() {
                         let sized = self.size_dep.get();
                         self.pseudo_cache.insert(key, (s.clone(), sized));
+                    }
+                    if keep_moving && let Some(m) = self.matches.borrow_mut().get_mut(&id) {
+                        m.befores.retain(|(k, _)| *k != which);
+                        if let (Some(s), Some(runs), Some(unmoved)) = (&s, runs, unmoved)
+                            && !self.tree_dep.get()
+                        {
+                            let (unmoved, flags) = *unmoved;
+                            let of = m.before.clone().filter(|_| !inherits_moves(&matched));
+                            let before = Before {
+                                parent: Some(style.clone()),
+                                of,
+                                above: aux.clone(),
+                                customs: customs.clone(),
+                                aux: aux.clone(),
+                                cq,
+                                runs,
+                                size_dep: self.size_dep.get(),
+                                style: unmoved,
+                                flags,
+                                values: Known::default(),
+                                last: std::sync::Mutex::new(Some(s.clone())),
+                            };
+                            m.befores.push((which, Arc::new(before)));
+                        }
                     }
                     self.size_dep.set(self.size_dep.get() || before);
                     s
@@ -6055,6 +6282,8 @@ impl<'b, 'a> Builder<'b, 'a> {
     }
 
     fn build_only(&mut self, matched: &[Matched<'_>]) {
+        #[cfg(test)]
+        BUILT.with(|c| c.set(c.get() + 1));
         let flow = self.flow_of(matched);
         let mut first = cascade(matched, 3, flow);
         let motion = self.motion_values(&first);
@@ -8969,6 +9198,8 @@ thread_local! {
     static STYLED: Cell<usize> = const { Cell::new(0) };
     /// Those of them that rules were matched for.
     static MATCHED: Cell<usize> = const { Cell::new(0) };
+    /// Styles made from all their declarations.
+    static BUILT: Cell<usize> = const { Cell::new(0) };
     static MOTION_NOW: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -10161,7 +10392,10 @@ mod tests {
              #x { font-size: 20px; animation: go 1s linear both; border: 1px solid; margin: 1em; \
                   scale: 1.5; transition: opacity 1s } \
              #x.late { animation: go 1s linear, hue 1s linear } \
-             #x::before { content: 'a'; opacity: inherit; width: 3em } #x i { opacity: inherit }";
+             @keyframes spin { to { rotate: 160deg } } \
+             #x::before { content: 'a'; opacity: inherit; width: 3em } #x i { opacity: inherit } \
+             #x.both::before, #x.part::before { animation: spin 1s linear both } \
+             #x.part::before { opacity: 1; scale: var(--half) } #x.part { animation: none }";
         let media = MediaContext {
             viewport: Size::new(800.0, 600.0),
             device_pixel_ratio: 1.0,
@@ -10169,7 +10403,7 @@ mod tests {
             scripting: false,
             print: false,
         };
-        for class in ["", "late"] {
+        for class in ["", "late", "both", "part"] {
             // Frame by frame and at once: the same.
             let at = |steps: &[u64]| {
                 advance(0);
@@ -10188,10 +10422,88 @@ mod tests {
             };
             let stepped = at(&[100, 100, 150, 250, 300]);
             assert_eq!(stepped, at(&[900]), "{class}");
-            assert!(stepped.0.opacity > 0.9 && stepped.0.transform.is_some());
+            assert!(class == "part" || stepped.0.opacity > 0.9 && stepped.0.transform.is_some());
             // Over: what is left is the style with the last keyframe.
             assert_eq!(at(&[500, 400, 200, 100]), at(&[1200]), "{class}");
         }
+    }
+
+    /// Elements that move, in others that do, go on from the style they have
+    /// without that: nothing is cascaded again, with custom properties or
+    /// without.
+    #[test]
+    fn frames_of_nested_movers_cascade_nothing() {
+        let css = "@keyframes go { to { transform: translateY(99px); opacity: .2 } } \
+             body, #x, #x::before { animation: go 1s linear infinite } #x::before { content: 'a' }";
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        for more in [
+            "",
+            "html { --a: 1px }",
+            "@property --n { syntax: '*'; inherits: false; initial-value: 1 }",
+        ] {
+            advance(0);
+            let (engine, doc, sheets, x) = motion_fixture(&format!("{css} {more}"));
+            let input = motion_input(&doc, &sheets, &media);
+            let mut map = engine.compute_styles(&input);
+            for _ in 0..2 {
+                advance(50);
+                engine.tick_motion(&input, &mut map, None);
+            }
+            BUILT.set(0);
+            for _ in 0..5 {
+                advance(100);
+                engine.tick_motion(&input, &mut map, None);
+            }
+            assert_eq!(BUILT.get(), 0, "{more}");
+            for style in [map.get(x), map.pseudo(x, PseudoElement::Before)] {
+                assert!((style.unwrap().opacity - 0.52).abs() < 1e-4, "{more}");
+            }
+        }
+    }
+
+    /// An animation of a pseudo-element alone leaves the element's style as
+    /// it is.
+    #[test]
+    fn frames_of_pseudo_elements_do_not_style_the_element() {
+        advance(0);
+        let (engine, doc, sheets, x) = motion_fixture(
+            "@keyframes spin { to { rotate: 100deg } } \
+             #x::before { content: 'a'; animation: spin 1s linear infinite }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let input = motion_input(&doc, &sheets, &media);
+        let mut map = engine.compute_styles(&input);
+        // (The first frame notes what matches.)
+        engine.tick_motion(&input, &mut map, None);
+        let own = map.get(x).unwrap().clone();
+        let turned = |map: &StyleMap| {
+            let before = map.pseudo(x, PseudoElement::Before).unwrap();
+            before.transform_matrix.clone()
+        };
+        let mut last = turned(&map);
+        styled();
+        for _ in 0..5 {
+            advance(100);
+            let damage = engine.tick_motion(&input, &mut map, None);
+            assert_eq!(damage, StyleDamage::Transform);
+            let now = turned(&map);
+            assert_ne!(now, last);
+            last = now;
+        }
+        assert_eq!(styled(), 0);
+        assert!(Arc::ptr_eq(&own, map.get(x).unwrap()));
     }
 
     #[test]

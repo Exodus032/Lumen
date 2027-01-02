@@ -1561,12 +1561,19 @@ impl CanvasService for TestCanvas {
         })
     }
 
-    fn compose(&self, handle: u32) -> Option<CanvasImage> {
-        let mut m = self.lock();
-        let s = m.surfaces.get_mut(&handle)?;
-        s.shown = s.revision;
-        drop(m);
+    fn compose(&self, handle: u32, _room: Vec<u8>) -> Option<CanvasImage> {
+        self.pass_over(handle);
         self.snapshot(handle)
+    }
+
+    fn is_still(&self, _handle: u32, _size: (u32, u32), _pixels: &[u8]) -> bool {
+        false
+    }
+
+    fn pass_over(&self, handle: u32) {
+        if let Some(s) = self.lock().surfaces.get_mut(&handle) {
+            s.shown = s.revision;
+        }
     }
 
     fn shown(&self, handle: u32) -> u64 {

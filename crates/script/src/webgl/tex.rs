@@ -1051,6 +1051,50 @@ fn to_storage(format: Format, rgba: [f32; 4]) -> [f32; 4] {
     }
 }
 
+type WriteRow = fn(&[u8], &mut [u8]);
+
+/// How a row of client bytes becomes a row of stored bytes, for the pairs of
+/// formats that need no more than bytes.
+fn row_of_bytes(format: u32, stored: Format, premultiply: bool) -> Option<WriteRow> {
+    let copy: WriteRow = |from, to| to.copy_from_slice(from);
+    match (format, stored.internal, stored.channels) {
+        (e::RGBA, e::RGBA | e::RGBA8 | e::SRGB8_ALPHA8 | e::SRGB_ALPHA_EXT, 4) => {
+            if !premultiply {
+                return Some(copy);
+            }
+            Some(|from, to| {
+                for (from, to) in from
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(to.as_chunks_mut::<4>().0)
+                {
+                    let alpha = u32::from(from[3]);
+                    let times = |c: u8| ((u32::from(c) * alpha + 127) / 255) as u8;
+                    *to = [times(from[0]), times(from[1]), times(from[2]), from[3]];
+                }
+            })
+        }
+        (e::RED, e::R8, 1) | (e::RG, e::RG8, 2) => Some(copy),
+        (e::RGB, e::RGB | e::RGB8, 4) => Some(|from, to| {
+            for (from, to) in from
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(to.as_chunks_mut::<4>().0)
+            {
+                *to = [from[0], from[1], from[2], 255];
+            }
+        }),
+        (e::ALPHA, e::ALPHA, 4) => Some(|from, to| {
+            for (from, to) in from.iter().zip(to.as_chunks_mut::<4>().0) {
+                *to = [0, 0, 0, *from];
+            }
+        }),
+        _ => None,
+    }
+}
+
 /// Write client pixels into `image` at `(x, y, z)` (a `w×h×d` box).
 /// `src` holds `format`/`type` pixels laid out per `store`. Returns false
 /// when `src` is too short.
@@ -1081,17 +1125,12 @@ pub fn unpack_into(
     let fmt = image.format;
     let integer = fmt.is_integer();
     let channels = fmt.channels as usize;
-    // Fast path: RGBA bytes into RGBA byte storage.
-    let fast = format == e::RGBA
-        && ty == e::UNSIGNED_BYTE
-        && matches!(image.data, Texels::U8(_))
-        && channels == 4
-        && !flags.premultiply
-        && !flags.unpremultiply
-        && matches!(
-            fmt.internal,
-            e::RGBA | e::RGBA8 | e::SRGB8_ALPHA8 | e::SRGB_ALPHA_EXT
-        );
+    let quick = match image.data {
+        Texels::U8(_) if ty == e::UNSIGNED_BYTE && !flags.unpremultiply => {
+            row_of_bytes(format, fmt, flags.premultiply)
+        }
+        _ => None,
+    };
     for z in 0..d {
         for row in 0..h {
             let src_row = if flags.flip_y { h - 1 - row } else { row };
@@ -1102,15 +1141,15 @@ pub fn unpack_into(
                 continue;
             }
             let d_texel = (tz as usize * image.h as usize + ty_ as usize) * image.w as usize;
-            if fast {
+            if let Some(write) = quick {
                 let cols = w.min(image.w.saturating_sub(x0)) as usize;
                 if let Texels::U8(bytes) = &mut image.data {
-                    let dst = (d_texel + x0 as usize) * 4;
+                    let dst = (d_texel + x0 as usize) * channels;
                     if let (Some(s), Some(dd)) = (
-                        src.get(s_at..s_at + cols * 4),
-                        bytes.get_mut(dst..dst + cols * 4),
+                        src.get(s_at..s_at + cols * bpp),
+                        bytes.get_mut(dst..dst + cols * channels),
                     ) {
-                        dd.copy_from_slice(s);
+                        write(s, dd);
                     }
                 }
                 continue;
@@ -1733,4 +1772,22 @@ fn mix_taps(x: f32, y: f32, tap: impl Fn(i32, i32) -> [f32; 4]) -> [f32; 4] {
         out[k] = a + (b - a) * fy;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_are_multiplied_as_floats_are() {
+        let write = row_of_bytes(e::RGBA, info(e::RGBA8).unwrap(), true).unwrap();
+        for alpha in 0..=255u8 {
+            for c in 0..=255u8 {
+                let mut out = [0; 4];
+                write(&[c, 0, 255, alpha], &mut out);
+                let exact = f32::from(c) / 255.0 * (f32::from(alpha) / 255.0);
+                assert_eq!(out, [(exact * 255.0).round() as u8, 0, alpha, alpha]);
+            }
+        }
+    }
 }

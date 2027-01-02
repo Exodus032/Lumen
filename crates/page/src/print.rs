@@ -181,6 +181,7 @@ impl DocState {
             self.set_print_viewport(view);
         }
         self.load_images_for_print();
+        self.sync_canvases(true);
         self.flush_layout();
         let content_width = self.layout.document_size.width;
         if content_width > view.width + 0.5 {

@@ -1,6 +1,7 @@
 //! The Direct3D device all pages share, and the compiler of its shaders.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -254,12 +255,29 @@ pub type Compiled = std::result::Result<Arc<[u8]>, String>;
 #[derive(Clone)]
 pub struct Making(Arc<(Mutex<Option<Compiled>>, Condvar)>);
 
-/// What was compiled lately, by stage and source: pages make the same shaders
-/// again and again.
+/// What was compiled lately or is being compiled, by stage and source: pages
+/// make the same shaders again and again, and many of them at once (Mapbox:
+/// the same eight times in a row).
 #[derive(Default)]
 struct Known {
-    shaders: HashMap<(Stage, String), Arc<[u8]>>,
+    shaders: HashMap<(Stage, String), Making>,
+    /// Of sources and machine code that is done.
     bytes: usize,
+}
+
+impl Known {
+    /// What `key` stands for is ready; failures are not kept.
+    fn done(&mut self, key: &(Stage, String), made: &Compiled) {
+        let Ok(code) = made else {
+            self.shaders.remove(key);
+            return;
+        };
+        self.bytes += key.1.len() + code.len();
+        if self.bytes > KNOWN {
+            self.bytes = 0;
+            self.shaders.retain(|_, making| !making.is_done());
+        }
+    }
 }
 
 /// Most of [`Known::bytes`].
@@ -287,16 +305,16 @@ fn compile(stage: Stage, code: &str, again: &str, modern: bool) -> Compiled {
 impl Making {
     pub fn start(stage: Stage, code: &str, again: &str, modern: bool) -> Making {
         let key = (stage, code.to_owned());
-        let known = lock(&CACHE)
-            .as_ref()
-            .and_then(|known| known.shaders.get(&key).cloned());
-        let done = known.map(Ok);
-        let ready = done.is_some();
-        let making = Making(Arc::new((Mutex::new(done), Condvar::new())));
-        if ready {
-            return making;
-        }
-        let (to, again) = (making.clone(), again.to_owned());
+        let making = {
+            let mut cache = lock(&CACHE);
+            match cache.get_or_insert_default().shaders.entry(key.clone()) {
+                Entry::Occupied(known) => return known.get().clone(),
+                Entry::Vacant(free) => free
+                    .insert(Making(Arc::new((Mutex::new(None), Condvar::new()))))
+                    .clone(),
+            }
+        };
+        let (to, of, again) = (making.clone(), key.clone(), again.to_owned());
         let run = move || {
             let (count, ended) = &RUNNING;
             let mut running = lock(count);
@@ -305,19 +323,10 @@ impl Making {
             }
             *running += 1;
             drop(running);
-            let made = compile(key.0, &key.1, &again, modern);
+            let made = compile(of.0, &of.1, &again, modern);
             *lock(count) -= 1;
             ended.notify_one();
-            if let Ok(made) = &made {
-                let mut cache = lock(&CACHE);
-                let known = cache.get_or_insert_default();
-                known.bytes += key.1.len() + made.len();
-                if known.bytes > KNOWN {
-                    *known = Known::default();
-                }
-                known.shaders.insert(key, made.clone());
-            }
-            to.finish(made);
+            to.end(&of, made);
         };
         let thread = std::thread::Builder::new()
             .name("webgl-shader".to_owned())
@@ -325,9 +334,21 @@ impl Making {
             .stack_size(16 << 20)
             .spawn(run);
         if let Err(e) = thread {
-            making.finish(Err(e.to_string()));
+            making.end(&key, Err(e.to_string()));
         }
         making
+    }
+
+    /// The compiler is through with it.
+    fn end(&self, key: &(Stage, String), made: Compiled) {
+        self.finish(made.clone());
+        if let Some(known) = &mut *lock(&CACHE) {
+            known.done(key, &made);
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        lock(&self.0.0).is_some()
     }
 
     fn finish(&self, made: Compiled) {
@@ -356,4 +377,36 @@ pub fn some<T>(made: Option<T>) -> Result<T> {
 /// The same object as a more general one.
 pub fn cast<T: Interface>(from: &impl Interface) -> Result<T> {
     from.cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mapbox links the same program eight times in a row: while the first is
+    /// being compiled, the others wait for it.
+    #[test]
+    fn the_same_shader_is_compiled_once() {
+        // (Keeps the compiler busy for a while.)
+        const CODE: &str = "cbuffer C : register(b0) { float4 c[64]; };\n\
+            float4 main(float4 p : SV_Position) : SV_Target {\n\
+            float4 v = p; [unroll] for (uint i = 0u; i < 200u; i++)\n\
+            v = sin(v * c[i % 64u] + v.yzwx); return v; }";
+        let start = || Making::start(Stage::Pixel, CODE, "", true);
+        let (first, second) = (start(), start());
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        let (a, b) = (first.wait().unwrap(), second.wait().unwrap());
+        assert!(Arc::ptr_eq(&a, &b));
+        // What does not compile is tried again.
+        let wrong = || Making::start(Stage::Pixel, "nonsense", "", true);
+        let first = wrong();
+        assert!(first.wait().is_err());
+        for _ in 0..100 {
+            if !Arc::ptr_eq(&first.0, &wrong().0) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the failure stays");
+    }
 }

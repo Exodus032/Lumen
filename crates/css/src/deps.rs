@@ -1212,6 +1212,8 @@ fn has_names(t: &TrackList) -> bool {
 /// Dirty flags per node.
 pub(crate) const D_SELF: u8 = 1;
 pub(crate) const D_SUBTREE: u8 = 2;
+/// Only an animation of one of its pseudo-elements went on.
+pub(crate) const D_PSEUDO: u8 = 4;
 
 /// The elements a change log invalidates.
 pub(crate) enum Invalidation {

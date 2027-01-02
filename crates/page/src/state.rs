@@ -311,6 +311,11 @@ pub(crate) struct DocState {
     /// Canvas 2D surfaces of this document (element → handle + snapshot
     /// revision). Released with the element/document.
     pub(crate) canvases: crate::canvas::CanvasMap,
+    /// Styles, boxes or scroll offsets are others than when
+    /// [`Self::update_scroll_states`] last looked.
+    pub(crate) scroll_states_due: bool,
+    /// Some canvas out of view shows an older picture than it has.
+    pub(crate) canvases_behind: bool,
     /// Decoded CSS images (`background-image`, `mask-image`) by URL; the
     /// `Arc` is handed to every layout tree before painting.
     pub css_images: Arc<CssImageMap>,
@@ -840,6 +845,8 @@ impl DocState {
             images,
             videos: VideoMap::new(),
             canvases: HashMap::new(),
+            canvases_behind: false,
+            scroll_states_due: true,
             css_images: Arc::default(),
             frame_contents: HashMap::new(),
             cue_layers: HashMap::new(),
@@ -1051,7 +1058,7 @@ impl DocState {
         Laps::lap(&mut laps, "fonts");
         self.check_title();
         self.check_icons();
-        self.sync_canvases();
+        self.sync_canvases(false);
     }
 
     /// The style half of [`DocState::update_style`] for script layout
@@ -1265,6 +1272,7 @@ impl DocState {
             };
             // (Which keeps of `old` only what runs.)
             self.styles = self.services.style.recompute_styles(&input, old);
+            self.scroll_states_due = true;
             self.check_restyled_svgs();
             self.all_restyled();
             self.invalidate_layout();
@@ -1292,6 +1300,7 @@ impl DocState {
                 text: self.services.text.as_ref(),
             };
             let log = std::mem::take(&mut self.pending);
+            self.scroll_states_due = true;
             let style = &self.services.style;
             self.styles.record_changes();
             let damage = if sheets_changed {
@@ -1909,6 +1918,7 @@ impl DocState {
     /// The layout tree's fragments or scroll state changed: derived
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
+        self.scroll_states_due = true;
         self.geometry = GeometryTables::default();
         self.geometry_epoch += 1;
         self.snap_areas.take();
