@@ -296,7 +296,7 @@ impl SourceTrack {
 
     /// Drop the samples `from..to`, all read or none.
     fn cut(&mut self, from: usize, to: usize) {
-        let gone: usize = self.samples.drain(from..to).map(|s| s.data.len()).sum();
+        let gone: usize = self.samples.drain(from..to).map(|s| s.weight()).sum();
         self.bytes -= gone;
         if let Cursor::At(next) = &mut self.cursor
             && *next > from
@@ -339,7 +339,7 @@ impl SourceTrack {
             }
         });
         for sample in batch {
-            self.bytes += sample.data.len();
+            self.bytes += sample.weight();
             let at = self.samples.partition_point(|s| s.dts <= sample.dts);
             if let Cursor::At(next) = &mut self.cursor
                 && at < *next
@@ -397,7 +397,7 @@ impl SourceTrack {
                 self.samples.push_back(sample);
                 continue;
             }
-            self.bytes -= sample.data.len();
+            self.bytes -= sample.weight();
             if i + 1 == next {
                 lost = true;
                 group = true;

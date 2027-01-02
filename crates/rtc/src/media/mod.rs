@@ -315,6 +315,8 @@ pub(crate) struct Media {
     /// packet before).
     first: VecDeque<(Vec<u8>, ExtensionIds, bool)>,
     next_paced: Instant,
+    /// Bytes that may be sent again, and when that was reckoned.
+    again: (f64, Instant),
     next_report: Instant,
     own_ssrc: u32,
     /// Send bitrate for everything, and the peer's own limit.
@@ -409,6 +411,7 @@ impl Media {
             pace: VecDeque::new(),
             first: VecDeque::new(),
             next_paced: now,
+            again: (f64::MAX, now),
             next_report: now + REPORT,
             own_ssrc: u32::from_be_bytes(random_array()).max(1),
             target: START_RATE.into(),
@@ -1241,6 +1244,12 @@ impl Media {
 
     fn resend(&mut self, media: u32, seqs: &[u16], now: Instant) {
         let wait = self.rtt.unwrap_or(Duration::from_millis(20)) / 2;
+        // As much as the target allows, half a second of it at once (as in
+        // Chrome): the peer says itself how long the way is and what is lost.
+        let (left, then) = self.again;
+        let rate = self.target / 8.0;
+        let left = left + now.saturating_duration_since(then).as_secs_f64() * rate;
+        let mut left = left.min(rate / 2.0);
         let mut again = Vec::new();
         let Some((config, s)) = self.sender_of(media) else {
             return;
@@ -1254,6 +1263,10 @@ impl Media {
             if s.repeated > 0 && now - kept.at < wait {
                 continue;
             }
+            if left < kept.packet.len() as f64 {
+                break;
+            }
+            left -= kept.packet.len() as f64;
             kept.at = now;
             s.repeated += 1;
             again.push(match s.config.rtx {
@@ -1275,6 +1288,7 @@ impl Media {
                 None => (kept.packet.clone(), config.ids, true),
             });
         }
+        self.again = (left, now);
         self.first.extend(again);
     }
 

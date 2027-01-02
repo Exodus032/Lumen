@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::audio::mpeg::{Found, HEADER, Header, find};
 use crate::convert::Turn;
-use crate::mp4::fragment::{Append, FragTrack, Init, ParsedSample};
+use crate::mp4::fragment::{Append, FragTrack, Init, MAX_SAMPLES, ParsedSample};
 use crate::mp4::sps::parse_sps;
 use crate::mp4::{Codec, Kind};
 
@@ -16,6 +16,8 @@ const CLOCK: f64 = 90_000.0;
 const WRAP: i64 = 1 << 33;
 /// Bytes of one elementary stream that may wait for their end.
 const WAITING: usize = 16 << 20;
+/// Bytes of samples that wait until every stream has begun.
+const MAX_EARLY: usize = 32 << 20;
 const VIDEO_ID: u32 = 1;
 const AUDIO_ID: u32 = 2;
 
@@ -87,8 +89,9 @@ pub struct StreamParser {
     video: Option<Video>,
     audio: Option<Audio>,
     init: Option<Init>,
-    /// Samples from before the tracks were known.
+    /// Samples from before the tracks were known, and their bytes.
     early: Vec<ParsedSample>,
+    early_bytes: usize,
 }
 
 impl StreamParser {
@@ -103,6 +106,7 @@ impl StreamParser {
             audio: None,
             init: None,
             early: Vec::new(),
+            early_bytes: 0,
         }
     }
 
@@ -119,6 +123,7 @@ impl StreamParser {
         self.pending.clear();
         self.gathers.clear();
         self.early.clear();
+        self.early_bytes = 0;
         self.clock = Clock::default();
         if let Some(video) = &mut self.video {
             video.held = None;
@@ -151,7 +156,7 @@ impl StreamParser {
         }
         crate::segment::consumed(&mut data, at);
         self.pending = data;
-        self.announce(&mut out);
+        self.announce(&mut out)?;
         Ok(out)
     }
 
@@ -172,7 +177,7 @@ impl StreamParser {
         if let Some(audio) = &mut self.audio {
             audio.frames(true, &mut out);
         }
-        self.announce(&mut out);
+        self.announce(&mut out)?;
         Ok(out)
     }
 
@@ -253,10 +258,14 @@ impl StreamParser {
             return Ok(());
         };
         let len = 3 + (usize::from(high & 15) << 8 | usize::from(low));
-        if !gather.open || gather.data.len() < len || len < 12 {
+        if gather.data.len() < len {
             return Ok(());
         }
         gather.open = false;
+        if len < 12 {
+            gather.data.clear();
+            return Ok(());
+        }
         // (Without the checksum.)
         let section = std::mem::take(&mut gather.data);
         let section = &section[8..len - 4];
@@ -265,6 +274,7 @@ impl StreamParser {
                 let programs = section.as_chunks::<4>().0.iter();
                 let mut programs = programs.filter(|entry| entry[..2] != [0, 0]);
                 self.program = programs.next().map(|entry| pid_of(entry[2], entry[3]));
+                self.tidy();
             }
             return Ok(());
         }
@@ -298,7 +308,19 @@ impl StreamParser {
                 ..Audio::default()
             });
         }
+        self.tidy();
         Ok(())
+    }
+
+    /// Forget what was gathered for streams that are no longer read.
+    fn tidy(&mut self) {
+        let read = [
+            Some(0),
+            self.program,
+            self.video.as_ref().map(|v| v.pid),
+            self.audio.as_ref().map(|a| a.pid),
+        ];
+        self.gathers.retain(|pid, _| read.contains(&Some(*pid)));
     }
 
     fn flush_video(&mut self, out: &mut Append) {
@@ -346,12 +368,15 @@ impl StreamParser {
                 return Err("no audio frames in the stream".to_owned());
             }
         }
+        if out.samples.len() > MAX_SAMPLES {
+            return Err("too many samples in one append".to_owned());
+        }
         Ok(())
     }
 
     /// Say which tracks there are once all are known, and again when one
     /// changed. Samples wait for that.
-    fn announce(&mut self, out: &mut Append) {
+    fn announce(&mut self, out: &mut Append) -> Result<(), String> {
         let video = self.video.as_mut();
         let sets = video.filter(|v| !v.sps.is_empty() && !v.pps.is_empty());
         let mut tracks = Vec::new();
@@ -390,12 +415,18 @@ impl StreamParser {
             }
         }
         if self.init.is_none() {
+            self.early_bytes += out.samples.iter().map(|s| s.data.len()).sum::<usize>();
             self.early.append(&mut out.samples);
+            if self.early.len() > MAX_SAMPLES || self.early_bytes > MAX_EARLY {
+                return Err("a stream the type names does not begin".to_owned());
+            }
         } else if !self.early.is_empty() {
             let late = std::mem::take(&mut out.samples);
             out.samples = std::mem::take(&mut self.early);
+            self.early_bytes = 0;
             out.samples.extend(late);
         }
+        Ok(())
     }
 }
 
@@ -415,6 +446,9 @@ impl Video {
                 _ => false,
             };
             if begins {
+                if out.samples.len() > MAX_SAMPLES {
+                    return;
+                }
                 self.picture(&parts, times.take(), out);
                 parts.clear();
                 sliced = false;
@@ -489,7 +523,7 @@ impl Audio {
     /// The whole frames at hand; `last`: no bytes follow.
     fn frames(&mut self, last: bool, out: &mut Append) {
         let mut at = 0;
-        loop {
+        while out.samples.len() <= MAX_SAMPLES {
             let data = &self.data[at..];
             let (skip, header) = match find(data, self.like.as_ref(), last) {
                 Found::Frame(skip, header) => (skip, header),
@@ -698,6 +732,97 @@ mod tests {
             .append(&[7; 20_000])
             .expect("append");
         assert!(out.init.is_none() && out.samples.is_empty());
+    }
+
+    /// Packets of `pid` with `data`, the last one filled up.
+    fn packets(pid: u16, counter: &mut u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, part) in data.chunks(184).enumerate() {
+            let start = if i == 0 { 0x40 } else { 0 };
+            let [high, low] = pid.to_be_bytes();
+            out.extend([0x47, start | high, low]);
+            let fill = 184 - part.len();
+            out.push(if fill > 0 { 0x30 } else { 0x10 } | *counter);
+            *counter = (*counter + 1) & 15;
+            if fill > 0 {
+                out.push(fill as u8 - 1);
+                out.extend((1..fill).map(|i| if i == 1 { 0 } else { 0xFF }));
+            }
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    /// A table section behind its pointer; nobody looks at the checksum.
+    fn section(id: u8, body: &[u8]) -> Vec<u8> {
+        let len = body.len() as u8 + 9;
+        let mut out = vec![0, id, 0xB0, len, 0, 1, 0xC1, 0, 0];
+        out.extend_from_slice(body);
+        out.extend([0; 4]);
+        out
+    }
+
+    /// The tables of a program with H.264 and AAC in these streams.
+    fn program(counters: &mut [u8; 2], video: u16, audio: u16) -> Vec<u8> {
+        let pid = |pid: u16| [0xE0 | (pid >> 8) as u8, pid as u8];
+        let (v, a) = (pid(video), pid(audio));
+        let map = [
+            &v[..],
+            &[0xF0, 0, 0x1B],
+            &v,
+            &[0xF0, 0, 0x0F],
+            &a,
+            &[0xF0, 0],
+        ]
+        .concat();
+        let mut out = packets(0, &mut counters[0], &section(0, &[0, 1, 0xE1, 0]));
+        out.extend(packets(0x100, &mut counters[1], &section(2, &map)));
+        out
+    }
+
+    #[test]
+    fn a_table_too_short_does_not_grow() {
+        let mut parser = StreamParser::new(true, true);
+        let mut counter = 0;
+        let mut data = vec![0, 0, 0xB0, 5];
+        data.resize(184 * 200, 0);
+        parser
+            .append(&packets(0, &mut counter, &data))
+            .expect("append");
+        let held: usize = parser.gathers.values().map(|g| g.data.len()).sum();
+        assert!(held <= 4096 + 184, "{held}");
+    }
+
+    #[test]
+    fn streams_of_earlier_programs_go() {
+        let mut parser = StreamParser::new(true, true);
+        let mut counters = [0; 2];
+        for i in 0..50 {
+            let (video, audio) = (0x200 + 2 * i, 0x201 + 2 * i);
+            let mut data = program(&mut counters, video, audio);
+            data.extend(packets(
+                video,
+                &mut 0,
+                &[&[0, 0, 1, 0xE0, 0, 0][..], &[1; 900]].concat(),
+            ));
+            parser.append(&data).expect("append");
+        }
+        assert!(parser.gathers.len() <= 4, "{}", parser.gathers.len());
+    }
+
+    /// Five bytes make a picture.
+    #[test]
+    fn pictures_of_one_append_are_limited() {
+        let mut parser = StreamParser::new(true, true);
+        let mut data = program(&mut [0; 2], 0x101, 0x102);
+        let mut counter = 0;
+        for _ in 0..2 {
+            let mut packet = vec![0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+            packet.extend([0, 0, 1, 0x41, 0x80].repeat(600_000));
+            data.extend(packets(0x101, &mut counter, &packet));
+        }
+        data.extend(packets(0x101, &mut counter, &[0, 0, 1, 0xE0, 0, 0]));
+        assert!(parser.append(&data).is_err());
     }
 
     #[test]

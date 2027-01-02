@@ -116,6 +116,29 @@ impl FetchStream for Filler<'_> {
     }
 }
 
+/// A short answer as a whole: the first `most` bytes of it.
+struct Look<'a> {
+    stopped: &'a dyn Fn() -> bool,
+    most: usize,
+    head: Option<ResponseHead>,
+    body: Vec<u8>,
+}
+
+impl FetchStream for Look<'_> {
+    fn head(&mut self, head: ResponseHead) -> bool {
+        // (Only a part of the file is what was asked for.)
+        let part = head.status == 206;
+        self.head = Some(head);
+        part && !(self.stopped)()
+    }
+
+    fn chunk(&mut self, chunk: &[u8]) -> bool {
+        let left = self.most - self.body.len();
+        self.body.extend_from_slice(&chunk[..chunk.len().min(left)]);
+        self.body.len() < self.most && !(self.stopped)()
+    }
+}
+
 /// A running request, read from the front.
 struct Stream {
     flow: Arc<Flow>,
@@ -346,6 +369,11 @@ impl RangeLoader {
                 200 => (stream.at, stream.end) = (0, u64::MAX),
                 _ => {
                     stream.at = range_start(head.header("content-range")).unwrap_or(pos);
+                    // (Asking again would bring the same.)
+                    if stream.at > pos || pos - stream.at > SKIP {
+                        let what = "another part of the file than asked for";
+                        return Err(Error::Decode(what.to_owned()));
+                    }
                 }
             }
             self.streams.push(stream);
@@ -442,7 +470,9 @@ impl RangeLoader {
         let stream = &mut self.streams[index];
         stream.used = Instant::now();
         let (at, len) = (stream.at, part.len());
-        stream.at += len as u64;
+        stream.at = at
+            .checked_add(len as u64)
+            .ok_or_else(|| Error::Decode("a file without an end".to_owned()))?;
         self.fetched += len as u64;
         self.keep(at, part);
         Ok(Next::Bytes(len))
@@ -559,21 +589,28 @@ impl ByteSource for RangeLoader {
         }
         let (at, bytes) = &self.probed;
         if *at > offset || at + (bytes.len() as u64) < end {
-            let response = self.fetcher.fetch(&self.ranged(offset, end))?;
-            self.fetched += response.body.len() as u64;
-            let head = ResponseHead {
-                url: response.url,
-                status: response.status,
-                headers: response.headers,
-                tainting: response.tainting,
+            let mut look = Look {
+                stopped: &*self.stopped,
+                most: (end - offset) as usize,
+                head: None,
+                body: Vec::new(),
             };
+            self.fetcher
+                .fetch_stream(&self.ranged(offset, end), &mut look)?;
+            let Look { head, body, .. } = look;
+            if (self.stopped)() {
+                return Err(Error::Cancelled);
+            }
+            let head = head.ok_or_else(|| Error::Network("no response".to_owned()))?;
+            self.fetched += body.len() as u64;
             if !self.accept(&head, offset)? {
                 return Ok(Vec::new());
             }
-            if head.status != 206 {
+            let start = range_start(head.header("content-range")).unwrap_or(offset);
+            if head.status != 206 || start != offset {
                 return self.read(offset, len);
             }
-            self.probed = (offset, response.body);
+            self.probed = (offset, body);
         }
         let (at, bytes) = &self.probed;
         let start = ((offset - at) as usize).min(bytes.len());
@@ -692,6 +729,105 @@ mod tests {
 
     fn bytes(len: u64) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Answers every request with this `Content-Range` and a body without an
+    /// end (well, one of 64 MB).
+    struct Strange {
+        range: fn(u64) -> String,
+        calls: Mutex<u32>,
+        sent: Mutex<u64>,
+    }
+
+    impl Strange {
+        fn head(&self, request: &Request) -> ResponseHead {
+            *self.calls.lock().unwrap() += 1;
+            let range = request.headers.iter().find(|(name, _)| name == "Range");
+            let start = range
+                .and_then(|(_, value)| value.strip_prefix("bytes=")?.split_once('-'))
+                .and_then(|(start, _)| start.parse().ok());
+            ResponseHead {
+                url: request.url.clone(),
+                status: 206,
+                headers: vec![(
+                    "content-range".to_owned(),
+                    (self.range)(start.expect("a range")),
+                )],
+                tainting: Tainting::Basic,
+            }
+        }
+    }
+
+    impl Fetcher for Strange {
+        fn fetch(&self, request: &Request) -> Result<Response> {
+            let head = self.head(request);
+            *self.sent.lock().unwrap() += 64 << 20;
+            Ok(Response {
+                url: head.url,
+                status: head.status,
+                headers: head.headers,
+                body: vec![7; 64 << 20],
+                tainting: head.tainting,
+            })
+        }
+
+        fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
+            if !out.head(self.head(request)) {
+                return Ok(());
+            }
+            for _ in 0..1024 {
+                *self.sent.lock().unwrap() += 64 << 10;
+                if !out.chunk(&[7; 64 << 10]) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn strange(range: fn(u64) -> String) -> (RangeLoader, Arc<Strange>) {
+        let server = Arc::new(Strange {
+            range,
+            calls: Mutex::new(0),
+            sent: Mutex::new(0),
+        });
+        let asked = server.clone();
+        let stopped = move || *asked.calls.lock().unwrap() > 50;
+        let loader = RangeLoader::new(request(), server.clone(), Arc::default(), stopped);
+        (loader, server)
+    }
+
+    /// Nobody asks for the same bytes again and again when others come.
+    #[test]
+    fn another_part_of_the_file_than_asked_for_is_an_error() {
+        for range in [
+            |start| {
+                format!(
+                    "bytes {}-{}/99999999999",
+                    start + 9_000_000,
+                    start + 9_000_099
+                )
+            },
+            |_| format!("bytes {}-{}/*", u64::MAX - 1, u64::MAX),
+        ] {
+            let (mut loader, server) = strange(range);
+            let result = loader.read(0, 4);
+            assert!(matches!(result, Err(Error::Decode(_))), "{result:?}");
+            assert!(*server.calls.lock().unwrap() < 10);
+        }
+    }
+
+    /// A look at the end of a file takes what it asked for.
+    #[test]
+    fn a_look_elsewhere_has_an_end() {
+        let (mut loader, server) =
+            strange(|start| format!("bytes {start}-{}/900000000", start + 99));
+        assert_eq!(loader.read(0, 4).unwrap(), [7; 4]);
+        loader.streams.clear();
+        let before = *server.sent.lock().unwrap();
+        assert_eq!(loader.probe(800_000_000, 100).unwrap(), [7; 100]);
+        let sent = *server.sent.lock().unwrap() - before;
+        assert!(loader.probed.1.len() == 100 && sent <= 1 << 20, "{sent}");
     }
 
     #[test]

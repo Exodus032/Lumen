@@ -1,5 +1,7 @@
 //! Playlists of HTTP Live Streaming (RFC 8216): what `.m3u8` files say.
 
+use std::sync::Arc;
+
 use lumen_common::Url;
 
 /// What an address with a playlist has.
@@ -59,7 +61,7 @@ pub struct Part {
     pub clock: u64,
     pub key: Option<Key>,
     /// What comes before it (`EXT-X-MAP`).
-    pub header: Option<Place>,
+    pub header: Option<Arc<Place>>,
 }
 
 /// A file, or `(offset, length)` of it.
@@ -72,12 +74,14 @@ pub struct Place {
 /// The file is encrypted as a whole, with AES-128 in CBC mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
-    pub url: Url,
+    pub url: Arc<Url>,
     pub iv: [u8; 16],
 }
 
 /// The list's most parts: a week of two seconds each.
 const MAX_PARTS: usize = 400_000;
+/// Bytes of its addresses, which may all be short names behind a long base.
+const MAX_ADDRESSES: usize = 128 << 20;
 
 /// `NAME=value,NAME="value, too"`.
 fn attributes(mut text: &str) -> Vec<(&str, &str)> {
@@ -122,7 +126,14 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
     if !text.starts_with("#EXTM3U") {
         return Err("no playlist".to_owned());
     }
-    let url = |to: &str| base.join(to).map_err(|e| format!("address: {e}"));
+    let mut left = MAX_ADDRESSES;
+    let mut url = |to: &str| {
+        let url = base.join(to).map_err(|e| format!("address: {e}"))?;
+        left = left
+            .checked_sub(url.as_str().len())
+            .ok_or("addresses too long")?;
+        Ok::<Url, String>(url)
+    };
     let mut master = Master::default();
     let mut media = Media {
         target: 0.0,
@@ -133,7 +144,7 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
     let (mut at, mut len) = (0.0, None);
     let mut range = None;
     let mut variant: Option<Vec<(&str, &str)>> = None;
-    let mut key: Option<(Url, Option<[u8; 16]>)> = None;
+    let mut key: Option<(Arc<Url>, Option<[u8; 16]>)> = None;
     let mut header = None;
     for line in text.lines().map(str::trim) {
         let (tag, value) = line.split_once(':').unwrap_or((line, ""));
@@ -145,7 +156,7 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
                 if attribute(&all, "TYPE") == Some("AUDIO") {
                     master.sounds.push(Sound {
                         group: attribute(&all, "GROUP-ID").unwrap_or_default().to_owned(),
-                        url: attribute(&all, "URI").map(url).transpose()?,
+                        url: attribute(&all, "URI").map(&mut url).transpose()?,
                         default: attribute(&all, "DEFAULT") == Some("YES"),
                     });
                 }
@@ -153,7 +164,7 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
             "#EXT-X-TARGETDURATION" => media.target = value.parse().unwrap_or(0.0),
             "#EXT-X-MEDIA-SEQUENCE" => first = value.parse().unwrap_or(0),
             "#EXT-X-DISCONTINUITY-SEQUENCE" => clock = value.parse().unwrap_or(0),
-            "#EXT-X-DISCONTINUITY" => clock += 1,
+            "#EXT-X-DISCONTINUITY" => clock = clock.saturating_add(1),
             "#EXT-X-ENDLIST" => media.ended = true,
             "#EXTINF" => {
                 let seconds = value.split(',').next().unwrap_or_default();
@@ -167,7 +178,7 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
                     Some("NONE") | None => None,
                     Some("AES-128") => {
                         let from = attribute(&all, "URI").ok_or("a key without address")?;
-                        Some((url(from)?, attribute(&all, "IV").and_then(hex)))
+                        Some((url(from)?.into(), attribute(&all, "IV").and_then(hex)))
                     }
                     Some(other) => return Err(format!("encrypted with {other}")),
                 };
@@ -175,10 +186,10 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
             "#EXT-X-MAP" => {
                 let all = attributes(value);
                 let from = attribute(&all, "URI").ok_or("a header without address")?;
-                header = Some(Place {
+                header = Some(Arc::new(Place {
                     url: url(from)?,
                     bytes: attribute(&all, "BYTERANGE").and_then(|r| byte_range(r, 0)),
-                });
+                }));
             }
             _ if line.starts_with('#') => {}
             _ => {
@@ -204,11 +215,12 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist, String> {
                 if media.parts.len() == MAX_PARTS {
                     return Err("too many parts".to_owned());
                 }
-                let number = first + media.parts.len() as u64;
+                let number = first.saturating_add(media.parts.len() as u64);
                 let bytes = range.take().and_then(|r| {
                     let before = media.parts.last().map(|p: &Part| &p.place);
                     let before = before.filter(|p| p.url == url).and_then(|p| p.bytes);
-                    byte_range(r, before.map_or(0, |(offset, len)| offset + len))
+                    let next = |(offset, len): (u64, u64)| offset.saturating_add(len);
+                    byte_range(r, before.map_or(0, next))
                 });
                 media.parts.push(Part {
                     place: Place { url, bytes },
@@ -244,9 +256,16 @@ impl Media {
     /// Move all parts so that they lie where they lie in `known`, another
     /// version or quality of the same list.
     pub fn align(&mut self, known: &Media) {
-        let common = self.parts.iter().find_map(|part| {
-            let same = known.parts.iter().find(|k| k.number == part.number)?;
-            Some(same.at - part.at)
+        // (Numbers go up by one: the first common part begins one of them.)
+        let common = self.parts.first().zip(known.parts.first());
+        let common = common.and_then(|(own, other)| {
+            let own = self
+                .parts
+                .get(other.number.saturating_sub(own.number) as usize)?;
+            let other = known
+                .parts
+                .get(own.number.checked_sub(other.number)? as usize)?;
+            Some(other.at - own.at)
         });
         let start = self.parts.first().map_or(0.0, |p| p.at);
         let shift = common.unwrap_or(known.end() - start);
@@ -342,6 +361,54 @@ mod tests {
             [0.0, 5.49, 5.5, 99.0].map(|t| list.part_at(t)),
             [0, 0, 1, 3]
         );
+    }
+
+    #[test]
+    fn numbers_at_the_end_of_their_range_are_numbers() {
+        let most = u64::MAX;
+        let list = media(&format!(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{most}\n#EXT-X-DISCONTINUITY-SEQUENCE:{most}\n\
+             #EXT-X-BYTERANGE:{most}@{most}\n#EXTINF:1,\na\n#EXT-X-DISCONTINUITY\n\
+             #EXT-X-BYTERANGE:5\n#EXTINF:1,\na\n"
+        ));
+        assert_eq!(list.parts.len(), 2);
+    }
+
+    /// A short list cannot ask for its one long address thousands of times.
+    #[test]
+    fn long_addresses_are_kept_once() {
+        let long = "k".repeat(100_000);
+        let mut text = format!(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"{long}\"\n#EXT-X-MAP:URI=\"{long}\"\n"
+        );
+        text += &"#EXTINF:1,\na\n".repeat(1000);
+        let list = media(&text);
+        let [first, .., last] = &list.parts[..] else {
+            panic!("no parts");
+        };
+        let address = |part: &Part| {
+            let (key, header) = (part.key.as_ref().unwrap(), part.header.as_ref().unwrap());
+            (key.url.as_str().as_ptr(), header.url.as_str().as_ptr())
+        };
+        assert_eq!(address(first), address(last));
+
+        // Nor does each part bring the address of the list along.
+        let base = Url::parse(&format!("https://a.test/{long}/x.m3u8")).unwrap();
+        let text = format!("#EXTM3U\n{}", "#EXTINF:1,\na\n".repeat(3000));
+        assert!(parse(&text, &base).is_err());
+    }
+
+    #[test]
+    fn long_lists_are_aligned_at_once() {
+        let list = |first: u32| {
+            let parts = "#EXTINF:2,\na\n".repeat(50_000);
+            media(&format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{first}\n{parts}"))
+        };
+        let (old, mut new) = (list(1), list(1_000_000));
+        let began = std::time::Instant::now();
+        new.align(&old);
+        assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
+        assert_eq!(new.parts[0].at, 100_000.0);
     }
 
     #[test]

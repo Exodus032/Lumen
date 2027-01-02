@@ -10,7 +10,7 @@ use std::time::Duration;
 use lumen_common::media::AudioBufferData;
 
 use super::com::{ComGuard, mf_startup};
-use crate::webaudio::decode::resample;
+use crate::webaudio::decode::{MAX_SAMPLES, resample};
 
 /// A decoder silent for this long never returns (seen with the FLAC one).
 const STALLED: Duration = Duration::from_secs(20);
@@ -130,7 +130,8 @@ fn read_file(
     });
 
     let mut interleaved: Vec<f32> = Vec::new();
-    let max_samples = (out_rate as usize * out_channels as usize) * 60 * 30; // 30 min cap
+    // 30 minutes, if that is not too much.
+    let max_samples = (out_rate as usize * out_channels as usize * 60 * 30).min(MAX_SAMPLES);
     let mut guard = 0usize;
     loop {
         progress();

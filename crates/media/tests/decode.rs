@@ -60,6 +60,51 @@ fn decode_first_video_frame(name: &str) -> (mp4::Movie, Vec<u8>, lumen_media::co
     (movie, data, frame)
 }
 
+/// A frame without a byte (or without a unit in it) is passed over.
+#[test]
+fn empty_frames_are_no_input() {
+    use lumen_media::decode::VideoDecoder;
+    use lumen_media::mp4::Colour;
+    let data = fixture_bytes("tiny.mp4");
+    let movie = mp4::Movie::parse(&data).expect("demuxes");
+    let avc = movie.video_track().and_then(|track| track.codec.clone());
+    let vp9 = Codec::Vp9 {
+        width: 64,
+        height: 64,
+        colour: Colour::default(),
+    };
+    for codec in [avc.expect("avcC"), vp9] {
+        let mut decoder = VideoDecoder::new(&codec).expect("a decoder");
+        for _ in 0..3 {
+            decoder.push(&[], 0.0, 0.04, false).expect("push");
+        }
+        assert!(decoder.pull().expect("pull").is_none());
+    }
+    let mut aac = AacDecoder::new(&[0x12, 0x10], 44_100, 2).expect("a decoder");
+    aac.push(&[], 0.0).expect("push");
+    assert!(aac.pull().expect("pull").is_none());
+}
+
+/// What a file states about its sound is no number to calculate with.
+#[test]
+fn impossible_sound_formats_are_refused() {
+    use lumen_media::audio::wav::PcmFormat;
+    use lumen_media::decode::AudioDecoder;
+    let pcm = |rate, channels| Codec::Pcm {
+        format: PcmFormat::new(1, 16).expect("a format"),
+        rate,
+        channels,
+    };
+    assert!(AudioDecoder::new(&pcm(768_000, 32)).is_ok());
+    assert!(AudioDecoder::new(&pcm(48_000, 33)).is_err());
+    let aac = Codec::Aac {
+        asc: vec![0x12, 0x10],
+        rate: u32::MAX,
+        channels: u16::MAX,
+    };
+    assert!(AudioDecoder::new(&aac).is_err());
+}
+
 #[test]
 fn color_64_first_frame_matches_the_encoded_colour() {
     let (movie, _, frame) = decode_first_video_frame("color-64.mp4");

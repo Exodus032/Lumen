@@ -70,8 +70,10 @@ const VIDEO_FETCH_AHEAD: (usize, f64) = (3 << 20, 4.0);
 const VIDEO_FETCH_UNTOUCHED: (usize, f64) = (1 << 20, 0.5);
 const VIDEO_FETCH_MOST: usize = 12 << 20;
 const AUDIO_FETCH_AHEAD: usize = 1 << 20;
-/// The same in seconds, for audio files above 1.6 Mbit/s (WAV, FLAC).
+/// The same in seconds, for audio files above 1.6 Mbit/s (WAV, FLAC), and the
+/// most that may be.
 const AUDIO_SECONDS_AHEAD: f64 = 5.0;
+const AUDIO_FETCH_MOST: usize = 12 << 20;
 /// Buffered seconds that count as `HAVE_ENOUGH_DATA`, as does a buffer that
 /// is full with less.
 const ENOUGH_SECONDS: f64 = 10.0;
@@ -2631,6 +2633,8 @@ struct PcmQueue {
     fresh: bool,
     /// Decoded samples that lie in front of it ([`Self::extend`]).
     early: usize,
+    /// Samples of silence that come behind `samples`, before anything else.
+    silence: usize,
 }
 
 impl PcmQueue {
@@ -2641,6 +2645,14 @@ impl PcmQueue {
         self.end = Some(time);
         self.fresh = true;
         self.early = 0;
+        self.silence = 0;
+    }
+
+    /// Lay up silence that is due, until there are `most` samples.
+    fn hush(&mut self, most: usize) {
+        let now = self.silence.min(most.saturating_sub(self.samples.len()));
+        self.silence -= now;
+        self.samples.extend(std::iter::repeat_n(0.0, now));
     }
 
     /// Queue what follows without a place of its own.
@@ -2660,7 +2672,7 @@ impl PcmQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+        self.samples.is_empty() && self.silence == 0
     }
 
     /// Queue PCM belonging at `time`: what lies in front of the queue's end
@@ -2920,11 +2932,13 @@ fn run_audio(
                         // Appended sound that starts a little later, or a
                         // packet that began before.
                         let frames = (first - audio_base) * f64::from(pcm.rate);
-                        let samples = frames.abs() as usize * usize::from(pcm.channels);
+                        let samples =
+                            (frames.abs() as usize).saturating_mul(usize::from(pcm.channels));
                         if frames < 0.0 {
                             pcm.early = samples;
                         } else {
-                            pcm.samples.extend(std::iter::repeat_n(0.0, samples));
+                            // (It may be far away: that much never waits.)
+                            pcm.silence = samples;
                         }
                     }
                 }
@@ -2951,8 +2965,10 @@ fn run_audio(
             let max_samples = (pcm.rate as f64 * PCM_AHEAD) as usize * pcm.channels as usize;
             let mut pushed = 0;
             let keys = shared.keys();
+            pcm.hush(max_samples);
             while let Some(dec) = decoder.as_mut()
                 && !draining
+                && pcm.silence == 0
                 && pcm.samples.len() < max_samples
                 && pushed < 64
             {
@@ -4393,7 +4409,9 @@ fn fetch_audio(
             slots.first_mut().is_some_and(|slot| {
                 let buffer = slot.buffer.file();
                 let end = buffer.samples.back().map_or(0.0, |s| s.pts + s.dur);
-                buffer.bytes >= AUDIO_FETCH_AHEAD && end - shared.clock() >= AUDIO_SECONDS_AHEAD
+                buffer.bytes >= AUDIO_FETCH_MOST
+                    || (buffer.bytes >= AUDIO_FETCH_AHEAD
+                        && end - shared.clock() >= AUDIO_SECONDS_AHEAD)
             })
         };
         if full {
@@ -4502,5 +4520,74 @@ fn find_moov(loader: &mut RangeLoader) -> lumen_common::Result<(u64, u64)> {
                 "media file has no moov box".to_owned(),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/fetcher.rs"]
+mod one_file;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::webm::{ID_CLUSTER, ID_CLUSTER_TIMECODE, ID_SEGMENT, ID_SIMPLE_BLOCK};
+
+    /// Blocks of five bytes with 256 empty packets each.
+    #[test]
+    fn packets_without_bytes_do_not_fill_the_memory() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tiny-vp9-opus.webm");
+        let mut file = std::fs::read(path).expect("fixture");
+        // (With a stated duration they would replace each other.)
+        while let Some(at) = file.windows(3).position(|w| w == [0x23, 0xE3, 0x83]) {
+            file[at + 2] = 0x84;
+        }
+        let scan = crate::webm::scan(&file).expect("scan");
+        let sound = scan.header.tracks.iter().find(|t| t.kind == Kind::Audio);
+        let number = sound.expect("sound").number as u8;
+        let from = scan.segment_start as usize;
+        let id = file.windows(4).position(|w| w == ID_SEGMENT.to_be_bytes());
+        // A segment without a size.
+        let mut data = file[..id.expect("a segment") + 4].to_vec();
+        data.extend([0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        data.extend_from_slice(&file[from..scan.first_cluster.expect("clusters") as usize]);
+        for time in 1..=150u8 {
+            let mut body = vec![ID_CLUSTER_TIMECODE as u8, 0x81, time];
+            for _ in 0..40 {
+                let block = [ID_SIMPLE_BLOCK as u8, 0x85, 0x80 | number, 0, 0, 0x84, 255];
+                body.extend(block);
+            }
+            data.extend(ID_CLUSTER.to_be_bytes());
+            data.extend((body.len() as u32 | 0x1000_0000).to_be_bytes());
+            data.extend(body);
+        }
+        let fetcher = Arc::new(one_file::FixtureFetcher {
+            data,
+            calls: Mutex::new(0),
+        });
+        let url = lumen_common::Url::parse("http://127.0.0.1/a.webm").expect("url");
+        let request = Request::from_browser(url, lumen_common::net::Destination::Other);
+        let player = Player::open(request, fetcher, true, None);
+        let count = || {
+            let tracks = player.tracks.lock().unwrap();
+            let sound = tracks.iter().find(|slot| slot.kind == Kind::Audio);
+            sound.map_or(0, |slot| match &slot.buffer {
+                Buffer::File(buffer) => buffer.len(),
+                Buffer::Script(_) => 0,
+            })
+        };
+        // Until no more of them come.
+        let (mut before, mut same) = (0, 0);
+        let began = Instant::now();
+        while same < 10 && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = count();
+            same = if now > 0 && now == before {
+                same + 1
+            } else {
+                0
+            };
+            before = now;
+        }
+        assert!((1..200_000).contains(&before), "{before}");
     }
 }

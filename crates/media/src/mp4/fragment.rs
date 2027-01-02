@@ -188,6 +188,7 @@ impl SegmentParser {
     /// each one.
     fn complete_boxes(&mut self, at: &mut usize, out: &mut Append) -> Result<(), String> {
         let mut samples_left = MAX_SAMPLES;
+        let mut uniform_left = moov::MAX_UNIFORM_SAMPLES;
         while self.pending.len() - *at >= 8 {
             let pending = &self.pending[*at..];
             let header = boxes::read_header(pending, 0)
@@ -207,7 +208,7 @@ impl SegmentParser {
             let start_abs = self.stream_pos + *at as u64;
             match &header.kind {
                 b"moov" => {
-                    let movie = moov::parse_moov_payload(&pending[header.header..size])?;
+                    let movie = moov::parse_init(&pending[header.header..size], &mut uniform_left)?;
                     let tracks: Vec<FragTrack> = movie
                         .tracks
                         .iter()

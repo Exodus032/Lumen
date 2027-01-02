@@ -488,6 +488,9 @@ impl VideoDecoder {
     /// Feed one coded picture. `keyframe` is meaningful for H.264
     /// and HEVC (parameter sets); the others are self-describing.
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
         if keyframe {
             let colour = match self.reads {
                 Reads::Nothing => None,
@@ -839,7 +842,9 @@ impl AudioDecoder {
         let decoder = AudioDecoder::of(codec)?;
         // Chrome's limits. (A file that states 1 Hz would play for hours, and
         // grow as much when it is resampled.)
-        if !(3_000..=768_000).contains(&decoder.sample_rate()) || decoder.channels() == 0 {
+        if !(3_000..=768_000).contains(&decoder.sample_rate())
+            || !(1..=32).contains(&decoder.channels())
+        {
             return Err(Error::Decode("unsupported audio format".to_owned()));
         }
         Ok(decoder)

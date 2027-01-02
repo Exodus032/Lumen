@@ -7,7 +7,7 @@ use std::sync::Arc;
 use lumen_common::media::AppendError;
 
 use crate::audio::Span;
-use crate::crypt::Crypt;
+use crate::crypt::{Crypt, Subsample};
 use crate::mp4::{Codec, Kind};
 
 /// Coded-frame quota for a video `SourceBuffer`.
@@ -41,6 +41,16 @@ pub struct Sample {
     pub alpha: Option<Vec<u8>>,
 }
 
+impl Sample {
+    /// What it counts against a quota: its bytes, but never nothing. (Files
+    /// can hold any number of samples without a byte.)
+    pub fn weight(&self) -> usize {
+        let parts = self.crypt.as_ref().map_or(0, |c| c.subsamples.len());
+        let alpha = self.alpha.as_ref().map_or(0, Vec::len);
+        self.data.len().max(64) + alpha + parts * size_of::<Subsample>()
+    }
+}
+
 /// Whether the picture of sample `at` would be neither shown on the way to
 /// `position` nor missed by another one. (Its codec says the latter.)
 pub fn needless(samples: &VecDeque<Sample>, at: usize, position: f64) -> bool {
@@ -66,9 +76,9 @@ pub struct TrackBuffer {
     pub pos: usize,
     /// Last playback position, used for eviction.
     pub playhead: f64,
-    /// Bytes of the samples from `pos` on.
+    /// [Weight](Sample::weight) of the samples from `pos` on.
     pub bytes: usize,
-    /// Bytes of those before: a group of pictures under way.
+    /// That of those before: a group of pictures under way.
     pub played: usize,
     pub quota: usize,
     pub eos: bool,
@@ -112,14 +122,14 @@ impl TrackBuffer {
     /// leaves the buffer unchanged.
     pub fn insert(&mut self, samples: impl IntoIterator<Item = Sample>) -> Result<(), AppendError> {
         let batch: Vec<Sample> = samples.into_iter().collect();
-        let added: usize = batch.iter().map(|s| s.data.len()).sum();
+        let added: usize = batch.iter().map(Sample::weight).sum();
         self.evict_older();
         if self.bytes + self.played + added > self.quota {
             return Err(AppendError::QuotaExceeded);
         }
         self.replace_overlapped(&batch);
         for sample in batch {
-            self.bytes += sample.data.len();
+            self.bytes += sample.weight();
             let idx = self.insertion_index(sample.dts);
             self.samples.insert(idx, sample);
         }
@@ -130,7 +140,7 @@ impl TrackBuffer {
     /// far it runs ahead, so there is no quota.
     pub fn push(&mut self, samples: Vec<Sample>) {
         self.evict_older();
-        self.bytes += samples.iter().map(|s| s.data.len()).sum::<usize>();
+        self.bytes += samples.iter().map(Sample::weight).sum::<usize>();
         self.samples.extend(samples);
     }
 
@@ -160,7 +170,7 @@ impl TrackBuffer {
             let after = s.dts + slack >= end;
             if inside || (after && removed_any && !s.keyframe) {
                 let s = self.samples.remove(i).expect("index in range");
-                self.bytes = self.bytes.saturating_sub(s.data.len());
+                self.bytes -= s.weight();
                 removed_any = true;
                 continue;
             }
@@ -194,15 +204,15 @@ impl TrackBuffer {
         };
         if self.pos > 0 {
             self.pos -= 1;
-            self.played -= front.data.len();
+            self.played -= front.weight();
         } else {
-            self.bytes -= front.data.len();
+            self.bytes -= front.weight();
         }
     }
 
     /// `pos` moved or samples went: count again.
     fn recount(&mut self) {
-        let size = |samples: &mut dyn Iterator<Item = &Sample>| samples.map(|s| s.data.len()).sum();
+        let size = |samples: &mut dyn Iterator<Item = &Sample>| samples.map(Sample::weight).sum();
         self.played = size(&mut self.samples.iter().take(self.pos));
         self.bytes = size(&mut self.samples.iter().skip(self.pos));
     }
@@ -268,8 +278,8 @@ impl TrackBuffer {
             return;
         };
         self.pos += 1;
-        self.bytes -= sample.data.len();
-        self.played += sample.data.len();
+        self.bytes -= sample.weight();
+        self.played += sample.weight();
         self.playhead = self.playhead.max(sample.pts + sample.dur);
         let next = |samples: &VecDeque<Sample>, pos: usize| {
             samples
@@ -378,7 +388,7 @@ impl TrackBuffer {
         } else {
             self.samples.remove(self.pos)?
         };
-        self.bytes = self.bytes.saturating_sub(sample.data.len());
+        self.bytes -= sample.weight();
         self.playhead = self.playhead.max(sample.pts + sample.dur);
         Some(sample)
     }
@@ -471,10 +481,10 @@ mod tests {
     #[test]
     fn inserts_in_decode_order_and_merges_ranges() {
         let mut buffer = TrackBuffer::new(Kind::Video, VIDEO_QUOTA);
-        let samples = (0..30).map(|i| sample(i, 30.0, 10, i % 10 == 0));
+        let samples = (0..30).map(|i| sample(i, 30.0, 100, i % 10 == 0));
         buffer.insert(samples).expect("fits");
         assert_eq!(buffer.len(), 30);
-        assert_eq!(buffer.bytes, 300);
+        assert_eq!(buffer.bytes, 3000);
         let ranges = buffer.buffered();
         assert_eq!(ranges.len(), 1);
         assert!((ranges[0].0 - 0.0).abs() < 1e-9);
@@ -552,9 +562,9 @@ mod tests {
 
     #[test]
     fn eviction_never_removes_fresh_samples() {
-        let mut buffer = TrackBuffer::new(Kind::Video, 10_000);
+        let mut buffer = TrackBuffer::new(Kind::Video, 100_000);
         buffer
-            .insert((0..300).map(|i| sample(i, 30.0, 10, i % 30 == 0)))
+            .insert((0..300).map(|i| sample(i, 30.0, 100, i % 30 == 0)))
             .unwrap();
         buffer.playhead = 2.0;
         let removed = buffer.evict_older();
@@ -563,7 +573,7 @@ mod tests {
         buffer.playhead = 11.0;
         let removed = buffer.evict_older();
         assert!(removed > 0);
-        assert!(buffer.bytes < 300 * 10);
+        assert!(buffer.bytes < 300 * 100);
     }
 
     /// On the way to a position twelve seconds behind its keyframe.
@@ -604,28 +614,28 @@ mod tests {
     fn played_video_can_be_decoded_again_from_its_keyframe() {
         let mut buffer = TrackBuffer::new(Kind::Video, VIDEO_QUOTA);
         buffer
-            .insert((0..90).map(|i| sample(i, 30.0, 10, i % 30 == 0)))
+            .insert((0..90).map(|i| sample(i, 30.0, 100, i % 30 == 0)))
             .unwrap();
         // The decoder runs ahead of the clock, into the second group.
         for _ in 0..35 {
             buffer.take_video(0.9).expect("sample");
         }
-        assert_eq!((buffer.bytes, buffer.played), (550, 350));
+        assert_eq!((buffer.bytes, buffer.played), (5500, 3500));
         assert!(buffer.can_replay(0.9));
         buffer.take_video(1.0).expect("sample");
         assert_eq!(
             (buffer.bytes, buffer.played),
-            (540, 60),
+            (5400, 600),
             "the first is over"
         );
         assert!(!buffer.can_replay(0.9));
         assert!(buffer.replay(1.1));
         let next = buffer.peek().expect("sample");
         assert!(next.keyframe && (next.pts - 1.0).abs() < 1e-9);
-        assert_eq!((buffer.bytes, buffer.played), (600, 0));
+        assert_eq!((buffer.bytes, buffer.played), (6000, 0));
         // Without a decoder the clock runs on: what is over goes.
         assert!(buffer.replay(2.5));
-        assert_eq!(buffer.bytes, 300);
+        assert_eq!(buffer.bytes, 3000);
     }
 
     #[test]

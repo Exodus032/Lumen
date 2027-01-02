@@ -72,7 +72,10 @@ impl AacDecoder {
                 .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)
                 .map_err(|e| Error::Decode(format!("AAC block align: {e}")))?;
             input
-                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels * 2)
+                .SetUINT32(
+                    &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                    rate.saturating_mul(channels * 2),
+                )
                 .map_err(|e| Error::Decode(format!("AAC byte rate: {e}")))?;
             input
                 .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
@@ -124,6 +127,9 @@ impl AacDecoder {
 
     /// Feed one raw AAC frame (no ADTS header).
     pub fn push(&mut self, data: &[u8], pts: f64) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.begin_streaming()?;
         self.drained = false;
         let sample = make_sample(data, (pts.max(0.0) * 10_000_000.0) as i64)?;
