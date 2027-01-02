@@ -19,6 +19,9 @@ const MAX_PIXELS: u32 = 4096 * 2304;
 /// Samples on their way through the thread, each with one decoded frame. They
 /// bridge the long ones.
 const AHEAD: usize = 4;
+/// Pictures taken from one sample at most. It has one, unless it was put
+/// together wrongly; showing an earlier one again costs three bytes.
+const MOST_SHOWN: usize = 8;
 
 enum Job {
     Sample {
@@ -234,7 +237,12 @@ fn decode(
     out: &mut Out,
 ) -> Result<(), Error> {
     decoder.push(data, micros(pts), micros(dur))?;
+    let mut shown = 0;
     while let Some(picture) = decoder.pull()? {
+        shown += 1;
+        if shown > MOST_SHOWN {
+            return Err(Error::Decode("too many pictures in one sample".to_owned()));
+        }
         let time = picture.time as f64 / 1e6;
         if time + SAME < from {
             out.before = Some(picture);
@@ -360,5 +368,30 @@ fn to_nv12(picture: &Picture, out: &mut Vec<u8>) {
             let samples = blue.iter().zip(red).step_by(across);
             to.zip(samples).for_each(|(to, (u, v))| *to = [*u, *v]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Behind a picture, three bytes each: show it again.
+    #[test]
+    fn one_sample_is_a_few_pictures_at_most() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/av1-8.mp4");
+        let file = std::fs::read(path).expect("fixture");
+        let movie = crate::mp4::Movie::parse(&file).expect("demuxes");
+        let first = movie.video_track().expect("pictures").samples[0];
+        let from = first.offset as usize;
+        let mut data = file[from..from + first.size as usize].to_vec();
+        data.extend([0x1A, 1, 0x88].repeat(1000));
+        let mut decoder = Av1Decoder::new().expect("a decoder");
+        decoder.push(&data, 0.0, 0.04).expect("push");
+        decoder.signal_eos();
+        let mut pictures = 0;
+        while let Ok(Some(_)) = decoder.pull() {
+            pictures += 1;
+        }
+        assert!((1..=MOST_SHOWN).contains(&pictures), "{pictures}");
     }
 }

@@ -13,7 +13,7 @@ use crate::mp4::{self, Codec};
 
 /// Samples of a file, all channels together: 2 GiB. A few bytes of FLAC can
 /// stand for 65,536 frames.
-const MAX_SAMPLES: usize = 1 << 29;
+pub const MAX_SAMPLES: usize = 1 << 29;
 
 /// Linear resampling (the same quality a realtime context uses for a
 /// mismatched device rate).
@@ -68,14 +68,17 @@ impl Pcm {
         Ok(())
     }
 
-    fn at_rate(self, rate: f64) -> Vec<Vec<f32>> {
+    fn at_rate(self, rate: f64) -> Result<Vec<Vec<f32>>, String> {
         if (rate - self.rate).abs() <= 0.5 {
-            return self.channels;
+            return Ok(self.channels);
         }
-        self.channels
-            .iter()
-            .map(|channel| resample(channel, self.rate, rate))
-            .collect()
+        // (A low rate grows up to 256 times.)
+        let held = self.channels.iter().map(Vec::len).sum::<usize>();
+        if held as f64 / self.rate * rate > MAX_SAMPLES as f64 {
+            return Err("the file has too much audio".to_owned());
+        }
+        let resampled = |channel: &Vec<f32>| resample(channel, self.rate, rate);
+        Ok(self.channels.iter().map(resampled).collect())
     }
 }
 
@@ -107,14 +110,19 @@ fn decode_file(
 ) -> Result<Vec<Vec<f32>>, String> {
     let mut out: Vec<Vec<f32>> = Vec::new();
     let mut append = |pcm: Pcm| {
-        let part = pcm.at_rate(target_rate);
+        let part = pcm.at_rate(target_rate)?;
         if out.is_empty() {
             out = part;
-            return;
+            return Ok(());
+        }
+        let held = out.iter().chain(&part).map(Vec::len).sum::<usize>();
+        if held > MAX_SAMPLES {
+            return Err("the file has too much audio".to_owned());
         }
         for (index, channel) in out.iter_mut().enumerate() {
             channel.extend_from_slice(&part[index.min(part.len() - 1)]);
         }
+        Ok(())
     };
     let mut current: Option<(Arc<Codec>, AudioDecoder, Pcm)> = None;
     let mut left = MAX_SAMPLES;
@@ -128,7 +136,7 @@ fn decode_file(
                 let decoder = AudioDecoder::new(&codec).map_err(|e| e.to_string())?;
                 let pcm = Pcm::new(decoder.sample_rate(), decoder.channels());
                 if let Some((.., finished)) = current.replace((codec, decoder, pcm)) {
-                    append(finished);
+                    append(finished)?;
                 }
             }
             let Some((_, decoder, pcm)) = &mut current else {
@@ -146,7 +154,7 @@ fn decode_file(
     }
     if let Some((_, mut decoder, mut pcm)) = current {
         flush(&mut decoder, &mut pcm)?;
-        append(pcm);
+        append(pcm)?;
     }
     Ok(out)
 }
@@ -207,7 +215,7 @@ fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, S
                 channel.drain(..skip.min(channel.len()));
             }
         }
-        Ok(pcm.at_rate(target_rate))
+        pcm.at_rate(target_rate)
     };
     Some(decode())
 }
@@ -252,7 +260,7 @@ fn decode_mp4(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, St
             channel.truncate(end);
             channel.drain(..start.min(channel.len()));
         }
-        Ok(pcm.at_rate(target_rate))
+        pcm.at_rate(target_rate)
     };
     Some(finish())
 }
@@ -345,6 +353,17 @@ mod tests {
         assert_eq!(out.channels[0].len(), out.channels[1].len());
         // Resampled to the requested rate.
         assert!((out.sample_rate - 48_000.0).abs() < 1e-9);
+    }
+
+    /// Eight megabytes at 3 kHz are two gigabytes at 768 kHz.
+    #[test]
+    fn sound_does_not_grow_without_a_limit() {
+        let pcm = || Pcm {
+            rate: 3_000.0,
+            channels: vec![vec![0.0; MAX_SAMPLES / 256 + 1]],
+        };
+        assert!(pcm().at_rate(768_000.0).is_err());
+        assert!(pcm().at_rate(6_000.0).is_ok());
     }
 
     #[test]

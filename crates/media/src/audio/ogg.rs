@@ -24,6 +24,11 @@ const MAX_TAIL: u64 = 4 << 20;
 const MAX_PACKET: usize = 16 << 20;
 /// Chained streams listed when opening; later ones are found on the way.
 const MAX_LINKS: usize = 256;
+/// Header packets of a stream and their bytes (FLAC has pictures in them).
+const MAX_HEADERS: usize = 1024;
+const MAX_HEADER_BYTES: usize = 2 * MAX_PACKET;
+/// Streams in a row that are entered at most.
+const MAX_CHAIN: usize = 1 << 14;
 
 const CONTINUED: u8 = 1;
 const FIRST: u8 = 2;
@@ -68,9 +73,9 @@ pub struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    /// The page at the start of `data`, read at `offset`. `None`: no page,
-    /// a damaged one or an incomplete one.
-    pub fn parse(data: &'a [u8], offset: u64) -> Option<Page<'a>> {
+    /// The lacing table and the body of the page that seems to be at the
+    /// start of `data`, if they are there.
+    fn parts(data: &[u8]) -> Option<(&[u8], &[u8])> {
         if !data.starts_with(b"OggS\0") {
             return None;
         }
@@ -78,6 +83,14 @@ impl<'a> Page<'a> {
         let lacing = data.get(27..27 + segments)?;
         let body_len = lacing.iter().map(|&l| l as usize).sum::<usize>();
         let body = data.get(27 + segments..27 + segments + body_len)?;
+        Some((lacing, body))
+    }
+
+    /// The page at the start of `data`, read at `offset`. `None`: no page,
+    /// a damaged one or an incomplete one.
+    pub fn parse(data: &'a [u8], offset: u64) -> Option<Page<'a>> {
+        let (lacing, body) = Page::parts(data)?;
+        let (segments, body_len) = (lacing.len(), body.len());
         let u32_at =
             |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
         let sum = crc(
@@ -107,9 +120,12 @@ impl<'a> Page<'a> {
     }
 }
 
-/// The intact pages in `data`, read at `offset`.
+/// The intact pages in `data`, read at `offset`. It ends early when page after
+/// page is none: each has to be looked at as a whole, and a large one can
+/// begin every 27 bytes.
 fn pages_in(data: &[u8], offset: u64) -> impl Iterator<Item = Page<'_>> {
     let mut at = 0usize;
+    let mut left = 8 * data.len();
     std::iter::from_fn(move || {
         loop {
             at += data.get(at..)?.windows(4).position(|w| w == b"OggS")?;
@@ -117,6 +133,8 @@ fn pages_in(data: &[u8], offset: u64) -> impl Iterator<Item = Page<'_>> {
                 at = (page.end() - offset) as usize;
                 return Some(page);
             }
+            let wasted = Page::parts(&data[at..]).map_or(0, |(_, body)| body.len());
+            left = left.checked_sub(wasted)?;
             at += 1;
         }
     })
@@ -337,6 +355,10 @@ impl Link {
                 continue;
             }
             headers.packets.extend(packets.feed(&page).0);
+            let bytes = headers.packets.iter().map(Vec::len).sum::<usize>();
+            if headers.packets.len() > MAX_HEADERS || bytes > MAX_HEADER_BYTES {
+                return Err(Error::Decode("too many headers in the Ogg file".to_owned()));
+            }
             if headers.complete() {
                 break headers.link(offset, page.end(), serials)?;
             }
@@ -595,6 +617,7 @@ impl OggDemuxer {
     fn enter(&mut self, source: &mut dyn ByteSource, offset: u64) -> Result<bool> {
         match self.links.iter().position(|link| link.offset == offset) {
             Some(index) => self.current = index,
+            None if self.links.len() == MAX_CHAIN => return Ok(false),
             None => {
                 let link = &mut self.links[self.current];
                 link.last = self.position.or(link.last);
@@ -1095,6 +1118,56 @@ mod tests {
         ] {
             assert!(OggDemuxer::open(&mut &file[..]).is_err());
         }
+    }
+
+    fn opus_head() -> Vec<u8> {
+        let mut head = b"OpusHead\x01\x01\0\0\x80\xBB\0\0\0\0\0".to_vec();
+        head.resize(19, 0);
+        head
+    }
+
+    /// Two bytes of the file make one, none of them the last.
+    #[test]
+    fn headers_without_an_end_are_refused() {
+        let flac = fixture("stereo-16000.oga");
+        let first = pages_in(&flac, 0).next().expect("a page");
+        let mut head = first.body.to_vec();
+        // The number of headers is not known, and this is not the last one.
+        head[7..9].fill(0);
+        head[13] &= 0x7F;
+        let mut file = page(FIRST, 0, 1, 0, &[(&head, true)]);
+        for i in 0..400 {
+            file.extend(page(0, 0, 1, i + 1, &[(&b"\x01"[..], true); 255]));
+        }
+        let error = OggDemuxer::open(&mut &file[..]).err().expect("an error");
+        assert!(error.to_string().contains("too many headers"), "{error}");
+    }
+
+    #[test]
+    fn a_chain_of_empty_streams_has_an_end() {
+        let one = [
+            page(FIRST, 0, 1, 0, &[(&opus_head(), true)]),
+            page(0, 0, 1, 1, &[(b"OpusTags", true)]),
+        ];
+        let file = one.concat().repeat(MAX_CHAIN + 1000);
+        let mut demuxer = open(&file);
+        assert!(samples(&mut demuxer, &file).is_empty());
+        assert!(demuxer.links.len() <= MAX_CHAIN, "{}", demuxer.links.len());
+    }
+
+    /// Every 27 bytes begin a page of 56 KB with a wrong checksum.
+    #[test]
+    fn pages_that_are_none_end_soon() {
+        let mut unit = b"OggS\0".to_vec();
+        unit.resize(27, 0xFF);
+        let file = [
+            page(FIRST, 0, 1, 0, &[(&opus_head(), true)]),
+            unit.repeat((1 << 20) / 27),
+        ]
+        .concat();
+        let began = std::time::Instant::now();
+        assert!(OggDemuxer::open(&mut &file[..]).is_err());
+        assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
     }
 
     /// Video streams in the file are passed over.
