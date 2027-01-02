@@ -363,7 +363,7 @@ class ServiceWorkerRegistration extends EventTarget {
   get installing() { return state === 'installing' ? serviceWorker : null; }
   get waiting() { return state === 'installed' ? serviceWorker : null; }
   get active() { return state === 'activating' || state === 'activated' ? serviceWorker : null; }
-  get navigationPreload() { I.loadChunk('swmore'); return preload ||= I.preloadOf(info[4]); }
+  get navigationPreload() { I.loadChunk('swmore'); return preload ||= I.preloadOf(info[4], () => state === 'activating' || state === 'activated'); }
   update() { N.swUpdate(); return Promise.resolve(this); }
   unregister() { return Promise.resolve(N.swUnregister()); }
   getNotifications(filter = undefined) { return I.listNotes(notification(), info[4], filter); }
@@ -505,9 +505,10 @@ class NavigationPreloadManager {
 }
 Object.defineProperty(NavigationPreloadManager.prototype, Symbol.toStringTag, { value: 'NavigationPreloadManager', configurable: true });
 I.NavigationPreloadManager = NavigationPreloadManager;
-I.preloadOf = reg => {
+// (A worker knows that it is active before the browser does: `active`.)
+I.preloadOf = (reg, active = () => false) => {
   const m = Object.create(NavigationPreloadManager.prototype);
-  m[KEY] = { reg, set(on) { if (!O.setPreload(reg, on)) throw domErr('InvalidStateError', 'Failed to enable or disable navigation preload: The registration does not have an active worker.'); } };
+  m[KEY] = { reg, set(on) { if (!O.setPreload(reg, on, active())) throw domErr('InvalidStateError', 'Failed to enable or disable navigation preload: The registration does not have an active worker.'); } };
   return m;
 };
 

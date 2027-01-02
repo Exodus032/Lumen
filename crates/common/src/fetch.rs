@@ -111,10 +111,12 @@ fn secure_page<'a>(
             return Some(page.as_str().into());
         }
     }
+    // (One that came so, in a page that did not.)
     match initiator {
-        Initiator::Origin(source) if matches!(&source.origin, url::Origin::Tuple(s, ..) if s == "https") => {
+        Initiator::Origin(source) if source.is_tuple() && initiator.is_secure() => {
             Some(source.ascii_serialization().into())
         }
+        _ if initiator.is_secure() => Some(own.map_or("about:srcdoc", Url::as_str).into()),
         _ => None,
     }
 }
@@ -167,7 +169,7 @@ fn is_shown(request: &Request) -> bool {
 /// an `https` page over `https`. If that fails, it is missing: there is no
 /// second try without. Servers without a name have no certificate; theirs
 /// come as they are, and the address bar says so ([`is_mixed`]).
-fn secured(request: &Request, url: &Url) -> Option<Url> {
+pub fn secured(request: &Request, url: &Url) -> Option<Url> {
     if !is_shown(request) || !matches!(url.host(), Some(Host::Domain(_))) {
         return None;
     }
@@ -756,7 +758,7 @@ pub fn visible_headers(
 mod tests {
     use super::*;
     use crate::Origin;
-    use crate::net::Client;
+    use crate::net::{Client, Source};
 
     const A: &str = "https://a.test/page";
 
@@ -886,9 +888,9 @@ mod tests {
 
     #[test]
     fn documents_in_secure_pages_are_as_strict() {
-        let script = |initiator: Origin, own: &str, top: &str| {
+        let script = |initiator: Source, own: &str, top: &str| {
             let mut client = Client::top(url(own));
-            client.initiator = Initiator::Origin(initiator.into());
+            client.initiator = Initiator::Origin(initiator);
             client.top_level = url(top);
             let request =
                 Request::from_client(url("http://b.test/x"), Destination::Script, &client);
@@ -898,13 +900,23 @@ mod tests {
             socket
         };
         let (https, http) = ("https://a.test/", "http://a.test/");
-        let of = |page: &str| url(page).origin();
+        let of = |page: &str| Source::from(url(page).origin());
+        let none = || Source::from(Origin::new_opaque());
         // Without an origin (sandboxed, `data:`), in a page over `https` or
         // from an address over it.
-        assert!(!script(Origin::new_opaque(), https, https));
-        assert!(!script(Origin::new_opaque(), "data:text/html,x", https));
-        assert!(!script(Origin::new_opaque(), https, http));
-        assert!(script(Origin::new_opaque(), http, http));
+        assert!(!script(none(), https, https));
+        assert!(!script(none(), "data:text/html,x", https));
+        assert!(!script(none(), https, http));
+        assert!(script(none(), http, http));
+        // … or from a document over it, whatever its address.
+        let inner = |secure| {
+            let source = Source {
+                secure,
+                ..Origin::new_opaque().into()
+            };
+            script(source, "about:srcdoc", http)
+        };
+        assert!(!inner(true) && inner(false));
         // `about:blank`, `blob:` workers: by their origin.
         assert!(!script(of(https), "about:blank", http));
         assert!(!script(of(https), "blob:https://a.test/1", http));

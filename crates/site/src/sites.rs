@@ -559,6 +559,7 @@ struct State {
     /// It has shown more than the empty document it opened with.
     used: bool,
     view: Option<Arc<View>>,
+    numbers: Numbers,
     /// The frame of another process that has the keyboard.
     focus: Option<u32>,
     /// So often may the page pass the last thing the pointer did on to such
@@ -599,6 +600,28 @@ struct State {
     /// Its picture is still on the screen.
     before: Option<(Arc<Process>, u64)>,
     over: bool,
+}
+
+/// The numbers of the tab's frames go up ([`Frame::generation`]), whichever
+/// engine they are of: each of those counts from the beginning.
+#[derive(Default)]
+struct Numbers {
+    /// [`State::turn`] and the page of the last one.
+    of: (u64, Option<u64>),
+    /// What was there before its engine.
+    base: u64,
+    last: u64,
+}
+
+impl Numbers {
+    fn number(&mut self, turn: u64, frame: &mut Frame) {
+        let page = frame.display_list.remote.as_ref().map(|page| page.page());
+        if self.of != (turn, page) {
+            (self.of, self.base) = ((turn, page), self.last);
+        }
+        frame.generation += self.base;
+        self.last = self.last.max(frame.generation);
+    }
 }
 
 pub struct Route {
@@ -751,7 +774,11 @@ impl Route {
         lock(&self.state).asks.pop_front();
     }
 
-    pub(crate) fn emit(&self, event: EngineEvent) {
+    pub(crate) fn emit(&self, mut event: EngineEvent) {
+        if let EngineEvent::FrameReady(frame) = &mut event {
+            let state = &mut *lock(&self.state);
+            state.numbers.number(state.turn, frame);
+        }
         self.sink.send(self.tab, event);
     }
 

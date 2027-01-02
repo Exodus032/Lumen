@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,51 @@ fn pages_talk_to_each_other_over_the_browsers_network() {
     page.eval("a.close(); b.close(); 0");
     used(false);
     page.close();
+}
+
+/// The window takes no frame for a newer one that has a lower number: a page
+/// did not show until it had changed as often as the one before it. (And from
+/// a site to a page of the browser's own the site's process was ended.)
+#[test]
+fn frames_count_on_from_page_to_page() {
+    let mut web = MapFetcher::new();
+    let pages = [
+        "about:newtab",
+        "https://a.test/",
+        "https://b.test/",
+        "about:newtab",
+    ];
+    for url in pages {
+        web = web.with(url, "text/html", "<!doctype html><p id=p>0");
+    }
+    let page = Page::visit_apart(Arc::new(web), pages[0]);
+    let last = Cell::new(0);
+    let is_frame = |e: &EngineEvent| {
+        let EngineEvent::FrameReady(frame) = e else {
+            return false;
+        };
+        assert!(frame.generation > last.replace(frame.generation));
+        true
+    };
+    for url in pages {
+        page.send(EngineCommand::Navigate {
+            url: Url::parse(url).unwrap(),
+            kind: LoadKind::Normal,
+            post: None,
+            initiator: Initiator::Browser,
+        });
+        let before = last.get();
+        page.until(|e| !is_frame(e) && matches!(e, EngineEvent::LoadFinished));
+        for change in 0..5 {
+            page.send(EngineCommand::Eval {
+                source: format!("p.textContent = 'change {change}'"),
+            });
+            page.until(|e| !is_frame(e) && matches!(e, EngineEvent::EvalResult(_)));
+        }
+        if last.get() == before {
+            page.until(is_frame);
+        }
+    }
 }
 
 /// reCAPTCHA, payment forms and players talk to their frames over a port.
