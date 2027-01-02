@@ -288,9 +288,10 @@ fn a_webm_file_plays_with_its_key() {
     plays_with_its_key(open(encrypt::webm(&clear, true)));
 }
 
-fn source(video: &[u8], audio: &[u8]) -> Player {
+fn source(video: &[u8], audio: &[u8], keys: Option<Arc<ContentKeys>>) -> Player {
     let _ = lumen_media::MediaEngine::new().media_foundation_available();
     let mut player = Player::open_media_source(true, None);
+    player.set_keys(keys);
     let films = [
         ("video/mp4; codecs=\"avc1.42E01E\"", video),
         ("audio/mp4; codecs=\"mp4a.40.2\"", audio),
@@ -308,7 +309,7 @@ fn source(video: &[u8], audio: &[u8]) -> Player {
 fn appended_media_plays_with_its_key() {
     let video = encrypt::mp4(&fixture("tiny-frag-v.mp4"), &CBCS);
     let audio = encrypt::mp4(&fixture("tiny-frag-a.mp4"), &CENC);
-    plays_with_its_key(source(&video, &audio));
+    plays_with_its_key(source(&video, &audio, None));
 }
 
 /// The clear beginning plays; the clock stops where the key is missing and
@@ -320,9 +321,9 @@ fn playback_stops_where_the_key_changes() {
         ..CENC
     };
     let video = encrypt::mp4(&fixture("tiny-frag-v.mp4"), &how);
-    let mut player = source(&video, &fixture("tiny-frag-a.mp4"));
+    // (Without any keys it may already wait for one before it begins.)
     let known = Arc::new(ContentKeys::default());
-    player.set_keys(Some(known.clone()));
+    let mut player = source(&video, &fixture("tiny-frag-a.mp4"), Some(known.clone()));
     player.set_volume(0.0, true);
     player.play();
     let mut events = Vec::new();
