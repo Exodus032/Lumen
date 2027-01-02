@@ -685,7 +685,10 @@ fn callbacks_get_no_hidden_symbols() {
     for _ in 0..5 {
         f.ctx.run_pending(std::time::Instant::now());
     }
-    assert_eq!(f.eval("seen.sort().join()"), "0,0,0,undefined,undefined,undefined");
+    assert_eq!(
+        f.eval("seen.sort().join()"),
+        "0,0,0,undefined,undefined,undefined"
+    );
     assert_eq!(f.eval("[proxied, asked].join(';')"), ";");
 }
 

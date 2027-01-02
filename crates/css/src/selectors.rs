@@ -355,20 +355,22 @@ const MAX_WEIGHT: usize = 1 << 16;
 
 /// Whether `list` has no more than `left` simple selectors.
 fn is_light(list: &[Selector], left: &mut usize) -> bool {
-    list.iter().flat_map(|s| s.compounds.iter().flatten()).all(|s| {
-        let Some(rest) = left.checked_sub(1) else {
-            return false;
-        };
-        *left = rest;
-        match s {
-            Simple::Is(l) | Simple::Not(l) | Simple::Has(l) | Simple::HostContext(l) => {
-                is_light(l, left)
+    list.iter()
+        .flat_map(|s| s.compounds.iter().flatten())
+        .all(|s| {
+            let Some(rest) = left.checked_sub(1) else {
+                return false;
+            };
+            *left = rest;
+            match s {
+                Simple::Is(l) | Simple::Not(l) | Simple::Has(l) | Simple::HostContext(l) => {
+                    is_light(l, left)
+                }
+                Simple::Host(Some(l)) => is_light(l, left),
+                Simple::Nth(n) => n.of.as_deref().is_none_or(|l| is_light(l, left)),
+                _ => true,
             }
-            Simple::Host(Some(l)) => is_light(l, left),
-            Simple::Nth(n) => n.of.as_deref().is_none_or(|l| is_light(l, left)),
-            _ => true,
-        }
-    })
+        })
 }
 
 /// `parent` without pseudo-element selectors (which cannot be nested).

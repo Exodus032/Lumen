@@ -184,7 +184,10 @@ fn functions_that_double_come_to_an_end() {
         })
         .collect();
     let end = "@function --f30() { result: red }";
-    background("<p>", &format!("{functions} {end} p {{ background: --f0() }}"));
+    background(
+        "<p>",
+        &format!("{functions} {end} p {{ background: --f0() }}"),
+    );
     let css = format!("{functions} {end} p {{ background: --f25() }}");
     assert_eq!(background("<p>", &css), RED);
 }
@@ -193,13 +196,17 @@ fn functions_that_double_come_to_an_end() {
 #[test]
 fn endless_sums_are_invalid() {
     let more = " + 1".repeat(400_000);
-    let css = format!("p {{ background: red; background: rgb(from currentcolor calc(r{more}) 0 0) }}");
+    let css =
+        format!("p {{ background: red; background: rgb(from currentcolor calc(r{more}) 0 0) }}");
     assert_eq!(background("<p>", &css), RED);
     let more = " + 1%".repeat(400_000);
     background("<p>", &format!("p {{ width: calc(1px{more}) }}"));
     // Put into each other: 2,500 million operands.
     let (size, sizes) = (" + 1em".repeat(4_000), " + size".repeat(4_000));
-    background("<p>", &format!("p {{ width: calc-size(calc(1em{size}), size{sizes}) }}"));
+    background(
+        "<p>",
+        &format!("p {{ width: calc-size(calc(1em{size}), size{sizes}) }}"),
+    );
 }
 
 /// Each `&` stands for everything around it: 2^60 selectors.
@@ -211,11 +218,21 @@ fn nested_rules_that_double_are_dropped() {
         "}".repeat(60)
     );
     assert_eq!(background("<p>", &css), RED);
-    let css = format!("p {{ {} color: blue {} }}", "& &::cue {".repeat(60), "}".repeat(60));
+    let css = format!(
+        "p {{ {} color: blue {} }}",
+        "& &::cue {".repeat(60),
+        "}".repeat(60)
+    );
     background("<p>", &css);
     let nested = "p { p & { div &, & { &:not(b) { background: red } } } }";
     assert_eq!(background("<p>", nested), Color::TRANSPARENT);
-    assert_eq!(background("<div>x</div>x<p>", "body { & > p { &, a & { background: red } } }"), RED);
+    assert_eq!(
+        background(
+            "<div>x</div>x<p>",
+            "body { & > p { &, a & { background: red } } }"
+        ),
+        RED
+    );
 }
 
 /// 15 of 200 siblings are more choices than can be tried.
@@ -228,9 +245,15 @@ fn siblings_are_not_tried_in_every_combination() {
     assert_eq!(background(&body, &css), RED);
     // What a sibling of the parent says counts for every child.
     let body = format!("<b></b><div>{}<p>", "<i></i>".repeat(20));
-    assert_eq!(background(&body, "b ~ div > i ~ i + p { background: red }"), RED);
+    assert_eq!(
+        background(&body, "b ~ div > i ~ i + p { background: red }"),
+        RED
+    );
     assert_eq!(background(&body, "b ~ * i ~ p { background: red }"), RED);
-    assert_eq!(background(&body, "u ~ div > i ~ p { background: red }"), Color::TRANSPARENT);
+    assert_eq!(
+        background(&body, "u ~ div > i ~ p { background: red }"),
+        Color::TRANSPARENT
+    );
     // And none is a level on the stack.
     let body = format!("{}<p>", "<i></i>".repeat(3_000));
     let css = format!("{} p {{ background: red }}", "i + ".repeat(3_000));

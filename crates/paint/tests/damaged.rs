@@ -471,7 +471,11 @@ fn filters_with_large_numbers_end() {
              <g filter='url(#f)'><path d='M0 0H40V40H0z' fill='none'/><rect x='10' y='20' width='1' height='1'/></g>"
         ))
     };
-    let noise = |n| filtered(&format!("<feTurbulence baseFrequency='.1' numOctaves='{n}'/>"));
+    let noise = |n| {
+        filtered(&format!(
+            "<feTurbulence baseFrequency='.1' numOctaves='{n}'/>"
+        ))
+    };
     assert_eq!(noise("2000000000"), noise("24"));
     let black = |filter: &str| {
         let pixels = filtered(filter);

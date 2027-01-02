@@ -262,11 +262,7 @@ fn buffers_sent() -> MutexGuard<'static, Sent> {
 }
 
 /// Whether the shared buffer `value` waits under `ticket` now.
-pub(crate) fn send_shared(
-    ctx: &Ctx<'_>,
-    value: &rquickjs::Value<'_>,
-    ticket: String,
-) -> bool {
+pub(crate) fn send_shared(ctx: &Ctx<'_>, value: &rquickjs::Value<'_>, ticket: String) -> bool {
     let mut len = 0;
     // SAFETY: a live value; the call only reads a number.
     let max = unsafe { JS_GetSharedArrayBufferLimit(value.as_raw()) };
