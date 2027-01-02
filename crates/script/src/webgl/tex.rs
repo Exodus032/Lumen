@@ -1051,10 +1051,12 @@ fn to_storage(format: Format, rgba: [f32; 4]) -> [f32; 4] {
     }
 }
 
+type WriteRow = fn(&[u8], &mut [u8]);
+
 /// How a row of client bytes becomes a row of stored bytes, for the pairs of
 /// formats that need no more than bytes.
-fn row_of_bytes(format: u32, stored: Format, premultiply: bool) -> Option<fn(&[u8], &mut [u8])> {
-    let copy: fn(&[u8], &mut [u8]) = |from, to| to.copy_from_slice(from);
+fn row_of_bytes(format: u32, stored: Format, premultiply: bool) -> Option<WriteRow> {
+    let copy: WriteRow = |from, to| to.copy_from_slice(from);
     match (format, stored.internal, stored.channels) {
         (e::RGBA, e::RGBA | e::RGBA8 | e::SRGB8_ALPHA8 | e::SRGB_ALPHA_EXT, 4) => {
             if !premultiply {
