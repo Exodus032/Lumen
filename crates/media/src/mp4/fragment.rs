@@ -244,6 +244,8 @@ impl SegmentParser {
                         .init
                         .as_ref()
                         .ok_or_else(|| "moof without init segment".to_owned())?;
+                    // (A million small ones weigh 80 MB: not twice.)
+                    self.pending_samples = Vec::new();
                     let next_dts = &mut self.next_dts;
                     let fragment =
                         parse_moof(&pending[..size], start_abs, init, next_dts, samples_left)?;
