@@ -541,7 +541,9 @@ impl Look<'_> {
     }
 
     /// What to do next with the first of `windows` that asks for consent.
-    /// `whole`: the document is such a window and nothing else.
+    /// `whole`: the document is such a window and nothing else. (What a page
+    /// says of a frame: it can be a lie, so the frame has to be about cookies
+    /// by its own words, or its buttons could be pressed by any other site.)
     pub fn judge(&self, windows: &[NodeId], whole: bool, done: Progress) -> Verdict {
         let mut verdict = Verdict::Nothing;
         for &window in windows {
@@ -622,7 +624,8 @@ impl Look<'_> {
             read = self.read(window);
         }
         let folded = fold(&read.text);
-        if read.family.is_none() && !whole && !words::is_about_cookies(&folded) {
+        let begun = whole && done != Progress::default();
+        if read.family.is_none() && !begun && !words::is_about_cookies(&folded) {
             return Verdict::Nothing;
         }
         let found = |act| Verdict::Do { window, act };

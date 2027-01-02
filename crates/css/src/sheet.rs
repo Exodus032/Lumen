@@ -2449,17 +2449,22 @@ impl Source<'_> {
             && (self.text.as_bytes().windows(5)).any(|w| w.eq_ignore_ascii_case(b"::cue"))
     }
 
-    /// The selectors without nesting.
-    fn flat(&self) -> String {
+    /// The selectors without nesting; `None`: too long (each `&` stands for
+    /// all of those around).
+    fn flat(&self) -> Option<String> {
+        const LONGEST: usize = 1 << 16;
         let Some(around) = self.around else {
-            return self.text.to_owned();
+            return Some(self.text.to_owned());
         };
-        let parent = format!(":is({})", around.flat());
+        let parent = format!(":is({})", around.flat()?);
         let mut out = String::new();
         let mut selector = String::new();
         let (mut depth, mut quote, mut named) = (0_u32, None, false);
         let mut chars = self.text.chars();
         loop {
+            if out.len() + selector.len() > LONGEST {
+                return None;
+            }
             let c = chars.next();
             if c.is_none() || c == Some(',') && depth == 0 && quote.is_none() {
                 if !named {
@@ -2468,7 +2473,7 @@ impl Source<'_> {
                 }
                 out.push_str(selector.trim());
                 (selector, named) = (String::new(), false);
-                let Some(c) = c else { return out };
+                let Some(c) = c else { return Some(out) };
                 out.push(c);
                 continue;
             }
@@ -2495,9 +2500,11 @@ impl Source<'_> {
 
     /// Keep the rule for the cues' document; `block`: its body.
     fn keep(&self, block: &str, media: &Option<Arc<MediaChain>>, cues: &mut Vec<CueRule>) {
-        if self.has_cue() {
+        if self.has_cue()
+            && let Some(selectors) = self.flat()
+        {
             cues.push(CueRule {
-                selectors: self.flat().into(),
+                selectors: selectors.into(),
                 block: block.into(),
                 media: media.clone(),
             });

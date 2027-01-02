@@ -7,6 +7,7 @@
 //! the element goes through [`Host`], which notes the dependency.
 
 use lumen_common::hash::KeyedMap as HashMap;
+use std::cell::Cell;
 use std::sync::Arc;
 
 use cssparser::{
@@ -26,6 +27,39 @@ pub(crate) const TAINT: &str = "/*attr*/";
 const MAX_DEPTH: u32 = 32;
 /// Longest text a substitution may grow to.
 const MAX_TEXT: usize = 1 << 20;
+/// Substitutions and blocks inside each other at most, also by way of
+/// custom properties and attributes (`attr(x type(*))` may say itself
+/// again): all of them are on the stack.
+const MAX_LEVELS: u32 = 400;
+/// All of them for one value: functions that call functions double.
+const MAX_STEPS: u32 = 1 << 16;
+
+thread_local! {
+    /// Levels open now, and steps since there was none.
+    static WORK: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// One text being substituted ([`MAX_LEVELS`]).
+struct Level;
+
+impl Level {
+    /// `None`: there are too many.
+    fn enter() -> Option<Level> {
+        let (levels, steps) = WORK.get();
+        let steps = if levels == 0 { 0 } else { steps };
+        (levels < MAX_LEVELS && steps < MAX_STEPS).then(|| {
+            WORK.set((levels + 1, steps + 1));
+            Level
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        let (levels, steps) = WORK.get();
+        WORK.set((levels - 1, steps));
+    }
+}
 
 /// What substitution asks of the element.
 pub(crate) trait Host {
@@ -303,6 +337,9 @@ fn into(input: &mut Parser<'_>, out: &mut String, env: &mut Env<'_>) -> PResult<
             out.push_str("/**/");
         }
     }
+    let Some(_level) = Level::enter() else {
+        return fail();
+    };
     let mut replaced = false;
     loop {
         let start = input.position();

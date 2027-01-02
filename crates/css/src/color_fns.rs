@@ -10,8 +10,8 @@ use cssparser::{Parser, Token};
 use lumen_common::style::{Color, ColorOrigin, ColorScheme, ColorSpace};
 
 use crate::values::{
-    ColorSpec, PResult, SystemColor, degrees, fail, lower, parse_angle, parse_color, parse_number,
-    parse_percentage,
+    ColorSpec, PResult, SystemColor, begin_math, degrees, fail, lower, operand, parse_angle,
+    parse_color, parse_number, parse_percentage,
 };
 
 /// A color space with its CSS channel conventions: `hsl`/`hwb` hue in
@@ -1121,6 +1121,7 @@ impl Names<'_> {
     }
 
     fn factor(&self, input: &mut Parser<'_>) -> PResult<(Node, Unit)> {
+        operand()?;
         match input.next()?.clone() {
             Token::ParenthesisBlock => input.parse_nested_block(|i| self.sum(i)),
             Token::Function(name) => self.function(&name, input),
@@ -1176,6 +1177,7 @@ impl Names<'_> {
 
     /// One channel; `percent`: whether it is written as a percentage.
     fn channel(&self, input: &mut Parser<'_>) -> PResult<(Channel, Unit)> {
+        begin_math();
         let state = input.state();
         let token = input.next()?.clone();
         if let Token::Ident(id) = &token {

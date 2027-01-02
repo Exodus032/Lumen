@@ -258,6 +258,16 @@ fn windows_of_the_common_tools() {
     assert_eq!(whole.judged(Progress::default(), true), "refuse g1");
 }
 
+/// Any site can say of a frame that it is a cookie window.
+#[test]
+fn a_frame_that_says_nothing_of_cookies_is_none() {
+    let request = page(
+        "<h1>Anna wants to be your friend</h1><button id=a>Accept</button><button id=r>Reject</button>
+         <button id=s>Settings</button>",
+    );
+    assert_eq!(request.judged(Progress::default(), true), "nothing");
+}
+
 #[test]
 fn any_window_by_what_its_buttons_say() {
     first(

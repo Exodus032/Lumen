@@ -754,6 +754,38 @@ fn math_op(name: &str) -> Option<(MathOp, usize, usize)> {
     })
 }
 
+/// Operands of one calculation at most: `1 + 1 + …` is as deep a tree as it
+/// is long, and trees are walked on the stack.
+const MAX_OPERANDS: u32 = 4096;
+/// Operands `calc-size()` may come to when its size is put in.
+const MAX_PUT: u32 = 1 << 16;
+
+thread_local! {
+    /// Operands of the calculation being parsed.
+    static OPERANDS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A calculation begins.
+pub(crate) fn begin_math() {
+    OPERANDS.set(0);
+}
+
+/// One more operand.
+pub(crate) fn operand() -> PResult<()> {
+    let n = OPERANDS.get();
+    if n >= MAX_OPERANDS {
+        return fail();
+    }
+    OPERANDS.set(n + 1);
+    Ok(())
+}
+
+/// The math function `name`, whose block comes next, as a whole value.
+fn parse_math(name: &str, input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)> {
+    begin_math();
+    input.parse_nested_block(|i| parse_math_fn(name, i, fns))
+}
+
 /// Parse the arguments of a math function named `name` (input is inside the
 /// function block).
 fn parse_math_fn(name: &str, input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)> {
@@ -940,6 +972,7 @@ fn parse_product(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)
 }
 
 fn parse_calc_value(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)> {
+    operand()?;
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok((Calc::Num(value), Kind::Num)),
         // (Next to `size` there is no room for another basis.)
@@ -1081,7 +1114,7 @@ pub(crate) fn parse_anchored(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<
         }
         Token::Function(name) if is_math_fn(&name) => {
             let name = name.to_string();
-            let (calc, kind) = input.parse_nested_block(|i| parse_math_fn(&name, i, fns))?;
+            let (calc, kind) = parse_math(&name, input, fns)?;
             if kind != Kind::Len {
                 return fail();
             }
@@ -1247,6 +1280,7 @@ pub(crate) fn calc_size(input: &mut Parser<'_>, flex: bool) -> PResult<LenSpec> 
                 _ => return fail(),
             })
         });
+        begin_math();
         let fixed = match basis {
             Ok(_) => None,
             // A size of its own: put in for `size`.
@@ -1256,6 +1290,7 @@ pub(crate) fn calc_size(input: &mut Parser<'_>, flex: bool) -> PResult<LenSpec> 
             }),
         };
         i.expect_comma()?;
+        let put = OPERANDS.get();
         let sized = !matches!(basis, Ok(None));
         let fns = if sized {
             AnchorFns::OfSize
@@ -1266,6 +1301,9 @@ pub(crate) fn calc_size(input: &mut Parser<'_>, flex: bool) -> PResult<LenSpec> 
             return fail();
         };
         i.expect_exhausted()?;
+        if put * (OPERANDS.get() - put) > MAX_PUT {
+            return fail();
+        }
         let calc = Arc::new(Calc::Max(vec![calc, Calc::Len(Len::ZERO)]));
         Ok(match (basis, fixed) {
             (Ok(Some(basis)), _) => LenSpec::OfSize(Box::new((basis, calc))),
@@ -1311,8 +1349,7 @@ pub(crate) fn parse_length(input: &mut Parser<'_>, opts: LenOpts) -> PResult<Len
         Token::Number { value: 0.0, .. } => Ok(LenSpec::ZERO),
         Token::Function(name) if is_math_fn(&name) => {
             let name = name.to_string();
-            let (calc, kind) =
-                input.parse_nested_block(|i| parse_math_fn(&name, i, AnchorFns::None))?;
+            let (calc, kind) = parse_math(&name, input, AnchorFns::None)?;
             if kind != Kind::Len {
                 return fail();
             }
@@ -1366,7 +1403,7 @@ fn constant_fn(input: &mut Parser<'_>, name: &str, kind: Kind) -> PResult<f32> {
     if !is_math_fn(name) {
         return fail();
     }
-    let (calc, k) = input.parse_nested_block(|i| parse_math_fn(name, i, AnchorFns::None))?;
+    let (calc, k) = parse_math(name, input, AnchorFns::None)?;
     let ctx = ELEMENT.get();
     match calc.eval(&ctx.unwrap_or(DUMMY_CTX)) {
         CalcVal::Num(n) if k == kind => {

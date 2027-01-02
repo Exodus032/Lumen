@@ -6,7 +6,7 @@ use lumen_common::Url;
 use lumen_common::dom::{Document, HtmlParser, NodeId};
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::Size;
-use lumen_common::style::{Color, ColorScheme, MediaContext, StyleEngine, StyleInput};
+use lumen_common::style::{Color, ColorScheme, MediaContext, StyleEngine, StyleInput, StyleMap};
 use lumen_css::CssEngine;
 use lumen_damage::{Check, Meter};
 use lumen_html::Html5everParser;
@@ -96,7 +96,10 @@ fn document() -> Document {
 }
 
 fn sheet(css: &str) {
-    let doc = document();
+    styled(&document(), css);
+}
+
+fn styled(doc: &Document, css: &str) -> StyleMap {
     let engine = CssEngine::new();
     let base = Url::parse("https://a.example/s.css").expect("a URL");
     let sheets = [engine.parse_stylesheet(css, &base, &["screen"])];
@@ -110,7 +113,7 @@ fn sheet(css: &str) {
         print: false,
     };
     let styles = engine.compute_styles(&StyleInput {
-        document: &doc,
+        document: doc,
         author_sheets: &sheets,
         scoped_sheets: &[],
         container_sizes: &HashMap::new(),
@@ -118,6 +121,120 @@ fn sheet(css: &str) {
         text: &FixedWidthText,
     });
     engine.motion_targets(&styles);
+    styles
+}
+
+/// The background of the first `<p>` in `body` with the sheet `css`, on a
+/// thread like a tab's.
+fn background(body: &str, css: &str) -> Color {
+    std::thread::scope(|scope| {
+        let run = || {
+            let url = Url::parse("https://a.example/").expect("a URL");
+            let doc = Html5everParser::new().parse(body.as_bytes(), None, &url, false);
+            let styles = styled(&doc, css);
+            let p = doc
+                .descendants(NodeId::ROOT)
+                .find(|&n| doc.element(n).is_some_and(|e| e.is("p")))
+                .expect("a paragraph");
+            styles.get(p).expect("its style").background_color
+        };
+        let tab = std::thread::Builder::new().stack_size(64 << 20);
+        tab.spawn_scoped(scope, run)
+            .expect("a thread")
+            .join()
+            .expect("no panic")
+    })
+}
+
+const RED: Color = Color::rgb(255, 0, 0);
+
+/// Each of these ran out of stack, which ends the process.
+#[test]
+fn references_without_an_end_are_invalid() {
+    let css = "p { background: attr(x type(*), red) }";
+    assert_eq!(background("<p x='attr(x type(*))'>", css), RED);
+    let many = 30_000;
+    let attributes: String = (0..many)
+        .map(|i| format!(" x{i}='attr(x{} type(*))'", i + 1))
+        .collect();
+    let css = "p { background: attr(x0 type(*), red) }";
+    assert_eq!(background(&format!("<p{attributes}>"), css), RED);
+    let customs: String = (0..many)
+        .map(|i| format!("--v{i}: var(--v{}); ", i + 1))
+        .collect();
+    background("<p>", &format!("p {{ {customs} background: var(--v0) }}"));
+    // As far as anyone goes they work.
+    let customs: String = (0..100)
+        .map(|i| format!("--v{i}: var(--v{}); ", i + 1))
+        .collect();
+    let css = format!("p {{ {customs} --v100: red; background: var(--v0) }}");
+    assert_eq!(background("<p>", &css), RED);
+}
+
+/// (2^30 calls.)
+#[test]
+fn functions_that_double_come_to_an_end() {
+    let functions: String = (0..30)
+        .map(|i| {
+            format!(
+                "@function --f{i}() {{ --l: --f{0}() --f{0}(); \
+                 result: if(style(--l: q): blue; else: red) }} ",
+                i + 1
+            )
+        })
+        .collect();
+    let end = "@function --f30() { result: red }";
+    background("<p>", &format!("{functions} {end} p {{ background: --f0() }}"));
+    let css = format!("{functions} {end} p {{ background: --f25() }}");
+    assert_eq!(background("<p>", &css), RED);
+}
+
+/// A sum is as deep a tree as it is long.
+#[test]
+fn endless_sums_are_invalid() {
+    let more = " + 1".repeat(400_000);
+    let css = format!("p {{ background: red; background: rgb(from currentcolor calc(r{more}) 0 0) }}");
+    assert_eq!(background("<p>", &css), RED);
+    let more = " + 1%".repeat(400_000);
+    background("<p>", &format!("p {{ width: calc(1px{more}) }}"));
+    // Put into each other: 2,500 million operands.
+    let (size, sizes) = (" + 1em".repeat(4_000), " + size".repeat(4_000));
+    background("<p>", &format!("p {{ width: calc-size(calc(1em{size}), size{sizes}) }}"));
+}
+
+/// Each `&` stands for everything around it: 2^60 selectors.
+#[test]
+fn nested_rules_that_double_are_dropped() {
+    let css = format!(
+        "p {{ background: red; {} background: blue; {} }}",
+        "& & {".repeat(60),
+        "}".repeat(60)
+    );
+    assert_eq!(background("<p>", &css), RED);
+    let css = format!("p {{ {} color: blue {} }}", "& &::cue {".repeat(60), "}".repeat(60));
+    background("<p>", &css);
+    let nested = "p { p & { div &, & { &:not(b) { background: red } } } }";
+    assert_eq!(background("<p>", nested), Color::TRANSPARENT);
+    assert_eq!(background("<div>x</div>x<p>", "body { & > p { &, a & { background: red } } }"), RED);
+}
+
+/// 15 of 200 siblings are more choices than can be tried.
+#[test]
+fn siblings_are_not_tried_in_every_combination() {
+    let body = format!("{}<p>", "<i></i>".repeat(200));
+    let css = format!("b ~ {} p {{ background: red }}", "i ~ ".repeat(15));
+    assert_eq!(background(&body, &css), Color::TRANSPARENT);
+    let css = format!("{} p {{ background: red }}", "i ~ ".repeat(15));
+    assert_eq!(background(&body, &css), RED);
+    // What a sibling of the parent says counts for every child.
+    let body = format!("<b></b><div>{}<p>", "<i></i>".repeat(20));
+    assert_eq!(background(&body, "b ~ div > i ~ i + p { background: red }"), RED);
+    assert_eq!(background(&body, "b ~ * i ~ p { background: red }"), RED);
+    assert_eq!(background(&body, "u ~ div > i ~ p { background: red }"), Color::TRANSPARENT);
+    // And none is a level on the stack.
+    let body = format!("{}<p>", "<i></i>".repeat(3_000));
+    let css = format!("{} p {{ background: red }}", "i + ".repeat(3_000));
+    assert_eq!(background(&body, &css), RED);
 }
 
 const SELECTORS: &[&str] = &[

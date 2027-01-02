@@ -11,6 +11,7 @@
 //! (recorded on the selector, matched against the originating element).
 
 use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 
 use cssparser::{Parser, Token, parse_nth};
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
@@ -117,11 +118,12 @@ pub(crate) enum Simple {
     Lang(Box<str>),
     Dir(Direction),
     Nth(Box<Nth>),
-    Not(Box<[Selector]>),
-    Is(Box<[Selector]>),
+    Not(Arc<[Selector]>),
+    /// (Shared: what `&` stands for holds all rules around it.)
+    Is(Arc<[Selector]>),
     /// `:has()`: relative selectors whose leftmost compound is
     /// [`Simple::HasAnchor`].
-    Has(Box<[Selector]>),
+    Has(Arc<[Selector]>),
     /// The element `:has()` is evaluated on.
     HasAnchor,
     /// `:defined`: not a custom element (no `-` in its name), or one that
@@ -135,7 +137,7 @@ pub(crate) enum Simple {
     Host(Option<Box<[Selector]>>),
     /// `:host-context(<compound>)`: the shadow host when it or a
     /// shadow-including ancestor matches.
-    HostContext(Box<[Selector]>),
+    HostContext(Arc<[Selector]>),
     /// `:active-view-transition-type(<ident>#)`.
     ViewTransitionType(Box<[Box<str>]>),
     /// Unsupported states and pseudo-elements: never match.
@@ -242,9 +244,10 @@ fn max_spec(list: &[Selector]) -> Spec {
 /// Parsing context.
 #[derive(Clone, Copy)]
 struct Ctx<'p> {
-    /// The enclosing style rule's selector list (CSS nesting); `&` becomes
-    /// `:is(<list>)`. `None` at top level, where `&` means `:scope`.
-    nest: Option<&'p [Selector]>,
+    /// The enclosing style rule's selector list (CSS nesting) and its
+    /// specificity; `&` becomes `:is(<list>)`. `None` at top level, where
+    /// `&` means `:scope`.
+    nest: Option<(&'p Arc<[Selector]>, Spec)>,
     /// Set when `&` was seen.
     amp: Option<&'p Cell<bool>>,
     /// Inside `:is()`/`:not()`/`:has()`/`of S`: no pseudo-elements.
@@ -255,7 +258,7 @@ struct Ctx<'p> {
     script: bool,
     /// The roots of the enclosing `@scope` rule: `:scope` becomes
     /// `:is(<roots>)` (specificity of one pseudo-class).
-    scope: Option<&'p [Selector]>,
+    scope: Option<&'p Arc<[Selector]>>,
 }
 
 impl Ctx<'_> {
@@ -296,8 +299,9 @@ pub(crate) fn parse_scoped_selector_list(
     input: &mut Parser<'_>,
     scope: &[Selector],
 ) -> PResult<Vec<Selector>> {
+    let scope = parent_list(scope);
     let ctx = Ctx {
-        scope: Some(scope),
+        scope: Some(&scope),
         ..Ctx::TOP
     };
     input.parse_comma_separated(|i| parse_complex(i, ctx))
@@ -312,15 +316,18 @@ pub(crate) fn parse_nested_selector_list(
     parent: &[Selector],
     scope: Option<&[Selector]>,
 ) -> PResult<Vec<Selector>> {
-    input.parse_comma_separated(|i| {
+    let own = parent_list(parent);
+    let spec = max_spec(parent);
+    let scope = scope.map(parent_list);
+    let list = input.parse_comma_separated(|i| {
         let amp = Cell::new(false);
         let ctx = Ctx {
-            nest: Some(parent),
+            nest: Some((&own, spec)),
             amp: Some(&amp),
             nested: false,
             in_has: false,
             script: false,
-            scope,
+            scope: scope.as_ref(),
         };
         let lead = parse_leading_combinator(i);
         let sel = parse_complex(i, ctx)?;
@@ -330,14 +337,42 @@ pub(crate) fn parse_nested_selector_list(
         Ok(append_compound(
             sel,
             lead.unwrap_or(Combinator::Descendant),
-            vec![Simple::Is(parent_list(parent))],
-            max_spec(parent),
+            vec![Simple::Is(own.clone())],
+            spec,
         ))
+    })?;
+    let mut left = MAX_WEIGHT;
+    if !is_light(&list, &mut left) {
+        return fail();
+    }
+    Ok(list)
+}
+
+/// Simple selectors in a nested rule's list at most, with what every `&`
+/// stands for: `& & { & & { …` doubles with each level, and whoever looks at
+/// a selector looks at all of it.
+const MAX_WEIGHT: usize = 1 << 16;
+
+/// Whether `list` has no more than `left` simple selectors.
+fn is_light(list: &[Selector], left: &mut usize) -> bool {
+    list.iter().flat_map(|s| s.compounds.iter().flatten()).all(|s| {
+        let Some(rest) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = rest;
+        match s {
+            Simple::Is(l) | Simple::Not(l) | Simple::Has(l) | Simple::HostContext(l) => {
+                is_light(l, left)
+            }
+            Simple::Host(Some(l)) => is_light(l, left),
+            Simple::Nth(n) => n.of.as_deref().is_none_or(|l| is_light(l, left)),
+            _ => true,
+        }
     })
 }
 
 /// `parent` without pseudo-element selectors (which cannot be nested).
-fn parent_list(parent: &[Selector]) -> Box<[Selector]> {
+fn parent_list(parent: &[Selector]) -> Arc<[Selector]> {
     parent
         .iter()
         .filter(|s| s.pseudo.is_none())
@@ -349,7 +384,8 @@ fn parent_list(parent: &[Selector]) -> Box<[Selector]> {
 /// the subtrees of its scoping limits: the subject must not be, or be
 /// inside, a `limits` element below a root. Scoping adds no specificity.
 pub(crate) fn exclude_scope_limits(sel: &mut Selector, roots: &[Selector], limits: &[Selector]) {
-    let root = || vec![Simple::Is(parent_list(roots))];
+    let roots = parent_list(roots);
+    let root = || vec![Simple::Is(roots.clone())];
     let mut excluded = Vec::with_capacity(limits.len() * 2);
     for l in limits {
         // `R L` and `R L *`.
@@ -374,7 +410,7 @@ pub(crate) fn exclude_scope_limits(sel: &mut Selector, roots: &[Selector], limit
         ));
     }
     let mut subject = std::mem::take(&mut sel.compounds[0]).into_vec();
-    subject.push(Simple::Not(excluded.into_boxed_slice()));
+    subject.push(Simple::Not(excluded.into()));
     sel.compounds[0] = subject.into_boxed_slice();
 }
 
@@ -418,6 +454,10 @@ fn parse_strict_list(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Vec<Select
     input.parse_comma_separated(|i| parse_complex(i, ctx.inner()))
 }
 
+/// Compounds of one selector at most: matching goes through them on the
+/// stack.
+const MAX_COMPOUNDS: usize = 4096;
+
 fn parse_complex(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Selector> {
     let mut compounds = Vec::new();
     let mut combinators = Vec::new();
@@ -426,6 +466,9 @@ fn parse_complex(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Selector> {
     let mut shadow = None;
     loop {
         let (compound, s, pe, sh) = parse_compound(input, ctx)?;
+        if compounds.len() >= MAX_COMPOUNDS {
+            return fail();
+        }
         compounds.push(compound.into_boxed_slice());
         spec.add(s);
         if pe.is_some() || sh.is_some() {
@@ -529,9 +572,9 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
             },
             Token::Delim('&') => {
                 match ctx.nest {
-                    Some(parent) => {
-                        spec.add(max_spec(parent));
-                        simples.push(Simple::Is(parent_list(parent)));
+                    Some((parent, own)) => {
+                        spec.add(own);
+                        simples.push(Simple::Is(parent.clone()));
                     }
                     None => simples.push(Simple::Scope),
                 }
@@ -938,7 +981,7 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                     amp.set(true);
                 }
                 let spec = Spec { a: 0, b: 1, c: 0 };
-                return Ok(Pseudo::Class(Simple::Is(parent_list(roots)), spec));
+                return Ok(Pseudo::Class(Simple::Is(roots.clone()), spec));
             }
             // Legacy single-colon pseudo-elements.
             if matches!(&*name, "before" | "after" | "first-line" | "first-letter") {
@@ -950,13 +993,13 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "scope" => Simple::Scope,
                 "first-child" => nth(1, false, false),
                 "last-child" => nth(1, true, false),
-                "only-child" => Simple::Is(Box::new([single(vec![
+                "only-child" => Simple::Is(Arc::new([single(vec![
                     nth(1, false, false),
                     nth(1, true, false),
                 ])])),
                 "first-of-type" => nth(1, false, true),
                 "last-of-type" => nth(1, true, true),
-                "only-of-type" => Simple::Is(Box::new([single(vec![
+                "only-of-type" => Simple::Is(Arc::new([single(vec![
                     nth(1, false, true),
                     nth(1, true, true),
                 ])])),
@@ -1001,7 +1044,7 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "paused" => Simple::Paused,
                 "picture-in-picture" => Simple::CustomState("-lumen-picture".into()),
                 // (No timed text cues are elements.)
-                "volume-locked" | "past" | "future" | "current" => Simple::Is(Box::new([])),
+                "volume-locked" | "past" | "future" | "current" => Simple::Is(Arc::new([])),
                 // (Script keeps these with the custom states: `MEDIA_STATES`
                 // in `lazy.js`.)
                 "seeking" => Simple::CustomState("-lumen-seeking".into()),
@@ -1011,7 +1054,7 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                     let list = "video:is(:state(-lumen-muted), [muted]:not(:state(-lumen-unmuted))), \
                                 audio:is(:state(-lumen-muted), [muted]:not(:state(-lumen-unmuted)))";
                     let list = parse_strict_list(&mut Parser::new(list), ctx)?;
-                    Simple::Is(list.into_boxed_slice())
+                    Simple::Is(list.into())
                 }
                 _ => return fail(),
             };
@@ -1059,15 +1102,15 @@ fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> 
         "not" => {
             let list = parse_strict_list(input, ctx)?;
             let s = max_spec(&list);
-            class(Simple::Not(list.into_boxed_slice()), s)
+            class(Simple::Not(list.into()), s)
         }
         "is" | "matches" | "-webkit-any" | "-moz-any" => {
             let list = parse_forgiving_list(input, ctx);
             let s = max_spec(&list);
-            class(Simple::Is(list.into_boxed_slice()), s)
+            class(Simple::Is(list.into()), s)
         }
         "where" => class(
-            Simple::Is(parse_forgiving_list(input, ctx).into_boxed_slice()),
+            Simple::Is(parse_forgiving_list(input, ctx).into()),
             Spec::default(),
         ),
         "has" => {
@@ -1090,7 +1133,7 @@ fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> 
                 ))
             })?;
             let s = max_spec(&list);
-            class(Simple::Has(list.into_boxed_slice()), s)
+            class(Simple::Has(list.into()), s)
         }
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let (a, b) = parse_nth(input)?;
@@ -1136,7 +1179,7 @@ fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> 
             let simple = if name == "host" {
                 Simple::Host(Some(list))
             } else {
-                Simple::HostContext(list)
+                Simple::HostContext(list.into())
             };
             class(simple, s)
         }
@@ -1183,6 +1226,8 @@ pub(crate) struct MatchCtx<'a> {
 enum Res {
     Matched,
     NotMatched,
+    /// No sibling can satisfy the rest: go on with the next ancestor.
+    NotMatchedSiblings,
     /// No ancestor can satisfy the rest: stop backtracking.
     NotMatchedGlobally,
 }
@@ -1300,49 +1345,47 @@ impl<'a> MatchCtx<'a> {
         list.iter().any(|s| self.matches(s, el))
     }
 
-    fn match_from(&self, sel: &Selector, i: usize, el: NodeId) -> Res {
-        if !self.match_compound(&sel.compounds[i], el) {
-            return Res::NotMatched;
-        }
-        let Some(&comb) = sel.combinators.get(i) else {
-            return Res::Matched;
-        };
-        match comb {
-            Combinator::Child => match self.parent_element(el) {
-                Some(p) => self.match_from(sel, i + 1, p),
-                None => Res::NotMatchedGlobally,
-            },
-            Combinator::Descendant => {
-                let mut cur = self.parent_element(el);
-                while let Some(p) = cur {
-                    match self.match_from(sel, i + 1, p) {
-                        Res::Matched => return Res::Matched,
-                        Res::NotMatchedGlobally => return Res::NotMatchedGlobally,
-                        Res::NotMatched => {}
-                    }
-                    cur = self.parent_element(p);
-                }
-                Res::NotMatchedGlobally
+    fn match_from(&self, sel: &Selector, mut i: usize, mut el: NodeId) -> Res {
+        loop {
+            if !self.match_compound(&sel.compounds[i], el) {
+                return Res::NotMatched;
             }
-            Combinator::NextSibling => match self.prev_element(el) {
-                Some(s) => match self.match_from(sel, i + 1, s) {
-                    Res::NotMatchedGlobally => Res::NotMatchedGlobally,
-                    Res::Matched => Res::Matched,
-                    Res::NotMatched => Res::NotMatched,
+            let Some(&comb) = sel.combinators.get(i) else {
+                return Res::Matched;
+            };
+            i += 1;
+            match comb {
+                Combinator::Child => match self.parent_element(el) {
+                    Some(p) => el = p,
+                    None => return Res::NotMatchedGlobally,
                 },
-                None => Res::NotMatched,
-            },
-            Combinator::SubsequentSibling => {
-                let mut cur = self.prev_element(el);
-                while let Some(s) = cur {
-                    match self.match_from(sel, i + 1, s) {
-                        Res::Matched => return Res::Matched,
-                        Res::NotMatchedGlobally => return Res::NotMatchedGlobally,
-                        Res::NotMatched => {}
+                Combinator::Descendant => {
+                    let mut cur = self.parent_element(el);
+                    while let Some(p) = cur {
+                        match self.match_from(sel, i, p) {
+                            Res::Matched => return Res::Matched,
+                            Res::NotMatchedGlobally => return Res::NotMatchedGlobally,
+                            Res::NotMatched | Res::NotMatchedSiblings => {}
+                        }
+                        cur = self.parent_element(p);
                     }
-                    cur = self.prev_element(s);
+                    return Res::NotMatchedGlobally;
                 }
-                Res::NotMatched
+                Combinator::NextSibling => match self.prev_element(el) {
+                    Some(s) => el = s,
+                    None => return Res::NotMatchedSiblings,
+                },
+                Combinator::SubsequentSibling => {
+                    let mut cur = self.prev_element(el);
+                    while let Some(s) = cur {
+                        match self.match_from(sel, i, s) {
+                            Res::NotMatched => {}
+                            decided => return decided,
+                        }
+                        cur = self.prev_element(s);
+                    }
+                    return Res::NotMatchedSiblings;
+                }
             }
         }
     }
