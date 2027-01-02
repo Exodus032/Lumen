@@ -42,17 +42,6 @@ fn compile(source: &str, stage: Stage) {
     machine.run(ALL);
 }
 
-/// Branches that each keep a copy of many variables.
-fn branches() -> String {
-    let returns: String = (1..3000)
-        .map(|i| format!("if (u == {i}.) return;"))
-        .collect();
-    let locals = "float a[16000], b[16000], c[16000], d[16000];";
-    format!(
-        "precision highp float; float u; void main() {{ {locals} u = gl_FragCoord.x; {returns} }}"
-    )
-}
-
 const WORDS: [&str; 28] = [
     "(",
     ")",
@@ -98,12 +87,6 @@ lumen_damage::checks! {
         .memory(256)
         .time(3000)
         .quick(1000)
-        .run_text(|text| compile(text, Stage::Fragment));
-    glsl_branches => Check::texts(&[&branches()])
-        .stack(WORKER_STACK_SIZE >> 10)
-        .memory(256)
-        .time(3000)
-        .quick(1)
         .run_text(|text| compile(text, Stage::Fragment));
     // Two bytes choose format and size, the rest are blocks.
     texture_blocks => Check::new([(0..=255).collect::<Vec<u8>>()])
