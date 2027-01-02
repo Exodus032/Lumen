@@ -364,11 +364,15 @@ fn compile(node: &Node, out: &mut Vec<Step>) -> Option<()> {
             }
         }
         Node::Repeat(node, least, most) => {
+            if *least as usize > LARGEST {
+                return None;
+            }
             for _ in 0..*least {
+                let before = out.len();
                 compile(node, out)?;
-                // (Empty ones could be repeated for ever.)
-                if out.len() > LARGEST || *least as usize > LARGEST {
-                    return None;
+                // (Nothing, again and again, could take for ever.)
+                if out.len() == before {
+                    break;
                 }
             }
             match most {

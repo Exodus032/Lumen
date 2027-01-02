@@ -381,6 +381,8 @@ fn regular_expressions() {
         ),
         ("^An[uú]ncio$", "Anúncio", "Anncio"),
         (r"\.(php|j$)", "a.j", "a.js"),
+        // (Nothing, 8000 * 8000 * 8000 times.)
+        ("a(((){8000}){8000}){8000}b", "ab", "a"),
     ] {
         let regex = Regex::parse(source, false).unwrap();
         assert!(regex.is_match(yes.as_bytes()), "{source} {yes}");
