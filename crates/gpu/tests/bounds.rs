@@ -336,6 +336,38 @@ fn a_draw_with_indices_beyond_their_buffer_draws_nothing() {
     assert_eq!(card.loss(), None);
 }
 
+/// A device has at most 4096 states of a kind, all contexts together. Here
+/// each draw wants another one, as a page does that moves its polygon offset.
+#[test]
+fn states_of_past_draws_are_given_back() {
+    let card = card();
+    draw(&card, &[0, 1, 2, 3], 0, 4);
+    for from in (0..5000u32).step_by(100) {
+        let commands: Vec<Command<'_>> = (from..from + 100)
+            .flat_map(|i| {
+                [
+                    Command::Raster(Raster {
+                        cull: 0,
+                        front_clockwise: false,
+                        offset: Some([i as f32, 1.0]),
+                        scissor: false,
+                    }),
+                    Command::Draw {
+                        topology: Topology::TriangleStrip,
+                        indices: None,
+                        first: 0,
+                        count: 4,
+                        instances: 1,
+                    },
+                ]
+            })
+            .collect();
+        run(&card, &commands);
+    }
+    assert_eq!(read(&card, 1, 4), [0xFF; 64]);
+    assert_eq!(card.loss(), None);
+}
+
 /// Commands that make no sense end the context that sent them.
 #[test]
 fn nonsense_ends_its_context_only() {

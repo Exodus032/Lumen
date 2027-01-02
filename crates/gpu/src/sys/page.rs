@@ -276,6 +276,17 @@ fn region(at: [u32; 3], size: [u32; 3]) -> D3D11_BOX {
     }
 }
 
+/// States a context keeps of each kind. A device has at most 4096, which all
+/// contexts share, and a page can ask for another one with every draw.
+const STATES: usize = 128;
+
+/// Gives all states of a full cache back; those in use are made again.
+fn make_room<T>(states: &mut HashMap<Vec<u8>, T>) {
+    if states.len() >= STATES {
+        states.clear();
+    }
+}
+
 /// The bytes a command is made of, as the name of a state object.
 fn key(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::new();
@@ -1515,6 +1526,7 @@ impl Page {
             self.device().CreateSamplerState(&desc, Some(&mut state))?;
         }
         let state = some(state)?;
+        make_room(&mut self.samplers);
         self.samplers.insert(key, state.clone());
         Ok(state)
     }
@@ -1622,6 +1634,7 @@ impl Page {
             let mut state = None;
             // SAFETY: a complete description and a valid out-pointer.
             unsafe { self.device().CreateBlendState(&desc, Some(&mut state))? };
+            make_room(&mut self.blends);
             self.blends.insert(key.clone(), some(state)?);
         }
         // SAFETY: a state of this device.
@@ -1683,6 +1696,7 @@ impl Page {
                 self.device()
                     .CreateDepthStencilState(&desc, Some(&mut state))?;
             }
+            make_room(&mut self.depths);
             self.depths.insert(key.clone(), some(state)?);
         }
         // SAFETY: a state of this device.
@@ -1730,6 +1744,7 @@ impl Page {
                 self.device()
                     .CreateRasterizerState(&desc, Some(&mut state))?;
             }
+            make_room(&mut self.rasters);
             self.rasters.insert(key.clone(), some(state)?);
         }
         // SAFETY: a state of this device.
@@ -1779,6 +1794,7 @@ impl Page {
                 }
             }
             if let Some(layout) = layout {
+                make_room(&mut self.layouts);
                 self.layouts.insert(key.clone(), layout);
             }
         }
