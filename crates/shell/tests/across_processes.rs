@@ -50,7 +50,8 @@ fn pages_talk_to_each_other_over_the_browsers_network() {
 }
 
 /// The window takes no frame for a newer one that has a lower number: a page
-/// did not show until it had changed as often as the one before it.
+/// did not show until it had changed as often as the one before it. (And from
+/// a site to a page of the browser's own the site's process was ended.)
 #[test]
 fn frames_count_on_from_page_to_page() {
     let mut web = MapFetcher::new();

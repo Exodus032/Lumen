@@ -459,6 +459,11 @@ impl RemoteFetcher {
     }
 
     fn is_local(&self, request: &Request) -> bool {
+        // (The browser's own pages are not shown here: this one only hears that
+        // its tab goes there.)
+        if request.destination == Destination::Document && is_internal_page(&request.url) {
+            return false;
+        }
         // (A tab that another site sent to `about:blank` is that site's.)
         if let Initiator::Origin(source) = &request.initiator
             && request.destination == Destination::Document
