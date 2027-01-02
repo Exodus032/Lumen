@@ -189,8 +189,13 @@ pub trait CanvasService: Send + Sync {
     fn snapshot(&self, handle: u32) -> Option<CanvasImage>;
 
     /// [`Self::snapshot`] for painting the element: the page now shows what
-    /// the surface holds (see [`Self::shown`]).
-    fn compose(&self, handle: u32) -> Option<CanvasImage>;
+    /// the surface holds (see [`Self::shown`]). The pixels go into `room`,
+    /// those of a picture nobody needs any more.
+    fn compose(&self, handle: u32, room: Vec<u8>) -> Option<CanvasImage>;
+
+    /// The page would show what the surface holds, if it were in view: that
+    /// counts as shown.
+    fn pass_over(&self, handle: u32);
 
     /// The newest revision of the surface a page showed (0: none yet). A
     /// WebGL drawing buffer is cleared once its frame was shown.

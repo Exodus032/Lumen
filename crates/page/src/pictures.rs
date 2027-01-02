@@ -336,7 +336,7 @@ impl Engine {
         for surface in st.videos.values() {
             surface.set_near(on_view.contains(&Arc::as_ptr(&surface.0).cast()));
         }
-        let mut due: Option<Instant> = None;
+        let mut due = st.rest_canvases(now, rest);
         for image in st.pictures() {
             let keep = keep.get(&holder(image)).copied();
             let next = match (&image.stored, &image.animation) {

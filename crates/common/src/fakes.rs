@@ -283,9 +283,11 @@ impl crate::canvas::CanvasService for NoCanvas {
         None
     }
 
-    fn compose(&self, _handle: u32) -> Option<crate::canvas::CanvasImage> {
+    fn compose(&self, _handle: u32, _room: Vec<u8>) -> Option<crate::canvas::CanvasImage> {
         None
     }
+
+    fn pass_over(&self, _handle: u32) {}
 
     fn shown(&self, _handle: u32) -> u64 {
         0

@@ -2691,6 +2691,10 @@ impl Engine {
                 return;
             }
         }
+        if st.canvases_behind {
+            // (The layout may have brought one into view.)
+            st.sync_canvases(false);
+        }
         st.plan_motion();
         Laps::lap(&mut laps, "layout");
         let key = (st.layout_epoch, st.highlight_epoch);

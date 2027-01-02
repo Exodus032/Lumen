@@ -373,6 +373,19 @@ impl DocState {
         found.iter().all(|&f| f)
     }
 
+    /// Whether `node` has boxes, and none of them lies near the viewport.
+    /// `parents`: room for [`LayoutTree::paint_parents`], filled when empty.
+    pub(crate) fn out_of_view(&self, node: NodeId, parents: &mut Vec<u32>) -> bool {
+        if parents.is_empty() {
+            self.layout.paint_parents(parents);
+        }
+        let of_node = |(_, f): &(usize, &lumen_common::layout::Fragment)| f.node == Some(node);
+        let mut own = self.layout.fragments.iter().enumerate().filter(of_node);
+        let first = own.next();
+        let shows = |(i, _): (usize, _)| self.subtree_shows(i, None, parents);
+        first.is_some_and(|first| !shows(first) && !own.any(shows))
+    }
+
     /// The inline `<svg>` images `node`'s style is drawn in; `None` when it
     /// is no SVG content.
     fn images_showing(&self, node: NodeId) -> Option<Vec<NodeId>> {
@@ -392,7 +405,8 @@ impl DocState {
     }
 
     /// Whether a visible fragment of the subtree at `root` is painted near
-    /// the viewport, wherever a transform within `reach` moves it.
+    /// the viewport and what clips it, wherever a transform within `reach`
+    /// moves it.
     /// `parents`: [`LayoutTree::paint_parents`].
     fn subtree_shows(&self, root: usize, reach: Option<&TransformReach>, parents: &[u32]) -> bool {
         let (layout, geometry) = (&self.layout, &self.geometry);
@@ -413,6 +427,10 @@ impl DocState {
             view.size.width + 2.0 * NEARBY,
             view.size.height + 2.0 * NEARBY,
         );
+        // Nothing shows outside of the boxes that clip it.
+        let Some(near) = layout.within_clips(root, parents, geometry, near, NEARBY) else {
+            return false;
+        };
         let Some(reach) = reach else {
             return (visible.map(|i| layout.painted_rect_in(i, geometry)))
                 .reduce(|a, b| a.union(&b))

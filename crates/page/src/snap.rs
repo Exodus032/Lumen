@@ -419,7 +419,8 @@ impl DocState {
     /// How the containers that `scroll-state()` queries may ask are
     /// scrolled, put with their sizes. Whether anything changed.
     pub(crate) fn update_scroll_states(&mut self) -> bool {
-        if !self.styles.has_scroll_queries() {
+        // (Animations that only move and fade change nothing of it.)
+        if !self.styles.has_scroll_queries() || !std::mem::take(&mut self.scroll_states_due) {
             return false;
         }
         let sticky = self.layout.sticky_shifts();

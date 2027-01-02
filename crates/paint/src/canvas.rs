@@ -278,12 +278,16 @@ impl Surface {
         })
     }
 
-    fn snapshot(&self) -> Option<CanvasImage> {
+    /// A copy of the bitmap, in `room`.
+    fn snapshot(&self, mut room: Vec<u8>) -> Option<CanvasImage> {
         let p = self.pixmap.as_ref()?;
+        room.clear();
+        room.try_reserve_exact(p.data().len()).ok()?;
+        room.extend_from_slice(p.data());
         Some(CanvasImage {
             width: p.width(),
             height: p.height(),
-            pixels: lumen_memory::copied(p.data())?,
+            pixels: room,
             origin_clean: !self.tainted,
         })
     }
@@ -528,14 +532,20 @@ impl CanvasService for PaintCanvas {
     }
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
-        self.lock().surfaces.get(&handle)?.snapshot()
+        self.lock().surfaces.get(&handle)?.snapshot(Vec::new())
     }
 
-    fn compose(&self, handle: u32) -> Option<CanvasImage> {
+    fn compose(&self, handle: u32, room: Vec<u8>) -> Option<CanvasImage> {
         let mut store = self.lock();
         let surface = store.surfaces.get_mut(&handle)?;
         surface.shown = surface.revision;
-        surface.snapshot()
+        surface.snapshot(room)
+    }
+
+    fn pass_over(&self, handle: u32) {
+        if let Some(surface) = self.lock().surfaces.get_mut(&handle) {
+            surface.shown = surface.revision;
+        }
     }
 
     fn shown(&self, handle: u32) -> u64 {

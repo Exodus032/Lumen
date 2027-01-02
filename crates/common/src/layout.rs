@@ -745,6 +745,36 @@ impl LayoutTree {
         }
     }
 
+    /// What the boxes around fragment `i` that clip it leave of `area`, where
+    /// it is painted; each lets `slack` px more through than it shows. `None`:
+    /// nothing. `parent`: [`Self::paint_parents`].
+    pub fn within_clips(
+        &self,
+        i: usize,
+        parent: &[u32],
+        geometry: &GeometryTables,
+        mut area: Rect,
+        slack: f32,
+    ) -> Option<Rect> {
+        let (_, planes) = geometry.maps(self);
+        let mut route = ClipRoute::of(&self.fragments[i].style);
+        let around = |i: &usize| parent.get(*i).filter(|&&p| p != NO_PARENT);
+        let mut at = i;
+        while let Some(&a) = around(&at) {
+            at = a as usize;
+            let f = &self.fragments[at];
+            // (Beside a 3D box, not on it: nothing of it clips.)
+            let flat = planes.is_none_or(|p| p.scene_of(a).is_none());
+            if flat && f.style.clips_contents() && route.clips(&f.style) {
+                let shown = f.rect.deflate(&f.contents_clip());
+                let shown = self.painted_in(at, &shown, geometry);
+                area = area.intersection(&shown.inflate(&EdgeSizes::all(slack)))?;
+            }
+            route = route.above(&f.style);
+        }
+        Some(area)
+    }
+
     /// Whether fragment `i` is fixed to the viewport.
     pub fn viewport_fixed_in(&self, i: usize, geometry: &GeometryTables) -> bool {
         geometry

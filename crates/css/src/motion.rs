@@ -1532,7 +1532,7 @@ impl Motion {
         doc: &Document,
         styles: &lumen_common::style::StyleMap,
         only: Option<&[NodeId]>,
-    ) -> Vec<NodeId> {
+    ) -> Vec<Subject> {
         let skip = |s: &Subject| only.is_some_and(|o| o.binary_search(&s.node).is_err());
         self.now = now;
         self.finished.clear();
@@ -1612,9 +1612,6 @@ impl Motion {
             .keys()
             .filter(|n| !skip(n) && !self.scripted.contains_key(n) && !self.anims.contains_key(n));
         nodes.extend(gone);
-        let mut nodes: Vec<NodeId> = nodes.into_iter().map(|s| s.node).collect();
-        nodes.sort_unstable();
-        nodes.dedup();
         nodes
     }
 }

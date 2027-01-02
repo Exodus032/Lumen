@@ -937,6 +937,12 @@ impl Writer<'_> {
 
     /// An index into a `ty`, within it whatever the shader computes.
     fn index(&mut self, index: &RawExpr, ty: Ty) -> Out<String> {
+        self.index_up_to(index, ty, true)
+    }
+
+    /// [`Self::index`]; without `bound` only one the shader computes may lie
+    /// outside.
+    fn index_up_to(&mut self, index: &RawExpr, ty: Ty, bound: bool) -> Out<String> {
         let len = if ty.is_array() {
             ty.array
         } else if ty.base.is_matrix() {
@@ -950,7 +956,10 @@ impl Writer<'_> {
             return Ok((*i as u32).min(len - 1).to_string());
         }
         let (code, _) = self.expr(index)?;
-        Ok(format!("min((uint)({code}), {}u)", len - 1))
+        Ok(match bound {
+            true => format!("min((uint)({code}), {}u)", len - 1),
+            false => format!("(uint)({code})"),
+        })
     }
 
     fn name(&mut self, name: &str) -> Out<String> {
@@ -1745,10 +1754,15 @@ impl Writer<'_> {
                 } else {
                     16
                 };
-                let index = self.index(index, ty)?;
+                // Outside of its buffer the card reads zeros, and all in the
+                // buffer is the page's own. Bounds of ours make the compiler
+                // take more than twice as long (Mapbox's vertex shaders);
+                // where it finds such an index itself, it refuses the code.
+                let index = self.index_up_to(index, ty, self.wiring.careful)?;
                 match index.parse::<u32>() {
                     Ok(i) => place.byte += i * stride,
                     Err(_) => {
+                        self.delicate = true;
                         let _ = write!(place.register, " + {index} * {}u", stride / 16);
                     }
                 }

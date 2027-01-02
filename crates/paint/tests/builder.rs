@@ -1300,6 +1300,34 @@ fn gradient_mask_wraps_the_element() {
     );
 }
 
+/// A mask that is opaque everywhere (`radial-gradient(#fff, #000)`, which
+/// apple.com puts over its films) only clips: a layer for it would keep the
+/// film from being drawn by itself.
+#[test]
+fn an_opaque_gradient_mask_is_a_clip() {
+    let stop = |color| ColorStop {
+        color,
+        position: None,
+    };
+    let gradient = Gradient {
+        kind: GradientKind::Linear(LinearDirection::Angle(180.0)),
+        stops: vec![stop(Color::WHITE), stop(Color::BLACK)],
+        repeating: false,
+        hints: Vec::new(),
+        interpolation: None,
+    };
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let style = ComputedStyle {
+        mask_image: MaskImage::Gradient(Arc::new(gradient)),
+        ..bg(GREEN)
+    };
+    let area = r(10.0, 10.0, 20.0, 30.0);
+    tb.block(Some(html), style, area);
+    let painted = ops(&tb.build());
+    assert_eq!(painted, vec![Op::Push(area), Op::Fill(GREEN), Op::Pop]);
+}
+
 /// Further `url()` layers paint under the first, the last listed lowest.
 #[test]
 fn extra_background_layers_paint_below_the_first() {
