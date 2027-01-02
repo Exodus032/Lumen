@@ -795,15 +795,7 @@ fn workers_share_memory() {
           (func (export "wait") (param i32) (result i32)
             (memory.atomic.wait32 (local.get 0) (i32.const 0) (i64.const -1))))"#,
     );
-    let mut doc = doc();
-    let mut security = lumen_common::security::DocSecurity::of_url(&doc.url);
-    security.isolated = true;
-    doc.security = Some(Box::new(security));
-    let mut f = fixture_with(
-        &lumen_script::ScriptEngine::new(),
-        doc,
-        lumen_common::fakes::MapFetcher::new(),
-    );
+    let mut f = isolated();
     f.run(&format!(
         r#"const log = (...a) => console.log(a.join(' '));
         const mem = new WebAssembly.Memory({{ initial: 1, maximum: 4, shared: true }});
@@ -847,6 +839,53 @@ fn workers_share_memory() {
         "{:?}",
         f.errors()
     );
+}
+
+/// How large a shared buffer may become is what was allocated, whatever the
+/// page says: a copy that grew further showed all of the process's memory.
+#[test]
+fn copies_of_shared_buffers_keep_their_limit() {
+    let mut f = isolated();
+    f.run(
+        "const limits = { growable: { value: true }, maxByteLength: { value: 1 << 30 } };
+         const grown = b => {
+           const c = structuredClone(b), before = [c.byteLength, c.growable, c.maxByteLength];
+           try { c.grow(1 << 20); } catch (e) { before.push(e.name); }
+           return before.concat(c.byteLength).join();
+         };
+         const SAB = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer.constructor;",
+    );
+    for (js, want) in [
+        ("grown(new SAB(8))", "8,false,8,TypeError,8"),
+        (
+            "grown(new SAB(8, { maxByteLength: 64 }))",
+            "8,true,64,RangeError,8",
+        ),
+        (
+            "grown(Object.defineProperties(new SAB(8), limits))",
+            "8,false,8,TypeError,8",
+        ),
+        (
+            "Object.defineProperties(SAB.prototype, limits) && Reflect.get(SAB.prototype, 'growable') + ' ' +
+             (() => { const c = structuredClone(new SAB(8)); try { c.grow(1 << 20); } catch (e) { return e.name + c.byteLength; } return c.byteLength; })()",
+            "true TypeError8",
+        ),
+    ] {
+        assert_eq!(f.eval(js), want, "{js}");
+    }
+}
+
+/// A page that may share memory.
+fn isolated() -> Fixture {
+    let mut doc = doc();
+    let mut security = lumen_common::security::DocSecurity::of_url(&doc.url);
+    security.isolated = true;
+    doc.security = Some(Box::new(security));
+    fixture_with(
+        &lumen_script::ScriptEngine::new(),
+        doc,
+        lumen_common::fakes::MapFetcher::new(),
+    )
 }
 
 /// Without isolation nothing shared leaves the page; a module does.

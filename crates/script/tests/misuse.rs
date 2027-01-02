@@ -121,6 +121,13 @@ fn the_engine_checks_what_pages_replace() {
                     "(() => { const o = circle(), f = function() { return new Error('x').stack; }; return typeof f.call(o); })()",
                     "string",
                 ),
+                // A detached view instead of the one the browser asked for.
+                (
+                    "(() => { const U = Uint8Array, a = new ArrayBuffer(8), gone = new U(a); structuredClone(a, { transfer: [a] });
+                       globalThis.Uint8Array = function() { return gone; };
+                       try { return new TextDecoder().decode(new ArrayBuffer(4)).length; } finally { globalThis.Uint8Array = U; } })()",
+                    "0",
+                ),
                 (
                     "said(() => Node.prototype.appendChild.call(circle()))",
                     "Illegal invocation",

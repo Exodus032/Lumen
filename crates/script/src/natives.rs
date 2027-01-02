@@ -1319,7 +1319,12 @@ pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
     }
     if let Ok(ta) = TypedArray::<u8>::from_value(value.clone()) {
         // SAFETY: no JavaScript runs while the slice is copied.
-        return Some(unsafe { ta.as_slice() }.to_vec());
+        let bytes = unsafe { ta.as_bytes() }.map(<[u8]>::to_vec);
+        if bytes.is_none() && value.ctx().has_exception() {
+            // (As above: detached.)
+            let _ = value.ctx().catch();
+        }
+        return bytes;
     }
     // Float32Array/etc: read the underlying buffer through its view fields
     // (used by WebGL buffer and texture uploads).

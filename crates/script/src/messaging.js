@@ -239,7 +239,7 @@ function clone(value, transfer, where, source, many) {
       if (!I.isolated) fail('SharedArrayBuffer transfer requires self.crossOriginIsolated.');
       if (many) cannot('#<SharedArrayBuffer>');
       const t = ticket();
-      if (W.sharedSend(v, t, v.growable ? v.maxByteLength : 0)) return `["SB","${t}"]`;
+      if (W.sharedSend(v, t)) return `["SB","${t}"]`;
     }
     if (tag in UNCLONEABLE) cannot(`#<${tag}>`);
     if (!(tag in brands) || !brand(brands[tag], v)) return null;

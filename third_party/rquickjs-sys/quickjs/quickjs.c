@@ -8241,6 +8241,8 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
     JSBoundFunction *bf = p->u.bound_function;
     int i;
 
+    if (!bf)
+        return; /* Lumen patch: there was no memory for it */
     JS_MarkValue(rt, bf->func_obj, mark_func);
     JS_MarkValue(rt, bf->this_val, mark_func);
     for(i = 0; i < bf->argc; i++)
@@ -46723,7 +46725,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
     JSValue obj;
     JSModuleDef *m = NULL;
     JSAtom module_name;
-    int i;
+    /* Lumen patch: the module counts its entries once they are there: a
+       failed allocation may collect garbage, which looks at them. */
+    int i, count;
     uint8_t v8;
 
     if (bc_get_atom(s, &module_name))
@@ -46739,15 +46743,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
     if (!m)
         goto fail;
     obj = JS_NewModuleValue(ctx, m);
-    if (bc_get_leb128_int(s, &m->req_module_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->req_module_entries_count != 0) {
-        m->req_module_entries_size = m->req_module_entries_count;
-        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);
-        if (!m->req_module_entries) {
-            m->req_module_entries_count = 0; /* Lumen patch: js_free_module_def() */
+    if (count != 0) {
+        m->req_module_entries_size = count;
+        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * count);
+        if (!m->req_module_entries)
             goto fail;
-        }
+        m->req_module_entries_count = count;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
             JSModuleDef **pm = &rme->module;
@@ -46773,15 +46776,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->export_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->export_entries_count != 0) {
-        m->export_entries_size = m->export_entries_count;
-        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * m->export_entries_size);
-        if (!m->export_entries) {
-            m->export_entries_count = 0; /* Lumen patch: js_free_module_def() */
+    if (count != 0) {
+        m->export_entries_size = count;
+        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * count);
+        if (!m->export_entries)
             goto fail;
-        }
+        m->export_entries_count = count;
         for(i = 0; i < m->export_entries_count; i++) {
             JSExportEntry *me = &m->export_entries[i];
             if (bc_get_u8(s, &v8))
@@ -46801,15 +46803,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->star_export_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->star_export_entries_count != 0) {
-        m->star_export_entries_size = m->star_export_entries_count;
-        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * m->star_export_entries_size);
-        if (!m->star_export_entries) {
-            m->star_export_entries_count = 0; /* Lumen patch: js_free_module_def() */
+    if (count != 0) {
+        m->star_export_entries_size = count;
+        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * count);
+        if (!m->star_export_entries)
             goto fail;
-        }
+        m->star_export_entries_count = count;
         for(i = 0; i < m->star_export_entries_count; i++) {
             JSStarExportEntry *se = &m->star_export_entries[i];
             if (bc_get_leb128_int(s, &se->req_module_idx))
@@ -46817,15 +46818,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->import_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->import_entries_count != 0) {
-        m->import_entries_size = m->import_entries_count;
-        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * m->import_entries_size);
-        if (!m->import_entries) {
-            m->import_entries_count = 0; /* Lumen patch: js_free_module_def() */
+    if (count != 0) {
+        m->import_entries_size = count;
+        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * count);
+        if (!m->import_entries)
             goto fail;
-        }
+        m->import_entries_count = count;
         for(i = 0; i < m->import_entries_count; i++) {
             JSImportEntry *mi = &m->import_entries[i];
             if (bc_get_leb128_int(s, &mi->var_idx))
@@ -66821,6 +66821,15 @@ bool JS_IsPinnedArrayBuffer(JSValueConst obj)
 {
     JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
     return abuf && abuf->pinned;
+}
+
+/* Lumen patch: how long a SharedArrayBuffer can become, -1 if it cannot; what
+   script reads of it may be made up. */
+JS_EXTERN int JS_GetSharedArrayBufferLimit(JSValueConst obj);
+int JS_GetSharedArrayBufferLimit(JSValueConst obj)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_SHARED_ARRAY_BUFFER);
+    return abuf ? abuf->max_byte_length : -1;
 }
 
 /* Lumen patch: the bytes a pinned buffer shows moved or became more; it is

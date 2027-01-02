@@ -266,9 +266,11 @@ pub(crate) fn send_shared(
     ctx: &Ctx<'_>,
     value: &rquickjs::Value<'_>,
     ticket: String,
-    max: usize,
 ) -> bool {
     let mut len = 0;
+    // SAFETY: a live value; the call only reads a number.
+    let max = unsafe { JS_GetSharedArrayBufferLimit(value.as_raw()) };
+    let max = usize::try_from(max).unwrap_or(0);
     // SAFETY: a live value; not a buffer: null and an exception.
     let place = unsafe {
         rquickjs::qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), &mut len, value.as_raw())
@@ -353,6 +355,7 @@ unsafe extern "C" {
         max: c_int,
     );
     fn JS_IsPinnedArrayBuffer(buffer: rquickjs::qjs::JSValueConst) -> bool;
+    fn JS_GetSharedArrayBufferLimit(buffer: rquickjs::qjs::JSValueConst) -> c_int;
 }
 
 /// Makes `buffer`, one of [`alias_buffer`], show other bytes of its memory

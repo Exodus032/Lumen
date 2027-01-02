@@ -2598,8 +2598,8 @@ fn install_messaging<'js>(
         "sharedSend",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, value: Value<'js>, ticket: String, most: f64| {
-                crate::wasm_abi::send_shared(&ctx, &value, ticket, most as usize)
+            |ctx: Ctx<'js>, value: Value<'js>, ticket: String| {
+                crate::wasm_abi::send_shared(&ctx, &value, ticket)
             },
         )?,
     )?;
