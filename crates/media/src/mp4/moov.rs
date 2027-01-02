@@ -11,7 +11,7 @@ use crate::convert::Turn;
 
 /// Samples of one movie whose shared size takes no space in the file: about
 /// 12 hours of AAC. Without a limit a tiny file states billions of them.
-const MAX_UNIFORM_SAMPLES: u32 = 1 << 21;
+pub(crate) const MAX_UNIFORM_SAMPLES: u32 = 1 << 21;
 
 /// Longest side of a natural size, as in Chrome.
 const MAX_SIDE: f64 = 32767.0;
@@ -320,7 +320,8 @@ impl Movie {
             if end > data.len() {
                 return Err("box exceeds file".to_owned());
             }
-            if &header.kind == b"moov" {
+            // (Of several the first counts, as in ffmpeg.)
+            if &header.kind == b"moov" && movie.is_none() {
                 movie = Some(parse_moov(&data[pos + header.header..end])?);
             }
             pos = end;
@@ -347,11 +348,16 @@ impl Movie {
 }
 
 fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
+    parse_within(payload, &mut { MAX_UNIFORM_SAMPLES })
+}
+
+/// `uniform_left`: how many samples without a size of their own there may
+/// still be.
+fn parse_within(payload: &[u8], uniform_left: &mut u32) -> Result<Movie, String> {
     let mut timescale = 1000u32;
     let mut duration = 0u64;
     let mut tracks = Vec::new();
     let mut trex_defaults = Vec::new();
-    let mut uniform_left = MAX_UNIFORM_SAMPLES;
     let mut fragmented = false;
     let mut whole = 0u64;
     let mut matrix = UPRIGHT;
@@ -380,7 +386,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
                 if tracks.len() == MAX_TRACKS {
                     return Err("too many tracks".to_owned());
                 }
-                tracks.push(parse_trak(body, &mut uniform_left)?);
+                tracks.push(parse_trak(body, uniform_left)?);
             }
             b"mvex" => {
                 fragmented = true;
@@ -1282,9 +1288,15 @@ fn find_asc(config: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Parse a bare `moov` box payload (an initialization segment).
+/// Parse a bare `moov` box payload.
 pub(crate) fn parse_moov_payload(payload: &[u8]) -> Result<Movie, String> {
-    let mut movie = parse_moov(payload)?;
+    parse_init(payload, &mut { MAX_UNIFORM_SAMPLES })
+}
+
+/// One of several initialization segments that come together. `uniform_left`
+/// is for all of them, [`MAX_UNIFORM_SAMPLES`] at first.
+pub(crate) fn parse_init(payload: &[u8], uniform_left: &mut u32) -> Result<Movie, String> {
+    let mut movie = parse_within(payload, uniform_left)?;
     if movie.duration <= 0.0 {
         movie.duration = movie
             .tracks
@@ -1302,6 +1314,45 @@ mod tests {
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
+    }
+
+    /// A `moov` of 300 bytes with as many samples as one may state.
+    fn crowded() -> Vec<u8> {
+        let boxed = |kind: &[u8; 4], body: &[u8]| {
+            let size = (body.len() as u32 + 8).to_be_bytes();
+            [&size[..], kind, body].concat()
+        };
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_be_bytes()).collect()
+        };
+        let mut entry = vec![0; 28];
+        entry[17] = 2;
+        let mut stsd = words(&[0, 1]);
+        stsd.extend(boxed(b".mp3", &entry));
+        let many = MAX_UNIFORM_SAMPLES;
+        let stbl = [
+            boxed(b"stsd", &stsd),
+            boxed(b"stsz", &words(&[0, 1, many])),
+            boxed(b"stsc", &words(&[0, 1, 1, many, 1])),
+            boxed(b"stco", &words(&[0, 1, 0])),
+        ];
+        let minf = boxed(b"minf", &boxed(b"stbl", &stbl.concat()));
+        boxed(b"moov", &boxed(b"trak", &boxed(b"mdia", &minf)))
+    }
+
+    #[test]
+    fn many_movies_cost_no_more_than_one() {
+        let one = crowded();
+        let samples = |movie: &Movie| movie.tracks[0].samples.len();
+        let whole = Movie::parse(&one).expect("a movie");
+        assert_eq!(samples(&whole), MAX_UNIFORM_SAMPLES as usize);
+        let began = std::time::Instant::now();
+        let movie = Movie::parse(&one.repeat(100)).expect("a movie");
+        assert_eq!(samples(&movie), MAX_UNIFORM_SAMPLES as usize);
+        // (As a stream each is an initialization segment: that is refused.)
+        let mut parser = crate::mp4::SegmentParser::new();
+        assert!(parser.append(&one.repeat(100)).is_err());
+        assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
     }
 
     fn check_tiny(data: &[u8]) {

@@ -139,6 +139,13 @@ impl Track {
     /// The decoder configuration for this track; `None` when no decoder for
     /// its codec exists.
     pub fn codec(&self) -> Option<Codec> {
+        let of = match self.kind {
+            Kind::Video => "V_",
+            Kind::Audio => "A_",
+        };
+        if !self.codec_id.starts_with(of) {
+            return None;
+        }
         let colour = self.colour;
         match self.codec_id.as_str() {
             "V_VP9" => Some(Codec::Vp9 {
@@ -223,7 +230,7 @@ impl Track {
         } else if let Some(timing) = &self.vorbis {
             timing.frames(data) as f64 / self.sample_rate as f64
         } else if self.codec_id.starts_with("A_PCM/") {
-            let frame = usize::from(self.bits / 8 * self.channels).max(1);
+            let frame = (usize::from(self.bits / 8) * usize::from(self.channels)).max(1);
             (data.len() / frame) as f64 / f64::from(self.sample_rate)
         } else if self.codec_id == "A_AAC" {
             1024.0 / f64::from(self.sample_rate)
@@ -1068,6 +1075,28 @@ mod tests {
                 key_id: None,
             }],
         }
+    }
+
+    /// A picture track cannot name a sound codec: it would be decoded with a
+    /// rate of zero.
+    #[test]
+    fn codecs_belong_to_their_kind_of_track() {
+        let mut track = opus_header().tracks.remove(0);
+        assert!(track.codec().is_some());
+        track.kind = Kind::Video;
+        assert_eq!(track.codec(), None);
+        track.codec_id = "V_VP9".to_owned();
+        assert!(track.codec().is_some());
+        track.kind = Kind::Audio;
+        assert_eq!(track.codec(), None);
+    }
+
+    #[test]
+    fn pcm_frames_of_any_size_have_a_length() {
+        let mut track = opus_header().tracks.remove(0);
+        track.codec_id = "A_PCM/INT/LIT".to_owned();
+        (track.bits, track.channels) = (u16::MAX, u16::MAX);
+        assert_eq!(track.frame_duration(&[0; 100], false), 0.0);
     }
 
     /// Files Chromium turns the same way (ffmpeg writes the projection).

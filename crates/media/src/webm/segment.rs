@@ -143,18 +143,17 @@ impl SegmentParser {
             match element.id {
                 ID_EBML => {
                     // A new initialization segment starts here.
-                    self.release_held(frames);
+                    self.end_tracks(frames, &mut out.samples)?;
                     self.cluster = None;
-                    if let Some(header) = &self.header {
-                        self.push_samples(&std::mem::take(frames), header, &mut out.samples)?;
-                    }
-                    self.lengths.clear();
                     self.header = Some(Header {
                         timecode_scale: DEFAULT_TIMECODE_SCALE,
                         ..Header::default()
                     });
                 }
                 ID_INFO | ID_TRACKS => {
+                    if element.id == ID_TRACKS {
+                        self.end_tracks(frames, &mut out.samples)?;
+                    }
                     let header = self.header.get_or_insert_with(|| Header {
                         timecode_scale: DEFAULT_TIMECODE_SCALE,
                         ..Header::default()
@@ -219,6 +218,20 @@ impl SegmentParser {
         } else {
             self.held.push(block);
         }
+    }
+
+    /// Other tracks follow: hand out everything of the present ones.
+    fn end_tracks(
+        &mut self,
+        frames: &mut Vec<BlockFrame>,
+        out: &mut Vec<ParsedSample>,
+    ) -> Result<(), String> {
+        self.release_held(frames);
+        if let Some(header) = &self.header {
+            self.push_samples(&std::mem::take(frames), header, out)?;
+        }
+        self.lengths.clear();
+        Ok(())
     }
 
     /// No block follows in time to tell how long the held ones last.
@@ -316,5 +329,52 @@ fn init_from(header: &Header) -> Init {
     Init {
         tracks,
         duration: header.duration.filter(|&d| d > 0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(id: u32, body: &[u8]) -> Vec<u8> {
+        let id: Vec<u8> = id
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&b| b == 0)
+            .collect();
+        let size = (body.len() as u32 | 0x1000_0000).to_be_bytes();
+        [&id[..], &size, body].concat()
+    }
+
+    /// In one Cluster: each list of tracks names another one, whose only
+    /// block waits for the next to know how long it lasts.
+    #[test]
+    fn tracks_that_come_and_go_leave_nothing_behind() {
+        use crate::webm::{
+            ID_CODEC_ID, ID_SIMPLE_BLOCK, ID_TRACK_ENTRY, ID_TRACK_NUMBER, ID_TRACK_TYPE,
+        };
+        let mut parser = SegmentParser::new();
+        let mut data = element(ID_EBML, &[]);
+        for number in 1..=500u32 {
+            let entry = [
+                element(ID_TRACK_NUMBER, &number.to_be_bytes()),
+                element(ID_TRACK_TYPE, &[1]),
+                element(ID_CODEC_ID, b"V_VP8"),
+            ];
+            data.extend(element(
+                ID_TRACKS,
+                &element(ID_TRACK_ENTRY, &entry.concat()),
+            ));
+            if number == 1 {
+                data.extend(ID_CLUSTER.to_be_bytes());
+                data.push(0xFF);
+            }
+            let block = [&(number | 0x1000_0000).to_be_bytes()[..], &[0, 0, 0x80, 7]];
+            data.extend(element(ID_SIMPLE_BLOCK, &block.concat()));
+        }
+        let out = parser.append(&data).expect("append");
+        assert!(parser.held.len() <= 1, "{}", parser.held.len());
+        assert!(parser.lengths.len() <= 1, "{}", parser.lengths.len());
+        assert_eq!(out.samples.len(), 499, "what waited is given out");
     }
 }

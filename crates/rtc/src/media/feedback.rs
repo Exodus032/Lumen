@@ -139,13 +139,13 @@ impl Arrivals {
     }
 }
 
-/// A received message: numbers and arrival times in ticks since the
-/// reference time (in 64 ms); `None`: did not arrive.
+/// A received message: of each packet that arrived its distance from `base`
+/// and when, in ticks since the reference time (in 64 ms).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Feedback {
     base: u16,
     reference: u32,
-    arrivals: Vec<Option<i64>>,
+    arrivals: Vec<(u16, i64)>,
 }
 
 impl Feedback {
@@ -154,36 +154,47 @@ impl Feedback {
         let (base, count) = (r.u16()?, usize::from(r.u16()?));
         let reference = r.u24()?;
         r.u8()?;
-        let mut symbols: Vec<u8> = Vec::new();
-        while symbols.len() < count {
-            let chunk = r.u16()?;
-            let left = count - symbols.len();
-            match chunk >> 14 {
-                0 | 1 => {
-                    let run = usize::from(chunk & 0x1fff);
-                    if run == 0 {
-                        return None;
-                    }
-                    let symbol = (chunk >> 13 & 3) as u8;
-                    symbols.resize(symbols.len() + run.min(left), symbol);
-                }
-                2 => symbols.extend((0..14.min(left)).map(|i| (chunk >> (13 - i) & 1) as u8)),
-                _ => symbols.extend((0..7.min(left)).map(|i| (chunk >> (12 - 2 * i) & 3) as u8)),
+        // How many packets a chunk speaks of.
+        let span = |chunk: u16| match chunk >> 14 {
+            0 | 1 => usize::from(chunk & 0x1fff),
+            2 => 14,
+            _ => 7,
+        };
+        // The times come behind all chunks.
+        let mut chunks = *r;
+        let mut told = 0;
+        while told < count {
+            let span = span(r.u16()?);
+            if span == 0 {
+                return None;
             }
+            told += span;
         }
         let mut at = 0;
-        let mut arrivals = Vec::with_capacity(count);
-        for symbol in symbols {
-            let delta = match symbol {
-                1 => i64::from(r.u8()?),
-                2 => i64::from(r.u16()? as i16),
-                _ => {
-                    arrivals.push(None);
-                    continue;
+        let mut arrivals = Vec::new();
+        let mut first = 0;
+        while first < count {
+            let chunk = chunks.u16()?;
+            // (Two bytes can say of thousands that they did not arrive.)
+            let (run, symbol) = (chunk >> 14 < 2, chunk >> 13 & 3);
+            let end = first + span(chunk);
+            if !run || matches!(symbol, 1 | 2) {
+                for number in first..end.min(count) {
+                    let i = number - first;
+                    let symbol = match chunk >> 14 {
+                        0 | 1 => symbol,
+                        2 => chunk >> (13 - i) & 1,
+                        _ => chunk >> (12 - 2 * i) & 3,
+                    };
+                    at += match symbol {
+                        1 => i64::from(r.u8()?),
+                        2 => i64::from(r.u16()? as i16),
+                        _ => continue,
+                    };
+                    arrivals.push((number as u16, at));
                 }
-            };
-            at += delta;
-            arrivals.push(Some(at));
+            }
+            first = end;
         }
         Some(Feedback {
             base,
@@ -242,9 +253,8 @@ impl Departures {
         self.reference += i64::from((f.reference.wrapping_sub(last) << 8) as i32 >> 8);
         self.start = Some((start, f.reference));
         let base = widen(self.next, f.base);
-        for (i, arrival) in f.arrivals.iter().enumerate() {
-            let Some(ticks) = arrival else { continue };
-            let seq = base + i as u64;
+        for (i, ticks) in &f.arrivals {
+            let seq = base + u64::from(*i);
             let Ok(at) = self.sent.binary_search_by_key(&seq, |s| s.seq) else {
                 continue;
             };
@@ -325,13 +335,12 @@ mod tests {
         ]
         .concat();
         let f = Feedback::parse(&mut Reader::new(&raw));
-        let some = |v: &[i64]| v.iter().map(|v| (*v >= 0).then_some(*v)).collect();
         assert_eq!(
             f,
             Some(Feedback {
                 base: 9,
                 reference: 2,
-                arrivals: some(&[4, 4, 12, -1, -1, 13, -1, 15, 18]),
+                arrivals: vec![(0, 4), (1, 4), (2, 12), (5, 13), (7, 15), (8, 18)],
             })
         );
     }

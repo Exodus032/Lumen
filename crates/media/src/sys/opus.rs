@@ -140,6 +140,9 @@ impl OpusDecoder {
 
     /// Feed one packet.
     pub fn push(&mut self, data: &[u8], pts: f64) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.begin_streaming()?;
         self.drained = false;
         let sample = make_sample(data, (pts.max(0.0) * 10_000_000.0) as i64)?;

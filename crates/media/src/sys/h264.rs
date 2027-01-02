@@ -163,10 +163,14 @@ impl H264Decoder {
     /// Feed one coded frame: length-prefixed NAL units as stored in MP4, or
     /// with start codes if the prefix has no length.
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
-        self.begin_streaming()?;
-        self.drained = false;
         let headers = if keyframe { &self.headers[..] } else { &[] };
         let annexb = to_annexb(headers, data, self.nal_len, |b| b & 31 == 7);
+        // (No unit in it.)
+        if annexb.is_empty() {
+            return Ok(());
+        }
+        self.begin_streaming()?;
+        self.drained = false;
         let sample = make_sample(&annexb, seconds_to_100ns(pts), seconds_to_100ns(dur))?;
         if let Some(previous) = self.pending.take() {
             self.submit(previous)?;

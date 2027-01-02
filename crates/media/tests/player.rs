@@ -20,6 +20,44 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
 }
 
+fn open_bytes(data: Vec<u8>) -> Player {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    let fetcher = Arc::new(FixtureFetcher {
+        data,
+        calls: Mutex::new(0),
+    });
+    let url = lumen_common::Url::parse("http://127.0.0.1:8137/file").expect("url");
+    let request = Request::from_browser(url, Destination::Other);
+    Player::open(request, fetcher, true, None)
+}
+
+/// A file whose sound begins after thirty years: until then it is silent,
+/// but that silence is not laid up in advance.
+#[test]
+fn sound_far_ahead_takes_no_memory() {
+    let mut data = fixture("tiny-frag-a.mp4");
+    while let Some(at) = data
+        .windows(12)
+        .position(|w| w == b"tfdt\x01\0\0\0\0\0\0\0")
+    {
+        // (In 1/44100 s. The highest byte tells that it is done.)
+        let time = (44_100u64 * 1_000_000_000 + at as u64) | 1 << 40;
+        data[at + 8..at + 16].copy_from_slice(&time.to_be_bytes());
+    }
+    let mut player = open_bytes(data);
+    let tap = Arc::new(lumen_common::media::AudioTap::new());
+    player.set_audio_tap(Some(tap.clone()));
+    player.play();
+    let began = Instant::now();
+    while tap.source_rate() == 0 && began.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(tap.source_rate() > 0, "silence plays: {:?}", player.state());
+    let events = player.take_events();
+    let error = |e: &PlayerEvent| matches!(e, PlayerEvent::Error(..));
+    assert!(!events.iter().any(error), "{events:?}");
+}
+
 fn play_to_end(name: &str) {
     play_with(name, 1.0, (160, 90), "http://127.0.0.1:8137/tiny.mp4");
 }

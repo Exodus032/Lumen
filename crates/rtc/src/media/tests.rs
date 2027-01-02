@@ -376,6 +376,37 @@ fn sound_is_decoded_and_paced() {
     assert!((0.08..0.2).contains(&power), "{power}");
 }
 
+/// A peer that says it got nothing, over and over, with a round trip of no
+/// time at all: what was sent is not sent again without an end.
+#[test]
+fn repetitions_stay_within_the_bitrate() {
+    let (mut link, _reader) = Link::new(true);
+    let a = &mut link.a.media;
+    a.streams[0].senders[0].epoch = 1;
+    let frame = Encoded {
+        data: vec![5; 500_000],
+        timestamp: 0,
+        key: true,
+        level: None,
+        size: (640, 360),
+    };
+    a.feed(1, 1, Feed::Frame(frame), link.now);
+    let first = a.streams[0].senders[0].history[0].seq;
+    a.rtt = Some(Duration::ZERO);
+    let mut request = Vec::new();
+    Rtcp::Nack {
+        media: SSRC,
+        seqs: (0..200).map(|i| first.wrapping_add(i)).collect(),
+    }
+    .encode(&mut request, 1);
+    for ms in 0..1000 {
+        a.rtcp(&request, link.now + Duration::from_millis(ms));
+    }
+    let bytes: usize = a.first.iter().map(|p| p.0.len()).sum();
+    // A second and a half at the starting bitrate.
+    assert!((100_000..120_000).contains(&bytes), "{bytes}");
+}
+
 #[test]
 fn hostile_media_packets_never_panic() {
     let (mut link, _reader) = Link::new(true);

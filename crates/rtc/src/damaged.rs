@@ -139,6 +139,12 @@ fn rtp_packets() -> Vec<Vec<u8>> {
         ],
     ];
     out.push(compound.concat());
+    // Each says in 40 bytes that 65,535 packets did not arrive.
+    let mut missing = vec![0x8F, 205, 0, 9, 0, 0, 0, 1, 0, 0, 0, 2];
+    missing.extend([0, 1, 0xFF, 0xFF, 0, 0, 9, 1]);
+    missing.extend([0x1F, 0xFF].repeat(8));
+    missing.extend([0, 7, 0, 0]);
+    out.push(missing.repeat(30));
     out
 }
 
@@ -146,6 +152,14 @@ fn read_rtp(data: &[u8]) {
     let ids = extensions();
     if let Some(packet) = rtp::Packet::parse(data, &ids) {
         rtp::parse_vp8(&packet.payload);
+    }
+    // As the payloads of one picture.
+    let payloads: Vec<Vec<u8>> = data.chunks(40).map(<[u8]>::to_vec).collect();
+    for join in [rtp::join_h264, rtp::join_vp9] {
+        assert!(join(&payloads).0.len() <= 4 * data.len() + 40);
+    }
+    for payload in &payloads {
+        let _ = (rtp::parse_vp9(payload), rtp::starts_h264(payload));
     }
     let mut again = Vec::new();
     for packet in Rtcp::parse(data) {

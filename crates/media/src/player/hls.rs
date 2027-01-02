@@ -34,6 +34,9 @@ const TELLING: usize = 64 << 10;
 const MOST_EXPECTED: u64 = 16 << 20;
 /// Of the measured speed a quality may use this much.
 const SHARE: f64 = 0.7;
+/// Headers and keys kept. (A list may name another one for each part.)
+const KEPT: usize = 8;
+const KEPT_KEYS: usize = 1000;
 
 fn bad(why: impl std::fmt::Display) -> Error {
     Error::Decode(format!("HLS: {why}"))
@@ -65,7 +68,7 @@ struct Source<'a> {
     fetcher: Arc<dyn Fetcher>,
     /// What the element asked for.
     request: Request,
-    keys: HashMap<Url, [u8; 16]>,
+    keys: HashMap<Arc<Url>, [u8; 16]>,
     headers: HashMap<String, Arc<[u8]>>,
     /// Bytes per second.
     speed: f64,
@@ -77,7 +80,7 @@ impl Source<'_> {
         let mut request = self.request.clone();
         request.url = place.url.clone();
         if let Some((offset, len)) = place.bytes {
-            let range = format!("bytes={offset}-{}", offset + len.max(1) - 1);
+            let range = format!("bytes={offset}-{}", offset.saturating_add(len.max(1) - 1));
             request.headers.push(("Range".to_owned(), range));
         }
         let mut attempt = 1;
@@ -145,10 +148,13 @@ impl Source<'_> {
                 Some(secret) => *secret,
                 None => {
                     let (secret, _) = self.load(&Place {
-                        url: key.url.clone(),
+                        url: (*key.url).clone(),
                         bytes: None,
                     })?;
                     let secret = <[u8; 16]>::try_from(&secret[..]).map_err(|_| bad("a key"))?;
+                    if self.keys.len() == KEPT_KEYS {
+                        self.keys.clear();
+                    }
                     self.keys.insert(key.url.clone(), secret);
                     secret
                 }
@@ -166,6 +172,9 @@ impl Source<'_> {
             return Ok(header.clone());
         }
         let header: Arc<[u8]> = self.load(place)?.0.into();
+        if self.headers.len() == KEPT {
+            self.headers.clear();
+        }
         self.headers.insert(name, header.clone());
         Ok(header)
     }
@@ -239,7 +248,7 @@ struct Feed {
     parser: SegmentParser,
     /// The parser has to be told the header again.
     fresh: bool,
-    header: Option<Place>,
+    header: Option<Arc<Place>>,
     clock: Option<u64>,
     /// Where what was loaded ends.
     end: f64,
@@ -295,7 +304,8 @@ impl Feed {
     /// Go on in `list` where the present one stands.
     fn replace(&mut self, mut list: Media) {
         let number = self.list.parts.get(self.next).map(|p| p.number);
-        let last = self.list.parts.last().map_or(0, |p| p.number + 1);
+        let last = self.list.parts.last();
+        let last = last.map_or(0, |p| p.number.saturating_add(1));
         if list.ended && self.list.ended {
             // (Qualities of a film need not be cut alike.)
             let at = self.list.parts.get(self.next).map(|p| p.at + 0.05);

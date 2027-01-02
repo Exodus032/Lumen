@@ -7,6 +7,7 @@ use lumen_damage::{Check, Meter, shape};
 use lumen_media::audio::{self, mpeg};
 use lumen_media::crypt::Decryptor;
 use lumen_media::decode::AudioDecoder;
+use lumen_media::hls::{self, Playlist};
 use lumen_media::mp4::Codec;
 use lumen_media::mp4::moov::Movie;
 use lumen_media::segment::{Container, SegmentParser};
@@ -177,9 +178,43 @@ fn av1_units() -> Vec<Vec<u8>> {
     units
 }
 
+/// A list of qualities, and one of parts with everything a part can have.
+fn playlists() -> Vec<Vec<u8>> {
+    let qualities = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",DEFAULT=YES,URI=\"a/s.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"avc1.4d401f\",RESOLUTION=640x360,AUDIO=\"a\"\n\
+        low.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=90\n/high.m3u8\n";
+    let parts = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:7\n\
+        #EXT-X-DISCONTINUITY-SEQUENCE:3\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"100@5\"\n\
+        #EXTINF:5.5,title\n#EXT-X-BYTERANGE:10@20\nf.mp4\n\
+        #EXTINF:6,\n#EXT-X-BYTERANGE:30\nf.mp4\n\
+        #EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\ng.ts\n\
+        #EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x0102\n#EXTINF:1,\nh.ts\n#EXT-X-ENDLIST\n";
+    vec![qualities.into(), parts.into()]
+}
+
+fn read_playlist(bytes: &[u8]) {
+    let base = lumen_common::Url::parse("https://a.test/x/list.m3u8?q").expect("an address");
+    let text = String::from_utf8_lossy(bytes);
+    let Ok(Playlist::Media(mut list)) = hls::parse(&text, &base) else {
+        return;
+    };
+    for known in [&text[..], &String::from_utf8_lossy(&playlists()[1])] {
+        if let Ok(Playlist::Media(known)) = hls::parse(known, &base) {
+            list.align(&known);
+        }
+    }
+    let _ = (list.end(), list.live_start(), list.part_at(7.0));
+}
+
 #[test]
 fn the_samples_are_read() {
     assert!(av1_units().len() > 2);
+    let base = lumen_common::Url::parse("https://a.test/").expect("an address");
+    for list in playlists() {
+        let text = String::from_utf8(list).expect("text");
+        assert!(hls::parse(&text, &base).is_ok());
+    }
     for name in [
         "steps-16000.flac",
         "steps-22050.ogg",
@@ -267,6 +302,26 @@ lumen_damage::checks! {
                 }
             }
         });
+    ts => Check::new(files(&["data/tiny.ts", "data/tiny-video.ts"]).into_iter().map(|mut file| {
+            file.truncate(188 * 160);
+            file
+        }))
+        .words(&["G", "\0\0\u{1}"])
+        .quick(400)
+        .run(|bytes| {
+            for (video, audio) in [(true, true), (true, false), (false, true)] {
+                let mut parser = SegmentParser::new(Container::Ts { video, audio });
+                let _ = (parser.append(bytes), parser.finish());
+                append(Container::Ts { video, audio }, bytes);
+            }
+        });
+    hls => Check::new(playlists())
+        .words(&[
+            "#EXTINF:1,\na\n", "#EXT-X-KEY:", "#EXT-X-MAP:", "#EXT-X-BYTERANGE:", "#EXT-X-DISCONTINUITY\n",
+            "18446744073709551615", "1e308", "NaN", "@",
+        ])
+        .quick(4000)
+        .run(read_playlist);
     mpeg_segments => Check::new(files(&["fixtures/steps-vbr.mp3", "fixtures/steps.aac"]))
         .words(&["ID3", "TAG"])
         .quick(400)

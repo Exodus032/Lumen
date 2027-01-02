@@ -242,8 +242,6 @@ impl StoreDecoder {
 
     /// Feed one coded frame as the container has it.
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
-        self.begin_streaming()?;
-        self.drained = false;
         let annexb;
         let data = match &self.codec {
             StoreCodec::Hevc {
@@ -255,7 +253,13 @@ impl StoreDecoder {
             }
             _ => data,
         };
+        // (No unit in it.)
+        if data.is_empty() {
+            return Ok(());
+        }
         let sample = make_sample(data, seconds_to_100ns(pts), seconds_to_100ns(dur))?;
+        self.begin_streaming()?;
+        self.drained = false;
         if let Some(previous) = self.pending.take() {
             self.submit(previous)?;
         }
