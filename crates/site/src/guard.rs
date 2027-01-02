@@ -4,7 +4,7 @@
 use lumen_common::autofill::AutofillEvent;
 use lumen_common::msg::EngineEvent;
 use lumen_common::net::{
-    Client, Destination, Initiator, ReferrerPolicy, Request, Response, ResponseHead, Source,
+    Client, Destination, Initiator, Mode, ReferrerPolicy, Request, Response, ResponseHead, Source,
     Tainting, is_internal_page,
 };
 use lumen_common::permissions::NotificationAction;
@@ -98,6 +98,7 @@ pub fn introduced(initiator: &Initiator, to: &Url, site: &Site) -> Initiator {
         referrer: told.map(|from| (from, ReferrerPolicy::UnsafeUrl).into()),
         sandbox: source.sandbox,
         gesture: source.gesture,
+        secure: source.secure,
     })
 }
 
@@ -147,8 +148,10 @@ pub fn may_say(site: &Site, event: &EngineEvent) -> bool {
 /// Make `request` one the process may make, or refuse it.
 pub fn admit(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) -> bool {
     // Documents are the browser's to fetch: it decides which process gets
-    // them.
-    !request.destination.is_navigation() && may_ask(site, request, tops)
+    // them. Nor does a page ask for anything else as one: nobody checks what
+    // comes of it.
+    let navigates = request.destination.is_navigation() || request.mode == Mode::Navigate;
+    !navigates && may_ask(site, request, tops)
 }
 
 /// As [`admit`], for the document of a frame: the browser fetches it, and the
@@ -353,6 +356,11 @@ mod tests {
         file.url = url("file:///C:/secret.txt");
         assert!(!admit(&own, &mut file, tops));
         let mut page = from("https://a.test/");
+        page.mode = Mode::Navigate;
+        assert!(
+            !admit(&own, &mut page, tops),
+            "what comes would be readable"
+        );
         page.destination = Destination::Document;
         assert!(!admit(&own, &mut page, tops));
         assert!(!admit_frame(&own, &mut page, tops));

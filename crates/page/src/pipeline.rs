@@ -421,12 +421,23 @@ impl Engine {
             sandbox,
             policy,
             isolated: false,
+            secure: url.scheme() == "https" || self.inherits_secure(url, initiator),
             ancestors: container.map_or_else(Vec::new, |c| {
                 let above = c.parent.ancestors.iter().cloned();
                 std::iter::once(c.parent.origin.clone())
                     .chain(above)
                     .collect()
             }),
+        }
+    }
+
+    /// Whether the document at `url`, which no server sent, comes from one
+    /// over `https`: that of the frame it is in, or its `initiator`.
+    fn inherits_secure(&self, url: &Url, initiator: &Initiator) -> bool {
+        match (url.scheme(), &self.frame_parent) {
+            ("about", Some(p)) if url.path() == "srcdoc" => p.container.parent.secure,
+            ("about" | "blob" | "data", _) => initiator.is_secure(),
+            _ => false,
         }
     }
 
@@ -1286,6 +1297,7 @@ impl Engine {
             origin,
             isolated: false,
             ancestors: Vec::new(),
+            secure: false,
         }));
         let title = doc.title();
         if let Some(title) = &title {
@@ -1414,6 +1426,7 @@ impl Engine {
             Initiator::Origin(Source {
                 csp: doc.csp.clone(),
                 sandbox: security.sandbox,
+                secure: security.secure,
                 ..origin.into()
             })
         };

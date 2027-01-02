@@ -521,6 +521,9 @@ pub struct Source {
     /// The user had just acted on the document: it may ask to open another
     /// program.
     pub gesture: bool,
+    /// It came over `https`, or is one without a response of its own from a
+    /// document that did: an opaque origin does not tell.
+    pub secure: bool,
 }
 
 impl From<Origin> for Source {
@@ -532,6 +535,7 @@ impl From<Origin> for Source {
             referrer: None,
             sandbox: Sandbox::NONE,
             gesture: false,
+            secure: false,
         }
     }
 }
@@ -572,6 +576,12 @@ impl Initiator {
                 ..url.origin().into()
             }),
         }
+    }
+
+    /// Whether it is a document that came over `https` ([`Source::secure`]).
+    pub fn is_secure(&self) -> bool {
+        matches!(self, Initiator::Origin(source) if source.secure
+            || matches!(&source.origin, Origin::Tuple(scheme, ..) if scheme == "https"))
     }
 
     /// Whether `url` has this initiator's origin.

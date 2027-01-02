@@ -781,7 +781,8 @@ record!(Source {
     form,
     referrer,
     sandbox,
-    gesture
+    gesture,
+    secure
 });
 choice!(Initiator { 0 => Browser, 1 => LocalFile, 2 => Origin(a) });
 record!(Client {
@@ -808,7 +809,8 @@ record!(DocSecurity {
     sandbox,
     policy,
     isolated,
-    ancestors
+    ancestors,
+    secure
 });
 record!(FrameContainer {
     parent,

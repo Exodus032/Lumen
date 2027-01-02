@@ -262,6 +262,48 @@ fn this_computer_and_plain_pages_are_as_before() {
     });
 }
 
+/// Documents without an address or an origin of their own know whether they
+/// came from one over `https`, in a page that did not.
+#[test]
+fn nameless_documents_are_as_strict_as_their_maker() {
+    const INNER: &str = "<script src='http://cdn.test/sandboxed.js'></script>\
+        <script>top.postMessage('KIND ' + (self.hits || 'none'), '*')</script>";
+    let inner = |kind| INNER.replace("KIND", kind);
+    // (The fake network has to know what is in it, too.)
+    let data = format!("data:text/html,{}", inner("data"));
+    let frames = format!(
+        "<iframe sandbox=allow-scripts srcdoc=\"{}\"></iframe>\
+         <iframe sandbox=allow-scripts src=\"{data}\"></iframe>",
+        inner("srcdoc")
+    );
+    both(|apart| {
+        for (scheme, got) in [
+            ("https", "data none,srcdoc none"),
+            ("http", "data sandboxed,srcdoc sandboxed"),
+        ] {
+            let page = format!(
+                "<script>told = []; onmessage = e => told.push(e.data)</script>\
+                 <iframe src='{scheme}://inner.test/'></iframe>"
+            );
+            let web = web("http://cdn.test")
+                .with(&data, "text/html", inner("data"))
+                .with("http://outer.test/", "text/html", page)
+                .with(
+                    &format!("{scheme}://inner.test/"),
+                    "text/html",
+                    frames.as_str(),
+                );
+            let visit = Visit::new(apart, web, "http://outer.test/");
+            let start = std::time::Instant::now();
+            while visit.eval("told.length") != "2" {
+                assert!(start.elapsed() < Duration::from_secs(20), "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(visit.eval("told.sort().join()"), got, "{scheme} {apart}");
+        }
+    });
+}
+
 /// A camera at home has no certificate to ask for.
 #[test]
 fn the_address_bar_hears_of_what_came_all_the_same() {

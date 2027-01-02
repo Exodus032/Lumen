@@ -496,17 +496,23 @@ pub(super) fn natives<'js>(
         })?,
     )?;
     let own = find.clone();
-    // Whether there is an active worker to preload for.
+    // Whether there is an active worker to preload for (`is_active`: the one
+    // that asks is, be that known here or still on its way).
     out.set(
         "setPreload",
-        Function::new(ctx.clone(), move |reg: u32, enabled: bool| -> bool {
-            let Some((manager, reg)) = own(reg).filter(|(_, reg)| reg.has_active_worker()) else {
-                return false;
-            };
-            reg.state().preload.enabled = enabled;
-            manager.save_locked(&manager.inner.lock().unwrap());
-            true
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |reg: u32, enabled: bool, is_active: bool| -> bool {
+                let Some((manager, reg)) =
+                    own(reg).filter(|(_, reg)| is_active || reg.active_or_installed())
+                else {
+                    return false;
+                };
+                reg.state().preload.enabled = enabled;
+                manager.save_locked(&manager.inner.lock().unwrap());
+                true
+            },
+        )?,
     )?;
     out.set(
         "setPreloadHeader",
