@@ -72,20 +72,6 @@ impl State {
         }
     }
 
-    /// Whom to tell that what they waited for is here.
-    fn arrived(&mut self) -> Vec<Wake> {
-        let awaited = std::mem::take(&mut self.awaited);
-        let mut here = Vec::new();
-        for (url, wake) in awaited {
-            if self.is_complete(&url) {
-                here.push(wake);
-            } else {
-                self.awaited.push((url, wake));
-            }
-        }
-        here
-    }
-
     /// Whether nothing `url` needs, directly or not, is on its way. (What
     /// failed or was never asked for is the loader's to deal with.)
     fn is_complete(&self, url: &str) -> bool {
@@ -229,6 +215,26 @@ impl ModulePrefetch {
         }
     }
 
+    /// Wake those whose modules are here, whatever becomes of one of them.
+    /// (Without the memory to find out, the loader waits for what is missing.)
+    fn tell(&self) {
+        loop {
+            let wake = {
+                let mut state = self.state();
+                let is_here = |(url, _): &(String, Wake)| {
+                    net::guarded(|| state.is_complete(url)).unwrap_or(true)
+                };
+                let Some(at) = state.awaited.iter().position(is_here) else {
+                    return;
+                };
+                state.awaited.swap_remove(at).1
+            };
+            let _ = net::guarded(|| wake());
+        }
+    }
+
+    /// (Without memory anything that allocates is a panic, and a worker that
+    /// ends so is waited for: all of that is guarded.)
     fn work(self: &Arc<Self>, cx: &FetchContext) {
         let _expendable = lumen_memory::expendable();
         loop {
@@ -236,13 +242,13 @@ impl ModulePrefetch {
                 let mut state = self.state();
                 let Some((url, nonce)) = state.queue.pop_front() else {
                     state.workers -= 1;
-                    // (The loader may have taken the last one itself.)
-                    let arrived = state.arrived();
                     drop(state);
-                    arrived.iter().for_each(|wake| wake());
-                    return;
+                    // (The loader may have taken the last one itself.)
+                    return self.tell();
                 };
-                state.entries.insert(url.clone(), Entry::Running);
+                if let Some(entry) = state.entries.get_mut(&url) {
+                    *entry = Entry::Running;
+                }
                 state.busy += 1;
                 (url, nonce)
             };
@@ -258,14 +264,13 @@ impl ModulePrefetch {
             })
             .flatten();
             let mut state = self.state();
-            state.entries.insert(url, Entry::Done(result));
+            if let Some(entry) = state.entries.get_mut(&url) {
+                *entry = Entry::Done(result);
+            }
             state.busy -= 1;
-            let arrived = state.arrived();
             drop(state);
             self.done.notify_all();
-            for wake in arrived {
-                wake();
-            }
+            self.tell();
         }
     }
 }
@@ -397,6 +402,40 @@ mod tests {
         modules.prefetch(&cx, "https://a.example/b.js", "", None);
         let module = modules.take("https://a.example/b.js");
         assert!(module.is_none_or(|m| m.is_ok()));
+    }
+
+    /// Waking somebody ends in a panic: the others are woken all the same.
+    #[test]
+    fn a_panic_in_a_wake_is_nobody_elses() {
+        let base = Url::parse("https://a.example/").unwrap();
+        let cx = FetchContext {
+            client: Client::top(base.clone()),
+            base,
+            fetcher: Arc::new(Files),
+            map: Arc::default(),
+        };
+        let urls = ["https://a.example/a.js", "https://a.example/b.js"];
+        let modules = Arc::new(ModulePrefetch::default());
+        let (tell, told) = channel();
+        {
+            let mut state = modules.state();
+            urls.iter().for_each(|url| state.queue(url, ""));
+            state.workers = 1;
+            let fault: Wake = Arc::new(|| panic!("a fault of who is woken"));
+            state.awaited.push((urls[0].into(), fault));
+            for url in urls {
+                let tell = tell.clone();
+                let wake: Wake = Arc::new(move || tell.send(url).unwrap());
+                state.awaited.push((url.into(), wake));
+            }
+        }
+        let worker = Arc::clone(&modules);
+        let _ = std::thread::spawn(move || worker.work(&cx)).join();
+        // (In any order: another thread may have come to help.)
+        let next = || told.recv_timeout(Duration::from_secs(10)).expect("woken");
+        let mut woken = [next(), next()];
+        woken.sort_unstable();
+        assert_eq!(woken, urls);
     }
 
     /// The loader takes the last module before a thread gets to it: who waits

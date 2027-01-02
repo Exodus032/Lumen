@@ -604,7 +604,10 @@ fn a_lost_process_is_blamed_on_the_right_page() {
     // The page in sight says so, the other one waits until it is.
     let process = sites.of(&site).unwrap();
     process.end();
-    browser.until("the message", |b| b.is_message(0));
+    // (Until both have heard of it: the other one may be told first, or last.)
+    browser.until("the message", |b| {
+        !b.tabs.tabs()[1].is_live() && b.is_message(0)
+    });
     browser.tabs.activate(1, Instant::now());
     browser.shown();
     assert_eq!(browser.eval(1, here), "?there,5");

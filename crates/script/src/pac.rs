@@ -175,6 +175,7 @@ mod tests {
             ("isInNet('10.2.2.3', '10.1.0.0', '255.255.0.0')", "false"),
             ("dnsDomainLevels(host)", "2"),
             ("dnsResolve('127.0.0.1')", "127.0.0.1"),
+            ("dnsResolve('nobody.knows.localhost')", "127.0.0.1"),
             (
                 "weekdayRange('SUN', 'SAT') && dateRange(1, 31) && dateRange('JAN', 'DEC')",
                 "true",

@@ -626,6 +626,7 @@ pub(super) fn fetch(
     signal.notify();
 
     let (mut woken, mut seen_seek, mut at_end) = (0, 0, false);
+    shared.read_for(seen_seek);
     loop {
         if shared.stop() {
             return Ok(());

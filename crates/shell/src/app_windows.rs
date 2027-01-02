@@ -89,6 +89,25 @@ const MAX_CLOSED_WINDOWS: usize = 5;
 /// From something happening to writing down what is open.
 const SESSION_INTERVAL: Duration = Duration::from_secs(3);
 
+/// When what is open is written down next.
+#[derive(Default)]
+struct NextSave(Option<Instant>);
+
+impl NextSave {
+    /// Something has happened, or it is time to `save` (whether that worked).
+    /// When to look again.
+    fn look(&mut self, now: Instant, save: impl FnOnce() -> bool) -> Option<Instant> {
+        self.0 = match self.0 {
+            Some(at) if at > now => Some(at),
+            // (A virus scanner may hold the file for a moment, and for hours
+            // nothing else may happen.)
+            Some(_) if save() => None,
+            _ => Some(now + SESSION_INTERVAL),
+        };
+        self.0
+    }
+}
+
 /// What every window shares, whatever its profile.
 #[derive(Clone)]
 pub(super) struct Common {
@@ -295,7 +314,7 @@ pub(super) struct Browser {
     /// What is in the file of what is open.
     saved: Option<SavedWindows>,
     /// When to look whether that changed.
-    session_look: Option<Instant>,
+    session_look: NextSave,
     /// The window with a page's video.
     picture: Option<PictureWindow>,
 }
@@ -645,7 +664,7 @@ impl Browser {
             compaction: Compaction::default(),
             session_storages: None,
             saved: None,
-            session_look: None,
+            session_look: NextSave::default(),
         }
     }
 
@@ -862,8 +881,8 @@ impl Browser {
 
     /// Write down what `windows` have open (`running`: Lumen goes on). At the
     /// end their `sessionStorage` is kept for [`Self::exiting`] if the next
-    /// start wants it.
-    fn save_session(&mut self, windows: &[App], running: bool) {
+    /// start wants it. `false`: that failed.
+    fn save_session(&mut self, windows: &[App], running: bool) -> bool {
         let normal = || windows.iter().filter(|w| !w.incognito && !w.small);
         let saved = SavedWindows {
             windows: normal().map(App::saved_session).collect(),
@@ -872,31 +891,33 @@ impl Browser {
         // (Nothing to remember of the last window while others are open that
         // nobody may know of.)
         if saved.windows.is_empty() || self.saved.as_ref() == Some(&saved) {
-            return;
+            return true;
         }
-        if let Err(e) = self.common.sessions.borrow_mut().save(&saved) {
+        let written = self.common.sessions.borrow_mut().save(&saved);
+        if let Err(e) = &written {
             eprintln!("lumen: session: {e}");
         } else if !running && self.settings.startup == Startup::Continue {
             let storages = normal().flat_map(|w| w.tabs.session_storages());
             self.session_storages = Some(storages.collect());
         }
-        self.saved = Some(saved);
+        if written.is_ok() {
+            self.saved = Some(saved);
+        }
+        written.is_ok()
     }
 
     /// Keep the file of what is open up to date, for when Lumen does not end
     /// properly: a while after something happened. When to look again.
     fn note_session(&mut self, now: Instant) -> Option<Instant> {
-        match self.session_look {
-            None => self.session_look = Some(now + SESSION_INTERVAL),
-            Some(at) if at <= now => {
-                self.session_look = None;
-                let windows = std::mem::take(&mut self.windows);
-                self.save_session(&windows, true);
-                self.windows = windows;
-            }
-            Some(_) => {}
-        }
-        self.session_look
+        let mut next = std::mem::take(&mut self.session_look);
+        let at = next.look(now, || {
+            let windows = std::mem::take(&mut self.windows);
+            let written = self.save_session(&windows, true);
+            self.windows = windows;
+            written
+        });
+        self.session_look = next;
+        at
     }
 
     /// Automation: `lumen-windows: N` whenever the window count changes.
@@ -1272,7 +1293,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.normal.fetcher.save_cookies();
                 self.common.downloads.borrow().save();
                 // (Or not, if someone cancels it.)
-                self.session_look = Some(Instant::now() + Duration::from_secs(60));
+                self.session_look = NextSave(Some(Instant::now() + Duration::from_secs(60)));
                 return;
             }
             UserEvent::Frame(id, event) => {
@@ -1453,5 +1474,25 @@ impl ApplicationHandler<UserEvent> for Browser {
         {
             eprintln!("lumen: session storage: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What could not be written is written later, also if nothing else
+    /// happens: a change was lost when something held the file just then.
+    #[test]
+    fn a_failed_save_is_tried_again() {
+        let start = Instant::now();
+        let after = |intervals: u32| start + intervals * SESSION_INTERVAL;
+        let mut next = NextSave::default();
+        let early = || -> bool { panic!("too early") };
+        assert_eq!(next.look(start, early), Some(after(1)));
+        assert_eq!(next.look(start, early), Some(after(1)));
+        assert_eq!(next.look(after(1), || false), Some(after(2)));
+        assert_eq!(next.look(after(2), || true), None);
+        assert_eq!(next.look(after(3), early), Some(after(4)));
     }
 }

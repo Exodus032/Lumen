@@ -288,18 +288,21 @@ impl SegmentParser {
     }
 }
 
-/// When the samples of a `moof` box begin (seconds): the video's, if it has
-/// any.
-pub fn start_time(moof: &[u8], init: &Init) -> Option<f64> {
+/// When the samples of a `moof` box begin and end (seconds): the video's, if
+/// it has any.
+pub fn times(moof: &[u8], init: &Init) -> Option<(f64, f64)> {
     let fragment = parse_moof(moof, 0, init, &mut HashMap::new(), MAX_SAMPLES).ok()?;
     let samples = fragment.samples;
-    let first = |kind: Kind| {
+    let times = |kind: Kind| {
         let track = init.tracks.iter().find(|t| t.kind == kind)?;
-        let sample = samples.iter().find(|s| s.track_id == track.id)?;
-        let ticks = presented(sample, track.edit_start);
-        Some(ticks as f64 / f64::from(track.timescale))
+        let mut samples = samples.iter().filter(|s| s.track_id == track.id);
+        let first = samples.next()?;
+        let end = |s: &PendingSample| presented(s, track.edit_start).saturating_add(s.dur.into());
+        let last = samples.map(end).fold(end(first), i64::max);
+        let seconds = |ticks: i64| ticks as f64 / f64::from(track.timescale);
+        Some((seconds(presented(first, track.edit_start)), seconds(last)))
     };
-    first(Kind::Video).or_else(|| first(Kind::Audio))
+    times(Kind::Video).or_else(|| times(Kind::Audio))
 }
 
 /// When the last sample of a `moof` box ends (seconds). `next`: where each

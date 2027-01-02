@@ -219,6 +219,18 @@ fn aac_decodes_one_second_of_440_hz() {
     );
 }
 
+/// The rows of the visible picture, light and colour. (The decoder leaves what
+/// lies beyond them as it found it: 90 rows come in a buffer for 96.)
+fn visible(frame: &lumen_media::convert::Nv12Frame) -> Vec<&[u8]> {
+    let crop = frame.crop;
+    let (y, height) = (crop.y as usize, crop.height as usize);
+    let colour = frame.height as usize + y / 2;
+    (y..y + height)
+        .chain(colour..colour + height.div_ceil(2))
+        .map(|row| &frame.data[row * frame.stride + crop.x as usize..][..crop.width as usize])
+        .collect()
+}
+
 /// A video shown small comes small from the decoder, and one of its last
 /// pictures whole to who wants that.
 #[test]
@@ -261,7 +273,7 @@ fn pictures_come_as_large_as_they_are_shown() {
             let (small, whole) = (small.last().unwrap(), whole.last().unwrap());
             let again = decoder.whole(small.pts).expect("kept");
             assert_eq!(again.crop, whole.crop);
-            assert!(*again.data == *whole.data);
+            assert!(visible(&again) == visible(whole));
         }
     }
 }

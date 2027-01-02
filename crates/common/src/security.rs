@@ -24,6 +24,8 @@ pub struct DocSecurity {
     /// The origins of the documents around it, its parent's first
     /// (`location.ancestorOrigins`).
     pub ancestors: Vec<Origin>,
+    /// As [`Source::secure`](crate::net::Source::secure).
+    pub secure: bool,
 }
 
 impl DocSecurity {
@@ -36,6 +38,7 @@ impl DocSecurity {
             origin,
             isolated: false,
             ancestors: Vec::new(),
+            secure: url.scheme() == "https",
         }
     }
 }
@@ -463,6 +466,7 @@ mod tests {
             policy: PermissionsPolicy::top_level(&origin, header),
             isolated: false,
             ancestors: Vec::new(),
+            secure: false,
         };
         let has = |p: &PermissionsPolicy| p.allows_feature(UNLOAD).unwrap();
         assert!(!has(&top(None).policy) && !has(&top(Some("unload=()")).policy));

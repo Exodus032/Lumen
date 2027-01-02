@@ -67,3 +67,36 @@ fn documents_come_from_the_worker_of_their_site() {
     assert_eq!(framed, "https://a.test made for iframe");
     assert_eq!(go(&page, "https://a.test/made"), "made for document");
 }
+
+/// A picture of a secure page is asked for over `https`, and that is the
+/// address its worker sees.
+#[test]
+fn workers_see_the_address_a_picture_comes_from() {
+    const SEES: &str = "
+oninstall = () => skipWaiting();
+onactivate = e => e.waitUntil(clients.claim());
+onfetch = e => {
+  if (e.request.destination !== 'image') return;
+  const width = e.request.url === 'https://pictures.test/p.svg' ? 20 : 10;
+  e.respondWith(new Response(`<svg xmlns='http://www.w3.org/2000/svg' width='${width}' height='5'/>`, { headers: { 'content-type': 'image/svg+xml' } }));
+};";
+    for apart in [false, cfg!(windows)] {
+        let web = MapFetcher::new()
+            .with("https://a.test/", "text/html", "<title>start</title>")
+            .with("https://a.test/sw.js", "text/javascript", SEES);
+        let web = Arc::new(web);
+        let page = match apart {
+            #[cfg(windows)]
+            true => Page::visit_apart(web, "https://a.test/"),
+            _ => Page::visit(web, "https://a.test/"),
+        };
+        let width = page.run(
+            "await navigator.serviceWorker.register('/sw.js');
+             while (!navigator.serviceWorker.controller) await new Promise(r => setTimeout(r, 10));
+             const i = new Image(); i.src = 'http://pictures.test/p.svg';
+             await new Promise((r, j) => { i.onload = r; i.onerror = () => j('no picture'); });
+             return i.naturalWidth;",
+        );
+        assert_eq!(width, "20", "{apart}");
+    }
+}
